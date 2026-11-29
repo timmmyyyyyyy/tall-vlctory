@@ -57,6 +57,43 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
 /// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
 /// address reaches, `MEMORY_PAGES`), write-watched as the title's own
 /// pools are (copies then take only written pages).
+/// A committed, write-watched title-address range that is released unless
+/// ownership is transferred to a persistent title-memory allocation.
+pub(crate) struct Reservation(Option<usize>);
+
+impl Reservation {
+    /// Reserves a range whose lifetime is tied to this guard until ownership transfer.
+    pub(crate) fn new(len: usize) -> Option<Self> {
+        reserve(len).map(|at| Self(Some(at)))
+    }
+
+    /// The base address of the reservation.
+    pub(crate) fn address(&self) -> usize {
+        self.0.expect("live upload reservation")
+    }
+
+    /// Transfers the range to an owner that keeps it for the process lifetime.
+    pub(crate) fn into_raw(mut self) -> usize {
+        self.0.take().expect("live upload reservation")
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let Some(at) = self.0.take() else { return };
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: at is the exact base returned by VirtualAlloc2; a zero
+        // size with MEM_RELEASE releases the complete reservation.
+        if unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) } == 0 {
+            tracing::error!(
+                at = format_args!("{at:#x}"),
+                error = windows_sys::Win32::Foundation::GetLastError(),
+                "failed to release an abandoned title-address reservation"
+            );
+        }
+    }
+}
+
 pub(crate) fn reserve(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
