@@ -224,8 +224,13 @@ impl Memory {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        // Keep the CPU address range under a guard until the directory
+        // shadow and the rest of the allocator state have initialized. If
+        // any step fails, the guard releases the committed VirtualAlloc2
+        // range after the shadow (if created) has been dropped.
+        let entries = crate::upload::Reservation::new(bytes as usize)?;
+        let entries_at = entries.address();
+        let directory = crate::shadow::by_address(entries_at as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -234,8 +239,10 @@ impl Memory {
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        // The directory now owns the address range for its lifetime.
+        let entries_at = entries.into_raw();
         Some(Memory {
-            directory: (entries as *mut u32, directory),
+            directory: (entries_at as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
@@ -390,12 +397,22 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        // Until a shadow is registered, this arena is temporary. Any
+        // failure drops its D3D12 shadow first and then releases the
+        // committed CPU address range through the reservation guard.
+        let Some(reservation) = crate::upload::Reservation::new(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let at = reservation.address();
+        let Some(shadow) = crate::shadow::by_address(at as u64, ARENA) else {
             return false;
         };
+        let Some(n) = self.number(shadow) else {
+            return false;
+        };
+        // self.copies now owns the shadow that maps this range. Transfer
+        // ownership before any further bookkeeping can unwind.
+        let at = reservation.into_raw();
         self.arenas.push((n, at));
         // The lowest first.
         self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
