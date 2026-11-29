@@ -84,7 +84,7 @@ impl Drop for Reservation {
         if unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) } == 0 {
             tracing::error!(
                 at = format_args!("{at:#x}"),
-                error = windows_sys::Win32::Foundation::GetLastError(),
+                error = unsafe { windows_sys::Win32::Foundation::GetLastError() },
                 "failed to release an abandoned title-address reservation"
             );
         }
