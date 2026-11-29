@@ -256,7 +256,10 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Live bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
 static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Reserve bytes against the cumulative by-address local-VRAM allowance.
+/// Live device-local bytes reserved by by-address shadows.
+static BY_ADDRESS_CARD_USED: AtomicU64 = AtomicU64::new(0);
+
+/// Reserve live bytes against the by-address local-VRAM allowance.
 fn reserve_by_address_card(used: &AtomicU64, len: u64, most: u64) -> bool {
     let mut current = used.load(Ordering::Relaxed);
     loop {
@@ -273,9 +276,14 @@ fn reserve_by_address_card(used: &AtomicU64, len: u64, most: u64) -> bool {
     }
 }
 
+#[inline]
+fn release_by_address_card(used: &AtomicU64, len: u64) {
+    used.fetch_sub(len, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod by_address_card_budget_tests {
-    use super::reserve_by_address_card;
+    use super::{release_by_address_card, reserve_by_address_card};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -292,6 +300,15 @@ mod by_address_card_budget_tests {
         let used = AtomicU64::new(u64::MAX - 4);
         assert!(!reserve_by_address_card(&used, 8, u64::MAX));
         assert_eq!(used.load(Ordering::Relaxed), u64::MAX - 4);
+    }
+
+    #[test]
+    fn released_allocation_restores_live_budget() {
+        let used = AtomicU64::new(0);
+        assert!(reserve_by_address_card(&used, 96, 128));
+        release_by_address_card(&used, 96);
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        assert!(reserve_by_address_card(&used, 128, 128));
     }
 }
 
@@ -2691,6 +2708,7 @@ impl Drop for Shadow {
         }
         if self.by_address_card {
             BY_ADDRESS_CARD_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+            release_by_address_card(&BY_ADDRESS_CARD_USED, self.len);
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -5531,7 +5549,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
@@ -5540,13 +5557,13 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         used.saturating_add(len) < budget / 100 * 97
     });
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && reserve_by_address_card(&USED, len, most) {
+    let on_card = if room && reserve_by_address_card(&BY_ADDRESS_CARD_USED, len, most) {
         match host.uav_buffer(len) {
             Some(buffer) => Some(buffer),
             None => {
                 // Failed device-local allocations must not consume the
-                // cumulative allowance.
-                USED.fetch_sub(len, Ordering::Relaxed);
+                // live allowance.
+                release_by_address_card(&BY_ADDRESS_CARD_USED, len);
                 None
             }
         }
