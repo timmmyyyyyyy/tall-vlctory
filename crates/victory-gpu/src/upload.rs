@@ -54,9 +54,6 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
     None
 }
 
-/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
-/// address reaches, `MEMORY_PAGES`), write-watched as the title's own
-/// pools are (copies then take only written pages).
 /// A committed, write-watched title-address range that is released unless
 /// ownership is transferred to a persistent title-memory allocation.
 pub(crate) struct Reservation(Option<usize>);
@@ -94,6 +91,9 @@ impl Drop for Reservation {
     }
 }
 
+/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
+/// address reaches, `MEMORY_PAGES`), write-watched as the title's own
+/// pools are (copies then take only written pages).
 pub(crate) fn reserve(len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
@@ -183,6 +183,48 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_reservation_releases_the_committed_range() {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_FREE, VirtualQuery};
+
+        let reservation = Reservation::new(64 << 10).expect("reserve title address range");
+        let at = reservation.address();
+        drop(reservation);
+
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: info points to writable storage of the required size.
+        let queried = unsafe {
+            VirtualQuery(at as *const _, info.as_mut_ptr(), std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        assert_ne!(queried, 0, "VirtualQuery failed for the released address");
+        // SAFETY: VirtualQuery succeeded and initialized the structure.
+        let info = unsafe { info.assume_init() };
+        assert_eq!(info.State, MEM_FREE, "reservation was not released");
+    }
+
+    #[test]
+    fn transferring_a_reservation_keeps_the_range_committed() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery,
+        };
+
+        let reservation = Reservation::new(64 << 10).expect("reserve title address range");
+        let at = reservation.into_raw();
+
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: info points to writable storage of the required size.
+        let queried = unsafe {
+            VirtualQuery(at as *const _, info.as_mut_ptr(), std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        assert_ne!(queried, 0, "VirtualQuery failed for the transferred address");
+        // SAFETY: VirtualQuery succeeded and initialized the structure.
+        let info = unsafe { info.assume_init() };
+        // SAFETY: at is the exact base returned by VirtualAlloc2.
+        let released = unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_ne!(released, 0, "test cleanup failed to release transferred range");
+        assert_eq!(info.State, MEM_COMMIT, "transferred reservation was released early");
+    }
 
     #[test]
     fn blocks_lie_below_40_bits_and_are_used_again_zeroed() {
