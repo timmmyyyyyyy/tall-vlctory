@@ -84,7 +84,7 @@ This corrects the earlier diagnostic classification defect. It does not by itsel
 **Severity: High**  
 **Status: Fixed in the current branch after the audited source revision; failure-injection/runtime verification remains outstanding**
 
-**Fix commits:** `d5ad065a2588746622910f261d1c7c07d539b2e2`, `4d0f93d7672f25beab771722340cc6fc2826424d`, `f94f8c157a13c28318462c566a61f3243571a3a0`, and the subsequent release-error handling commit.
+**Fix commits:** `d5ad065a2588746622910f261d1c7c07d539b2e2`, `4d0f93d7672f25beab771722340cc6fc2826424d`, `f94f8c157a13c28318462c566a61f3243571a3a0`, `d27f2408ddaa69036883472e2617ace298c48db7`, and the subsequent test-cleanup commit.
 
 The raw reservation now has an RAII `upload::Reservation` owner. Its destructor releases the exact `VirtualAlloc2` base with `VirtualFree(..., 0, MEM_RELEASE)` unless ownership is explicitly transferred with `into_raw()`.
 
