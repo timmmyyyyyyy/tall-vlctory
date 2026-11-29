@@ -217,13 +217,16 @@ mod tests {
         let queried = unsafe {
             VirtualQuery(at as *const _, info.as_mut_ptr(), std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
         };
-        assert_ne!(queried, 0, "VirtualQuery failed for the transferred address");
-        // SAFETY: VirtualQuery succeeded and initialized the structure.
-        let info = unsafe { info.assume_init() };
+        // Read the state only when the query initialized the structure.
+        let state = (queried != 0).then(|| {
+            // SAFETY: VirtualQuery succeeded and initialized the structure.
+            unsafe { info.assume_init().State }
+        });
         // SAFETY: at is the exact base returned by VirtualAlloc2.
         let released = unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_ne!(queried, 0, "VirtualQuery failed for the transferred address");
         assert_ne!(released, 0, "test cleanup failed to release transferred range");
-        assert_eq!(info.State, MEM_COMMIT, "transferred reservation was released early");
+        assert_eq!(state, Some(MEM_COMMIT), "transferred reservation was released early");
     }
 
     #[test]
