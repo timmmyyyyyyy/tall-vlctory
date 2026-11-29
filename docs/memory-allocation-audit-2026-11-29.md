@@ -97,26 +97,6 @@ The generic `upload::reserve()` remains available for other existing long-lived 
 
 **Verification limitation:** the repository connector can verify the committed source and tests, but no Windows build or execution of these tests has been performed here. The fix is source-reviewed, not yet runtime-validated.
 
-**Files:**
-- `crates/victory-gpu/src/memory.rs`
-- `crates/victory-gpu/src/upload.rs`
-
-In `Memory::another()`, the code first obtains an address range using `upload::reserve(ARENA)`, then attempts to create the by-address shadow and register it with the memory allocator. If shadow creation or registration fails, the function returns without an evident matching release of the range reserved by `upload::reserve()`.
-
-The same ownership concern exists during `Memory::new()`: the directory range is reserved before its shadow is created. If shadow creation fails, initialization returns without an evident release of that reservation.
-
-The upload reservation uses `VirtualAlloc2` with `MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH`. A failed path can therefore leave a committed virtual-address range unavailable for reuse. This should be described as a committed-address/commit leak; it does not imply every byte immediately becomes resident physical RAM.
-
-**Impact:** repeated initialization or arena-growth failures may consume additional address space and commit without adding usable arenas.
-
-**Recommended correction:**
-- Give each raw reservation explicit ownership (for example, an RAII guard).
-- Release it with the matching `VirtualFree(..., MEM_RELEASE)` on every failure path.
-- Transfer ownership to the persistent arena/directory only after all required shadow and bookkeeping steps succeed.
-- Add tests that force shadow creation and registration failures, then verify that the reserved range is released/reusable.
-
-Before changing this, confirm the upload allocator's reservation ownership and release API end-to-end; do not add a second release if the allocator already owns and reclaims the range elsewhere.
-
 ### 2.2 GPU memory telemetry failure is fail-open in allocation admission
 
 **Severity: High**  
