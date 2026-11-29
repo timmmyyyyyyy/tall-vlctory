@@ -26,7 +26,7 @@ The source review still identifies important risks:
 - Arena backing is allocated in 64 MiB units even when the remaining held-page allowance is smaller.
 - Allocation-failure backoff is not applied consistently across all GPU buffer allocation paths.
 
-The first three items above are fixed relative to the earlier report. The remaining items are not recorded as fixed by this audit.
+The first three items above were already fixed at the audited source revision. The failed-reservation ownership finding has since been fixed in follow-up commits on this branch; the other outstanding findings remain open.
 
 ---
 
@@ -82,7 +82,20 @@ This corrects the earlier diagnostic classification defect. It does not by itsel
 ### 2.1 Failed arena and directory initialization can leak committed address ranges
 
 **Severity: High**  
-**Status: Unfixed in the audited source; verify/fix before relying on repeated failure recovery**
+**Status: Fixed in the current branch after the audited source revision; failure-injection/runtime verification remains outstanding**
+
+**Fix commits:** `d5ad065a2588746622910f261d1c7c07d539b2e2`, `4d0f93d7672f25beab771722340cc6fc2826424d`, `f94f8c157a13c28318462c566a61f3243571a3a0`, and the subsequent release-error handling commit.
+
+The raw reservation now has an RAII `upload::Reservation` owner. Its destructor releases the exact `VirtualAlloc2` base with `VirtualFree(..., 0, MEM_RELEASE)` unless ownership is explicitly transferred with `into_raw()`.
+
+- `Memory::new()` keeps the directory reservation guarded while the directory shadow and fault buffer are created. Any early return drops the D3D12 shadow before the guard releases the CPU address range. Ownership is transferred only once initialization has completed.
+- `Memory::another()` keeps a new arena guarded while its by-address shadow is created and registered in `self.copies`. If shadow creation or registration fails, the temporary shadow is dropped and the address range is released. On success, ownership transfers to the persistent arena.
+- Release failures are logged with the Windows error code instead of being silently ignored.
+- Windows-only tests inspect the address with `VirtualQuery` to verify that dropping the guard leaves it `MEM_FREE`, and that transferring ownership leaves it committed until explicit cleanup.
+
+The generic `upload::reserve()` remains available for other existing long-lived reservations; this change only applies RAII ownership to the directory and by-address arena failure paths covered by this finding.
+
+**Verification limitation:** the repository connector can verify the committed source and tests, but no Windows build or execution of these tests has been performed here. The fix is source-reviewed, not yet runtime-validated.
 
 **Files:**
 - `crates/victory-gpu/src/memory.rs`
@@ -240,7 +253,7 @@ The ordinary card-buffer path intentionally keeps CPU-visible staging and a devi
 
 | Priority | Work | Reason |
 |---|---|---|
-| P0 | Fix reservation ownership/release on failed arena and directory initialization | Prevents leaked committed ranges during failure/retry |
+| Done (source fix) | Reservation ownership/release on failed arena and directory initialization | RAII guard added; Windows failure-path tests still need execution |
 | P0 | Make local-memory telemetry validity explicit and remove fail-open admission | Prevents unknown telemetry from authorizing allocations |
 | P1 | Coordinate local-memory reservations across VIctory allocation classes | Prevents independent allocators from spending the same apparent headroom |
 | P1 | Add common L0 host-memory/commit admission | Protects large shared allocations under host pressure |
