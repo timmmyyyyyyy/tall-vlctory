@@ -91,6 +91,9 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// This shadow owns a device-local by-address allocation, counted in
+    /// BY_ADDRESS_CARD_BYTES (distinct from other card-backed windows).
+    by_address_card: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -250,8 +253,47 @@ fn card_limits() -> (u64, u64) {
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
+/// Live bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
 static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Reserve bytes against the cumulative by-address local-VRAM allowance.
+fn reserve_by_address_card(used: &AtomicU64, len: u64, most: u64) -> bool {
+    let mut current = used.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = current.checked_add(len) else {
+            return false;
+        };
+        if next > most {
+            return false;
+        }
+        match used.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[cfg(test)]
+mod by_address_card_budget_tests {
+    use super::reserve_by_address_card;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn reservation_obeys_limit_without_overcommitting() {
+        let used = AtomicU64::new(0);
+        assert!(reserve_by_address_card(&used, 64, 128));
+        assert!(reserve_by_address_card(&used, 64, 128));
+        assert!(!reserve_by_address_card(&used, 1, 128));
+        assert_eq!(used.load(Ordering::Relaxed), 128);
+    }
+
+    #[test]
+    fn reservation_rejects_overflow() {
+        let used = AtomicU64::new(u64::MAX - 4);
+        assert!(!reserve_by_address_card(&used, 8, u64::MAX));
+        assert_eq!(used.load(Ordering::Relaxed), u64::MAX - 4);
+    }
+}
 
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
@@ -2647,6 +2689,9 @@ impl Drop for Shadow {
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
+        if self.by_address_card {
+            BY_ADDRESS_CARD_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
@@ -3217,6 +3262,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            by_address_card: false,
             changes_only: Default::default(),
             mapped: false,
             place: None,
@@ -5467,12 +5513,15 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
-/// for the programs that find memory by address, on the card: the structures
-/// rays are traced through, read with every step of every ray.
+/// for programs that find memory by address: the structures rays are traced
+/// through, read with every step of every ray. It uses a device-local resource
+/// when the local-memory allowance and allocation permit; otherwise one
+/// shared L0 resource serves both the CPU mapping and GPU virtual address.
 ///
-/// What shaders write there by address is not brought back, so the copy is
-/// the only place that has it. The CPU's side holds the bytes as they were
-/// last taken, and only dwords that changed since go up.
+/// In device-local mode the CPU's side holds the bytes as they were last
+/// taken, and only dwords that changed since go up. In shared fallback mode,
+/// CPU refreshes write directly into the shader-visible resource and the
+/// ordinary snapshot/copy-back path tracks declared shader writes.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
@@ -5487,45 +5536,67 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| {
+        used.saturating_add(len) < budget / 100 * 97
+    });
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len).or_else(|| {
-            USED.fetch_sub(len, Ordering::Relaxed);
-            None
-        })
-    } else {
-        if room {
-            USED.fetch_sub(len, Ordering::Relaxed);
+    let on_card = if room && reserve_by_address_card(&USED, len, most) {
+        match host.uav_buffer(len) {
+            Some(buffer) => Some(buffer),
+            None => {
+                // Failed device-local allocations must not consume the
+                // cumulative allowance.
+                USED.fetch_sub(len, Ordering::Relaxed);
+                None
+            }
         }
+    } else {
         None
     };
-    let buffer = match on_card {
+
+    // Keep the two-resource Card path only when the second resource really
+    // is device-local. If it fails, the first shared resource already has a
+    // CPU mapping and a GPU virtual address; allocating another L0 resource
+    // would duplicate the entire range without providing a separate memory
+    // tier. The ordinary Shadow snapshot/copy-back path handles shader writes
+    // to this single shared resource.
+    let (buffer, card) = match on_card {
         Some(buffer) => {
             BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-            buffer
+            WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            (
+                buffer,
+                Some(Card {
+                    staging: staging.clone(),
+                    before: Mutex::default(),
+                    dirty: Mutex::default(),
+                    sent: Mutex::default(),
+                    touched: Default::default(),
+                    size: len,
+                }),
+            )
         }
-        None => host.shared_buffer(len)?.0,
+        None => (staging.clone(), None),
     };
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+
+    if card.is_some() {
+        crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
+    } else {
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address, shared L0"));
+    }
+
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.by_address_card = card.is_some();
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = Some(Card {
-        staging,
-        before: Mutex::default(),
-        dirty: Mutex::default(),
-        sent: Mutex::default(),
-        touched: Default::default(),
-        size: len,
-    });
+    shadow.card = card;
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    if shadow.carded() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    }
     Some(shadow)
 }
 
