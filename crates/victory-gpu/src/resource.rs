@@ -1776,47 +1776,110 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Decide whether another texture copy fits both its class allowance and
+/// the adapter's current local-memory headroom. The texture floor is a
+/// priority allowance, not permission to pass the hard local-memory ceiling.
+fn texture_room_admitted(
+    budget: u64,
+    used: u64,
+    filled: u64,
+    pooled_free: u64,
+    card_reserved: u64,
+    target_reserved: u64,
+    limit: Option<u64>,
+    floor: u64,
+    percent: u64,
+) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let effective_used = used
+        .saturating_sub(pooled_free)
+        .saturating_add(card_reserved)
+        .saturating_add(target_reserved);
+    let hard_ceiling = budget / 100 * 97;
+    if let Some(limit) = limit {
+        // An explicit texture-class cap never overrides adapter headroom.
+        return filled < limit && effective_used < hard_ceiling;
+    }
+    if filled < floor {
+        // Preserve the texture priority floor, but never spend the final
+        // three percent of the local budget to satisfy it.
+        effective_used < hard_ceiling
+    } else {
+        effective_used < budget / 100 * percent
+    }
+}
+
 /// Whether more host copies of textures the title fills may be made for
-/// shaders that pick textures by index (`draw.rs` `heap_textures`): always
-/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
-/// memory in use by this process is under nine tenths of the budget the system
-/// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// shaders that pick textures by index (`draw.rs` `heap_textures`). The
+/// texture floor is a priority allowance below a hard 97% local-memory
+/// ceiling; above the floor, the normal `room_percent` threshold applies.
+/// `VICTORY_TEXTURE_BUDGET_MB` adds a texture-class cap but cannot bypass
+/// the adapter's local-memory headroom.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+        mb.trim().parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
     });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let Some([budget, used, ..]) = memory else {
         return false;
     };
-    if budget == 0 {
-        return false;
+    let filled = KINDS[1].load(Relaxed).saturating_add(crate::tiles::given_total());
+    texture_room_admitted(
+        budget,
+        used,
+        filled,
+        crate::pool::texture_room(),
+        crate::shadow::card_room_kept(),
+        targets_room_kept(),
+        limit,
+        texture_floor_bytes(Some(budget)),
+        room_percent(),
+    )
+}
+
+#[cfg(test)]
+mod texture_room_admission_tests {
+    use super::texture_room_admitted;
+
+    #[test]
+    fn floor_does_not_bypass_hard_local_budget_ceiling() {
+        let budget = 16_000;
+        assert!(texture_room_admitted(budget, 10_000, 100, 0, 0, 0, None, 2_000, 90));
+        assert!(!texture_room_admitted(budget, 15_600, 100, 0, 0, 0, None, 2_000, 90));
     }
-    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
-        return filled < limit;
+
+    #[test]
+    fn normal_admission_uses_configured_soft_threshold() {
+        let budget = 16_000;
+        assert!(texture_room_admitted(budget, 14_000, 3_000, 0, 0, 0, None, 2_000, 90));
+        assert!(!texture_room_admitted(budget, 14_500, 3_000, 0, 0, 0, None, 2_000, 90));
     }
-    let floor = texture_floor_bytes(Some(budget));
-    if filled < floor {
-        return true;
+
+    #[test]
+    fn explicit_texture_limit_does_not_bypass_adapter_headroom() {
+        let budget = 16_000;
+        assert!(texture_room_admitted(budget, 14_000, 999, 0, 0, 0, Some(1_000), 2_000, 90));
+        assert!(!texture_room_admitted(budget, 15_600, 999, 0, 0, 0, Some(1_000), 2_000, 90));
+        assert!(!texture_room_admitted(budget, 14_000, 1_000, 0, 0, 0, Some(1_000), 2_000, 90));
     }
-    match memory {
-        // What is kept for card copies of title buffers not made yet
-        // (`crate::shadow::card_room_kept`) and for the render targets a
-        // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
-        Some(_) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
-        }
-        None => false,
+
+    #[test]
+    fn pooled_free_bytes_and_reserved_future_allocations_are_accounted() {
+        let budget = 16_000;
+        assert!(texture_room_admitted(budget, 15_000, 3_000, 2_000, 500, 500, None, 2_000, 90));
+        assert!(!texture_room_admitted(budget, 15_000, 3_000, 0, 500, 500, None, 2_000, 90));
+    }
+
+    #[test]
+    fn zero_budget_never_admits() {
+        assert!(!texture_room_admitted(0, 0, 0, 0, 0, 0, None, 0, 90));
     }
 }
 
