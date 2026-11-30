@@ -356,7 +356,13 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+#[derive(Clone)]
+struct TextureBlock {
+    heap: ID3D12Heap,
+    _reservation: std::sync::Arc<crate::shadow::LocalVramReservation>,
+}
+
+static TEXTURES: Mutex<Pool<TextureBlock>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -669,6 +675,8 @@ pub(crate) unsafe fn texture(
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+        let memory = crate::host::host().and_then(|host| host.video_memory());
+        let reservation = crate::shadow::reserve_tile_heap(memory, BLOCK)?;
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -681,18 +689,17 @@ pub(crate) unsafe fn texture(
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
+        let heap = heap?;
+        if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
         }
-        heap
+        Some(TextureBlock { heap, _reservation: std::sync::Arc::new(reservation) })
     })?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
-    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
+    let result = unsafe { device.CreatePlacedResource(&heap.heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
@@ -701,8 +708,8 @@ pub(crate) unsafe fn texture(
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
-                where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                where_the_card_reads(&heap.heap, &made, piece);
+                crate::book::block(&heap.heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -711,7 +718,7 @@ pub(crate) unsafe fn texture(
                         piece.start,
                         piece.len,
                         piece.block,
-                        heap.as_raw() as usize,
+                        heap.heap.as_raw() as usize,
                         now().saturating_sub(since) as f64 / 1e3,
                         crate::host::submissions()
                     )
