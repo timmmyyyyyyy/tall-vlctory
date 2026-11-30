@@ -515,7 +515,14 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    let _ = crate::host::resident(&host.device, &texture);
+    if let Err(e) = crate::host::resident(&host.device, &texture)
+        .and_then(|()| crate::host::mapped(&host.device))
+    {
+        crate::residency::allocation_error(&e);
+        tracing::warn!(error = %e, desc = ?d, "no resident colour twin for a depth texture");
+        TWINS[1].fetch_add(1, Relaxed);
+        return None;
+    }
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -575,12 +582,18 @@ fn twin_texture(
         if let Err(e) = made {
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
-        texture.map(|texture| {
-            let _ = crate::host::resident(&host.device, &texture);
+        texture.and_then(|texture| {
+            if let Err(e) = crate::host::resident(&host.device, &texture)
+                .and_then(|()| crate::host::mapped(&host.device))
+            {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, desc = ?d, "no resident twin for a depth plane");
+                return None;
+            }
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
-            std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
+            Some(std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)))
         })
     } else {
         None
