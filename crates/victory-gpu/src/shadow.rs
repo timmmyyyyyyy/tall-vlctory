@@ -451,6 +451,17 @@ mod by_address_card_budget_tests {
     }
 
     #[test]
+    fn independent_dxgi_usage_is_included_with_pending_reservations() {
+        let mut ledger = LocalVramLedger::default();
+        assert!(ledger.reserve(Some([200, 100, 0, 0]), 20, 97, true));
+        // 10 bytes appeared outside this ledger while its 20-byte reservation
+        // is pending. The current DXGI sample must dominate the tracked floor.
+        assert_eq!(ledger.effective_usage(130), 130);
+        assert!(!ledger.reserve(Some([200, 130, 0, 0]), 1, 65, true));
+        assert_eq!(ledger.reserved, 20);
+    }
+
+    #[test]
     fn effective_usage_includes_pending_reservations_without_double_counting_catch_up() {
         let mut ledger = LocalVramLedger::default();
         assert_eq!(ledger.effective_usage(40), 40);
