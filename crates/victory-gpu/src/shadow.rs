@@ -673,7 +673,7 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
         release_local_vram(allocation_bytes);
         return None;
     }
-    LOCAL_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+    LOCAL_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         LOCAL_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
@@ -808,7 +808,7 @@ fn window_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> 
         release_local_vram(allocation_bytes);
         return None;
     }
-    LOCAL_WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+    LOCAL_WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         LOCAL_WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);

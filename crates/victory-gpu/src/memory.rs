@@ -195,7 +195,7 @@ struct Memory {
     refused: std::collections::HashSet<u64>,
     stats: Stats,
     /// Admission tokens for committed low-address ranges retained by this allocator.
-    admissions: Vec<crate::resource::HostMemoryAdmission>,
+    _admissions: Vec<crate::resource::HostMemoryAdmission>,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
@@ -280,7 +280,7 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
-            admissions: vec![entries_admission],
+            _admissions: vec![entries_admission],
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -434,7 +434,7 @@ impl Memory {
         // ownership before any further bookkeeping can unwind.
         let (at, admission) = reservation.into_raw();
         self.arenas.push((n, at));
-        self.admissions.push(admission);
+        self._admissions.push(admission);
         // The lowest first.
         self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
         true
