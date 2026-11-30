@@ -1289,7 +1289,10 @@ const BATCHES: u32 = 32;
 
 /// Pooled indirect-batch UAV buffer in `D3D12_RESOURCE_STATE_COMMON`, shared
 /// across all `HostList`s so idle lists never retain duplicate VRAM buffers.
-struct BatchBuf(ID3D12Resource);
+struct BatchBuf {
+    buffer: ID3D12Resource,
+    _reservation: crate::shadow::LocalVramReservation,
+}
 // SAFETY: D3D12 resources are free-threaded; buffers enter the pool only after
 // their owning list's last GPU submission has completed and transitioned them
 // back to COMMON.
@@ -1298,16 +1301,16 @@ unsafe impl Send for BatchBuf {}
 static SPARE_BATCH: Mutex<Vec<BatchBuf>> = Mutex::new(Vec::new());
 const SPARE_BATCH_MAX: usize = 64;
 
-fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
-    if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-        return Some(buf);
+fn take_batch_buffer(size: u64) -> Option<BatchBuf> {
+    if let Some(buffer) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(buffer);
     }
-    let made = host()?.uav_buffer(size)?;
-    name(&made, || format!("indirect batches {size:#x}"));
-    Some(made)
+    let (buffer, reservation) = host()?.uav_buffer_reserved(size)?;
+    name(&buffer, || format!("indirect batches {size:#x}"));
+    Some(BatchBuf { buffer, _reservation: reservation })
 }
 
-fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
+fn give_batch_buffers(buffers: Vec<BatchBuf>) {
     if buffers.is_empty() {
         return;
     }
@@ -1315,11 +1318,11 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     let mut overflow = Vec::new();
     {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
-        for buf in buffers {
+        for buffer in buffers {
             if spare.len() < limit {
-                spare.push(BatchBuf(buf));
+                spare.push(buffer);
             } else {
-                overflow.push(buf);
+                overflow.push(buffer);
             }
         }
     }
@@ -1361,13 +1364,13 @@ pub(crate) struct HostList {
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    card_budget: OnceLock<Option<(ID3D12Resource, crate::shadow::LocalVramReservation)>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
-    indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    indirect_args: Mutex<Option<(ID3D12Resource, u64, crate::shadow::LocalVramReservation)>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
-    batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    batch_args: Mutex<(Vec<BatchBuf>, u32)>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -2417,6 +2420,12 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// Keeps a device-local resource alive before releasing its matching VRAM reservation.
+struct KeptLocalVram {
+    object: windows::core::IUnknown,
+    _reservation: crate::shadow::LocalVramReservation,
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2431,6 +2440,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Device-local scratch resources replaced while earlier commands may still use them.
+    /// Each object is dropped before its reservation, so the ledger never releases early.
+    local_vram: Vec<KeptLocalVram>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7369,24 +7381,25 @@ impl HostList {
             });
             deferred.copies.push(Step::Host(notes, (0, 0)));
             drop(deferred);
-            if let Some(card) = card {
+            if let Some((card, _reservation)) = card {
                 self.zero_card_budget(card);
             }
         }
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        let selected = card.map_or(buffer, |(card, _reservation)| card);
+        Some(unsafe { selected.GetGPUVirtualAddress() })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
     /// the list can zero them itself (`WriteBufferImmediate`).
-    fn make_card_budget(&self) -> Option<ID3D12Resource> {
+    fn make_card_budget(&self) -> Option<(ID3D12Resource, crate::shadow::LocalVramReservation)> {
         if !card_budget() {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let (buffer, reservation) = host()?.uav_buffer_reserved(256)?;
         name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        Some((buffer, reservation))
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
@@ -7426,7 +7439,7 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some((card, _reservation))), Some(Some((mapped, _)))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
@@ -7455,24 +7468,24 @@ impl HostList {
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
         let needed = size.max(64 << 10);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((buffer, cap)) = &*slot
+        if let Some((buffer, cap, _reservation)) = &*slot
             && *cap >= needed
         {
             return Some(buffer.clone());
         }
-        let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
+        let prev = slot.as_ref().map_or(0, |(_, cap, _)| *cap);
         let alloc = prev
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let (buffer, reservation) = host()?.uav_buffer_reserved(alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
+        let old = slot.replace((buffer.clone(), alloc, reservation));
         drop(slot);
-        if let Some((old_buf, _)) = old {
+        if let Some((old_buf, _, reservation)) = old {
             // It ends the list common, as every scratch buffer does.
             self.indirect_common(&old_buf);
-            self.keep(&old_buf);
+            self.keep_local_vram(&old_buf, reservation);
         }
         Some(buffer)
     }
@@ -7494,7 +7507,7 @@ impl HostList {
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        Some((args.0[buffer].buffer.clone(), i * JOBS * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
@@ -7504,7 +7517,7 @@ impl HostList {
         let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
-            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
+            .map(|b| transition(&b.buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
             .collect();
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
@@ -7561,6 +7574,13 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    /// Keeps a device-local resource and its reservation together until reset.
+    fn keep_local_vram(&self, object: &impl Interface, reservation: crate::shadow::LocalVramReservation) {
+        if let Ok(object) = object.cast::<windows::core::IUnknown>() {
+            self.deferred().local_vram.push(KeptLocalVram { object, _reservation: reservation });
         }
     }
 
@@ -10366,6 +10386,35 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A device-local UAV buffer and its reservation, using D3D12's actual
+    /// allocation size so callers can retain the reservation for the resource's lifetime.
+    pub(crate) fn uav_buffer_reserved(
+        &self,
+        size: u64,
+    ) -> Option<(ID3D12Resource, crate::shadow::LocalVramReservation)> {
+        let size = size.max(1);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        // SAFETY: a plain allocation-size query for the exact UAV buffer description.
+        let allocation = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) };
+        if allocation.SizeInBytes == 0 || allocation.SizeInBytes == u64::MAX {
+            return None;
+        }
+        let reservation =
+            crate::shadow::reserve_local_allocation(self.video_memory(), allocation.SizeInBytes)?;
+        let buffer = self.uav_buffer(size)?;
+        Some((buffer, reservation))
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
