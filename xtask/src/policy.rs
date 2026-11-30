@@ -175,6 +175,14 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
+    } else if let Err(error) = std::str::from_utf8(content) {
+        problems.push(format!("not UTF-8 text (invalid byte at {})", error.valid_up_to()));
+    } else if std::str::from_utf8(content)
+        .expect("UTF-8 was checked above")
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\\n' | '\\r' | '\\t'))
+    {
+        problems.push("text contains a disallowed control character".to_owned());
     } else if let Some(run) = longest_encoded_run(content)
         && run > MAX_ENCODED_RUN
     {
@@ -186,9 +194,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
                 "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
             ));
         } else {
-            let decimal = longest_decimal_byte_array(content);
+            let decimal = total_decimal_byte_array_literals(content);
             if decimal > 256 {
-                problems.push(format!("{decimal} decimal byte literals in one array (embedded data?)"));
+                problems.push(format!("{decimal} decimal byte literals across arrays (embedded data?)"));
             }
         }
     }
@@ -214,23 +222,23 @@ fn git_blob_sha(content: &[u8]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-/// Count the largest strict array of decimal byte literals. Comments and
-/// whitespace between elements are ignored; expressions, nested arrays,
+/// Count decimal byte literals across all strict arrays in a file. Comments
+/// and whitespace between elements are ignored; expressions, nested arrays,
 /// strings, and values outside u8 are not treated as byte payloads.
-fn longest_decimal_byte_array(content: &[u8]) -> usize {
-    let mut longest = 0;
+fn total_decimal_byte_array_literals(content: &[u8]) -> usize {
+    let mut total = 0usize;
     let mut at = 0;
     while at < content.len() {
         if content[at] == b'[' {
             if let Some((count, end)) = decimal_byte_array(content, at + 1) {
-                longest = longest.max(count);
+                total = total.saturating_add(count);
                 at = end;
                 continue;
             }
         }
         at += 1;
     }
-    longest
+    total
 }
 
 fn decimal_byte_array(content: &[u8], mut at: usize) -> Option<(usize, usize)> {
@@ -382,6 +390,20 @@ mod tests {
     fn accepts_small_decimal_constant_arrays() {
         let src = "const TABLE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];";
         assert!(check("src/table.rs", src.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn rejects_non_utf8_and_disallowed_control_bytes() {
+        assert!(!check("src/text.rs", &[b'f', b'n', b' ', 0xff]).is_empty());
+        assert!(!check("src/text.rs", b"fn main() {\\x01}").is_empty());
+        assert!(check("src/text.rs", b"fn main() {}\\n").is_empty());
+    }
+
+    #[test]
+    fn rejects_decimal_byte_data_split_across_arrays() {
+        let values = synthetic(200).map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+        let src = format!("const A: [u8; 200] = [{values}];\\nconst B: [u8; 200] = [{values}];");
+        assert!(!check("src/data.rs", src.as_bytes()).is_empty());
     }
 
     #[test]
