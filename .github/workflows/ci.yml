@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier]
+    branches: [Tall-vlctory-main]
 
 permissions:
   contents: read
