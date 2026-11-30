@@ -184,7 +184,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() {
-        remember_xmem_allocation(at, flags);
+        remember_xmem_allocation(at, flags, kind);
     }
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
@@ -248,9 +248,14 @@ fn allocation_base(address: *mut c_void) -> Option<usize> {
 /// Records the console flags against the host allocation that owns this
 /// address. Later commits within the same reservation retain the original
 /// allocation's classification.
-fn remember_xmem_allocation(address: *mut c_void, flags: u64) {
+fn remember_xmem_allocation(address: *mut c_void, flags: u64, kind: u32) {
     if let Some(base) = allocation_base(address) {
-        XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, flags);
+        let mut known = XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        if kind & MEM_RESERVE != 0 {
+            known.insert(base, flags);
+        } else {
+            known.entry(base).or_insert(flags);
+        }
     }
 }
 
@@ -2193,6 +2198,23 @@ mod tests {
         assert!(!cpu_only.is_null());
         assert_eq!(query(cpu_only).flags, 0);
         assert_ne!(title_virtual_free(cpu_only, 0, MEM_RELEASE), 0);
+
+        // A later commit into an existing reservation must not replace the
+        // flags that described the reservation itself.
+        let reserved = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            128 * 1024,
+            MEM_RESERVE,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!reserved.is_null());
+        assert_eq!(
+            XMemVirtualAlloc(reserved, 64 * 1024, MEM_COMMIT, 0, PAGE_READWRITE),
+            reserved
+        );
+        assert_eq!(query(reserved).flags & GRAPHICS, GRAPHICS);
+        assert_ne!(title_virtual_free(reserved, 0, MEM_RELEASE), 0);
 
         // No address field: above the 32-bit range and below 2^40, where
         // the console keeps it.
