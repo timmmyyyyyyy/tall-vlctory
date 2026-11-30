@@ -755,6 +755,13 @@ fn full_card_pass() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a due texture upload may proceed while the VRAM budget is full:
+/// mandatory one-shot bakes cannot be retried, and an existing host texture
+/// needs no new allocation. Other uploads may only use existing pool holes.
+fn allow_upload_without_room(required: bool, baking: bool, has_its_texture: bool) -> bool {
+    required || baking || has_its_texture
+}
+
 /// Whether a texture that has its host copy is still brought up to date
 /// while the card has no room for new ones (`VICTORY_REUPLOAD_WHEN_FULL=0`:
 /// no).
@@ -2305,9 +2312,10 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
-        // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
-        if room {
+        let baking = crate::texture::BAKING.get();
+        // Room again, or a one-shot bake that cannot be retried: held slots
+        // must be made due before processing the bake.
+        if room || baking {
             host.texture_slots_room(frame);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
@@ -2325,7 +2333,6 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let baking = crate::texture::BAKING.get();
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
@@ -2530,31 +2537,22 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let mut pool_only = false;
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
-                    refused += 1;
-                    if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
-                        if refused > 1024 {
-                            break;
-                        }
-                    } else if refused > 256 {
-                        break;
+                if !allow_upload_without_room(required, baking, has_its_texture) {
+                    // Reuse resident pool capacity only; do not grow VRAM heaps.
+                    pool_only = true;
+                } else if has_its_texture {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
                     }
-                    continue;
-                }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
                 }
             }
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
@@ -2575,24 +2573,48 @@ impl State {
                 && !baking
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
-            let view = heap.handle(index).and_then(|handle| {
-                if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
+            let (view, placed, resource, texture, pool_miss) = crate::pool::with_existing_only(pool_only, || {
+                let view = heap.handle(index).and_then(|handle| {
+                    if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
+                });
+                let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                let resource = match placed.as_ref().or(view.as_ref()) {
+                    Some(&View::Shader(resource, _)) => Some(resource as This),
+                    _ => None,
+                };
+                let texture = resource.and_then(|resource| {
+                    // Descriptor mirroring above may itself have attempted a
+                    // host copy; attribute the miss only to this resource.
+                    crate::pool::clear_existing_only_miss();
+                    crate::resource::host_resource(resource)
+                });
+                let pool_miss = crate::pool::existing_only_miss();
+                (view, placed, resource, texture, pool_miss)
             });
             let at_once = || {
                 if late && let Some(handle) = heap.handle(index) {
                     let _ = host.mirror(index, handle, true);
                 }
             };
-            let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
-            let resource = match placed.as_ref().or(view.as_ref()) {
-                Some(&View::Shader(resource, _)) => resource as This,
-                _ => {
-                    at_once();
-                    host.texture_slot_done(index, write, None);
-                    continue;
-                }
+            let Some(resource) = resource else {
+                at_once();
+                host.texture_slot_done(index, write, None);
+                continue;
             };
-            let texture = crate::resource::host_resource(resource);
+            // A pool-only miss is temporary. Keep the slot due, unless this
+            // resource was already permanently refused for another reason.
+            if pool_only && pool_miss && texture.is_none() && crate::resource::title_fills(resource) {
+                refused += 1;
+                if full_card_pass() {
+                    host.texture_slot_held(index, write, frame + most);
+                    if refused > 1024 {
+                        break;
+                    }
+                } else if refused > 256 {
+                    break;
+                }
+                continue;
+            }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
                 at_once();
@@ -4765,5 +4787,19 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod full_card_admission_tests {
+    use super::allow_upload_without_room;
+
+    #[test]
+    fn mandatory_bakes_and_existing_textures_bypass_pool_only_mode() {
+        assert!(!allow_upload_without_room(false, false, false));
+        assert!(allow_upload_without_room(false, false, true));
+        assert!(allow_upload_without_room(true, false, false));
+        assert!(allow_upload_without_room(false, true, false));
+        assert!(allow_upload_without_room(true, true, false));
     }
 }

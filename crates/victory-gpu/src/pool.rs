@@ -227,6 +227,19 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_with(len, align, now, ripe, true, make)
+    }
+
+    /// The same as take_ripe, but may be restricted to existing blocks.
+    fn take_ripe_with(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        allow_grow: bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -255,6 +268,9 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
+                if !allow_grow {
+                    return None;
+                }
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
@@ -268,7 +284,8 @@ impl<B: Clone> Pool<B> {
                 }
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            if empty < ripe.ahead
+            if allow_grow
+                && empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
                 self.add(memory, ripe.started);
@@ -364,6 +381,48 @@ struct TextureBlock {
 
 static TEXTURES: Mutex<Pool<TextureBlock>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+
+std::thread_local! {
+    /// Restricts texture allocation to free holes in already-resident heaps.
+    static EXISTING_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The current scoped attempt could not obtain an existing pool piece.
+    static EXISTING_ONLY_MISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn existing_only() -> bool {
+    EXISTING_ONLY.with(std::cell::Cell::get)
+}
+
+pub(crate) fn existing_only_miss() -> bool {
+    EXISTING_ONLY_MISS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn clear_existing_only_miss() {
+    EXISTING_ONLY_MISS.with(|miss| miss.set(false));
+}
+
+pub(crate) fn mark_existing_only_miss() {
+    EXISTING_ONLY_MISS.with(|miss| miss.set(true));
+}
+
+/// Runs f with heap growth disabled, restoring the prior mode and miss state
+/// on every exit, including nested calls and unwinding.
+pub(crate) fn with_existing_only<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset {
+        mode: bool,
+        miss: bool,
+    }
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXISTING_ONLY.with(|flag| flag.set(self.mode));
+            EXISTING_ONLY_MISS.with(|miss| miss.set(self.miss));
+        }
+    }
+    let previous_mode = EXISTING_ONLY.with(|flag| flag.replace(on));
+    let previous_miss = EXISTING_ONLY_MISS.with(|miss| miss.replace(false));
+    let _reset = Reset { mode: previous_mode, miss: previous_miss };
+    f()
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -674,28 +733,35 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let memory = crate::host::host().and_then(|host| host.video_memory());
-        let reservation = crate::shadow::reserve_tile_heap(memory, BLOCK)?;
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        let heap = heap?;
-        if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        Some(TextureBlock { heap, _reservation: std::sync::Arc::new(reservation) })
-    })?;
+    let (piece, heap, again) = lock(&TEXTURES).take_ripe_with(
+        info.SizeInBytes,
+        info.Alignment.max(1),
+        now(),
+        Ripe::now(),
+        !existing_only(),
+        || {
+            let memory = crate::host::host().and_then(|host| host.video_memory());
+            let reservation = crate::shadow::reserve_tile_heap(memory, BLOCK)?;
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            let heap = heap?;
+            if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            Some(TextureBlock { heap, _reservation: std::sync::Arc::new(reservation) })
+        },
+    )?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -736,6 +802,71 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_only_reuses_holes_without_growing_or_setting_backoff() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let calls = std::cell::Cell::new(0u32);
+        let mut make = || {
+            calls.set(calls.get() + 1);
+            Some(calls.get())
+        };
+        let (first, _, _) = pool.take_ripe_with(BLOCK / 2, 65536, 0, Ripe::ALL, true, &mut make).unwrap();
+        let (_second, _, _) = pool.take_ripe_with(BLOCK / 2, 65536, 0, Ripe::ALL, true, &mut make).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(pool.take_ripe_with(65536, 65536, 0, Ripe::ALL, false, &mut make).is_none());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(pool.retry_growth_at, 0);
+        pool.give(first, 0);
+        let (reused, _, _) = pool.take_ripe_with(65536, 65536, REST, Ripe::ALL, false, &mut make).unwrap();
+        assert_eq!(reused.block, first.block);
+        assert_eq!(reused.start, first.start);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(pool.retry_growth_at, 0);
+    }
+
+    #[test]
+    fn existing_only_scope_restores_nested_and_unwinding_state() {
+        assert!(!existing_only());
+        with_existing_only(true, || {
+            assert!(existing_only());
+            assert!(!existing_only_miss());
+            mark_existing_only_miss();
+            assert!(existing_only_miss());
+            clear_existing_only_miss();
+            assert!(!existing_only_miss());
+            mark_existing_only_miss();
+            with_existing_only(false, || {
+                assert!(!existing_only());
+                assert!(!existing_only_miss());
+                mark_existing_only_miss();
+            });
+            assert!(existing_only());
+            assert!(existing_only_miss());
+        });
+        assert!(!existing_only());
+        assert!(!existing_only_miss());
+        let panicked = std::panic::catch_unwind(|| with_existing_only(true, || panic!("reset test")));
+        assert!(panicked.is_err());
+        assert!(!existing_only());
+        assert!(!existing_only_miss());
+    }
+
+    #[test]
+    fn existing_only_does_not_prewarm_ripe_blocks() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let calls = std::cell::Cell::new(0u32);
+        let mut make = || {
+            calls.set(calls.get() + 1);
+            Some(calls.get())
+        };
+        let first = Ripe { started: 1, finished: 0, ahead: 0 };
+        let _ = pool.take_ripe_with(BLOCK / 2, 65536, 0, first, true, &mut make).unwrap();
+        let unripe = Ripe { started: 2, finished: 0, ahead: 1 };
+        assert!(pool.take_ripe_with(BLOCK / 2, 65536, 1, unripe, false, &mut make).is_some());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(pool.blocks(), 1);
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {

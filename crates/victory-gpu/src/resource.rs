@@ -1761,7 +1761,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // The tiled allocator has its own heap-growth path; keep it out
+        // of existing-only admission until it supports the same restriction.
+        if shape_fits
+            && r.host.placed.load(Relaxed)
+            && crate::tiles::wanted()
+            && !crate::pool::existing_only()
+        {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1808,7 +1814,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some((texture, reservation)) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // A miss while restricted to existing pool holes is temporary:
+            // another texture may release a piece before the next pass.
+            if !crate::pool::existing_only_miss() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -2768,16 +2778,6 @@ fn host_texture_as(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let reservation = if reserved {
-        None
-    } else {
-        // SAFETY: a plain allocation-size query for the host description.
-        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
-        if info.SizeInBytes == u64::MAX {
-            return None;
-        }
-        Some(crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes)?)
-    };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
@@ -2799,6 +2799,24 @@ fn host_texture_as(
         });
         return Some((t, None));
     }
+    // Existing-only admission must never escape through committed-resource
+    // creation. The ordinary pool is the only allocator supported in this mode.
+    if !reserved && crate::pool::existing_only() {
+        crate::pool::mark_existing_only_miss();
+        return None;
+    }
+    // Pooled textures use the reservation already held by their backing
+    // heap. Only a fallback allocation needs a separate reservation.
+    let reservation = if reserved {
+        None
+    } else {
+        // SAFETY: a plain allocation-size query for the host description.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+        if info.SizeInBytes == u64::MAX {
+            return None;
+        }
+        Some(crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes)?)
+    };
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
