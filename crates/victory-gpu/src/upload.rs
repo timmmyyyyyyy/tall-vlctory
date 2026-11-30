@@ -70,29 +70,30 @@ fn can_add_arena(retained: usize, requested: usize) -> bool {
 
 /// A committed, write-watched title-address range that is released unless
 /// ownership is transferred to a persistent title-memory allocation.
-pub(crate) struct Reservation(Option<(usize, crate::resource::HostMemoryAdmission)>);
+pub(crate) struct Reservation(Option<usize>);
 
 impl Reservation {
     /// Reserves a range whose lifetime is tied to this guard until ownership transfer.
     pub(crate) fn new(len: usize) -> Option<Self> {
-        let admission = crate::resource::HostMemoryAdmission::new(len as u64)?;
-        reserve(len).map(|at| Self(Some((at, admission))))
+        // Hold admission across the commit operation to serialize the free-memory check.
+        let _admission = crate::resource::HostMemoryAdmission::new(len as u64)?;
+        reserve(len).map(|at| Self(Some(at)))
     }
 
     /// The base address of the reservation.
     pub(crate) fn address(&self) -> usize {
-        self.0.as_ref().expect("live upload reservation").0
+        self.0.expect("live upload reservation")
     }
 
     /// Transfers the range to an owner that keeps it for the process lifetime.
-    pub(crate) fn into_raw(mut self) -> (usize, crate::resource::HostMemoryAdmission) {
+    pub(crate) fn into_raw(mut self) -> usize {
         self.0.take().expect("live upload reservation")
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let Some((at, _admission)) = self.0.take() else { return };
+        let Some(at) = self.0.take() else { return };
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         // SAFETY: at is the exact base returned by VirtualAlloc2; a zero
         // size with MEM_RELEASE releases the complete reservation.

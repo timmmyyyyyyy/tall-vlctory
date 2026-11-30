@@ -194,8 +194,6 @@ struct Memory {
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     stats: Stats,
-    /// Admission tokens for committed low-address ranges retained by this allocator.
-    _admissions: Vec<crate::resource::HostMemoryAdmission>,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
@@ -257,7 +255,7 @@ impl Memory {
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
         // The directory now owns the address range for its lifetime.
-        let (entries_at, entries_admission) = entries.into_raw();
+        let entries_at = entries.into_raw();
         Some(Memory {
             directory: (entries_at as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
@@ -280,7 +278,6 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
-            _admissions: vec![entries_admission],
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -432,9 +429,8 @@ impl Memory {
         };
         // self.copies now owns the shadow that maps this range. Transfer
         // ownership before any further bookkeeping can unwind.
-        let (at, admission) = reservation.into_raw();
+        let at = reservation.into_raw();
         self.arenas.push((n, at));
-        self._admissions.push(admission);
         // The lowest first.
         self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
         true
