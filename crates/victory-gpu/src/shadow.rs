@@ -265,6 +265,14 @@ struct LocalVramLedger {
 }
 
 impl LocalVramLedger {
+    fn effective_usage(&self, used: u64) -> u64 {
+        if self.reserved == 0 {
+            used
+        } else {
+            used.max(self.baseline_usage.saturating_add(self.reserved))
+        }
+    }
+
     fn reserve(&mut self, memory: Option<[u64; 4]>, size: u64, percent: u64, strict: bool) -> bool {
         let Some([budget, used, ..]) = memory else {
             return false;
@@ -307,6 +315,19 @@ fn reserve_local_vram(memory: Option<[u64; 4]>, size: u64, percent: u64, strict:
 
 fn release_local_vram(size: u64) {
     LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).release(size);
+}
+
+/// Account for device-local allocations admitted by this layer that may not
+/// yet appear in DXGI's latest CurrentUsage sample. The baseline is captured
+/// when the first live reservation is made; the larger of the DXGI sample
+/// and baseline plus outstanding reservations avoids counting a reservation
+/// twice once DXGI catches up.
+pub(crate) fn local_vram_usage(used: u64) -> u64 {
+    let ledger = LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    if ledger.reserved == 0 {
+        return used;
+    }
+    used.max(ledger.baseline_usage.saturating_add(ledger.reserved))
 }
 
 struct LocalVramReservation {
@@ -383,6 +404,23 @@ mod by_address_card_budget_tests {
         assert!(ledger.reserve(Some([100, 95, 0, 0]), 1, 97, true));
         assert!(!ledger.reserve(None, 1, 97, true));
         assert!(!ledger.reserve(Some([0, 0, 0, 0]), 1, 97, true));
+    }
+
+    #[test]
+    fn effective_usage_includes_pending_reservations_without_double_counting_catch_up() {
+        let mut ledger = LocalVramLedger::default();
+        assert_eq!(ledger.effective_usage(40), 40);
+
+        assert!(ledger.reserve(Some([100, 40, 0, 0]), 20, 97, true));
+        assert_eq!(ledger.effective_usage(40), 60);
+        // A partial DXGI increase is not enough to replace the pending
+        // reservation; once CurrentUsage catches up, use the sample.
+        assert_eq!(ledger.effective_usage(50), 60);
+        assert_eq!(ledger.effective_usage(60), 60);
+        assert_eq!(ledger.effective_usage(65), 65);
+
+        ledger.release(20);
+        assert_eq!(ledger.effective_usage(65), 65);
     }
 
     #[test]
