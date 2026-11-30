@@ -131,6 +131,8 @@ pub(crate) fn given_total() -> u64 {
 struct Heap {
     heap: ID3D12Heap,
     free: Vec<(u32, u32)>,
+    /// The full heap allocation remains reserved until the heap is released.
+    _reservation: Option<crate::shadow::LocalVramReservation>,
 }
 
 // SAFETY: a heap of the device, named only in queue and device calls, which
@@ -160,6 +162,29 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
+            // The heap is a 64 MiB local allocation even when the
+            // first texture needs only a few tiles. Reserve its full size
+            // before CreateHeap so concurrent allocations cannot spend the
+            // same apparent DXGI headroom.
+            let reservation = match host() {
+                Some(host) => {
+                    // Recheck while holding POOL's lock: another texture may
+                    // have passed its earlier room check while waiting here.
+                    let memory = host.video_memory();
+                    if !crate::resource::room(memory) {
+                        return None;
+                    }
+                    Some(crate::shadow::reserve_tile_heap(
+                        memory,
+                        u64::from(HEAP_TILES) * TILE,
+                    )?)
+                }
+                // The standalone D3D12 tests create their own WARP device
+                // without initializing the application's global Host.
+                // Production entry points below always have that Host.
+                None if cfg!(test) => None,
+                None => return None,
+            };
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -178,6 +203,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             let fresh = Heap {
                 heap: made?,
                 free: vec![(0, HEAP_TILES)],
+                _reservation: reservation,
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
@@ -392,18 +418,23 @@ impl Tiled {
     /// hold what their last owner left.
     pub(crate) fn card_wrote(&self, texture: &ID3D12Resource, levels: u32) -> bool {
         match host() {
-            Some(host) => self.card_wrote_on(host.queue(), &host.device, texture, levels),
+            Some(host) => {
+                let room = crate::resource::room(host.video_memory());
+                self.card_wrote_on(host.queue(), &host.device, texture, levels, room)
+            }
             None => false,
         }
     }
 
-    /// [`Tiled::card_wrote`] on a queue and a device.
+    /// [`Tiled::card_wrote`] on a queue and a device. New levels receive
+    /// tiles only when the shared texture-room admission check allows them.
     pub(crate) fn card_wrote_on(
         &self,
         queue: &ID3D12CommandQueue,
         device: &ID3D12Device,
         texture: &ID3D12Resource,
         levels: u32,
+        room: bool,
     ) -> bool {
         let levels = levels & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
@@ -414,7 +445,7 @@ impl Tiled {
             device,
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
-            levels,
+            if room { levels } else { prev },
         );
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
@@ -1402,11 +1433,17 @@ void look() {
         assert_eq!(tiled.given_bytes(), before);
         assert_eq!(tiled.first_shown(), Some(3));
         read_as_given(rig, "more levels without room");
-        // The card's own write is not kept waiting, and brings only its
-        // own level: level 1 still waits although it is held.
+        // A GPU write must not bypass the room gate: without room, its
+        // unbacked level remains empty and its claim is released for retry.
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
-        let changed = tiled.card_wrote_on(&rig.queue, &rig.device, &texture, 1 << 0);
+        let changed = tiled.card_wrote_on(&rig.queue, &rig.device, &texture, 1 << 0, false);
         rig.check("the card's own write, without room");
+        assert!(!changed && !tiled.has_tiles(0) && !tiled.has_tiles(1) && !tiled.has_tiles(2));
+        assert_eq!(tiled.first_shown(), Some(3), "the previously backed level stays visible");
+        assert_eq!(tiled.claim(1 << 0), 1 << 0, "a level refused for room can be claimed again");
+        // When room returns, the card's next write may allocate the level.
+        let changed = tiled.card_wrote_on(&rig.queue, &rig.device, &texture, 1 << 0, true);
+        rig.check("the card's own write, with room");
         assert!(changed && tiled.has_tiles(0) && !tiled.has_tiles(1) && !tiled.has_tiles(2));
         assert_eq!(tiled.first_shown(), Some(0));
         assert_eq!(tiled.claim(1 << 0), 0, "a level with tiles is not claimed again");
@@ -1571,7 +1608,7 @@ void look() {
             claimed: AtomicU32::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
-        let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);
+        let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0, true);
         assert!(!changed);
         assert_eq!(tiled.card.load(Ordering::Relaxed), 0, "failed tile allocation must not poison `card`");
         assert_eq!(tiled.first_shown(), None);

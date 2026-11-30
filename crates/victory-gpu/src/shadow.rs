@@ -317,6 +317,19 @@ fn release_local_vram(size: u64) {
     LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).release(size);
 }
 
+/// Reserve a complete on-demand tile heap against the adapter's local
+/// budget. The reservation lives as long as the pool heap, not merely as
+/// long as the texture runs that currently occupy it.
+pub(crate) fn reserve_tile_heap(
+    memory: Option<[u64; 4]>,
+    bytes: u64,
+) -> Option<LocalVramReservation> {
+    if !reserve_local_vram(memory, bytes, 97, true) {
+        return None;
+    }
+    Some(LocalVramReservation { bytes })
+}
+
 /// Account for device-local allocations admitted by this layer that may not
 /// yet appear in DXGI's latest CurrentUsage sample. The baseline is captured
 /// when the first live reservation is made; the larger of the DXGI sample
@@ -330,7 +343,7 @@ pub(crate) fn local_vram_usage(used: u64) -> u64 {
     used.max(ledger.baseline_usage.saturating_add(ledger.reserved))
 }
 
-struct LocalVramReservation {
+pub(crate) struct LocalVramReservation {
     bytes: u64,
 }
 
