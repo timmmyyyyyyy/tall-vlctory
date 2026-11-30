@@ -3163,18 +3163,33 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
-/// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
-/// keeps today's sweep. A positive value caps the copies only in the Watch
-/// and High RAM bands; Calm is unchanged.
-fn window_budget() -> Option<u64> {
-    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MB.get_or_init(|| {
+/// The byte ceiling for loose L0 title-window copies. The default is at
+/// most a quarter of physical RAM and never more than 8 GiB; an explicit
+/// positive MiB value overrides it.
+fn window_budget() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let default = crate::host::ram_sample()
+            .map(|(_, _, _, _, total, _)| (total / 4).min(8 << 30))
+            .unwrap_or(4 << 30);
         std::env::var("VICTORY_WINDOW_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
-            .map(|v| v.saturating_mul(1 << 20))
+            .map_or(default, |mb| mb.saturating_mul(1 << 20))
     })
+}
+
+fn window_l0_admits(retained: u64, requested: u64, budget: u64) -> bool {
+    retained.checked_add(requested).is_some_and(|total| total <= budget)
+}
+
+fn window_l0_bytes(map: &BTreeMap<(u64, u64), Arc<Shadow>>) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    map.values()
+        .filter(|shadow| shadow.place.is_none() && !shadow.mapped)
+        .filter(|shadow| seen.insert(Arc::as_ptr(shadow) as usize))
+        .fold(0u64, |total, shadow| total.saturating_add(shadow.len))
 }
 
 /// Oldest eligible copies to remove until their unique bytes fit `keep`.
@@ -3224,21 +3239,19 @@ pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-    let mut keep = u64::MAX;
-    if let Some(bytes) = budget
-        && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
-    {
+    let mut keep = budget;
+    if let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample() {
         let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
         *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
         match *band {
             crate::host::RamBand::Calm => {}
             crate::host::RamBand::Watch => {
                 idle_ms = idle_ms.min(10_000);
-                keep = bytes;
+                keep = budget;
             }
             crate::host::RamBand::High => {
                 idle_ms = idle_ms.min(2_000);
-                keep = bytes / 2;
+                keep = budget / 2;
             }
         }
     }
@@ -5857,6 +5870,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    let budget = window_budget();
+    let retained = window_l0_bytes(&map);
+    if !window_l0_admits(retained, len, budget) {
+        tracing::warn!(
+            requested_mib = len >> 20,
+            retained_mib = retained >> 20,
+            budget_mib = budget >> 20,
+            "loose title-window L0 budget exhausted"
+        );
+        return None;
+    }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
@@ -5976,6 +6000,18 @@ pub(crate) fn exact_line(frames: f64) {
         asked as f64 / frames,
         made as f64 / frames
     );
+}
+
+#[cfg(test)]
+mod window_l0_admission_tests {
+    use super::window_l0_admits;
+
+    #[test]
+    fn loose_l0_windows_obey_the_aggregate_byte_budget() {
+        assert!(window_l0_admits(6, 4, 10));
+        assert!(!window_l0_admits(7, 4, 10));
+        assert!(!window_l0_admits(u64::MAX, 1, u64::MAX));
+    }
 }
 
 #[cfg(test)]
