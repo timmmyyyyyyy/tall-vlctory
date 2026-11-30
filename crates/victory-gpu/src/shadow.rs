@@ -262,7 +262,9 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The subset of card buffer bytes backed by the adapter-local segment.
 static LOCAL_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Device-local bytes admitted by this layer, before DXGI's usage sample catches up.
+/// Device-local bytes admitted by this layer, before DXGI's process-usage sample catches up.
+/// Other processes affect the OS-provided budget; CurrentUsage is this process's
+/// usage, so a budget reduction must be applied even while our reservations are pending.
 #[derive(Default)]
 struct LocalVramLedger {
     baseline_usage: u64,
@@ -476,6 +478,18 @@ mod by_address_card_budget_tests {
 
         ledger.release(20);
         assert_eq!(ledger.effective_usage(65), 65);
+    }
+
+    #[test]
+    fn a_reduced_dxgi_budget_blocks_new_reservations_while_existing_ones_remain() {
+        let mut ledger = LocalVramLedger::default();
+        assert!(ledger.reserve(Some([200, 100, 0, 0]), 20, 97, true));
+
+        // CurrentUsage is process-specific; pressure from other processes is
+        // reflected by the newly reduced OS budget.
+        assert!(!ledger.reserve(Some([110, 100, 0, 0]), 1, 97, true));
+        assert_eq!(ledger.reserved, 20);
+        assert_eq!(ledger.effective_usage(100), 120);
     }
 
     #[test]
