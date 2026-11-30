@@ -34,7 +34,9 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
-static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+// Zero means no successful sample has been obtained yet. Admission must
+// fail closed until the OS supplies a real commit-headroom value.
+static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(0);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -207,6 +209,16 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn unknown_commit_headroom_rejects_speculative_work() {
+        let unknown = AVAILABLE_COMMIT.load(Ordering::Relaxed);
+        assert_eq!(unknown, 0);
+        assert!(!has_upload_reserve(unknown, false));
+        assert!(!has_upload_reserve(unknown, true));
+        assert!(!has_growth_reserve(unknown, false));
+        assert!(!has_growth_reserve(unknown, true));
     }
 
     #[test]
