@@ -136,6 +136,8 @@ struct Card {
     size: u64,
     /// Local-VRAM bytes reserved by this card side and its optional before twin.
     local_vram_reservations: Mutex<Vec<LocalVramReservation>>,
+    /// Whether this card-side resource is actually in the adapter-local segment.
+    local_vram: bool,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -257,6 +259,8 @@ fn card_limits() -> (u64, u64) {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The subset of card buffer bytes backed by the adapter-local segment.
+static LOCAL_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Device-local bytes admitted by this layer, before DXGI's usage sample catches up.
 #[derive(Default)]
@@ -476,8 +480,8 @@ mod by_address_card_budget_tests {
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
     let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
-    let win = WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(bvh);
-    let buf = CARD_BYTES[0].load(Ordering::Relaxed)
+    let win = LOCAL_WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(bvh);
+    let buf = LOCAL_CARD_BYTES.load(Ordering::Relaxed)
         + CARD_BYTES[1].load(Ordering::Relaxed)
         + win
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -669,8 +673,10 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
         release_local_vram(allocation_bytes);
         return None;
     }
+    LOCAL_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
+        LOCAL_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
     }
@@ -704,6 +710,8 @@ fn window_card_most() -> u64 {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The subset of window card-side bytes backed by adapter-local memory.
+static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
@@ -800,8 +808,10 @@ fn window_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> 
         release_local_vram(allocation_bytes);
         return None;
     }
+    LOCAL_WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
+        LOCAL_WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
     }
@@ -2890,8 +2900,14 @@ impl Drop for Shadow {
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                if card.local_vram {
+                    LOCAL_WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                if card.local_vram {
+                    LOCAL_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -4980,6 +4996,7 @@ impl Shadow {
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
                 local_vram_reservations: Mutex::default(),
+                local_vram: true,
             });
         }
         let shadow = Arc::new(shadow);
@@ -5137,6 +5154,7 @@ mod land_tests {
                 touched: Default::default(),
             size: len as u64,
             local_vram_reservations: Mutex::default(),
+            local_vram: true,
         });
         Some(shadow)
     }
@@ -5551,6 +5569,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     len,
                     "a buffer's host copy is in the card's memory"
                 );
+                let local_vram = local_vram_reservation.is_some();
                 let card = Card {
                     staging: buffer,
                     before: Mutex::default(),
@@ -5559,6 +5578,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 touched: Default::default(),
                     size,
                     local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
+                    local_vram,
                 };
                 (on_card, Some(card))
             }
@@ -5793,6 +5813,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         Some((buffer, reservation)) => {
             BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            LOCAL_WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             (
                 buffer,
                 Some(Card {
@@ -5803,6 +5824,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
                     touched: Default::default(),
                     size: len,
                     local_vram_reservations: Mutex::default(),
+                    local_vram: true,
                 }),
                 Some(reservation),
             )
@@ -5920,6 +5942,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let (buffer, card) = match window_card_for(len) {
         Some((on_card, local_vram_reservation)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+            let local_vram = local_vram_reservation.is_some();
             let card = Card {
                 staging: buffer,
                 before: Mutex::default(),
@@ -5928,6 +5951,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 size: len,
                 local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
+                local_vram,
             };
             (on_card, Some(card))
         }
