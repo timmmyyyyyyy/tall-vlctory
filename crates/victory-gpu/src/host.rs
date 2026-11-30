@@ -10031,6 +10031,15 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+fn video_memory_from_segments(
+    own: Option<(u64, u64)>,
+    shared: Option<(u64, u64)>,
+) -> Option<[u64; 4]> {
+    let (local_budget, local_used) = own?;
+    let (shared_budget, shared_used) = shared.unwrap_or_default();
+    Some([local_budget, local_used, shared_budget, shared_used])
+}
+
 /// Whether a local-VRAM allocation stays strictly below a share of the
 /// adapter's WDDM budget. Missing or zero local telemetry always refuses it.
 pub(crate) fn local_vram_below(memory: Option<[u64; 4]>, size: u64, percent: u64) -> bool {
@@ -10056,13 +10065,10 @@ impl Host {
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
-        let own = own?;
-        // Local-VRAM admission needs only the local segment. A failed
-        // non-local query must not discard a valid local budget; zeroes
-        // explicitly mean that shared-memory telemetry was unavailable.
-        let (shared_budget, shared_used) = shared
-            .map_or((0, 0), |m| (m.Budget, m.CurrentUsage));
-        Some([own.Budget, own.CurrentUsage, shared_budget, shared_used])
+        video_memory_from_segments(
+            own.map(|m| (m.Budget, m.CurrentUsage)),
+            shared.map(|m| (m.Budget, m.CurrentUsage)),
+        )
     }
 
     /// Sample the local and non-local segments independently for the panel.
@@ -10105,15 +10111,24 @@ impl Host {
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
     /// is reserved (the layer reserves none).
-    pub(crate) fn video_memory_groups(&self) -> [Option<[u64; 4]>; 2] {
+    fn video_memory_segments(&self) -> [Option<[u64; 4]>; 2] {
         self.query_video_memory_groups().map(|group| {
             group.map(|m| [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation])
         })
     }
 
+    /// Both of the system's memory groups for this process, in bytes: for
+    /// the card's own memory and then for the PC's memory shared with the
+    /// card, the budget, the use, what could still be reserved and what
+    /// is reserved (the layer reserves none).
+    pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
+        let [own, shared] = self.video_memory_segments();
+        Some([own?, shared?])
+    }
+
     /// Logs each available segment independently, with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
-        let [own, shared] = self.video_memory_groups();
+        let [own, shared] = self.video_memory_segments();
         for (name, group) in [("local", own), ("non-local", shared)] {
             if let Some([budget, used, available, reserved]) = group {
                 tracing::info!(
@@ -11407,6 +11422,26 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
              before {n_before} hashes in {before:?}, after {n_after} in {after:?} ({:.1}x)",
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
+        );
+    }
+
+    #[test]
+    fn local_and_non_local_memory_queries_are_independent() {
+        use super::video_memory_from_segments;
+        assert_eq!(
+            video_memory_from_segments(Some((100, 40)), None),
+            Some([100, 40, 0, 0]),
+            "a failed non-local query must preserve local telemetry"
+        );
+        assert_eq!(
+            video_memory_from_segments(None, Some((200, 80))),
+            None,
+            "a non-local result cannot stand in for local VRAM telemetry"
+        );
+        assert_eq!(video_memory_from_segments(None, None), None);
+        assert_eq!(
+            video_memory_from_segments(Some((100, 40)), Some((200, 80))),
+            Some([100, 40, 200, 80])
         );
     }
 
