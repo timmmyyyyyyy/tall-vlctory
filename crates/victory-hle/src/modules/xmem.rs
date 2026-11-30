@@ -18,15 +18,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
-};
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
@@ -285,6 +282,8 @@ const ALLOC_32BIT: u64 = 1 << 33;
 /// Our block header: the block's size and alignment, just below the
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
+/// Fallback XMem heap bytes owned by the title (not the renderer's process heap).
+static DEFAULT_HEAP_USED: AtomicUsize = AtomicUsize::new(0);
 
 fn layout(size: usize, attributes: u64) -> Option<Layout> {
     // An alignment of at least 16 leaves room for the header.
@@ -381,6 +380,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        DEFAULT_HEAP_USED.fetch_add(layout.size(), Ordering::Relaxed);
         user.cast()
     }
 }
@@ -394,11 +394,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            title_virtual_free(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        DEFAULT_HEAP_USED.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -1157,6 +1158,10 @@ fn port_on() -> bool {
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
 /// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn forget_low_reservation(reservations: &mut Vec<(usize, usize)>, base: usize) {
+    reservations.retain(|&(at, _)| at != base);
+}
 
 /// Pages given another place in their section so far by [`arrange`], and
 /// the times it found a page that was not fresh.
@@ -1979,36 +1984,75 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
+/// Committed memory attributable to the title's XMem paths: private
+/// committed ranges reserved through XMem, its fallback XMem heap, and
+/// allocated physical pages. This deliberately excludes process-wide commit,
+/// which also contains VIctory's renderer and other host allocations.
+fn private_committed_bytes(base: usize, size: usize) -> usize {
+    let Some(end) = base.checked_add(size) else { return 0 };
+    let mut at = base;
+    let mut total = 0usize;
+    while at < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: query our own process at an address within the tracked range.
+        let queried = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 {
+            break;
+        }
+        let region = info.BaseAddress as usize;
+        let Some(region_end) = region.checked_add(info.RegionSize) else { break };
+        let stop = end.min(region_end);
+        if stop <= at {
+            break;
+        }
+        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+            total = total.saturating_add(stop - at.max(region));
+        }
+        at = stop;
+    }
+    total
+}
+
+fn title_memory_used() -> usize {
+    // Copy the ranges before querying them: VirtualQueryEx must not run while
+    // the registry lock is held.
+    let ranges: Vec<(usize, usize)> = XMEM_FLAGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&base, &(size, _))| (base, size))
+        .collect();
+    let private = ranges.into_iter().fold(0usize, |sum, (base, size)| {
+        sum.saturating_add(private_committed_bytes(base, size))
+    });
+    // Physical pages are backed by mapped sections (MEM_MAPPED), so they
+    // are excluded from the private-range scan and counted exactly once here.
+    let physical = page_table().pages.len().saturating_mul(PAGE);
+    private
+        .saturating_add(DEFAULT_HEAP_USED.load(Ordering::Relaxed))
+        .saturating_add(physical)
+}
+
+/// The title's budget and tracked XMem usage. No tools memory: a retail
+/// console. GPU-optimal use is not split from standard use yet.
 pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: title_memory_used(),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -2102,6 +2146,13 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn released_low_reservation_is_removed_without_touching_neighbors() {
+        let mut reservations = vec![(0x1000, 0x2000), (0x5000, 0x3000)];
+        forget_low_reservation(&mut reservations, 0x1000);
+        assert_eq!(reservations, [(0x5000, 0x3000)]);
     }
 
     #[test]
