@@ -1342,7 +1342,7 @@ fn give_batch_buffers(buffers: Vec<BatchBuf>) {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
         for buf in buffers {
             if spare.len() < limit {
-                spare.push(BatchBuf(buf));
+                spare.push(buf);
             } else {
                 overflow.push(buf);
             }
