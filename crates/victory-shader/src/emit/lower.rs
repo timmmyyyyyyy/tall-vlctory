@@ -7423,7 +7423,7 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, .. } | Source::Fetched { load, .. } => scalar
                 .get(load)
                 .and_then(|a| x.native.layout.get(a.param))
-                .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap)),
+                .is_some_and(|p| Self::raw_table_root(p.root, x.native.stage)),
             _ => false,
         });
         if !through_heap {
@@ -7431,6 +7431,17 @@ impl<'a> Lower<'a> {
         }
         // (Raw, so `raw_twin` gives the twin's index.)
         Ok(Some(self.handle(site, src, false, (11, 0))?))
+    }
+
+    /// Whether a table CBV can use the raw-twin path on this shader stage.
+    /// Compute table CBVs must retain legacy constant-buffer loads; resource
+    /// heap CBVs and graphics table CBVs can still use raw twins.
+    fn raw_table_root(root: RootType, stage: HwStage) -> bool {
+        match root {
+            RootType::Table => stage != HwStage::Cs,
+            RootType::ResourceHeap => true,
+            _ => false,
+        }
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -14119,5 +14130,19 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+}
+
+
+#[cfg(test)]
+mod constants_raw_stage_tests {
+    use super::*;
+
+    #[test]
+    fn compute_table_cbvs_stay_on_legacy_loads() {
+        assert!(!Lower::raw_table_root(RootType::Table, HwStage::Cs));
+        assert!(Lower::raw_table_root(RootType::Table, HwStage::Ps));
+        assert!(Lower::raw_table_root(RootType::ResourceHeap, HwStage::Cs));
+        assert!(!Lower::raw_table_root(RootType::Descriptor, HwStage::Ps));
     }
 }

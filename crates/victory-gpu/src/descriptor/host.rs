@@ -3137,6 +3137,12 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
         self.twin_made(index, true);
+        // A reused dynamic slot may previously have described a structured
+        // buffer or a title-addressed view. A raw CBV twin must not inherit
+        // either piece of metadata.
+        if let Some((_, _, data)) = &self.strides {
+            clear_view_metadata(*data, index);
+        }
         self.keep(index, Some(buffer.clone()));
         true
     }
@@ -3656,6 +3662,19 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
         }
         _ => buffer_range(view).map(|range| range.0),
     }
+}
+
+/// Clears the structured stride and title-address metadata for a reused
+/// dynamic descriptor slot.
+fn clear_view_metadata(data: usize, index: u32) {
+    use victory_shader::emit::SLOT_STRIDES_COUNT;
+    if index >= SLOT_STRIDES_COUNT {
+        return;
+    }
+    // SAFETY: the stride table is the first SLOT_STRIDES_COUNT dwords in
+    // this live mapping, and index was checked against that count.
+    unsafe { (data as *mut u32).add(index as usize).write_volatile(0) };
+    write_view_address(data, index, None);
 }
 
 /// Enters the title address of `view` (0 for none, or a view that is no
@@ -6181,4 +6200,32 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+
+#[cfg(test)]
+mod port_cbv_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_view_metadata_zeros_stride_and_address() {
+        use victory_shader::emit::{SLOT_STRIDES_BYTES, VIEW_ADDRESSES};
+
+        let mut words = vec![0xdead_beefu32; (SLOT_STRIDES_BYTES / 4) as usize];
+        let data = words.as_mut_ptr() as usize;
+        let index = 7u32;
+        // SAFETY: both writes are within the mapping allocated above.
+        unsafe {
+            (data as *mut u32).add(index as usize).write_volatile(32);
+            let addresses = (data + VIEW_ADDRESSES as usize) as *mut u32;
+            addresses.add(2 * index as usize).write_volatile(0x1234_5678);
+            addresses.add(2 * index as usize + 1).write_volatile(0x9abc_def0);
+        }
+
+        clear_view_metadata(data, index);
+
+        assert_eq!(words[index as usize], 0);
+        let first_address_word = VIEW_ADDRESSES as usize / 4 + 2 * index as usize;
+        assert_eq!(&words[first_address_word..first_address_word + 2], &[0, 0]);
+    }
 }

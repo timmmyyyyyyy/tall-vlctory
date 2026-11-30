@@ -3641,9 +3641,11 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        // Renderer port 5: title memory in place is the
-                        // card's to read where it is; nothing is copied.
-                        if crate::port_cbv::in_place_on() {
+                        // Renderer port 5: graphics table CBVs can use the
+                        // raw twin in place; compute table CBVs must remain
+                        // copied 256-byte CBVs. Adapted from Antonin Michel's
+                        // VIctory-forkAMD fix (5f8eb3aba131).
+                        if !compute && crate::port_cbv::in_place_on() {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {

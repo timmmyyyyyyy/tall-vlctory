@@ -179,6 +179,10 @@ commits taken from elsewhere name the commit and its author.
   cube gradients, sparse textures.
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
   the ambient light idea, pipeline workers, and work by romainhedouin.
+- **Antonin Michel (@AntoninMichelq), [VIctory-forkAMD commit
+  `5f8eb3aba131`](https://github.com/AntoninMichelq/VIctory-forkAMD/commit/5f8eb3aba131)**:
+  the compute-stage constant-buffer and reused descriptor-slot metadata fix,
+  adapted here for this fork's descriptor metadata layout.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
 - **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's

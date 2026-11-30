@@ -133,11 +133,11 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
-        // bytes. Only when on, so the translations cached without it keep
-        // their key.
+        // Renderer port 5 (`VICTORY_PORT_CBV=1`): graphics table, title-heap,
+        // and root constant buffers read as raw bytes; compute table CBVs stay
+        // regular CBVs. The suffix invalidates old raw-compute translations.
         if victory_shader::emit::constants_raw() {
-            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+            bytes.extend_from_slice(b"VICTORY_PORT_CBV=1:nocstable");
         }
         bytes
     });
