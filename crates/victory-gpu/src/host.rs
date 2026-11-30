@@ -1510,6 +1510,7 @@ const PLANE_VIEW_LISTS: u32 = 1024;
 const PLANE_VIEW_HEAP_CAPACITY: u32 = PLANE_VIEW_SLOTS_PER_LIST * PLANE_VIEW_LISTS;
 static NEXT_PLANE_VIEW_BASE: AtomicU32 = AtomicU32::new(0);
 static PLANE_VIEW_POOL_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+static PLANE_VIEW_LIST_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 
 fn take_plane_view_base() -> Option<u32> {
     NEXT_PLANE_VIEW_BASE
@@ -1756,11 +1757,10 @@ fn record_plane_pass(
             };
             let Some(slot) = take_plane_view_slot(&host_list.plane_view_next, base, PLANE_VIEW_SLOTS_PER_LIST)
             else {
-                if !PLANE_VIEW_POOL_EXHAUSTED.swap(true, Ordering::Relaxed) {
+                if !PLANE_VIEW_LIST_EXHAUSTED.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
-                        lists = PLANE_VIEW_LISTS,
                         descriptors_per_list = PLANE_VIEW_SLOTS_PER_LIST,
-                        "depth-plane descriptor ranges exhausted; disabling further depth-plane passes"
+                        "depth-plane descriptor range exhausted for a host list; remaining subresources in this recording are skipped"
                     );
                 }
                 return;
