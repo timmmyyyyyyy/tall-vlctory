@@ -1,26 +1,29 @@
-# VIctory on an RX 7900 XTX
+# VIctory on a 9070xt 
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
+A fork of belobugs vlctory fork that adds my own improvements to memory allocation and some other improvements i might find in other vlctory forks credit where credit is due, most of the changes are my own work  , a compatibility layer
+that runs an Xbox Series s|x title on Windows from files the user supplies.
 
 ## The goal
 
-**A stable 30 fps or more without ray tracing, then as high a frame rate and as
-low frame times as the PC allows**, on an AMD RX 7900 XTX first and on PCs with
-32 GB (later 16 GB) of RAM.
+**A stable 30 fps  with and without  ray tracing,  as
+   close to 33.3ms frames as possible **, on an AMD RX 9070xt 16gb first and on PCs with 16gb-6gb  vram (with hopes for 3-6gb cards
+being supported at lower render distances with 8gb sys ram being the traget for these lower vram cards) 
+64-16gb of sys RAM. (with hopes to run on 8gb sys ram on a reduced render distance ) 
 
-The way there is **porting, not emulating**: patching the title's renderer so it
-behaves the way a PC renderer does, rather than having the layer watch and copy
-the console's shared memory every frame. Shaders are translated ahead of time
+
+below is all thats kept of the forks readme before i started my work over belobugs fork it may hold sum truth for reference but its not assumed to be the current state 
+
+
+
+
+Shaders are translated ahead of time#
 into a versioned store that is kept between builds. Ray tracing stays optional
 and off by default. The picture comes after the frame rate: texture pop-in and
-lighting that is too bright or too dark when walking indoors are next in line.
+lighting that is too bright or too dark when walking indoors 
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
 
-## Where it stands (2026-11-26)
 
 The measurements below come from one Windows 11 PC with an Intel i9-12900K,
 64 GB of system RAM and a Radeon RX 7900 XTX (24 GB of dedicated video memory).
