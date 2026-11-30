@@ -138,12 +138,26 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/victory/<name>` on Windows; elsewhere use the
+/// appropriate XDG base directory (or its conventional HOME fallback).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+    default_dir_from(name, |key| std::env::var_os(key))
+}
+
+fn default_dir_from(
+    name: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let (xdg, home) = match name {
+        "cache" => ("XDG_CACHE_HOME", ".cache"),
+        "data" => ("XDG_DATA_HOME", ".local/share"),
+        _ => ("XDG_DATA_HOME", ".local/share"),
+    };
+    let nonempty = |key: &str| env(key).filter(|value| !value.is_empty());
+    let base = nonempty("LOCALAPPDATA")
+        .or_else(|| nonempty(xdg))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| env("HOME").filter(|value| !value.is_empty()).map(|h| PathBuf::from(h).join(home)))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
     Ok(base.join("victory").join(name))
 }
@@ -152,6 +166,30 @@ fn default_dir(name: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn cache_and_persistent_data_use_separate_xdg_directories() {
+        let env = |key: &str| match key {
+            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/cache")),
+            "XDG_DATA_HOME" => Some(OsString::from("/tmp/data")),
+            _ => None,
+        };
+        assert_eq!(default_dir_from("cache", env).unwrap(), PathBuf::from("/tmp/cache/victory/cache"));
+        let env = |key: &str| match key {
+            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/cache")),
+            "XDG_DATA_HOME" => Some(OsString::from("/tmp/data")),
+            _ => None,
+        };
+        assert_eq!(default_dir_from("data", env).unwrap(), PathBuf::from("/tmp/data/victory/data"));
+    }
+
+    #[test]
+    fn home_fallback_uses_xdg_conventions() {
+        let env = |key: &str| (key == "HOME").then(|| OsString::from("/home/user"));
+        assert_eq!(default_dir_from("cache", env).unwrap(), PathBuf::from("/home/user/.cache/victory/cache"));
+        let env = |key: &str| (key == "HOME").then(|| OsString::from("/home/user"));
+        assert_eq!(default_dir_from("data", env).unwrap(), PathBuf::from("/home/user/.local/share/victory/data"));
+    }
 
     #[test]
     fn environment_overrides_file() {

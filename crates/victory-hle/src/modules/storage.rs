@@ -88,17 +88,28 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
+fn add_used_bytes(used: u64, bytes: u64, path: &Path) -> Result<u64, (PathBuf, io::Error)> {
+    used.checked_add(bytes).ok_or_else(|| {
+        (
+            path.to_owned(),
+            io::Error::new(io::ErrorKind::InvalidData, "persistent storage byte count overflow"),
+        )
+    })
+}
+
 fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
     let at_dir = |error| (dir.to_owned(), error);
     let mut used = 0;
     for entry in std::fs::read_dir(dir).map_err(at_dir)? {
         let entry = entry.map_err(at_dir)?;
-        let metadata = entry.metadata().map_err(|error| (entry.path(), error))?;
-        used += if metadata.is_dir() {
-            used_bytes(&entry.path())?
+        let path = entry.path();
+        let metadata = entry.metadata().map_err(|error| (path.clone(), error))?;
+        let bytes = if metadata.is_dir() {
+            used_bytes(&path)?
         } else {
             metadata.len()
         };
+        used = add_used_bytes(used, bytes, &path)?;
     }
     Ok(used)
 }
@@ -187,6 +198,14 @@ static VTABLE: Methods<8> = Methods([
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn storage_byte_sum_rejects_overflow() {
+        let path = Path::new("oversized-entry");
+        let (reported_path, error) = add_used_bytes(u64::MAX, 1, path).unwrap_err();
+        assert_eq!(reported_path, path);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn empty_storage_uses_zero_bytes() {
