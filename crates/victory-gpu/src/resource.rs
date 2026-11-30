@@ -999,15 +999,35 @@ fn place<'a>(
 
 const HOST_PHYSICAL_RESERVE: u64 = 4 << 30;
 const HOST_COMMIT_RESERVE: u64 = 2 << 30;
+const MIN_HOST_RESERVE: u64 = 512 << 20;
 
-fn host_memory_fits(free_physical: u64, free_commit: u64, pending: u64, requested: u64) -> bool {
+/// Scale the safety floors for smaller machines while retaining the existing
+/// absolute ceilings on larger hosts. The 8 GiB RAM target therefore keeps a
+/// 2 GiB physical/commit reserve instead of inheriting the 4 GiB physical
+/// floor intended for larger systems.
+fn host_memory_reserves(total_physical: u64, total_commit: u64) -> (u64, u64) {
+    (
+        (total_physical / 4).clamp(MIN_HOST_RESERVE, HOST_PHYSICAL_RESERVE),
+        (total_commit / 4).clamp(MIN_HOST_RESERVE, HOST_COMMIT_RESERVE),
+    )
+}
+
+fn host_memory_fits(
+    free_physical: u64,
+    free_commit: u64,
+    pending: u64,
+    requested: u64,
+    total_physical: u64,
+    total_commit: u64,
+) -> bool {
+    let (physical_reserve, commit_reserve) = host_memory_reserves(total_physical, total_commit);
     pending
         .checked_add(requested)
-        .and_then(|bytes| bytes.checked_add(HOST_PHYSICAL_RESERVE))
+        .and_then(|bytes| bytes.checked_add(physical_reserve))
         .is_some_and(|needed| free_physical >= needed)
         && pending
             .checked_add(requested)
-            .and_then(|bytes| bytes.checked_add(HOST_COMMIT_RESERVE))
+            .and_then(|bytes| bytes.checked_add(commit_reserve))
             .is_some_and(|needed| free_commit >= needed)
 }
 
@@ -1034,8 +1054,15 @@ impl HostMemoryAdmission {
         }
 
         let admitted = crate::host::ram_sample().is_some_and(
-            |(_, _, free_physical, free_commit, _, _)| {
-                host_memory_fits(free_physical, free_commit, pending, bytes)
+            |(_, _, free_physical, free_commit, total_physical, total_commit)| {
+                host_memory_fits(
+                    free_physical,
+                    free_commit,
+                    pending,
+                    bytes,
+                    total_physical,
+                    total_commit,
+                )
             },
         );
         if !admitted {
@@ -3629,26 +3656,37 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod host_memory_admission_tests {
-    use super::host_memory_fits;
+    use super::{host_memory_fits, host_memory_reserves};
 
     const GIB: u64 = 1 << 30;
 
     #[test]
     fn backing_allocations_preserve_physical_and_commit_reserves() {
-        assert!(host_memory_fits(10 * GIB, 8 * GIB, 0, 5 * GIB));
-        assert!(!host_memory_fits(8 * GIB, 8 * GIB, 0, 5 * GIB));
-        assert!(!host_memory_fits(10 * GIB, 6 * GIB, 0, 5 * GIB));
+        assert!(host_memory_fits(10 * GIB, 8 * GIB, 0, 5 * GIB, 64 * GIB, 64 * GIB));
+        assert!(!host_memory_fits(8 * GIB, 8 * GIB, 0, 5 * GIB, 64 * GIB, 64 * GIB));
+        assert!(!host_memory_fits(10 * GIB, 6 * GIB, 0, 5 * GIB, 64 * GIB, 64 * GIB));
+    }
+
+    #[test]
+    fn smaller_hosts_receive_proportionate_reserves() {
+        assert_eq!(host_memory_reserves(8 * GIB, 8 * GIB), (2 * GIB, 2 * GIB));
+        assert_eq!(host_memory_reserves(16 * GIB, 16 * GIB), (4 * GIB, 2 * GIB));
+        assert_eq!(host_memory_reserves(64 * GIB, 64 * GIB), (4 * GIB, 2 * GIB));
+        assert!(host_memory_fits(3 * GIB, 3 * GIB, 0, 512 << 20, 8 * GIB, 8 * GIB));
+        assert!(!host_memory_fits(2 * GIB, 3 * GIB, 0, 512 << 20, 8 * GIB, 8 * GIB));
     }
 
     #[test]
     fn concurrent_pending_allocations_are_included() {
-        assert!(host_memory_fits(10 * GIB, 8 * GIB, GIB, 4 * GIB));
-        assert!(!host_memory_fits(7 * GIB, 8 * GIB, GIB, 4 * GIB));
+        assert!(host_memory_fits(10 * GIB, 8 * GIB, GIB, 4 * GIB, 64 * GIB, 64 * GIB));
+        assert!(!host_memory_fits(7 * GIB, 8 * GIB, GIB, 4 * GIB, 64 * GIB, 64 * GIB));
     }
 
     #[test]
     fn admission_arithmetic_rejects_overflow() {
-        assert!(!host_memory_fits(u64::MAX, u64::MAX, u64::MAX, 1));
+        assert!(!host_memory_fits(
+            u64::MAX, u64::MAX, u64::MAX, 1, 64 * GIB, 64 * GIB
+        ));
     }
 }
 
