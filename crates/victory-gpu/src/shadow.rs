@@ -99,6 +99,8 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Local-VRAM bytes owned directly by this shadow (mapped or by-address).
+    local_vram_reservation: Option<LocalVramReservation>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -131,6 +133,8 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Local-VRAM bytes reserved by this card side and its optional before twin.
+    local_vram_reservations: Mutex<Vec<LocalVramReservation>>,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -253,6 +257,68 @@ fn card_limits() -> (u64, u64) {
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Device-local bytes admitted by this layer, before DXGI's usage sample catches up.
+#[derive(Default)]
+struct LocalVramLedger {
+    baseline_usage: u64,
+    reserved: u64,
+}
+
+impl LocalVramLedger {
+    fn reserve(&mut self, memory: Option<[u64; 4]>, size: u64, percent: u64, strict: bool) -> bool {
+        let Some([budget, used, ..]) = memory else {
+            return false;
+        };
+        if budget == 0 {
+            return false;
+        }
+        if self.reserved == 0 {
+            self.baseline_usage = used;
+        }
+        let Some(next) = self.reserved.checked_add(size) else {
+            return false;
+        };
+        let effective = u128::from(used).max(u128::from(self.baseline_usage) + u128::from(next));
+        let limit = u128::from(budget) * u128::from(percent) / 100;
+        let exceeds = if strict { effective >= limit } else { effective > limit };
+        if exceeds {
+            return false;
+        }
+        self.reserved = next;
+        true
+    }
+
+    fn release(&mut self, size: u64) {
+        self.reserved = self.reserved.saturating_sub(size);
+        if self.reserved == 0 {
+            self.baseline_usage = 0;
+        }
+    }
+}
+
+static LOCAL_VRAM_LEDGER: Mutex<LocalVramLedger> = Mutex::new(LocalVramLedger {
+    baseline_usage: 0,
+    reserved: 0,
+});
+
+fn reserve_local_vram(memory: Option<[u64; 4]>, size: u64, percent: u64, strict: bool) -> bool {
+    LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).reserve(memory, size, percent, strict)
+}
+
+fn release_local_vram(size: u64) {
+    LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).release(size);
+}
+
+struct LocalVramReservation {
+    bytes: u64,
+}
+
+impl Drop for LocalVramReservation {
+    fn drop(&mut self) {
+        release_local_vram(self.bytes);
+    }
+}
+
 /// Live bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
 static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -283,7 +349,7 @@ fn release_by_address_card(used: &AtomicU64, len: u64) {
 
 #[cfg(test)]
 mod by_address_card_budget_tests {
-    use super::{release_by_address_card, reserve_by_address_card};
+    use super::{LocalVramLedger, release_by_address_card, reserve_by_address_card};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -300,6 +366,23 @@ mod by_address_card_budget_tests {
         let used = AtomicU64::new(u64::MAX - 4);
         assert!(!reserve_by_address_card(&used, 8, u64::MAX));
         assert_eq!(used.load(Ordering::Relaxed), u64::MAX - 4);
+    }
+
+    #[test]
+    fn shared_local_vram_ledger_accounts_for_stale_dxgi_samples() {
+        let mut ledger = LocalVramLedger::default();
+        assert!(ledger.reserve(Some([100, 40, 0, 0]), 20, 80, false));
+        assert!(!ledger.reserve(Some([100, 40, 0, 0]), 21, 80, false));
+        // DXGI has caught up with the first allocation: it must not be
+        // counted a second time on top of the ledger's baseline.
+        assert!(ledger.reserve(Some([100, 60, 0, 0]), 1, 80, false));
+        assert!(!ledger.reserve(Some([100, 97, 0, 0]), 1, 97, true));
+        ledger.release(21);
+        ledger.release(1);
+        assert_eq!(ledger.reserved, 0);
+        assert!(ledger.reserve(Some([100, 95, 0, 0]), 1, 97, true));
+        assert!(!ledger.reserve(None, 1, 97, true));
+        assert!(!ledger.reserve(Some([0, 0, 0, 0]), 1, 97, true));
     }
 
     #[test]
@@ -421,10 +504,13 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+fn card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)> {
     let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
+    if let Some((buffer, reservation)) = there {
+        return Some((buffer, Some(reservation)));
+    }
+    if !card_all() || size >= 1 << 30 {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -433,7 +519,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, None))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -451,7 +537,7 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
     if !cards() {
         return None;
     }
@@ -476,7 +562,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     let Some([budget, used, ..]) = memory else {
         return None;
     };
-    if !crate::host::local_vram_at_most(memory, size, hundredths) {
+    if !reserve_local_vram(memory, size, hundredths, false) {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
@@ -501,13 +587,15 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        release_local_vram(size);
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        release_local_vram(size);
     }
-    buffer
+    buffer.map(|buffer| (buffer, LocalVramReservation { bytes: size }))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -540,10 +628,13 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+fn window_card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)> {
     let there = window_room_for(size);
-    if there.is_some() || !windows_own() || !cards() {
-        return there;
+    if let Some((buffer, reservation)) = there {
+        return Some((buffer, Some(reservation)));
+    }
+    if !windows_own() || !cards() {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -552,7 +643,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, None))
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -578,24 +669,26 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramReservation)> {
     let most = window_mapped_most();
     if most == 0 {
         return None;
     }
     let host = host()?;
-    if !crate::host::local_vram_at_most(host.video_memory(), size, 80) {
+    if !reserve_local_vram(host.video_memory(), size, 80, false) {
         return None;
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        release_local_vram(size);
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        release_local_vram(size);
     }
-    made
+    made.map(|(buffer, data)| (buffer, data, LocalVramReservation { bytes: size }))
 }
 
 /// Whether windows outside buffers have two sides too, so that submissions
@@ -609,7 +702,7 @@ fn windows_own() -> bool {
 }
 
 /// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+fn window_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -618,18 +711,20 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    if !crate::host::local_vram_at_most(host.video_memory(), size, 80) {
+    if !reserve_local_vram(host.video_memory(), size, 80, false) {
         return None;
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        release_local_vram(size);
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        release_local_vram(size);
     }
-    buffer
+    buffer.map(|buffer| (buffer, LocalVramReservation { bytes: size }))
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -3281,6 +3376,7 @@ impl Shadow {
             by_address_card: false,
             changes_only: Default::default(),
             mapped: false,
+            local_vram_reservation: None,
             place: None,
         }
     }
@@ -4549,9 +4645,16 @@ impl Shadow {
         if before.is_some() {
             return false;
         }
+        let bytes = card_hash_bytes(card.size);
+        if !reserve_local_vram(host().and_then(|h| h.video_memory()), bytes, 97, false) {
+            return false;
+        }
         *before = make(card.size);
         if before.is_some() {
-            CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            card.local_vram_reservations.lock().unwrap_or_else(|e| e.into_inner()).push(LocalVramReservation { bytes });
+            CARD_BYTES[1].fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            release_local_vram(bytes);
         }
         before.is_some()
     }
@@ -4771,6 +4874,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                local_vram_reservations: Mutex::default(),
             });
         }
         let shadow = Arc::new(shadow);
@@ -4927,6 +5031,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
+            local_vram_reservations: Mutex::default(),
         });
         Some(shadow)
     }
@@ -5334,7 +5439,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
         let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
+            Some((on_card, local_vram_reservation)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -5348,6 +5453,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                 touched: Default::default(),
                     size,
+                    local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
                 };
                 (on_card, Some(card))
             }
@@ -5551,19 +5657,23 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = crate::host::local_vram_below(host.video_memory(), len, 97);
     let (staging, data) = host.shared_buffer(len)?;
+    let room = reserve_local_vram(host.video_memory(), len, 97, true);
     let on_card = if room && reserve_by_address_card(&BY_ADDRESS_CARD_USED, len, most) {
         match host.uav_buffer(len) {
-            Some(buffer) => Some(buffer),
+            Some(buffer) => Some((buffer, LocalVramReservation { bytes: len })),
             None => {
-                // Failed device-local allocations must not consume the
+                // Failed device-local allocations must not consume either
                 // live allowance.
                 release_by_address_card(&BY_ADDRESS_CARD_USED, len);
+                release_local_vram(len);
                 None
             }
         }
     } else {
+        if room {
+            release_local_vram(len);
+        }
         None
     };
 
@@ -5573,8 +5683,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // would duplicate the entire range without providing a separate memory
     // tier. The ordinary Shadow snapshot/copy-back path handles shader writes
     // to this single shared resource.
-    let (buffer, card) = match on_card {
-        Some(buffer) => {
+    let (buffer, card, local_vram_reservation) = match on_card {
+        Some((buffer, reservation)) => {
             BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             (
@@ -5586,10 +5696,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                     touched: Default::default(),
                     size: len,
+                    local_vram_reservations: Mutex::default(),
                 }),
+                Some(reservation),
             )
         }
-        None => (staging.clone(), None),
+        None => (staging.clone(), None, None),
     };
 
     if card.is_some() {
@@ -5604,6 +5716,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.by_address_card = card.is_some();
+    shadow.local_vram_reservation = local_vram_reservation;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = card;
     let shadow = Arc::new(shadow);
@@ -5670,13 +5783,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
+    if let Some((buffer, data, reservation)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        shadow.local_vram_reservation = Some(reservation);
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -5687,7 +5801,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
     let (buffer, card) = match window_card_for(len) {
-        Some(on_card) => {
+        Some((on_card, local_vram_reservation)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
                 staging: buffer,
@@ -5696,6 +5810,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len,
+                local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
             };
             (on_card, Some(card))
         }

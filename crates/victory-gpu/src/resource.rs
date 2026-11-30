@@ -1827,6 +1827,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     let Some([budget, used, ..]) = memory else {
         return false;
     };
+    // Include local buffer allocations made since DXGI's last usage sample.
+    let used = crate::shadow::local_vram_usage(used);
     let filled = KINDS[1].load(Relaxed).saturating_add(crate::tiles::given_total());
     texture_room_admitted(
         budget,

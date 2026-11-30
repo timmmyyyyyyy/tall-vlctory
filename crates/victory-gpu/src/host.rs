@@ -10040,24 +10040,6 @@ fn video_memory_from_segments(
     Some([local_budget, local_used, shared_budget, shared_used])
 }
 
-/// Whether a local-VRAM allocation stays strictly below a share of the
-/// adapter's WDDM budget. Missing or zero local telemetry always refuses it.
-pub(crate) fn local_vram_below(memory: Option<[u64; 4]>, size: u64, percent: u64) -> bool {
-    let Some([budget, used, ..]) = memory else {
-        return false;
-    };
-    budget > 0 && used.saturating_add(size) < budget / 100 * percent
-}
-
-/// Whether a local-VRAM allocation stays at or below a share of the
-/// adapter's WDDM budget. Missing or zero local telemetry always refuses it.
-pub(crate) fn local_vram_at_most(memory: Option<[u64; 4]>, size: u64, percent: u64) -> bool {
-    let Some([budget, used, ..]) = memory else {
-        return false;
-    };
-    budget > 0 && used.saturating_add(size) <= budget / 100 * percent
-}
-
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -11443,19 +11425,6 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             video_memory_from_segments(Some((100, 40)), Some((200, 80))),
             Some([100, 40, 200, 80])
         );
-    }
-
-    #[test]
-    fn local_vram_admission_fails_closed_without_local_telemetry() {
-        use super::{local_vram_at_most, local_vram_below};
-        assert!(!local_vram_below(None, 1, 97));
-        assert!(!local_vram_at_most(None, 1, 80));
-        assert!(!local_vram_below(Some([0, 0, 0, 0]), 1, 97));
-        assert!(local_vram_below(Some([100, 79, 0, 0]), 1, 80));
-        assert!(!local_vram_below(Some([100, 79, 0, 0]), 2, 80));
-        assert!(local_vram_at_most(Some([100, 79, 0, 0]), 1, 80));
-        assert!(!local_vram_at_most(Some([100, 79, 0, 0]), 2, 80));
-        assert!(!local_vram_at_most(Some([100, u64::MAX, 0, 0]), 1, 100));
     }
 
     #[test]
