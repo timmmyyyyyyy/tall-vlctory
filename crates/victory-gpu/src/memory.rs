@@ -27,8 +27,10 @@
 //!   shader takes out of memory cannot be known before it runs.
 //!
 //! **A page that is not there when a shader touches it is a lost access**:
-//! the read gives 0, the store is dropped, and the fault note only helps
-//! the next frame. For the structure builder that is the same as a dropped
+//! the read gives 0 and the store is dropped. Fault notes are drained over
+//! subsequent frames, so a burst larger than the per-frame work limit does
+//! not permanently lose its remaining pages. For the structure builder that
+//! is the same as a dropped
 //! stage, so before one of its dispatches the host makes ready what it can
 //! see the dispatch name:
 //!
@@ -66,7 +68,7 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
@@ -101,13 +103,23 @@ const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
 /// The biggest title buffer whose builder results come back.
 const BACK: u64 = 256 << 10;
-/// Pages taken from the faults, of one frame and in all, at most: a ray in a
-/// structure that is not right goes anywhere, and 2,048 a frame took all the
-/// pages there are in the first seconds (run light-4).
+/// Maximum number of queued fault pages mapped per frame. Remaining faults
+/// stay queued for later frames rather than being discarded.
 const FAULTS: usize = 128;
-const FAULTS_ALL: usize = 2048;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
+
+/// Takes at most `limit` queued fault pages, preserving the remainder.
+fn take_fault_batch(pending: &mut VecDeque<u64>, limit: usize) -> Vec<u64> {
+    let mut batch = Vec::with_capacity(limit.min(pending.len()));
+    while batch.len() < limit {
+        let Some(page) = pending.pop_front() else {
+            break;
+        };
+        batch.push(page);
+    }
+    batch
+}
 
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
@@ -169,8 +181,11 @@ struct Memory {
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
-    /// Pages taken from faults.
+    /// Pages ever mapped from faults (diagnostic count, not a lifetime cap).
     faulted: usize,
+    /// Fault pages waiting for a per-frame mapping budget.
+    pending_faults: VecDeque<u64>,
+    pending: HashSet<u64>,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
     heaps: HashMap<usize, (u32, u32)>,
@@ -257,6 +272,8 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
+            pending_faults: VecDeque::new(),
+            pending: HashSet::new(),
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
@@ -672,50 +689,98 @@ impl Memory {
         }
     }
 
-    /// The pages shaders found empty since the last frame.
+    /// The pages shaders found empty since the last frame. A bounded number
+    /// are mapped per frame; unprocessed pages remain in the queue.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
+        if pages.try_reserve_exact(MEMORY_FAULTS as usize).is_err() {
+            tracing::warn!("title memory by address: could not reserve fault-page bookkeeping; leaving fault slots for the next frame");
+            return;
+        }
         for i in 1..MEMORY_FAULTS as usize {
-            // SAFETY: inside the faults' mapping; the GPU may be writing,
-            // a number missed now is written again next frame.
+            // SAFETY: inside the faults' mapping; the GPU may be writing.
             let at = unsafe { self.faults.1.add(i) };
             // SAFETY: as above.
             let page = unsafe { at.read_volatile() };
             if page != 0 {
-                pages.push(u64::from(page));
-                // SAFETY: as above.
-                unsafe { at.write_volatile(0) };
+                pages.push((page, i));
             }
         }
-        if pages.is_empty() {
-            return;
+        pages.sort_unstable_by_key(|&(page, _)| page);
+        let found = pages.len();
+        let mut last = None;
+        for &(raw, slot) in &pages {
+            let page = u64::from(raw);
+            // Keep one live slot if the bounded queue is full. It will be
+            // reconsidered after queued pages have drained.
+            if last == Some(page) {
+                // SAFETY: the duplicate fault slot is inside our mapping.
+                unsafe { self.faults.1.add(slot).write_volatile(0) };
+                continue;
+            }
+            last = Some(page);
+            if self.copy_of(page).is_some()
+                || self.refused.contains(&page)
+                || self.pending.contains(&page)
+            {
+                // SAFETY: this page is already represented elsewhere.
+                unsafe { self.faults.1.add(slot).write_volatile(0) };
+                continue;
+            }
+            if self.pending_faults.len() >= MOST
+                || self.pending_faults.try_reserve(1).is_err()
+                || self.pending.try_reserve(1).is_err()
+            {
+                continue;
+            }
+            self.pending.insert(page);
+            self.pending_faults.push_back(page);
+            // Clear only after the fault has a durable place in the queue.
+            // SAFETY: the slot is inside our mapping.
+            unsafe { self.faults.1.add(slot).write_volatile(0) };
         }
-        pages.sort_unstable();
+
+        let batch = take_fault_batch(&mut self.pending_faults, FAULTS);
         let mut made = 0;
-        for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+        for page in batch {
+            self.pending.remove(&page);
+            if self.copy_of(page).is_some() {
+                continue;
+            }
+            if self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
+            } else if self.possible(page) {
+                // The address is valid title memory, but the current frame
+                // could not provide a copy (for example, the arena budget is
+                // full). Retry it after later work has had a chance to free
+                // capacity. The queue slot we just popped is reusable.
+                self.pending.insert(page);
+                self.pending_faults.push_back(page);
             }
         }
-        self.stats.faults += pages.len() as u64;
+        self.stats.faults += found as u64;
+        if found == 0 && made == 0 {
+            return;
+        }
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if said < 40 || said.is_multiple_of(100) {
             let some: Vec<String> = pages
                 .iter()
-                .step_by(pages.len().div_ceil(12))
-                .map(|&p| format!("{:#x}", p * PAGE))
+                .step_by(pages.len().max(1).div_ceil(12))
+                .map(|&(p, _)| format!("{:#x}", u64::from(p) * PAGE))
                 .collect();
             tracing::warn!(
                 frame = self.frame,
-                pages = pages.len(),
+                pages = found,
                 made,
+                pending = self.pending_faults.len(),
                 held = self.pages.len(),
                 ?some,
-                "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); those that are the title's are there now"
+                "title memory by address: shader page faults queued and processed (unprocessed valid pages remain pending)"
             );
         }
     }
@@ -1319,3 +1384,20 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fault_batch_limit_preserves_unprocessed_pages() {
+        let mut pending: VecDeque<u64> = (1..=FAULTS as u64 + 3).collect();
+        let first = take_fault_batch(&mut pending, FAULTS);
+        assert_eq!(first, (1..=FAULTS as u64).collect::<Vec<_>>());
+        assert_eq!(pending.iter().copied().collect::<Vec<_>>(), vec![129, 130, 131]);
+        let second = take_fault_batch(&mut pending, FAULTS);
+        assert_eq!(second, vec![129, 130, 131]);
+        assert!(pending.is_empty());
+    }
+}
+
