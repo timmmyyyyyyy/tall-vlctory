@@ -10039,11 +10039,19 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 
 const HOST_VISIBLE_BUDGET_PERCENT: u64 = 90;
 
-fn host_visible_memory_fits(budget: u64, used: u64, requested: u64) -> bool {
-    if budget == 0 {
+fn host_visible_memory_fits(
+    budget: u64,
+    used: u64,
+    requested: u64,
+    total_physical: u64,
+    uma: bool,
+) -> bool {
+    if budget == 0 || total_physical == 0 {
         return false;
     }
-    let limit = u128::from(budget) * u128::from(NON_LOCAL_BUDGET_PERCENT) / 100;
+    let dxgi_limit = u128::from(budget) * u128::from(HOST_VISIBLE_BUDGET_PERCENT) / 100;
+    let host_limit = u128::from(total_physical) / if uma { 2 } else { 4 };
+    let limit = dxgi_limit.min(host_limit);
     u128::from(used)
         .checked_add(u128::from(requested))
         .is_some_and(|projected| projected <= limit)
@@ -10187,17 +10195,21 @@ impl Host {
     )> {
         let serial = NON_LOCAL_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
         let [local, non_local] = self.query_video_memory_groups();
+        let uma = self.unified_memory();
         let segment = host_visible_memory_segment(
             non_local.map(|m| (m.Budget, m.CurrentUsage)),
             local.map(|m| (m.Budget, m.CurrentUsage)),
-            self.unified_memory(),
+            uma,
         );
         let Some((budget, used)) = segment else {
             tracing::warn!(size, "no L0 buffer: host-visible memory budget unavailable");
             return None;
         };
+        let Some((_, _, _, _, total_physical, _)) = crate::host::ram_sample() else {
+            return None;
+        };
         let host = crate::resource::HostMemoryAdmission::new(size)?;
-        if !host_visible_memory_fits(budget, used, size) {
+        if !host_visible_memory_fits(budget, used, size, total_physical, uma) {
             tracing::warn!(
                 requested_mib = size >> 20,
                 budget_mib = budget >> 20,
@@ -11515,13 +11527,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 
     #[test]
-    fn non_local_allocations_preserve_budget_headroom() {
+    fn host_visible_allocations_preserve_dxgi_and_system_memory_budgets() {
         const GIB: u64 = 1 << 30;
-        assert!(super::non_local_memory_fits(16 * GIB, 8 * GIB, 6 * GIB));
-        assert!(!super::non_local_memory_fits(16 * GIB, 8 * GIB, 7 * GIB));
-        assert!(!super::non_local_memory_fits(16 * GIB, 15 * GIB, 1));
-        assert!(!super::non_local_memory_fits(0, 0, 1));
-        assert!(!super::non_local_memory_fits(16 * GIB, u64::MAX, 1));
+        assert!(super::host_visible_memory_fits(16 * GIB, 8 * GIB, 6 * GIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(16 * GIB, 8 * GIB, 7 * GIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(16 * GIB, 15 * GIB, 1, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(0, 0, 1, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(16 * GIB, u64::MAX, 1, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(64 * GIB, 12 * GIB, 5 * GIB, 64 * GIB, false));
+        assert!(super::host_visible_memory_fits(64 * GIB, 8 * GIB, 8 * GIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(64 * GIB, 0, 1, 0, false));
+        assert!(super::host_visible_memory_fits(64 * GIB, 8 * GIB, 8 * GIB, 32 * GIB, true));
+        assert!(!super::host_visible_memory_fits(64 * GIB, 8 * GIB, 9 * GIB, 32 * GIB, true));
     }
 
     #[test]

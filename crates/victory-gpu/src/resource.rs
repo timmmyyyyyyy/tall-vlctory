@@ -988,8 +988,8 @@ fn place<'a>(
     total
 }
 
-const HOST_PHYSICAL_RESERVE: u64 = 2 << 30;
-const HOST_COMMIT_RESERVE: u64 = 1 << 30;
+const HOST_PHYSICAL_RESERVE: u64 = 4 << 30;
+const HOST_COMMIT_RESERVE: u64 = 2 << 30;
 
 fn host_memory_fits(free_physical: u64, free_commit: u64, pending: u64, requested: u64) -> bool {
     pending
@@ -3608,14 +3608,14 @@ mod host_memory_admission_tests {
 
     #[test]
     fn backing_allocations_preserve_physical_and_commit_reserves() {
-        assert!(host_memory_fits(8 * GIB, 8 * GIB, 0, 5 * GIB));
-        assert!(!host_memory_fits(6 * GIB, 8 * GIB, 0, 5 * GIB));
-        assert!(!host_memory_fits(8 * GIB, 4 * GIB, 0, 4 * GIB));
+        assert!(host_memory_fits(10 * GIB, 8 * GIB, 0, 5 * GIB));
+        assert!(!host_memory_fits(8 * GIB, 8 * GIB, 0, 5 * GIB));
+        assert!(!host_memory_fits(10 * GIB, 6 * GIB, 0, 5 * GIB));
     }
 
     #[test]
     fn concurrent_pending_allocations_are_included() {
-        assert!(host_memory_fits(8 * GIB, 8 * GIB, GIB, 4 * GIB));
+        assert!(host_memory_fits(10 * GIB, 8 * GIB, GIB, 4 * GIB));
         assert!(!host_memory_fits(7 * GIB, 8 * GIB, GIB, 4 * GIB));
     }
 
