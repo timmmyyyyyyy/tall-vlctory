@@ -141,6 +141,8 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    /// Keeps the alias-copy buffer's local-VRAM admission alive with the resource.
+    _reservation: crate::shadow::LocalVramReservation,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -238,6 +240,34 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
+                // Match Host::uav_buffer's committed DEFAULT-heap buffer
+                // description and reserve its actual D3D12 allocation size,
+                // not just the unaligned copy-footprint byte count.
+                let buffer_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: bytes[0].max(1),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                // SAFETY: a plain allocation-size query for the exact UAV buffer description.
+                let allocation = unsafe { host.device.GetResourceAllocationInfo(0, &[buffer_desc]) };
+                if allocation.SizeInBytes == 0 || allocation.SizeInBytes == u64::MAX {
+                    return false;
+                }
+                let Some(reservation) =
+                    crate::shadow::reserve_local_allocation(host.video_memory(), allocation.SizeInBytes)
+                else {
+                    return false;
+                };
+                // The reservation is dropped automatically if resource creation fails.
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
                     return false;
                 };
@@ -260,6 +290,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    _reservation: reservation,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
