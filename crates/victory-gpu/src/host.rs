@@ -10396,12 +10396,10 @@ impl Host {
         }
     }
 
-    /// A device-local UAV buffer admitted against the actual D3D12 allocation
-    /// size. The reservation is returned to, and must be retained by, its owner.
-    pub(crate) fn uav_buffer_reserved(
-        &self,
-        size: u64,
-    ) -> Option<(ID3D12Resource, crate::shadow::LocalVramReservation)> {
+    /// The allocation size D3D12 assigns to the UAV-buffer description.
+    /// Use this rather than the logical width when reserving local VRAM:
+    /// committed buffer allocations are aligned beyond small request sizes.
+    pub(crate) fn uav_allocation_size(&self, size: u64) -> Option<u64> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -10415,10 +10413,17 @@ impl Host {
         };
         // SAFETY: a plain allocation-size query for the matching UAV buffer.
         let info = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) };
-        if info.SizeInBytes == u64::MAX {
-            return None;
-        }
-        let reservation = crate::shadow::reserve_local_allocation(self.video_memory(), info.SizeInBytes)?;
+        (info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
+    }
+
+    /// A device-local UAV buffer admitted against the actual D3D12 allocation
+    /// size. The reservation is returned to, and must be retained by, its owner.
+    pub(crate) fn uav_buffer_reserved(
+        &self,
+        size: u64,
+    ) -> Option<(ID3D12Resource, crate::shadow::LocalVramReservation)> {
+        let allocation_bytes = self.uav_allocation_size(size)?;
+        let reservation = crate::shadow::reserve_local_allocation(self.video_memory(), allocation_bytes)?;
         let buffer = self.uav_buffer(size)?;
         Some((buffer, reservation))
     }

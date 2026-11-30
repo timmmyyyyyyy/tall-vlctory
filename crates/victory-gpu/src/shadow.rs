@@ -283,6 +283,12 @@ impl LocalVramLedger {
         }
         if self.reserved == 0 {
             self.baseline_usage = used;
+        } else if used < self.baseline_usage {
+            // DXGI can report that unrelated process allocations were
+            // released while our reservations remain live. Rebase the
+            // non-ledger baseline downward so freed memory is not charged
+            // for the lifetime of the last tracked reservation.
+            self.baseline_usage = used;
         }
         let Some(next) = self.reserved.checked_add(size) else {
             return false;
@@ -428,6 +434,24 @@ mod by_address_card_budget_tests {
         assert!(ledger.reserve(Some([100, 95, 0, 0]), 1, 97, true));
         assert!(!ledger.reserve(None, 1, 97, true));
         assert!(!ledger.reserve(Some([0, 0, 0, 0]), 1, 97, true));
+    }
+
+    #[test]
+    fn ledger_rebases_after_unrelated_local_usage_is_released() {
+        let mut ledger = LocalVramLedger::default();
+        assert!(ledger.reserve(Some([200, 100, 0, 0]), 20, 97, true));
+        assert_eq!(ledger.effective_usage(100), 120);
+        // A lower DXGI sample means other local allocations were released;
+        // retain our reservation but stop charging the old baseline.
+        assert!(ledger.reserve(Some([200, 80, 0, 0]), 1, 97, true));
+        assert_eq!(ledger.effective_usage(80), 101);
+    }
+
+    #[test]
+    fn dxgi_usage_above_the_tracked_floor_is_never_hidden() {
+        let mut ledger = LocalVramLedger::default();
+        assert!(ledger.reserve(Some([200, 100, 0, 0]), 20, 97, true));
+        assert_eq!(ledger.effective_usage(135), 135);
     }
 
     #[test]
@@ -624,7 +648,8 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
     let Some([budget, used, ..]) = memory else {
         return None;
     };
-    if !reserve_local_vram(memory, size, hundredths, false) {
+    let allocation_bytes = host.uav_allocation_size(size)?;
+    if !reserve_local_vram(memory, allocation_bytes, hundredths, false) {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
@@ -647,17 +672,17 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        release_local_vram(size);
+    if CARD_BYTES[0].fetch_add(allocation_bytes, Ordering::Relaxed) + allocation_bytes > most {
+        CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
+        release_local_vram(allocation_bytes);
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        release_local_vram(size);
+        CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
+        release_local_vram(allocation_bytes);
     }
-    buffer.map(|buffer| (buffer, LocalVramReservation { bytes: size }))
+    buffer.map(|buffer| (buffer, LocalVramReservation { bytes: allocation_bytes }))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -737,20 +762,21 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         return None;
     }
     let host = host()?;
-    if !reserve_local_vram(host.video_memory(), size, 80, false) {
+    let allocation_bytes = host.uav_allocation_size(size)?;
+    if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
         return None;
     }
-    if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
-        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
-        release_local_vram(size);
+    if WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed) + allocation_bytes > most {
+        WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
+        release_local_vram(allocation_bytes);
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
     if made.is_none() {
-        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
-        release_local_vram(size);
+        WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
+        release_local_vram(allocation_bytes);
     }
-    made.map(|(buffer, data)| (buffer, data, LocalVramReservation { bytes: size }))
+    made.map(|(buffer, data)| (buffer, data, LocalVramReservation { bytes: allocation_bytes }))
 }
 
 /// Whether windows outside buffers have two sides too, so that submissions
@@ -773,20 +799,21 @@ fn window_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> 
     if !host.card_ready() {
         return None;
     }
-    if !reserve_local_vram(host.video_memory(), size, 80, false) {
+    let allocation_bytes = host.uav_allocation_size(size)?;
+    if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
         return None;
     }
-    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-        release_local_vram(size);
+    if WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed) + allocation_bytes > most {
+        WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
+        release_local_vram(allocation_bytes);
         return None;
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-        release_local_vram(size);
+        WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
+        release_local_vram(allocation_bytes);
     }
-    buffer.map(|buffer| (buffer, LocalVramReservation { bytes: size }))
+    buffer.map(|buffer| (buffer, LocalVramReservation { bytes: allocation_bytes }))
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -4725,15 +4752,22 @@ impl Shadow {
             return false;
         }
         let bytes = card_hash_bytes(card.size);
-        if !reserve_local_vram(host().and_then(|h| h.video_memory()), bytes, 97, false) {
+        let Some(host) = host() else {
+            return false;
+        };
+        let Some(allocation_bytes) = host.uav_allocation_size(bytes) else {
+            return false;
+        };
+        if !reserve_local_vram(host.video_memory(), allocation_bytes, 97, false) {
             return false;
         }
         *before = make(card.size);
         if before.is_some() {
-            card.local_vram_reservations.lock().unwrap_or_else(|e| e.into_inner()).push(LocalVramReservation { bytes });
-            CARD_BYTES[1].fetch_add(bytes, Ordering::Relaxed);
+            card.local_vram_reservations.lock().unwrap_or_else(|e| e.into_inner())
+                .push(LocalVramReservation { bytes: allocation_bytes });
+            CARD_BYTES[1].fetch_add(allocation_bytes, Ordering::Relaxed);
         } else {
-            release_local_vram(bytes);
+            release_local_vram(allocation_bytes);
         }
         before.is_some()
     }
@@ -5737,21 +5771,22 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let (staging, data) = host.shared_buffer(len)?;
-    let room = reserve_local_vram(host.video_memory(), len, 97, true);
-    let on_card = if room && reserve_by_address_card(&BY_ADDRESS_CARD_USED, len, most) {
+    let allocation_bytes = host.uav_allocation_size(len)?;
+    let room = reserve_local_vram(host.video_memory(), allocation_bytes, 97, true);
+    let on_card = if room && reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
         match host.uav_buffer(len) {
-            Some(buffer) => Some((buffer, LocalVramReservation { bytes: len })),
+            Some(buffer) => Some((buffer, LocalVramReservation { bytes: allocation_bytes })),
             None => {
                 // Failed device-local allocations must not consume either
                 // live allowance.
-                release_by_address_card(&BY_ADDRESS_CARD_USED, len);
-                release_local_vram(len);
+                release_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes);
+                release_local_vram(allocation_bytes);
                 None
             }
         }
     } else {
         if room {
-            release_local_vram(len);
+            release_local_vram(allocation_bytes);
         }
         None
     };
