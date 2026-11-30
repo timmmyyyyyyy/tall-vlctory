@@ -1780,19 +1780,32 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// the adapter's current local-memory headroom. The texture floor is a
 /// priority allowance, not permission to pass the hard local-memory ceiling.
 fn texture_room_admitted(
-    budget: u64, used: u64, filled: u64, card_reserved: u64,
-    target_reserved: u64, limit: Option<u64>, floor: u64, percent: u64,
+    budget: u64,
+    used: u64,
+    filled: u64,
+    card_reserved: u64,
+    target_reserved: u64,
+    limit: Option<u64>,
+    floor: u64,
+    percent: u64,
 ) -> bool {
-    if budget == 0 { return false; }
+    if budget == 0 {
+        return false;
+    }
     // DXGI CurrentUsage includes entire allocated heaps, including unused
     // texture-pool ranges. Subtracting free pool capacity undercounts use.
-    let effective_used = used.saturating_add(card_reserved).saturating_add(target_reserved);
+    let effective_used = used
+        .saturating_add(card_reserved)
+        .saturating_add(target_reserved);
     let hard_ceiling = budget / 100 * 97;
     if let Some(limit) = limit {
         return filled < limit && effective_used < hard_ceiling;
     }
-    if filled < floor { effective_used < hard_ceiling }
-    else { effective_used < budget / 100 * percent }
+    if filled < floor {
+        effective_used < hard_ceiling
+    } else {
+        effective_used < budget / 100 * percent
+    }
 }
 
 /// Whether more host copies of textures the title fills may be made for
@@ -1816,8 +1829,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     };
     let filled = KINDS[1].load(Relaxed).saturating_add(crate::tiles::given_total());
     texture_room_admitted(
-        budget, used, filled, crate::shadow::card_room_kept(),
-        targets_room_kept(), limit, texture_floor_bytes(Some(budget)), room_percent(),
+        budget,
+        used,
+        filled,
+        crate::shadow::card_room_kept(),
+        targets_room_kept(),
+        limit,
+        texture_floor_bytes(Some(budget)),
+        room_percent(),
     )
 }
 
