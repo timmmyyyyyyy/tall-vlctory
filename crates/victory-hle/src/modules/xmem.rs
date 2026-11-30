@@ -184,7 +184,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() {
-        remember_xmem_allocation(at, flags, kind);
+        remember_xmem_allocation(at, size, flags, kind);
     }
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
@@ -225,38 +225,33 @@ pub struct BasicInformation {
     tag: [u8; 4],
 }
 
-/// Original XMem allocation flags, keyed by the host allocation base.
-/// VirtualQuery can report subranges of one reservation, so key by
-/// AllocationBase rather than by the address that was allocated.
-static XMEM_FLAGS: LazyLock<Mutex<HashMap<usize, u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Original XMem allocation flags and address range. A mapped physical-page
+/// view can have a different host AllocationBase from the placeholder it
+/// replaced, so lookup is by address containment, not MEMORY_BASIC_INFORMATION
+/// AllocationBase.
+static XMEM_FLAGS: LazyLock<Mutex<BTreeMap<usize, (usize, u64)>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn allocation_base(address: *mut c_void) -> Option<usize> {
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a writable structure of the documented size and our process handle.
-    let read = unsafe {
-        VirtualQueryEx(
-            GetCurrentProcess(),
-            address,
-            &mut info,
-            size_of::<MEMORY_BASIC_INFORMATION>(),
-        )
-    };
-    (read != 0).then_some(info.AllocationBase as usize)
+fn remember_xmem_allocation(address: *mut c_void, size: usize, flags: u64, kind: u32) {
+    let base = address as usize;
+    let mut known = XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+    if kind & MEM_RESERVE != 0 {
+        known.insert(base, (size, flags));
+        return;
+    }
+    let covered = known
+        .range(..=base)
+        .next_back()
+        .is_some_and(|(&start, &(len, _))| base - start < len && size <= len - (base - start));
+    if !covered {
+        known.insert(base, (size, flags));
+    }
 }
 
-/// Records the console flags against the host allocation that owns this
-/// address. Later commits within the same reservation retain the original
-/// allocation's classification.
-fn remember_xmem_allocation(address: *mut c_void, flags: u64, kind: u32) {
-    if let Some(base) = allocation_base(address) {
-        let mut known = XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
-        if kind & MEM_RESERVE != 0 {
-            known.insert(base, flags);
-        } else {
-            known.entry(base).or_insert(flags);
-        }
-    }
+fn xmem_flags_at(address: usize) -> Option<u64> {
+    let known = XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let (&base, &(size, flags)) = known.range(..=address).next_back()?;
+    (address - base < size).then_some(flags)
 }
 
 pub extern "system" fn XMemVirtualQuery(
@@ -273,12 +268,7 @@ pub extern "system" fn XMemVirtualQuery(
         }
         let info = &mut *out;
         info.flags = if info.host.State == MEM_COMMIT {
-            XMEM_FLAGS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(info.host.AllocationBase as usize))
-                .copied()
-                .unwrap_or(0)
+            xmem_flags_at(address as usize).unwrap_or(0)
         } else {
             0
         };
@@ -2220,6 +2210,30 @@ mod tests {
         );
         assert_eq!(query(reserved).flags & GRAPHICS, GRAPHICS);
         assert_ne!(title_virtual_free(reserved, 0, MEM_RELEASE), 0);
+
+        // Replacing a physical-page placeholder with a mapped section view
+        // can change the host AllocationBase. The XMem flags still belong to
+        // the original address range.
+        let physical = allocate(1);
+        let placeholder = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!placeholder.is_null());
+        assert_eq!(
+            XMemMapPhysicalPages(placeholder, 1, physical.as_ptr()),
+            placeholder
+        );
+        assert_eq!(query(placeholder).flags & GRAPHICS, GRAPHICS);
+        assert_eq!(
+            XMemMapPhysicalPages(placeholder, 1, std::ptr::null()),
+            placeholder
+        );
+        assert_ne!(title_virtual_free(placeholder, 0, MEM_RELEASE), 0);
+        assert_eq!(XMemFreePhysicalPages(1, physical.as_ptr()), 1);
 
         // No address field: above the 32-bit range and below 2^40, where
         // the console keeps it.
