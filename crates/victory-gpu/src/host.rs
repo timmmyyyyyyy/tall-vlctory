@@ -1744,8 +1744,17 @@ fn record_plane_pass(
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let Some(slot) = host_list.plane_view_base.get_or_init(take_plane_view_base)
-                .and_then(|base| take_plane_view_slot(&host_list.plane_view_next, *base, PLANE_VIEW_SLOTS_PER_LIST))
+            let Some(base) = *host_list.plane_view_base.get_or_init(take_plane_view_base) else {
+                if !PLANE_VIEW_POOL_EXHAUSTED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        lists = PLANE_VIEW_LISTS,
+                        descriptors_per_list = PLANE_VIEW_SLOTS_PER_LIST,
+                        "depth-plane descriptor ranges exhausted; disabling further depth-plane passes"
+                    );
+                }
+                return;
+            };
+            let Some(slot) = take_plane_view_slot(&host_list.plane_view_next, base, PLANE_VIEW_SLOTS_PER_LIST)
             else {
                 if !PLANE_VIEW_POOL_EXHAUSTED.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
