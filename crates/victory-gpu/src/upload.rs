@@ -19,6 +19,10 @@ use std::sync::{Mutex, OnceLock};
 const BLOCK: usize = 64 << 10;
 /// An arena's size, if one request does not need more.
 const ARENA: usize = 4 << 20;
+/// Total low-address upload arenas retained for the process. The same
+/// address ranges are registered as shader-visible shadows and cannot be
+/// released while their directory entries may still be used.
+const MAX_ARENA_BYTES: usize = 3 << 30;
 
 struct Arena {
     at: usize,
@@ -52,6 +56,16 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
         }
     }
     None
+}
+
+fn retained_arena_bytes(arenas: &[Arena]) -> Option<usize> {
+    arenas.iter().try_fold(0usize, |total, arena| {
+        total.checked_add(arena.taken.len().checked_mul(BLOCK)?)
+    })
+}
+
+fn can_add_arena(retained: usize, requested: usize) -> bool {
+    retained.checked_add(requested).is_some_and(|total| total <= MAX_ARENA_BYTES)
 }
 
 /// A committed, write-watched title-address range that is released unless
@@ -136,9 +150,20 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
-                tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
+                let bytes = blocks.checked_mul(BLOCK)?;
+                let retained = retained_arena_bytes(&arenas)?;
+                if !can_add_arena(retained, bytes) {
+                    tracing::warn!(
+                        retained_mib = retained >> 20,
+                        requested_mib = bytes >> 20,
+                        limit_mib = MAX_ARENA_BYTES >> 20,
+                        "low-address upload arena budget exhausted"
+                    );
+                    return None;
+                }
+                let at = reserve(bytes)?;
+                crate::shadow::register(at, at as u64, bytes as u64);
+                tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });
                 (arenas.len() - 1, 0)
             }
@@ -183,6 +208,22 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_upload_arenas_cannot_exceed_the_global_budget() {
+        assert!(can_add_arena(MAX_ARENA_BYTES - ARENA, ARENA));
+        assert!(!can_add_arena(MAX_ARENA_BYTES, ARENA));
+        assert!(!can_add_arena(usize::MAX, ARENA));
+    }
+
+    #[test]
+    fn retained_upload_arena_bytes_are_summed_without_overflow() {
+        let arenas = [
+            Arena { at: 0, taken: vec![false; 4] },
+            Arena { at: 4 * BLOCK, taken: vec![false; 8] },
+        ];
+        assert_eq!(retained_arena_bytes(&arenas), Some(12 * BLOCK));
+    }
 
     #[test]
     fn dropping_a_reservation_releases_the_committed_range() {
