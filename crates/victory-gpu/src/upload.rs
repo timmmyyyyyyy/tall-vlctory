@@ -161,6 +161,11 @@ impl Upload {
                     );
                     return None;
                 }
+                // This arena is committed host memory and is retained for
+                // the process lifetime. Serialize its admission with the
+                // other large host allocations and preserve physical/commit
+                // headroom before asking Windows to commit the range.
+                let _admission = crate::resource::HostMemoryAdmission::new(bytes as u64)?;
                 let at = reserve(bytes)?;
                 crate::shadow::register(at, at as u64, bytes as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
