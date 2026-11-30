@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -1498,10 +1498,33 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with one or two
-/// passes a frame the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
+/// Shader-visible views used by the depth-plane pass. Slots are append-only:
+/// command lists can remain in flight, so a descriptor is never overwritten
+/// while the GPU might still read it. Exhaustion disables this optional pass.
+const PLANE_VIEWS: u32 = 65_536;
+
+fn take_plane_view_slot(next: &AtomicU32, limit: u32) -> Option<u32> {
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |slot| {
+        (slot < limit).then_some(slot + 1)
+    })
+    .ok()
+}
+
+#[cfg(test)]
+mod plane_view_slot_tests {
+    use super::take_plane_view_slot;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn descriptor_slots_are_never_reused_after_exhaustion() {
+        let next = AtomicU32::new(0);
+        assert_eq!(take_plane_view_slot(&next, 2), Some(0));
+        assert_eq!(take_plane_view_slot(&next, 2), Some(1));
+        assert_eq!(take_plane_view_slot(&next, 2), None);
+        assert_eq!(take_plane_view_slot(&next, 2), None);
+        assert_eq!(next.load(Ordering::Relaxed), 2);
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -1512,6 +1535,7 @@ struct PlanePass {
     gpu: u64,
     step: u32,
     next: AtomicU32,
+    exhausted: AtomicBool,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -1546,6 +1570,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 next: AtomicU32::new(0),
+                exhausted: AtomicBool::new(false),
                 made: Mutex::default(),
             })
         }
@@ -1701,7 +1726,15 @@ fn record_plane_pass(
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let Some(slot) = take_plane_view_slot(&pass.next, PLANE_VIEWS) else {
+                if !pass.exhausted.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        descriptors = PLANE_VIEWS,
+                        "depth-plane descriptor pool exhausted; disabling further depth-plane passes"
+                    );
+                }
+                return;
+            };
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
