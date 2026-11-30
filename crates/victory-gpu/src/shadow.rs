@@ -94,6 +94,7 @@ pub(crate) struct Shadow {
     /// This shadow owns a device-local by-address allocation, counted in
     /// BY_ADDRESS_CARD_BYTES (distinct from other card-backed windows).
     by_address_card: bool,
+    exact_view_bytes: u64,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -2853,6 +2854,9 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.exact_view_bytes != 0 {
+            EXACT_LIVE_BYTES.fetch_sub(self.exact_view_bytes, Ordering::Relaxed);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -3448,6 +3452,7 @@ impl Shadow {
             card: None,
             window: false,
             by_address_card: false,
+            exact_view_bytes: 0,
             changes_only: Default::default(),
             mapped: false,
             local_vram_reservation: None,
@@ -5928,6 +5933,26 @@ static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::ne
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+static EXACT_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn exact_budget_bytes() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let default = crate::host::ram_sample()
+            .map(|(_, _, _, _, total, _)| (total / 16).min(2 << 30))
+            .unwrap_or(1 << 30);
+        std::env::var("VICTORY_EXACT_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .map_or(default, |mb| mb.saturating_mul(1 << 20))
+    })
+}
+
+fn exact_bytes_fit(live: u64, requested: u64, budget: u64) -> bool {
+    live.checked_add(requested).is_some_and(|total| total <= budget)
+}
+
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
 /// element of the copy its buffer has (`descriptor/host.rs` `view_home`).
@@ -5964,18 +5989,35 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
+    let allocation_bytes = len.next_multiple_of(256);
+    let budget = exact_budget_bytes();
+    if map.len() >= MANY
+        || !exact_bytes_fit(EXACT_LIVE_BYTES.load(Ordering::Relaxed), allocation_bytes, budget)
+    {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let live = EXACT_LIVE_BYTES.load(Ordering::Relaxed);
+    if !exact_bytes_fit(live, allocation_bytes, budget) {
+        tracing::warn!(
+            requested_mib = allocation_bytes >> 20,
+            live_mib = live >> 20,
+            budget_mib = budget >> 20,
+            "exact buffer-view shadow budget exhausted"
+        );
+        return None;
+    }
+    let (buffer, data) = host()?.shared_buffer(allocation_bytes)?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    shadow.exact_view_bytes = allocation_bytes;
+    EXACT_LIVE_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+    let shadow = Arc::new(shadow);
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -6000,6 +6042,18 @@ pub(crate) fn exact_line(frames: f64) {
         asked as f64 / frames,
         made as f64 / frames
     );
+}
+
+#[cfg(test)]
+mod exact_shadow_admission_tests {
+    use super::exact_bytes_fit;
+
+    #[test]
+    fn exact_shadows_obey_live_byte_budget() {
+        assert!(exact_bytes_fit(512, 512, 1024));
+        assert!(!exact_bytes_fit(513, 512, 1024));
+        assert!(!exact_bytes_fit(u64::MAX, 1, u64::MAX));
+    }
 }
 
 #[cfg(test)]
