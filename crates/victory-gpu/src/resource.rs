@@ -368,6 +368,8 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Keeps the stencil-copy buffer's local-VRAM admission alive.
+    _through_reservation: Option<crate::shadow::LocalVramReservation>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -495,6 +497,14 @@ fn twin_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
+    // Reserve the exact host allocation before asking D3D12 to create it.
+    // The guard moves into HostTexture and remains until the twin is released.
+    // SAFETY: a plain allocation-size query for the twin description.
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+    if info.SizeInBytes == u64::MAX {
+        return None;
+    }
+    let reservation = crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes)?;
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
@@ -529,7 +539,7 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
-    let through = if stencil {
+    let (through, through_reservation) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -547,13 +557,34 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
+        let buffer_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        // SAFETY: a plain allocation-size query for the matching UAV buffer.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[buffer_desc]) };
+        if info.SizeInBytes == u64::MAX {
+            TWINS[1].fetch_add(1, Relaxed);
+            return None;
+        }
+        let Some(reservation) = crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes) else {
+            TWINS[1].fetch_add(1, Relaxed);
+            return None;
+        };
         let Some(buffer) = host.uav_buffer(bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        Some(buffer)
+        (Some(buffer), Some(reservation))
     } else {
-        None
+        (None, None)
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -567,42 +598,50 @@ fn twin_texture(
         } else {
             39
         };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::not_resident(),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.and_then(|texture| {
-            if let Err(e) = crate::host::resident(&host.device, &texture)
-                .and_then(|()| crate::host::mapped(&host.device))
-            {
-                crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, desc = ?d, "no resident twin for a depth plane");
-                return None;
+        // SAFETY: a plain allocation-size query for the depth-plane twin.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+        let reservation = (info.SizeInBytes != u64::MAX)
+            .then(|| crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes))
+            .flatten();
+        reservation.and_then(|reservation| {
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: as for the first twin.
+            let made = unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    crate::host::not_resident(),
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                    None,
+                    &mut texture,
+                )
+            };
+            if let Err(e) = made {
+                tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
             }
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
-            Some(std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, None)))
+            texture.and_then(|texture| {
+                if let Err(e) = crate::host::resident(&host.device, &texture)
+                    .and_then(|()| crate::host::mapped(&host.device))
+                {
+                    crate::residency::allocation_error(&e);
+                    tracing::warn!(error = %e, desc = ?d, "no resident twin for a depth plane");
+                    return None;
+                }
+                crate::host::name(&texture, || {
+                    format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
+                });
+                Some(std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, Some(reservation))))
+            })
         })
     } else {
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, None)),
+        colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS, Some(reservation))),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
+        _through_reservation: through_reservation,
         plane,
     }))
 }
