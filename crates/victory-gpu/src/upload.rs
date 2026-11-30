@@ -28,6 +28,8 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// The committed address range's share of the process-wide host-memory budget.
+    _admission: crate::resource::HostMemoryAdmission,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -70,28 +72,36 @@ fn can_add_arena(retained: usize, requested: usize) -> bool {
 
 /// A committed, write-watched title-address range that is released unless
 /// ownership is transferred to a persistent title-memory allocation.
-pub(crate) struct Reservation(Option<usize>);
+pub(crate) struct Reservation {
+    at: Option<usize>,
+    admission: Option<crate::resource::HostMemoryAdmission>,
+}
 
 impl Reservation {
     /// Reserves a range whose lifetime is tied to this guard until ownership transfer.
     pub(crate) fn new(len: usize) -> Option<Self> {
-        reserve(len).map(|at| Self(Some(at)))
+        let admission = crate::resource::HostMemoryAdmission::new(len as u64)?;
+        let at = reserve(len)?;
+        Some(Self { at: Some(at), admission: Some(admission) })
     }
 
     /// The base address of the reservation.
     pub(crate) fn address(&self) -> usize {
-        self.0.expect("live upload reservation")
+        self.at.expect("live upload reservation")
     }
 
-    /// Transfers the range to an owner that keeps it for the process lifetime.
-    pub(crate) fn into_raw(mut self) -> usize {
-        self.0.take().expect("live upload reservation")
+    /// Transfers the range and its host-memory admission to a persistent owner.
+    pub(crate) fn into_raw(mut self) -> (usize, crate::resource::HostMemoryAdmission) {
+        (
+            self.at.take().expect("live upload reservation"),
+            self.admission.take().expect("live upload admission"),
+        )
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let Some(at) = self.0.take() else { return };
+        let Some(at) = self.at.take() else { return };
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         // SAFETY: at is the exact base returned by VirtualAlloc2; a zero
         // size with MEM_RELEASE releases the complete reservation.
@@ -161,10 +171,11 @@ impl Upload {
                     );
                     return None;
                 }
+                let admission = crate::resource::HostMemoryAdmission::new(bytes as u64)?;
                 let at = reserve(bytes)?;
                 crate::shadow::register(at, at as u64, bytes as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
+                arenas.push(Arena { at, taken: vec![false; blocks], _admission: admission });
                 (arenas.len() - 1, 0)
             }
         };

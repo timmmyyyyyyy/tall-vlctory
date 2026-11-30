@@ -151,8 +151,8 @@ struct Memory {
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
-    /// Arenas: place in `copies`, address.
-    arenas: Vec<(usize, usize)>,
+    /// Arenas: place in `copies`, address, and their process-wide host-memory admission.
+    arenas: Vec<(usize, usize, crate::resource::HostMemoryAdmission)>,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers in the order they came, and where the sweep is.
@@ -412,8 +412,8 @@ impl Memory {
         };
         // self.copies now owns the shadow that maps this range. Transfer
         // ownership before any further bookkeeping can unwind.
-        let at = reservation.into_raw();
-        self.arenas.push((n, at));
+        let (at, admission) = reservation.into_raw();
+        self.arenas.push((n, at, admission));
         // The lowest first.
         self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
         true
@@ -1272,7 +1272,7 @@ mod dump {
             self.dump.done = true;
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
-            for &(n, _) in &self.arenas {
+            for (n, _, _admission) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
                 let Some((to, data)) = host.shared_buffer(ARENA) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
