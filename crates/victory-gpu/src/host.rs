@@ -1383,6 +1383,10 @@ pub(crate) struct HostList {
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// This list's disjoint range in the shared depth-plane descriptor heap.
+    plane_view_base: OnceLock<Option<u32>>,
+    /// Reused only when reset after every submission using this list completed.
+    plane_view_next: AtomicU32,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -1498,16 +1502,31 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Shader-visible views used by the depth-plane pass. Slots are append-only:
-/// command lists can remain in flight, so a descriptor is never overwritten
-/// while the GPU might still read it. Exhaustion disables this optional pass.
-const PLANE_VIEWS: u32 = 65_536;
+/// The global shader-visible heap is divided into ranges owned by host
+/// command lists. A list may reuse its range only in HostList::reset, after
+/// every submission containing that list has completed.
+const PLANE_VIEW_SLOTS_PER_LIST: u32 = 256;
+const PLANE_VIEW_LISTS: u32 = 1024;
+const PLANE_VIEW_HEAP_CAPACITY: u32 = PLANE_VIEW_SLOTS_PER_LIST * PLANE_VIEW_LISTS;
+static NEXT_PLANE_VIEW_BASE: AtomicU32 = AtomicU32::new(0);
+static PLANE_VIEW_POOL_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 
-fn take_plane_view_slot(next: &AtomicU32, limit: u32) -> Option<u32> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |slot| {
-        (slot < limit).then_some(slot + 1)
-    })
-    .ok()
+fn take_plane_view_base() -> Option<u32> {
+    NEXT_PLANE_VIEW_BASE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |base| {
+            base.checked_add(PLANE_VIEW_SLOTS_PER_LIST)
+                .filter(|end| *end <= PLANE_VIEW_HEAP_CAPACITY)
+        })
+        .ok()
+}
+
+fn take_plane_view_slot(next: &AtomicU32, base: u32, limit: u32) -> Option<u32> {
+    let offset = next
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |slot| {
+            (slot < limit).then_some(slot + 1)
+        })
+        .ok()?;
+    base.checked_add(offset)
 }
 
 #[cfg(test)]
@@ -1516,13 +1535,15 @@ mod plane_view_slot_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
-    fn descriptor_slots_are_never_reused_after_exhaustion() {
+    fn descriptor_ranges_are_reused_only_after_the_owner_resets() {
         let next = AtomicU32::new(0);
-        assert_eq!(take_plane_view_slot(&next, 2), Some(0));
-        assert_eq!(take_plane_view_slot(&next, 2), Some(1));
-        assert_eq!(take_plane_view_slot(&next, 2), None);
-        assert_eq!(take_plane_view_slot(&next, 2), None);
-        assert_eq!(next.load(Ordering::Relaxed), 2);
+        assert_eq!(take_plane_view_slot(&next, 512, 2), Some(512));
+        assert_eq!(take_plane_view_slot(&next, 512, 2), Some(513));
+        assert_eq!(take_plane_view_slot(&next, 512, 2), None);
+
+        // HostList::reset performs this only after its submissions have run.
+        next.store(0, Ordering::Relaxed);
+        assert_eq!(take_plane_view_slot(&next, 512, 2), Some(512));
     }
 }
 
@@ -1534,8 +1555,6 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
-    exhausted: AtomicBool,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -1559,7 +1578,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 .device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
+                    NumDescriptors: PLANE_VIEW_HEAP_CAPACITY,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -1569,8 +1588,6 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
-                exhausted: AtomicBool::new(false),
                 made: Mutex::default(),
             })
         }
@@ -1703,13 +1720,14 @@ impl PlanePass {
 /// scissor and topology and puts none of them back: it is for a list that
 /// records nothing of the title's after it.
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
+    let list = &host_list.list;
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
@@ -1726,11 +1744,14 @@ fn record_plane_pass(
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let Some(slot) = take_plane_view_slot(&pass.next, PLANE_VIEWS) else {
-                if !pass.exhausted.swap(true, Ordering::Relaxed) {
+            let Some(slot) = host_list.plane_view_base.get_or_init(take_plane_view_base)
+                .and_then(|base| take_plane_view_slot(&host_list.plane_view_next, *base, PLANE_VIEW_SLOTS_PER_LIST))
+            else {
+                if !PLANE_VIEW_POOL_EXHAUSTED.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
-                        descriptors = PLANE_VIEWS,
-                        "depth-plane descriptor pool exhausted; disabling further depth-plane passes"
+                        lists = PLANE_VIEW_LISTS,
+                        descriptors_per_list = PLANE_VIEW_SLOTS_PER_LIST,
+                        "depth-plane descriptor ranges exhausted; disabling further depth-plane passes"
                     );
                 }
                 return;
@@ -4378,6 +4399,8 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 indirects,
                 budget: OnceLock::new(),
+                plane_view_base: OnceLock::new(),
+                plane_view_next: AtomicU32::new(0),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
@@ -6695,6 +6718,9 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        // The list is no longer in flight; its private descriptor range can
+        // now be reused by the next recording.
+        self.plane_view_next.store(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -6870,7 +6896,7 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        record_plane_pass(self, &depth.texture, &plane.texture);
         self.settle(plane, UNORDERED_ACCESS);
     }
 
