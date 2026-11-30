@@ -1764,9 +1764,9 @@ pub(crate) fn host_made<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
-/// Unconditional host-texture floor for a given local VRAM budget (`None` when
-/// the adapter does not report one): up to 2 GiB, capped at a quarter of the
-/// reported budget so 4–6 GiB cards do not bypass the budget check early.
+/// Host-texture floor for a reported local VRAM budget: up to 2 GiB, capped
+/// at a quarter of the budget so 4–6 GiB cards do not bypass the budget check early.
+/// The allocation gate separately refuses admission when local telemetry is missing.
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     const MAX_FLOOR: u64 = 2 << 30;
@@ -1786,7 +1786,6 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
@@ -1794,11 +1793,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    if budget == 0 {
+        return false;
+    }
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
         return filled < limit;
     }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    let floor = texture_floor_bytes(Some(budget));
     if filled < floor {
         return true;
     }
@@ -1807,11 +1812,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => {
+        Some(_) => {
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
                 < budget / 100 * room_percent()
         }
-        None => filled < WITHOUT_BUDGET,
+        None => false,
     }
 }
 

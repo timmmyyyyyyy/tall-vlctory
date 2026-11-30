@@ -10031,6 +10031,24 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// Whether a local-VRAM allocation stays strictly below a share of the
+/// adapter's WDDM budget. Missing or zero local telemetry always refuses it.
+pub(crate) fn local_vram_below(memory: Option<[u64; 4]>, size: u64, percent: u64) -> bool {
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    budget > 0 && used.saturating_add(size) < budget / 100 * percent
+}
+
+/// Whether a local-VRAM allocation stays at or below a share of the
+/// adapter's WDDM budget. Missing or zero local telemetry always refuses it.
+pub(crate) fn local_vram_at_most(memory: Option<[u64; 4]>, size: u64, percent: u64) -> bool {
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    budget > 0 && used.saturating_add(size) <= budget / 100 * percent
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -10038,14 +10056,19 @@ impl Host {
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
-        let (own, shared) = (own?, shared?);
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let own = own?;
+        // Local-VRAM admission needs only the local segment. A failed
+        // non-local query must not discard a valid local budget; zeroes
+        // explicitly mean that shared-memory telemetry was unavailable.
+        let (shared_budget, shared_used) = shared
+            .map_or((0, 0), |m| (m.Budget, m.CurrentUsage));
+        Some([own.Budget, own.CurrentUsage, shared_budget, shared_used])
     }
 
     /// Sample the local and non-local segments independently for the panel.
     fn sample_video_memory(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
         let groups = self.query_video_memory_groups();
-        let [Some(own), Some(shared)] = groups else { return groups };
+        let Some(own) = groups[0].as_ref() else { return groups };
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -10053,7 +10076,7 @@ impl Host {
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-        let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
+        let now = [own.Budget, own.CurrentUsage, groups[1].as_ref().map_or(0, |m| m.CurrentUsage)];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::info!(
@@ -10082,32 +10105,30 @@ impl Host {
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
     /// is reserved (the layer reserves none).
-    pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
-        let [own, shared] = self.query_video_memory_groups();
-        let (own, shared) = (own?, shared?);
-        let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
-            [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
-        };
-        Some([all(&own), all(&shared)])
+    pub(crate) fn video_memory_groups(&self) -> [Option<[u64; 4]>; 2] {
+        self.query_video_memory_groups().map(|group| {
+            group.map(|m| [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation])
+        })
     }
 
-    /// Logs [`Self::video_memory_groups`], with `when` it is said.
+    /// Logs each available segment independently, with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
-        let Some([own, shared]) = self.video_memory_groups() else {
-            return;
-        };
-        tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
-            when,
-            own[0] >> 20,
-            own[1] >> 20,
-            own[2] >> 20,
-            own[3] >> 20,
-            shared[0] >> 20,
-            shared[1] >> 20,
-            shared[2] >> 20,
-            shared[3] >> 20
-        );
+        let [own, shared] = self.video_memory_groups();
+        for (name, group) in [("local", own), ("non-local", shared)] {
+            if let Some([budget, used, available, reserved]) = group {
+                tracing::info!(
+                    "video memory as the system counts it, {}: {} segment: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+                    when,
+                    name,
+                    budget >> 20,
+                    used >> 20,
+                    available >> 20,
+                    reserved >> 20
+                );
+            } else {
+                tracing::warn!("video memory as the system counts it, {}: {} segment query unavailable", when, name);
+            }
+        }
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading
@@ -11387,6 +11408,19 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn local_vram_admission_fails_closed_without_local_telemetry() {
+        use super::{local_vram_at_most, local_vram_below};
+        assert!(!local_vram_below(None, 1, 97));
+        assert!(!local_vram_at_most(None, 1, 80));
+        assert!(!local_vram_below(Some([0, 0, 0, 0]), 1, 97));
+        assert!(local_vram_below(Some([100, 79, 0, 0]), 1, 80));
+        assert!(!local_vram_below(Some([100, 79, 0, 0]), 2, 80));
+        assert!(local_vram_at_most(Some([100, 79, 0, 0]), 1, 80));
+        assert!(!local_vram_at_most(Some([100, 79, 0, 0]), 2, 80));
+        assert!(!local_vram_at_most(Some([100, u64::MAX, 0, 0]), 1, 100));
     }
 
     #[test]
