@@ -1003,7 +1003,7 @@ fn host_memory_fits(free_physical: u64, free_commit: u64, pending: u64, requeste
 }
 
 #[cfg(windows)]
-struct HostMemoryAdmission {
+pub(crate) struct HostMemoryAdmission {
     bytes: u64,
 }
 
@@ -1012,7 +1012,7 @@ static HOST_MEMORY_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 #[cfg(windows)]
 impl HostMemoryAdmission {
-    fn new(bytes: u64) -> Option<Self> {
+    pub(crate) fn new(bytes: u64) -> Option<Self> {
         use std::sync::atomic::Ordering::Relaxed;
 
         let mut pending = HOST_MEMORY_PENDING.load(Relaxed);
@@ -3616,7 +3616,7 @@ mod host_memory_admission_tests {
     #[test]
     fn concurrent_pending_allocations_are_included() {
         assert!(host_memory_fits(8 * GIB, 8 * GIB, GIB, 4 * GIB));
-        assert!(!host_memory_fits(6 * GIB, 8 * GIB, GIB, 4 * GIB));
+        assert!(!host_memory_fits(7 * GIB, 8 * GIB, GIB, 4 * GIB));
     }
 
     #[test]

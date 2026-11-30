@@ -10031,6 +10031,20 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+const NON_LOCAL_BUDGET_PERCENT: u64 = 90;
+
+fn non_local_memory_fits(budget: u64, used: u64, requested: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let limit = u128::from(budget) * u128::from(NON_LOCAL_BUDGET_PERCENT) / 100;
+    u128::from(used)
+        .checked_add(u128::from(requested))
+        .is_some_and(|projected| projected <= limit)
+}
+
+static SHARED_BUFFER_ADMISSION: Mutex<()> = Mutex::new(());
+
 fn video_memory_from_segments(
     own: Option<(u64, u64)>,
     shared: Option<(u64, u64)>,
@@ -10133,6 +10147,24 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let size = size.max(1);
+        let _serial = SHARED_BUFFER_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shared) = self.query_video_memory_groups()[1] else {
+            tracing::warn!(size, "no shared L0 buffer: non-local memory budget unavailable");
+            return None;
+        };
+        let Some(_host_admission) = crate::resource::HostMemoryAdmission::new(size) else {
+            return None;
+        };
+        if !non_local_memory_fits(shared.Budget, shared.CurrentUsage, size) {
+            tracing::warn!(
+                requested_mib = size >> 20,
+                budget_mib = shared.Budget >> 20,
+                used_mib = shared.CurrentUsage >> 20,
+                "no shared L0 buffer: non-local memory budget headroom exhausted"
+            );
+            return None;
+        }
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11405,6 +11437,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn non_local_allocations_preserve_budget_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert!(super::non_local_memory_fits(16 * GIB, 8 * GIB, 6 * GIB));
+        assert!(!super::non_local_memory_fits(16 * GIB, 8 * GIB, 7 * GIB));
+        assert!(!super::non_local_memory_fits(16 * GIB, 15 * GIB, 1));
+        assert!(!super::non_local_memory_fits(0, 0, 1));
+        assert!(!super::non_local_memory_fits(16 * GIB, u64::MAX, 1));
     }
 
     #[test]
