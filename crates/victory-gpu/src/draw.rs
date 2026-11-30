@@ -1134,27 +1134,27 @@ impl State {
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
+        let mut incomplete = false;
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
                 );
+                incomplete = true;
                 continue;
             };
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
-                // takes its slot: left out, the next live target would move
-                // into it and the pixel shader's outputs reach the wrong
-                // targets.
-                // shortcut: a view without a description or a format has no
-                // null view to stand for it and is left out, as before.
+                // takes its slot so later outputs cannot slide left.
                 let null = record
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
                     views.push((None, Some(desc)));
                     keys.push((0, record.key()));
+                } else {
+                    incomplete = true;
                 }
                 continue;
             };
@@ -1184,9 +1184,28 @@ impl State {
         {
             return;
         }
+        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
+        if incomplete {
+            // A missing RTV record gives us no format/dimension with which to
+            // build a compatible null RTV. Unbind all colour outputs rather
+            // than compacting the list and routing shader outputs to the
+            // wrong target indices.
+            self.targets.clear();
+            self.host_targets = None;
+            once!("render-target binding incomplete; colour outputs unbound for this draw");
+            // SAFETY: an open list; zero RTVs with a null pointer is valid.
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    0,
+                    None,
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+            return;
+        }
         self.host_targets = Some(now);
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
-        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(

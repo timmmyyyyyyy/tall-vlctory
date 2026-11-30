@@ -3,6 +3,8 @@
 //! (IUnknown, the object methods, then each interface's methods).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, EnumDisplaySettingsW};
+
 use crate::object::{
     self, ADAPTER, DXGI_DEVICE, E_INVALIDARG, FACTORY, HRESULT, Iid, MORE_DATA, NOT_FOUND, OUTPUT,
     Object, S_OK, Table, This, guid,
@@ -248,13 +250,70 @@ fn display_size() -> (u32, u32) {
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+/// Enumerate modes supported by the current display device. GDI mode
+/// indices start at zero and enumeration ends when the API returns false.
+fn display_modes(format: u32) -> Vec<Mode> {
+    let requested = std::env::var("VICTORY_DISPLAY_MODE").ok().and_then(|v| {
+        let (w, h) = v.trim().split_once(['x', 'X'])?;
+        let size = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+        ((640..=7680).contains(&size.0) && (360..=4320).contains(&size.1)).then_some(size)
+    });
+    let mut modes = Vec::new();
+    for index in 0..4096u32 {
+        let mut dev = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: a correctly sized DEVMODEW; null selects the current display.
+        if unsafe { EnumDisplaySettingsW(std::ptr::null(), index, &mut dev) } == 0 {
+            break;
+        }
+        let (width, height) = (dev.dmPelsWidth, dev.dmPelsHeight);
+        if !(640..=7680).contains(&width) || !(360..=4320).contains(&height) || dev.dmBitsPerPel < 32 {
+            continue;
+        }
+        if requested.is_some_and(|size| size != (width, height)) {
+            continue;
+        }
+        let mode = Mode {
+            width,
+            height,
+            refresh: [dev.dmDisplayFrequency, 1],
+            format,
+            scanlines: 0,
+            scaling: 0,
+            flags: 0,
+        };
+        if !modes.iter().any(|old: &Mode| {
+            old.width == mode.width
+                && old.height == mode.height
+                && old.refresh == mode.refresh
+                && old.format == mode.format
+        }) {
+            modes.push(mode);
+        }
+    }
+    modes.sort_by_key(|mode| (mode.width, mode.height, mode.refresh[0]));
+    if modes.is_empty() {
+        let (width, height) = requested.unwrap_or_else(display_size);
+        modes.push(Mode {
+            width,
+            height,
+            refresh: [60, 1],
+            format,
+            scanlines: 0,
+            scaling: 0,
+            flags: 0,
+        });
+    }
+    modes
+}
+
+/// The title's mode list follows the host display's supported dimensions
+/// and refresh rates. VICTORY_DISPLAY_MODE can restrict it to one resolution.
 extern "system" fn modes(
     _: This,
-    _format: u32,
+    format: u32,
     _flags: u32,
     count: *mut u32,
     out: *mut Mode,
@@ -263,26 +322,19 @@ extern "system" fn modes(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return E_INVALIDARG;
     };
+    let available = display_modes(format);
+    let required = available.len() as u32;
     if out.is_null() {
-        *count = 1;
+        *count = required;
         return S_OK;
     }
-    if *count < 1 {
+    if *count < required {
+        *count = required;
         return MORE_DATA;
     }
-    *count = 1;
-    let (width, height) = display_size();
-    let mode = Mode {
-        width,
-        height,
-        refresh: [60, 1],
-        format: 0,
-        scanlines: 1, // progressive
-        scaling: 0,
-        flags: 0,
-    };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
+    // SAFETY: the title supplied room for at least required Mode values.
+    unsafe { std::ptr::copy_nonoverlapping(available.as_ptr(), out, available.len()) };
+    *count = required;
     S_OK
 }
 
