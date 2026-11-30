@@ -1830,21 +1830,25 @@ mod texture_room_admission_tests {
         assert!(texture_room_admitted(16_000, 10_000, 100, 0, 0, None, 2_000, 90));
         assert!(!texture_room_admitted(16_000, 15_600, 100, 0, 0, None, 2_000, 90));
     }
+
     #[test]
     fn normal_admission_uses_configured_soft_threshold() {
         assert!(texture_room_admitted(16_000, 14_000, 3_000, 0, 0, None, 2_000, 90));
         assert!(!texture_room_admitted(16_000, 14_500, 3_000, 0, 0, None, 2_000, 90));
     }
+
     #[test]
     fn explicit_texture_limit_does_not_bypass_adapter_headroom() {
         assert!(texture_room_admitted(16_000, 14_000, 999, 0, 0, Some(1_000), 2_000, 90));
         assert!(!texture_room_admitted(16_000, 15_600, 999, 0, 0, Some(1_000), 2_000, 90));
         assert!(!texture_room_admitted(16_000, 14_000, 1_000, 0, 0, Some(1_000), 2_000, 90));
     }
+
     #[test]
     fn current_usage_is_not_discounted_for_free_pool_ranges() {
         assert!(!texture_room_admitted(16_000, 15_000, 3_000, 500, 500, None, 2_000, 90));
     }
+
     #[test]
     fn zero_budget_never_admits() {
         assert!(!texture_room_admitted(0, 0, 0, 0, None, 0, 90));
