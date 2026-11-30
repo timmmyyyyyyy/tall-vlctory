@@ -183,6 +183,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
+    if !at.is_null() {
+        remember_xmem_allocation(at, flags);
+    }
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
@@ -222,10 +225,35 @@ pub struct BasicInformation {
     tag: [u8; 4],
 }
 
-// shortcut: every committed page reports graphics memory and no tag, since
-// all of it is GPU-reachable here (the title's BVH builder, the
-// only caller, wants graphics memory); remember the flags of
-// `XMemVirtualAlloc` regions if a title tells CPU-only memory apart.
+/// Original XMem allocation flags, keyed by the host allocation base.
+/// VirtualQuery can report subranges of one reservation, so key by
+/// AllocationBase rather than by the address that was allocated.
+static XMEM_FLAGS: LazyLock<Mutex<HashMap<usize, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn allocation_base(address: *mut c_void) -> Option<usize> {
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a writable structure of the documented size and our process handle.
+    let read = unsafe {
+        VirtualQueryEx(
+            GetCurrentProcess(),
+            address,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    (read != 0).then_some(info.AllocationBase as usize)
+}
+
+/// Records the console flags against the host allocation that owns this
+/// address. Later commits within the same reservation retain the original
+/// allocation's classification.
+fn remember_xmem_allocation(address: *mut c_void, flags: u64) {
+    if let Some(base) = allocation_base(address) {
+        XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).insert(base, flags);
+    }
+}
+
 pub extern "system" fn XMemVirtualQuery(
     process: HANDLE,
     address: *const c_void,
@@ -240,7 +268,12 @@ pub extern "system" fn XMemVirtualQuery(
         }
         let info = &mut *out;
         info.flags = if info.host.State == MEM_COMMIT {
-            GRAPHICS
+            XMEM_FLAGS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(info.host.AllocationBase as usize))
+                .copied()
+                .unwrap_or(0)
         } else {
             0
         };
@@ -2022,7 +2055,17 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if freed != 0
+        && kind & MEM_RELEASE != 0
+        && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0
+    {
+        XMEM_FLAGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(address as usize));
+    }
+    freed
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2138,6 +2181,19 @@ mod tests {
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
         assert_eq!(query(p).flags, 0);
+        // A committed allocation without the graphics flag must retain
+        // that classification instead of inheriting GRAPHICS universally.
+        let cpu_only = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            64 * 1024,
+            MEM_RESERVE | MEM_COMMIT,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!cpu_only.is_null());
+        assert_eq!(query(cpu_only).flags, 0);
+        assert_ne!(title_virtual_free(cpu_only, 0, MEM_RELEASE), 0);
+
         // No address field: above the 32-bit range and below 2^40, where
         // the console keeps it.
         let p = XMemVirtualAlloc(
