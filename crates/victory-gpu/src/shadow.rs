@@ -283,12 +283,6 @@ impl LocalVramLedger {
         }
         if self.reserved == 0 {
             self.baseline_usage = used;
-        } else if used < self.baseline_usage {
-            // DXGI can report that unrelated process allocations were
-            // released while our reservations remain live. Rebase the
-            // non-ledger baseline downward so freed memory is not charged
-            // for the lifetime of the last tracked reservation.
-            self.baseline_usage = used;
         }
         let Some(next) = self.reserved.checked_add(size) else {
             return false;
@@ -437,14 +431,12 @@ mod by_address_card_budget_tests {
     }
 
     #[test]
-    fn ledger_rebases_after_unrelated_local_usage_is_released() {
+    fn a_lower_dxgi_sample_does_not_erase_outstanding_reservations() {
         let mut ledger = LocalVramLedger::default();
         assert!(ledger.reserve(Some([200, 100, 0, 0]), 20, 97, true));
-        assert_eq!(ledger.effective_usage(100), 120);
-        // A lower DXGI sample means other local allocations were released;
-        // retain our reservation but stop charging the old baseline.
-        assert!(ledger.reserve(Some([200, 80, 0, 0]), 1, 97, true));
-        assert_eq!(ledger.effective_usage(80), 101);
+        // A stale or transiently lower sample cannot prove the live
+        // reservation has reached DXGI's CurrentUsage value.
+        assert_eq!(ledger.effective_usage(80), 120);
     }
 
     #[test]
