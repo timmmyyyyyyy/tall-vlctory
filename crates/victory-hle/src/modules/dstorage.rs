@@ -172,11 +172,22 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
-    let written = (0..capacity).map(|_| AtomicU64::new(0)).collect();
+    let capacity = capacity as usize;
+    let mut entries = Vec::new();
+    let mut written = Vec::new();
+    if entries.try_reserve_exact(capacity).is_err()
+        || written.try_reserve_exact(capacity).is_err()
+    {
+        return E_OUTOFMEMORY;
+    }
+    entries.resize_with(capacity, || AtomicI32::new(S_OK));
+    written.resize_with(capacity, || AtomicU64::new(0));
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries, written },
+        StatusArray {
+            entries: entries.into_boxed_slice(),
+            written: written.into_boxed_slice(),
+        },
     );
     put(out, array)
 }
@@ -1409,7 +1420,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Vec::new();
+        let size = request.intermediate_size as usize;
+        if packed.try_reserve_exact(size).is_err() {
+            return Err(fail(E_OUTOFMEMORY, "allocating intermediate buffer"));
+        }
+        packed.resize(size, 0);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
@@ -1527,7 +1543,11 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        return Err(E_OUTOFMEMORY);
+    }
+    bytes.resize(size, 0);
     read_into(request, &mut bytes)?;
     Ok(Cow::Owned(bytes))
 }
