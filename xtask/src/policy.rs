@@ -180,7 +180,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     } else if std::str::from_utf8(content)
         .expect("UTF-8 was checked above")
         .chars()
-        .any(|c| c.is_control() && !matches!(c, '\\n' | '\\r' | '\\t'))
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
     {
         problems.push("text contains a disallowed control character".to_owned());
     } else if let Some(run) = longest_encoded_run(content)
@@ -395,14 +395,14 @@ mod tests {
     #[test]
     fn rejects_non_utf8_and_disallowed_control_bytes() {
         assert!(!check("src/text.rs", &[b'f', b'n', b' ', 0xff]).is_empty());
-        assert!(!check("src/text.rs", b"fn main() {\\x01}").is_empty());
-        assert!(check("src/text.rs", b"fn main() {}\\n").is_empty());
+        assert!(!check("src/text.rs", b"fn main() {\x01}").is_empty());
+        assert!(check("src/text.rs", b"fn main() {}\n").is_empty());
     }
 
     #[test]
     fn rejects_decimal_byte_data_split_across_arrays() {
         let values = synthetic(200).map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
-        let src = format!("const A: [u8; 200] = [{values}];\\nconst B: [u8; 200] = [{values}];");
+        let src = format!("const A: [u8; 200] = [{values}];\nconst B: [u8; 200] = [{values}];");
         assert!(!check("src/data.rs", src.as_bytes()).is_empty());
     }
 
