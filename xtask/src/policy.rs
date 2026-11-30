@@ -5,8 +5,9 @@
 //! on the list, it is not too big, it is text, and it does not smuggle data
 //! inside text (long hex/base64 runs).
 
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -31,7 +32,7 @@ const ALLOWED_NAMES: &[&str] = &[
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
     "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    "1e548501764588b06e2ed47aa7fed263cd797f3b",
 )];
 
 /// Signatures of formats that must never be committed.
@@ -53,9 +54,6 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
     for path in &files {
-        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
-            continue;
-        }
         let content = if staged {
             let out = Command::new("git")
                 .args(["show", &format!(":{path}")])
@@ -71,6 +69,15 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
                 Err(_) => continue,
             }
         };
+        if let Some((_, expected_blob)) = EXCEPTIONS.iter().find(|(exception_path, _)| *exception_path == path) {
+            match git_blob_sha(&content) {
+                Ok(actual) if actual == *expected_blob => continue,
+                Ok(actual) => violations.push(format!(
+                    "{path}: exempt file content changed (expected Git blob {expected_blob}, found {actual})"
+                )),
+                Err(error) => violations.push(format!("{path}: cannot verify exempt file integrity: {error:#}")),
+            }
+        }
         for problem in check(path, &content) {
             violations.push(format!("{path}: {problem}"));
         }
@@ -178,9 +185,118 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             problems.push(format!(
                 "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
             ));
+        } else {
+            let decimal = longest_decimal_byte_array(content);
+            if decimal > 256 {
+                problems.push(format!("{decimal} decimal byte literals in one array (embedded data?)"));
+            }
         }
     }
     problems
+}
+
+/// Git's object ID for the exact bytes (including the canonical blob header).
+/// This pins the one documented binary exception to its reviewed contents.
+fn git_blob_sha(content: &[u8]) -> Result<String> {
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting git hash-object")?;
+    child.stdin.take().context("opening git hash-object stdin")?.write_all(content)
+        .context("writing exempt file to git hash-object")?;
+    let output = child.wait_with_output().context("waiting for git hash-object")?;
+    if !output.status.success() {
+        bail!("git hash-object failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// Count the largest strict array of decimal byte literals. Comments and
+/// whitespace between elements are ignored; expressions, nested arrays,
+/// strings, and values outside u8 are not treated as byte payloads.
+fn longest_decimal_byte_array(content: &[u8]) -> usize {
+    let mut longest = 0;
+    let mut at = 0;
+    while at < content.len() {
+        if content[at] == b'[' {
+            if let Some((count, end)) = decimal_byte_array(content, at + 1) {
+                longest = longest.max(count);
+                at = end;
+                continue;
+            }
+        }
+        at += 1;
+    }
+    longest
+}
+
+fn decimal_byte_array(content: &[u8], mut at: usize) -> Option<(usize, usize)> {
+    let mut count = 0;
+    loop {
+        skip_space_and_comments(content, &mut at)?;
+        if content.get(at) == Some(&b']') {
+            return Some((count, at + 1));
+        }
+        let mut value = 0u16;
+        let mut digits = 0;
+        while let Some(&byte) = content.get(at) {
+            match byte {
+                b'0'..=b'9' => {
+                    value = value.checked_mul(10)?.checked_add(u16::from(byte - b'0'))?;
+                    digits += 1;
+                    at += 1;
+                }
+                b'_' => at += 1,
+                _ => break,
+            }
+        }
+        if digits == 0 || value > u8::MAX.into() {
+            return None;
+        }
+        if content.get(at..at + 2) == Some(b"u8") {
+            at += 2;
+        }
+        count += 1;
+        skip_space_and_comments(content, &mut at)?;
+        match content.get(at) {
+            Some(b',') => {
+                at += 1;
+                skip_space_and_comments(content, &mut at)?;
+                if content.get(at) == Some(&b']') {
+                    return Some((count, at + 1));
+                }
+            }
+            Some(b']') => return Some((count, at + 1)),
+            _ => return None,
+        }
+    }
+}
+
+fn skip_space_and_comments(content: &[u8], at: &mut usize) -> Option<()> {
+    loop {
+        while content.get(*at).is_some_and(u8::is_ascii_whitespace) {
+            *at += 1;
+        }
+        if content.get(*at..*at + 2) == Some(b"//") {
+            while content.get(*at).is_some_and(|b| *b != b'\\n') {
+                *at += 1;
+            }
+        } else if content.get(*at..*at + 2) == Some(b"/*") {
+            *at += 2;
+            while content.get(*at..*at + 2) != Some(b"*/") {
+                if *at >= content.len() {
+                    return None;
+                }
+                *at += 1;
+            }
+            *at += 2;
+        } else {
+            return Some(());
+        }
+    }
 }
 
 /// Longest run of characters that could be hex or base64 payload.
@@ -253,6 +369,19 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    #[test]
+    fn rejects_data_smuggled_as_a_decimal_byte_array() {
+        let values = synthetic(4096).map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+        let src = format!("const DATA: [u8; 4096] = [{values}];");
+        assert!(!check("src/data.rs", src.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn accepts_small_decimal_constant_arrays() {
+        let src = "const TABLE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];";
+        assert!(check("src/table.rs", src.as_bytes()).is_empty());
     }
 
     #[test]
