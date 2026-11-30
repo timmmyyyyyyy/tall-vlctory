@@ -117,7 +117,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
-        // Up to WIDEST groups in x run as asked (`widest`).
+        // Extended X dimensions are legal only for a one-dimensional
+        // dispatch. The device's reported limit is compiled into WIDEST.
+        if (g.x > 65535u && (g.y != 1u || g.z != 1u)) {
+            g.x = 65535u;
+        }
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
@@ -128,15 +132,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
+        // A record beyond the device's supported 1D mesh-dispatch limit is
+        // a slot the title has not filled (the title leaves all ones there).
+        // D3D12 permits extended X only when Y and Z are both one.
+        if (g.x > MESH_WIDEST || (g.x > 65535u && (g.y != 1u || g.z != 1u))) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        g = uint3(min(g.x, MESH_WIDEST), min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -263,22 +266,58 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
-/// The most groups in x that an indirect dispatch runs as the title asks:
-/// 65,535 is the most D3D12 names for a dispatch, 2^20 ([`SOURCE`]'s GROUPS)
-/// what is bounded here anyway (`VICTORY_INDIRECT_WIDE=0`: 65,535; a record
-/// that asks for more still runs 65,535).
-///
-/// The title's tile lists are dispatches of one group per tile, and two of
-/// them are classes of the picture's 8x4 tiles, 115,200 in all at
-/// 2560x1440: in a captured frame 67,440 and 47,760 (the program
-/// 2dc364df5d3278b8 and 940c2635dc1312f4). Cut to 65,535 the first list lost
-/// its last 1,905 tiles, the lowest of the picture. The console runs what it
-/// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
-/// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
-    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+/// The ordinary D3D12 per-dimension dispatch limit and the conservative
+/// work budget already enforced by the clamp shader.
+const LEGACY_DISPATCH_LIMIT: u32 = 65_535;
+const MAX_DISPATCH_GROUPS: u32 = 1 << 20;
+const MAX_MESH_DISPATCH_GROUPS: u32 = 4_194_303;
+const MESH_GROUP_BUDGET: u32 = (1 << 27) / 128;
+
+/// Applies the specification's guaranteed minimums and this shim's existing
+/// per-list safety budgets to the device-reported OPTIONS25 values.
+fn bounded_dispatch_limits(compute: u32, mesh: u32) -> (u32, u32) {
+    (
+        compute.max(LEGACY_DISPATCH_LIMIT).min(MAX_DISPATCH_GROUPS),
+        mesh.max(LEGACY_DISPATCH_LIMIT)
+            .min(MAX_MESH_DISPATCH_GROUPS)
+            .min(MESH_GROUP_BUDGET),
+    )
+}
+
+/// Maximum legal one-dimensional dispatch dimensions. OPTIONS25 is feature
+/// 68 and consists of two UINTs: Max1DDispatchSize and
+/// Max1DDispatchMeshSize. Older runtimes/drivers fall back to 65,535.
+fn dispatch_limits(device: &ID3D12Device) -> (u32, u32) {
+    let mut reported = [0u32; 2];
+    // SAFETY: OPTIONS25 (feature 68) writes exactly two UINT values.
+    let supported = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE(68),
+                reported.as_mut_ptr().cast(),
+                std::mem::size_of_val(&reported) as u32,
+            )
+            .is_ok()
+    };
+    let (compute, mesh) = if supported {
+        bounded_dispatch_limits(reported[0], reported[1])
+    } else {
+        (LEGACY_DISPATCH_LIMIT, LEGACY_DISPATCH_LIMIT)
+    };
+    let wide = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
+    let limits = if wide {
+        (compute, mesh)
+    } else {
+        (LEGACY_DISPATCH_LIMIT, LEGACY_DISPATCH_LIMIT)
+    };
+    tracing::info!(
+        compute = limits.0,
+        mesh = limits.1,
+        queried = supported,
+        wide,
+        "indirect 1D dispatch limits"
+    );
+    limits
 }
 
 /// Whether `device` is an AMD card's.
@@ -306,7 +345,11 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let (widest, mesh_widest) = dispatch_limits(device);
+    let source = &format!(
+        "#define WIDEST {widest}u\n#define MESH_WIDEST {mesh_widest}u\n#define REST {}\n{source}",
+        rest()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -2958,9 +3001,25 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         sig.unwrap()
     }
 
-    /// An AMD card runs every group of an indirect dispatch of more than
-    /// 65,535, each under its own number: the title's tile lists
-    /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
+    /// A device with an OPTIONS25 extended 1D dispatch limit runs every
+    /// supported group in the title's tile lists, clamped one by one and in
+    /// a batch.
+    #[test]
+    fn reported_dispatch_limits_respect_device_and_work_budgets() {
+        assert_eq!(
+            bounded_dispatch_limits(LEGACY_DISPATCH_LIMIT, LEGACY_DISPATCH_LIMIT),
+            (LEGACY_DISPATCH_LIMIT, LEGACY_DISPATCH_LIMIT)
+        );
+        assert_eq!(
+            bounded_dispatch_limits(2_000_000, MAX_MESH_DISPATCH_GROUPS),
+            (MAX_DISPATCH_GROUPS, MESH_GROUP_BUDGET)
+        );
+        assert_eq!(
+            bounded_dispatch_limits(1, 1),
+            (LEGACY_DISPATCH_LIMIT, LEGACY_DISPATCH_LIMIT)
+        );
+    }
+
     #[test]
     fn card_runs_wide_indirect_dispatches() {
         const CS: &str = r#"
@@ -2979,14 +3038,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        let max_groups = dispatch_limits(&gpu.device).0;
+        if max_groups == LEGACY_DISPATCH_LIMIT {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
         let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
         let sig = gpu.signature(2, 12);
-        for asked in [67_440u32, 115_200, 1 << 20, (1 << 20) + 1] {
-            let runs = if asked > 1 << 20 { 65_535 } else { asked };
+        for asked in [67_440u32, 115_200, 1 << 20, max_groups.saturating_add(1)] {
+            let runs = if asked > max_groups { LEGACY_DISPATCH_LIMIT } else { asked };
             for batched in [false, true] {
                 let (src, src_ptr, src_gpu) = gpu.shared_buffer(1024);
                 let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
