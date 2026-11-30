@@ -9099,13 +9099,15 @@ impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let size = size.max(1);
+        let _admission = self.admit_non_local(size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
+            Width: size,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -9138,15 +9140,15 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        MADE[0].fetch_add(1, Ordering::Relaxed);
-        MADE[1].fetch_add(size, Ordering::Relaxed);
+        let size = size.max(1);
+        let _admission = self.admit_non_local(size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
+            Width: size,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -9183,7 +9185,11 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                MADE[0].fetch_add(1, Ordering::Relaxed);
+                MADE[1].fetch_add(size, Ordering::Relaxed);
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -10031,9 +10037,9 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
-const NON_LOCAL_BUDGET_PERCENT: u64 = 90;
+const HOST_VISIBLE_BUDGET_PERCENT: u64 = 90;
 
-fn non_local_memory_fits(budget: u64, used: u64, requested: u64) -> bool {
+fn host_visible_memory_fits(budget: u64, used: u64, requested: u64) -> bool {
     if budget == 0 {
         return false;
     }
@@ -10043,7 +10049,20 @@ fn non_local_memory_fits(budget: u64, used: u64, requested: u64) -> bool {
         .is_some_and(|projected| projected <= limit)
 }
 
-static SHARED_BUFFER_ADMISSION: Mutex<()> = Mutex::new(());
+fn host_visible_memory_segment(
+    non_local: Option<(u64, u64)>,
+    local: Option<(u64, u64)>,
+    uma: bool,
+) -> Option<(u64, u64)> {
+    if uma {
+        local.filter(|(budget, _)| *budget > 0)
+    } else {
+        non_local.filter(|(budget, _)| *budget > 0)
+    }
+}
+
+
+static NON_LOCAL_ADMISSION: Mutex<()> = Mutex::new(());
 
 fn video_memory_from_segments(
     own: Option<(u64, u64)>,
@@ -10142,29 +10161,61 @@ impl Host {
         }
     }
 
+    fn unified_memory(&self) -> bool {
+        static UMA: OnceLock<bool> = OnceLock::new();
+        *UMA.get_or_init(|| {
+            let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+            // SAFETY: the device writes the feature structure of the supplied size.
+            unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_ARCHITECTURE,
+                        (&raw mut architecture).cast(),
+                        size_of_val(&architecture) as u32,
+                    )
+                    .is_ok()
+            } && architecture.UMA.as_bool()
+        })
+    }
+
+    fn admit_non_local(
+        &self,
+        size: u64,
+    ) -> Option<(
+        std::sync::MutexGuard<'static, ()>,
+        crate::resource::HostMemoryAdmission,
+    )> {
+        let serial = NON_LOCAL_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let [local, non_local] = self.query_video_memory_groups();
+        let segment = host_visible_memory_segment(
+            non_local.map(|m| (m.Budget, m.CurrentUsage)),
+            local.map(|m| (m.Budget, m.CurrentUsage)),
+            self.unified_memory(),
+        );
+        let Some((budget, used)) = segment else {
+            tracing::warn!(size, "no L0 buffer: host-visible memory budget unavailable");
+            return None;
+        };
+        let host = crate::resource::HostMemoryAdmission::new(size)?;
+        if !host_visible_memory_fits(budget, used, size) {
+            tracing::warn!(
+                requested_mib = size >> 20,
+                budget_mib = budget >> 20,
+                used_mib = used >> 20,
+                "no L0 buffer: host-visible memory budget headroom exhausted"
+            );
+            return None;
+        }
+        Some((serial, host))
+    }
+
     /// A buffer in system memory that the CPU maps (write-back, so reading
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
-        let _serial = SHARED_BUFFER_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(shared) = self.query_video_memory_groups()[1] else {
-            tracing::warn!(size, "no shared L0 buffer: non-local memory budget unavailable");
-            return None;
-        };
-        let Some(_host_admission) = crate::resource::HostMemoryAdmission::new(size) else {
-            return None;
-        };
-        if !non_local_memory_fits(shared.Budget, shared.CurrentUsage, size) {
-            tracing::warn!(
-                requested_mib = size >> 20,
-                budget_mib = shared.Budget >> 20,
-                used_mib = shared.CurrentUsage >> 20,
-                "no shared L0 buffer: non-local memory budget headroom exhausted"
-            );
-            return None;
-        }
+        let _admission = self.admit_non_local(size)?;
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11436,6 +11487,30 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
              before {n_before} hashes in {before:?}, after {n_after} in {after:?} ({:.1}x)",
             SIZE >> 20,
             before.as_secs_f64() / after.as_secs_f64()
+        );
+    }
+
+    #[test]
+    fn host_visible_budget_uses_local_segment_only_for_uma() {
+        assert_eq!(
+            super::host_visible_memory_segment(Some((100, 40)), Some((200, 80)), false),
+            Some((100, 40))
+        );
+        assert_eq!(
+            super::host_visible_memory_segment(None, Some((200, 80)), false),
+            None
+        );
+        assert_eq!(
+            super::host_visible_memory_segment(Some((100, 40)), Some((200, 80)), true),
+            Some((200, 80))
+        );
+        assert_eq!(
+            super::host_visible_memory_segment(Some((0, 0)), Some((200, 80)), true),
+            Some((200, 80))
+        );
+        assert_eq!(
+            super::host_visible_memory_segment(Some((100, 40)), None, true),
+            None
         );
     }
 
