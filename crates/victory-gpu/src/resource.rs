@@ -973,7 +973,16 @@ fn place<'a>(
             };
         };
         tracing::debug!(?desc, ?one, "allocation info");
-        let offset = total.size.next_multiple_of(one.alignment);
+        let Some(offset) = total.size.checked_next_multiple_of(one.alignment) else {
+            tracing::warn!(?desc, total = total.size, alignment = one.alignment, "resource placement alignment overflow");
+            each(i, AllocationInfo1 { offset: u64::MAX, alignment: 0, size: u64::MAX });
+            return AllocationInfo { size: u64::MAX, alignment: 0 };
+        };
+        let Some(end) = offset.checked_add(one.size) else {
+            tracing::warn!(?desc, offset, size = one.size, "resource placement size overflow");
+            each(i, AllocationInfo1 { offset: u64::MAX, alignment: 0, size: u64::MAX });
+            return AllocationInfo { size: u64::MAX, alignment: 0 };
+        };
         each(
             i,
             AllocationInfo1 {
@@ -982,7 +991,7 @@ fn place<'a>(
                 size: one.size,
             },
         );
-        total.size = offset + one.size;
+        total.size = end;
         total.alignment = total.alignment.max(one.alignment);
     }
     total
@@ -3647,6 +3656,20 @@ mod host_memory_admission_tests {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn combined_resource_placement_overflow_is_reported_as_unknown() {
+        let descs = [buffer(1u64 << 63), buffer(1u64 << 63)];
+        let mut placements = Vec::new();
+        let total = place(descs.iter(), |index, info| {
+            placements.push((index, info.offset, info.alignment, info.size));
+        });
+        assert_eq!(total.size, u64::MAX);
+        assert_eq!(total.alignment, 0);
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0], (0, 0, KIB_64, 1u64 << 63));
+        assert_eq!(placements[1], (1, u64::MAX, 0, u64::MAX));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
