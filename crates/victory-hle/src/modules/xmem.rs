@@ -721,20 +721,24 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    let mut table = page_table_mut();
-    let Some(first) = allocate_page_numbers(&mut table, n) else {
-        drop(table);
-        tracing::warn!(n, next_page = page_table().next_page, MAX_PAGE_NUMBER, "XMemAllocatePhysicalPages exhausted the title's physical page-number range");
-        // SAFETY: this handle was created by this call.
-        unsafe { CloseHandle(handle) };
-        // SAFETY: count was checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+    let first = {
+        let mut table = page_table_mut();
+        let Some(first) = allocate_page_numbers(&mut table, n) else {
+            let next_page = table.next_page;
+            drop(table);
+            tracing::warn!(n, next_page, MAX_PAGE_NUMBER, "XMemAllocatePhysicalPages exhausted the title's physical page-number range");
+            // SAFETY: this handle was created by this call.
+            unsafe { CloseHandle(handle) };
+            // SAFETY: count was checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        first
     };
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap. Register it only after its page numbers are
-    // successfully reserved, so failure cleanup cannot unregister an
-    // allocation that was never registered.
+    // Do not call into the GPU census while holding the page-table lock:
+    // its lock ordering is independent of XMem's mapping locks.
+    // Register only after page numbers are successfully reserved, so
+    // failure cleanup cannot unregister an allocation never registered.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
     let section = Arc::new(Section {
         handle,
@@ -742,6 +746,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
+    let mut table = page_table_mut();
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
