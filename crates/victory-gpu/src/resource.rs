@@ -1872,7 +1872,7 @@ mod texture_room_admission_tests {
 
     #[test]
     fn zero_budget_never_admits() {
-        assert!(!texture_room_admitted(0, 0, 0, 0, None, 0, 90));
+        assert!(!texture_room_admitted(0, 0, 0, 0, 0, None, 0, 90));
     }
 }
 
