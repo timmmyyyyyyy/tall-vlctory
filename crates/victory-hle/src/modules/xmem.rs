@@ -649,6 +649,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // SAFETY: checked non-null.
     let n = unsafe { *count };
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+        // SAFETY: count was checked non-null.
+        unsafe { count.write(0) };
         return 0;
     };
     // A pagefile-backed section of `size` bytes, its pages committed when
@@ -681,8 +683,20 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
+    let mut table = page_table_mut();
+    let Some(first) = allocate_page_numbers(&mut table, n) else {
+        drop(table);
+        tracing::warn!(n, next_page = page_table().next_page, MAX_PAGE_NUMBER, "XMemAllocatePhysicalPages exhausted the title's physical page-number range");
+        // SAFETY: this handle was created by this call.
+        unsafe { CloseHandle(handle) };
+        // SAFETY: count was checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    };
     // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
+    // opened as a host heap. Register it only after its page numbers are
+    // successfully reserved, so failure cleanup cannot unregister an
+    // allocation that was never registered.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
     let section = Arc::new(Section {
         handle,
@@ -690,9 +704,6 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
-    let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -714,6 +725,27 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 /// 16: the title keeps them as 21-bit `number >> 4` and rebuilds
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
+/// The title stores physical page numbers as 21-bit values after shifting
+/// right by four; page numbers themselves are 4 KiB frame indices.
+const MAX_PAGE_NUMBER: usize = ((1usize << 21) - 1) * FRAMES;
+
+/// Reserves a consecutive range of title-encodable page numbers. Numbers
+/// are deliberately not recycled: a stale title or storage reference must
+/// never alias a later physical allocation.
+fn allocate_page_numbers(table: &mut Pages, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let span = count.checked_mul(FRAMES)?;
+    let last = table.next_page.checked_add(span.checked_sub(FRAMES)?)?;
+    if last > MAX_PAGE_NUMBER {
+        return None;
+    }
+    let next = last.checked_add(FRAMES)?;
+    let first = table.next_page;
+    table.next_page = next;
+    Some(first)
+}
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
@@ -2027,6 +2059,33 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn physical_page_numbers_stop_at_the_title_encoding_limit() {
+        let mut table = Pages {
+            next_page: MAX_PAGE_NUMBER,
+            pages: HashMap::new(),
+        };
+        assert_eq!(allocate_page_numbers(&mut table, 1), Some(MAX_PAGE_NUMBER));
+        assert_eq!(table.next_page, MAX_PAGE_NUMBER + FRAMES);
+        assert_eq!(allocate_page_numbers(&mut table, 1), None);
+        assert_eq!(table.next_page, MAX_PAGE_NUMBER + FRAMES);
+
+        let mut too_many = Pages {
+            next_page: MAX_PAGE_NUMBER - FRAMES,
+            pages: HashMap::new(),
+        };
+        let before = too_many.next_page;
+        assert_eq!(allocate_page_numbers(&mut too_many, 2), None);
+        assert_eq!(too_many.next_page, before);
+
+        let mut overflowing = Pages {
+            next_page: usize::MAX - (FRAMES - 1),
+            pages: HashMap::new(),
+        };
+        assert_eq!(allocate_page_numbers(&mut overflowing, 2), None);
+        assert_eq!(overflowing.next_page, usize::MAX - (FRAMES - 1));
     }
 
     #[test]
