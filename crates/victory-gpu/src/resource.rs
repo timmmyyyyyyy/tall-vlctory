@@ -988,6 +988,68 @@ fn place<'a>(
     total
 }
 
+const HOST_PHYSICAL_RESERVE: u64 = 2 << 30;
+const HOST_COMMIT_RESERVE: u64 = 1 << 30;
+
+fn host_memory_fits(free_physical: u64, free_commit: u64, pending: u64, requested: u64) -> bool {
+    pending
+        .checked_add(requested)
+        .and_then(|bytes| bytes.checked_add(HOST_PHYSICAL_RESERVE))
+        .is_some_and(|needed| free_physical >= needed)
+        && pending
+            .checked_add(requested)
+            .and_then(|bytes| bytes.checked_add(HOST_COMMIT_RESERVE))
+            .is_some_and(|needed| free_commit >= needed)
+}
+
+#[cfg(windows)]
+struct HostMemoryAdmission {
+    bytes: u64,
+}
+
+#[cfg(windows)]
+static HOST_MEMORY_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+impl HostMemoryAdmission {
+    fn new(bytes: u64) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut pending = HOST_MEMORY_PENDING.load(Relaxed);
+        loop {
+            let next = pending.checked_add(bytes)?;
+            match HOST_MEMORY_PENDING.compare_exchange_weak(pending, next, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => pending = actual,
+            }
+        }
+
+        let admitted = crate::host::ram_sample().is_some_and(
+            |(_, _, free_physical, free_commit, _, _)| {
+                host_memory_fits(free_physical, free_commit, pending, bytes)
+            },
+        );
+        if !admitted {
+            HOST_MEMORY_PENDING.fetch_sub(bytes, Relaxed);
+            tracing::warn!(
+                requested_mib = bytes >> 20,
+                pending_mib = pending >> 20,
+                "title resource backing refused to preserve host memory headroom"
+            );
+            return None;
+        }
+        Some(Self { bytes })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HostMemoryAdmission {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        HOST_MEMORY_PENDING.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
 /// Zeroed host memory standing in for GPU memory.
 pub(crate) struct Memory {
     ptr: NonNull<u8>,
@@ -1061,8 +1123,11 @@ impl Memory {
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
-        let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
-            .map_err(|_| E_INVALIDARG)?;
+        #[cfg(windows)]
+        let _admission = HostMemoryAdmission::new(info.size).ok_or(E_OUTOFMEMORY)?;
+        let size = usize::try_from(info.size).map_err(|_| E_INVALIDARG)?;
+        let alignment = usize::try_from(info.alignment).map_err(|_| E_INVALIDARG)?;
+        let layout = Layout::from_size_align(size, alignment).map_err(|_| E_INVALIDARG)?;
         let attributes = resource_attributes(info, heap_kind);
         let ptr =
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
@@ -1085,6 +1150,8 @@ impl Memory {
     }
 
     fn new(info: AllocationInfo) -> Result<Memory, HRESULT> {
+        #[cfg(windows)]
+        let _admission = HostMemoryAdmission::new(info.size).ok_or(E_OUTOFMEMORY)?;
         let layout = usize::try_from(info.size)
             .ok()
             .zip(usize::try_from(info.alignment).ok())
@@ -3531,6 +3598,31 @@ pub(crate) fn test_buffer(width: u64) -> This {
     );
     assert_eq!(hr, S_OK);
     out
+}
+
+#[cfg(test)]
+mod host_memory_admission_tests {
+    use super::host_memory_fits;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn backing_allocations_preserve_physical_and_commit_reserves() {
+        assert!(host_memory_fits(8 * GIB, 8 * GIB, 0, 5 * GIB));
+        assert!(!host_memory_fits(6 * GIB, 8 * GIB, 0, 5 * GIB));
+        assert!(!host_memory_fits(8 * GIB, 4 * GIB, 0, 4 * GIB));
+    }
+
+    #[test]
+    fn concurrent_pending_allocations_are_included() {
+        assert!(host_memory_fits(8 * GIB, 8 * GIB, GIB, 4 * GIB));
+        assert!(!host_memory_fits(6 * GIB, 8 * GIB, GIB, 4 * GIB));
+    }
+
+    #[test]
+    fn admission_arithmetic_rejects_overflow() {
+        assert!(!host_memory_fits(u64::MAX, u64::MAX, u64::MAX, 1));
+    }
 }
 
 #[cfg(test)]
