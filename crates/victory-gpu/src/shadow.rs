@@ -320,7 +320,7 @@ fn release_local_vram(size: u64) {
 /// Reserve a complete on-demand tile heap against the adapter's local
 /// budget. The reservation lives as long as the pool heap, not merely as
 /// long as the texture runs that currently occupy it.
-pub(crate) fn reserve_tile_heap(
+pub(crate) fn reserve_local_allocation(
     memory: Option<[u64; 4]>,
     bytes: u64,
 ) -> Option<LocalVramReservation> {
@@ -328,6 +328,16 @@ pub(crate) fn reserve_tile_heap(
         return None;
     }
     Some(LocalVramReservation { bytes })
+}
+
+/// Reserve a complete on-demand tile heap against the adapter's local
+/// budget. The reservation lives as long as the pool heap, not merely as
+/// long as the texture runs that currently occupy it.
+pub(crate) fn reserve_tile_heap(
+    memory: Option<[u64; 4]>,
+    bytes: u64,
+) -> Option<LocalVramReservation> {
+    reserve_local_allocation(memory, bytes)
 }
 
 /// Account for device-local allocations admitted by this layer that may not
