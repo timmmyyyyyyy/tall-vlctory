@@ -6242,9 +6242,10 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     // The by-address path allocates a full-size L0 CPU staging mirror as
-    // well as its local shader resource. Keep that shared-memory mirror
-    // budget to 512 MiB by default; users may raise it explicitly after
-    // checking their non-local DXGI budget and system-RAM headroom.
+    // well as its local shader resource. Keep the default cap at 4 GiB:
+    // memory.rs may need up to 3 GiB of 64 MiB arenas, plus its directory
+    // and small windows. The global L0 admission ceiling still limits total
+    // process-wide host-visible allocations; users may override this cap.
     // Further requests are refused rather than growing shared memory without
     // bound or exposing the L0 staging resource to shaders.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
