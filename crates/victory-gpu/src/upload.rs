@@ -354,7 +354,8 @@ mod tests {
         let lengths = [100, 0, BLOCK + 1, 0, 0];
         assert_eq!(allocation_bytes(&owners, &lengths, 0, 99), Some((0, 100)));
         assert_eq!(allocation_bytes(&owners, &lengths, 0, 100), None);
-        assert_eq!(allocation_bytes(&owners, &lengths, 1, 0), Some((0, 100)));
+        // The second owned block is padding beyond the 100-byte allocation.
+        assert_eq!(allocation_bytes(&owners, &lengths, 1, 0), None);
         assert_eq!(allocation_bytes(&owners, &lengths, 2, 0), Some((2, BLOCK + 1)));
         assert_eq!(allocation_bytes(&owners, &lengths, 3, 1), None);
         assert_eq!(allocation_bytes(&owners, &lengths, 4, 0), None);
