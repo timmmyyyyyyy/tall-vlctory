@@ -1686,8 +1686,12 @@ impl State {
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
-            list.keep_descriptor_heap(heap as This);
-            self.heaps[0] = heap;
+            let at = heap.raw();
+            list.keep_descriptor_heap(at as This);
+            self.heaps[0] = at;
+            // lent_heap holds a temporary reference across the registry lookup;
+            // the list now owns its independent reference.
+            drop(heap);
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
