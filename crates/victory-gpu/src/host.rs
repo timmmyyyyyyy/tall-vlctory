@@ -11287,7 +11287,7 @@ impl Host {
         };
         let Some(request) = local_reservation_growth_request(
             target,
-            fresh.AvailableForReservation,
+            info.AvailableForReservation,
             info.CurrentReservation,
         ) else {
             return;
