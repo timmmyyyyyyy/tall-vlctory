@@ -324,7 +324,11 @@ impl HostList {
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let size = len.next_multiple_of(1 << 16);
         let allocation_bytes = host.uav_allocation_size(size)?;
-        let reservation = crate::shadow::reserve_local_allocation(host.video_memory(), allocation_bytes)?;
+        let reservation = crate::shadow::reserve_local_allocation_with_headroom(
+            host.video_memory(),
+            allocation_bytes,
+            crate::resource::targets_room_kept(),
+        )?;
         let buffer = host.uav_buffer(size)?;
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
