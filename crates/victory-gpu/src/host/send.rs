@@ -151,15 +151,10 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// of L0 memory; either cache retains nothing while its backing segment is
 /// pressured (UMA uses the shared/host-visible limit for both).
 fn kept() -> u64 {
-    let (video_memory, uma) = crate::host::host()
-        .map(|host| (host.video_memory(), host.unified_memory()))
-        .unwrap_or((None, false));
-    let pressured = if on_card() && !uma {
-        crate::host::local_memory_pressured(video_memory)
+    let pressured = if on_card() {
+        crate::host::local_memory_pressure_active()
     } else {
-        let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
-        crate::host::shared_memory_pressured(video_memory, total_physical, uma)
-            || crate::host::host_ram_pressured()
+        crate::host::host_visible_memory_pressure_active()
     };
     if pressured {
         0
