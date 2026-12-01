@@ -289,7 +289,7 @@ fn skip_space_and_comments(content: &[u8], at: &mut usize) -> Option<()> {
             *at += 1;
         }
         if content.get(*at..*at + 2) == Some(b"//") {
-            while content.get(*at).is_some_and(|b| *b != b'\\n') {
+            while content.get(*at).is_some_and(|b| *b != b'\n') {
                 *at += 1;
             }
         } else if content.get(*at..*at + 2) == Some(b"/*") {

@@ -1958,10 +1958,8 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
-/// Decide whether another texture copy fits both its class allowance and
-/// the adapter's current local-memory headroom. The texture floor is a
-/// priority allowance, not permission to pass the hard local-memory ceiling.
-fn texture_room_admitted(
+/// The inputs to the texture-copy admission decision.
+struct TextureRoomAdmission {
     budget: u64,
     used: u64,
     filled: u64,
@@ -1970,7 +1968,22 @@ fn texture_room_admitted(
     limit: Option<u64>,
     floor: u64,
     percent: u64,
-) -> bool {
+}
+
+/// Decide whether another texture copy fits both its class allowance and
+/// the adapter's current local-memory headroom. The texture floor is a
+/// priority allowance, not permission to pass the hard local-memory ceiling.
+fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
+    let TextureRoomAdmission {
+        budget,
+        used,
+        filled,
+        card_reserved,
+        target_reserved,
+        limit,
+        floor,
+        percent,
+    } = room;
     if budget == 0 {
         return false;
     }
@@ -2012,49 +2025,65 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // Include local buffer allocations made since DXGI's last usage sample.
     let used = crate::shadow::local_vram_usage(used);
     let filled = KINDS[1].load(Relaxed).saturating_add(crate::tiles::given_total());
-    texture_room_admitted(
+    texture_room_admitted(TextureRoomAdmission {
         budget,
         used,
         filled,
-        crate::shadow::card_room_kept(),
-        targets_room_kept(),
+        card_reserved: crate::shadow::card_room_kept(),
+        target_reserved: targets_room_kept(),
         limit,
-        texture_floor_bytes(Some(budget)),
-        room_percent(),
-    )
+        floor: texture_floor_bytes(Some(budget)),
+        percent: room_percent(),
+    })
 }
 
 #[cfg(test)]
 mod texture_room_admission_tests {
-    use super::texture_room_admitted;
+    use super::{texture_room_admitted, TextureRoomAdmission};
+
+    fn room(budget: u64, used: u64, filled: u64, limit: Option<u64>, floor: u64, percent: u64) -> TextureRoomAdmission {
+        TextureRoomAdmission {
+            budget,
+            used,
+            filled,
+            card_reserved: 0,
+            target_reserved: 0,
+            limit,
+            floor,
+            percent,
+        }
+    }
 
     #[test]
     fn floor_does_not_bypass_hard_local_budget_ceiling() {
-        assert!(texture_room_admitted(16_000, 10_000, 100, 0, 0, None, 2_000, 90));
-        assert!(!texture_room_admitted(16_000, 15_600, 100, 0, 0, None, 2_000, 90));
+        assert!(texture_room_admitted(room(16_000, 10_000, 100, None, 2_000, 90)));
+        assert!(!texture_room_admitted(room(16_000, 15_600, 100, None, 2_000, 90)));
     }
 
     #[test]
     fn normal_admission_uses_configured_soft_threshold() {
-        assert!(texture_room_admitted(16_000, 14_000, 3_000, 0, 0, None, 2_000, 90));
-        assert!(!texture_room_admitted(16_000, 14_500, 3_000, 0, 0, None, 2_000, 90));
+        assert!(texture_room_admitted(room(16_000, 14_000, 3_000, None, 2_000, 90)));
+        assert!(!texture_room_admitted(room(16_000, 14_500, 3_000, None, 2_000, 90)));
     }
 
     #[test]
     fn explicit_texture_limit_does_not_bypass_adapter_headroom() {
-        assert!(texture_room_admitted(16_000, 14_000, 999, 0, 0, Some(1_000), 2_000, 90));
-        assert!(!texture_room_admitted(16_000, 15_600, 999, 0, 0, Some(1_000), 2_000, 90));
-        assert!(!texture_room_admitted(16_000, 14_000, 1_000, 0, 0, Some(1_000), 2_000, 90));
+        assert!(texture_room_admitted(room(16_000, 14_000, 999, Some(1_000), 2_000, 90)));
+        assert!(!texture_room_admitted(room(16_000, 15_600, 999, Some(1_000), 2_000, 90)));
+        assert!(!texture_room_admitted(room(16_000, 14_000, 1_000, Some(1_000), 2_000, 90)));
     }
 
     #[test]
     fn current_usage_is_not_discounted_for_free_pool_ranges() {
-        assert!(!texture_room_admitted(16_000, 15_000, 3_000, 500, 500, None, 2_000, 90));
+        let mut admission = room(16_000, 15_000, 3_000, None, 2_000, 90);
+        admission.card_reserved = 500;
+        admission.target_reserved = 500;
+        assert!(!texture_room_admitted(admission));
     }
 
     #[test]
     fn zero_budget_never_admits() {
-        assert!(!texture_room_admitted(0, 0, 0, 0, 0, None, 0, 90));
+        assert!(!texture_room_admitted(room(0, 0, 0, None, 0, 90)));
     }
 }
 

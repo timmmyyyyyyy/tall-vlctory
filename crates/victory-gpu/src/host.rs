@@ -10349,9 +10349,7 @@ impl Host {
             tracing::warn!(size, "no L0 buffer: host-visible memory budget unavailable");
             return None;
         };
-        let Some((_, _, _, _, total_physical, _)) = crate::host::ram_sample() else {
-            return None;
-        };
+        let (_, _, _, _, total_physical, _) = crate::host::ram_sample()?;
         let host = crate::resource::HostMemoryAdmission::new(size)?;
         if !host_visible_memory_fits(budget, used, size, total_physical, uma) {
             tracing::warn!(

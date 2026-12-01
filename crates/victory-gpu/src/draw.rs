@@ -4427,7 +4427,7 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, pipeline: usize, kind: ResourceType, view: &View) {
+fn readable(list: &HostList, _pipeline: usize, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -4440,7 +4440,7 @@ fn readable(list: &HostList, pipeline: usize, kind: ResourceType, view: &View) {
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
                 #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, pipeline);
+                crate::host::wide_write(address, len, _pipeline);
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]

@@ -191,9 +191,11 @@ pub(crate) fn cards() -> bool {
 /// - Unknown (`None`, e.g. WARP) or `<= 12 GiB`: `(0, 512)` MiB.
 /// - `> 12 GiB` and `< 20 GiB` (including 16 GB cards): `(0, 2048)` MiB.
 /// - `>= 20 GiB`: `(0, (budget_mb / 4).min(8192))` MiB.
+///
 /// Every 64 KiB-aligned title buffer is eligible for a device-local copy by
 /// default; the aggregate cap and live DXGI budget still decide whether it
-/// fits. A refused copy keeps the existing L0 staging resource as fallback.
+/// fits. A refused required copy is rejected rather than exposed as an
+/// L0 shader-visible fallback.
 fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     let Some(budget_bytes) = local_vram_budget else {
         return (0, 512);
@@ -692,9 +694,7 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     let memory = host.video_memory();
-    let Some([budget, used, ..]) = memory else {
-        return None;
-    };
+    let [budget, used, ..] = memory?;
     let allocation_bytes = host.uav_allocation_size(size)?;
     if !reserve_local_vram(memory, allocation_bytes, hundredths, false) {
         // Said, with the numbers it was decided by: run 193 made 31 copies
