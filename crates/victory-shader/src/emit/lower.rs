@@ -7414,7 +7414,10 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if super::shader::raw_views() == 0 {
+        // The raw-twin CBV path is graphics-only. Compute table CBVs
+        // must keep their legacy CBV descriptor reads even when the
+        // renderer-port switch creates raw twins for graphics stages.
+        if matches!(self.x.native.stage, HwStage::Cs) || super::shader::raw_views() == 0 {
             return Ok(None);
         }
         let x = self.x;
