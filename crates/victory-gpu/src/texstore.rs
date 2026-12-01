@@ -67,6 +67,31 @@ struct Store {
 /// found, blobs read from the folder, bytes written.
 pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Cache a blob once, accounting for it under the same lock as the map.
+/// The lock prevents concurrent readers of the same blob from charging its
+/// bytes more than once, and checked addition keeps the cache within its cap.
+fn cache_blob(
+    kept: &Mutex<HashMap<u128, Arc<Vec<u8>>>>,
+    kept_bytes: &AtomicU64,
+    blob: u128,
+    bytes: Arc<Vec<u8>>,
+    limit: u64,
+) {
+    let mut entries = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if entries.contains_key(&blob) {
+        return;
+    }
+    let size = bytes.len() as u64;
+    let Some(next) = kept_bytes.load(Relaxed).checked_add(size) else {
+        return;
+    };
+    if next > limit {
+        return;
+    }
+    kept_bytes.store(next, Relaxed);
+    entries.insert(blob, bytes);
+}
+
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
         "{} {} {} {} {} {:032x} {:032x} {}",
@@ -225,10 +250,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
             index.insert(*k, *e);
         }
     }
-    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
-        store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-        store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes.clone());
-    }
+    cache_blob(&store.kept, &store.kept_bytes, blob, bytes.clone(), KEPT);
     STATS[1].fetch_add(1, Relaxed);
     Some((blob, bytes, entries))
 }
@@ -250,10 +272,7 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
         None => {
             let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
             STATS[4].fetch_add(1, Relaxed);
-            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
-                store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.blob, bytes.clone());
-            }
+            cache_blob(&store.kept, &store.kept_bytes, entry.blob, bytes.clone(), KEPT);
             bytes
         }
     };
@@ -281,6 +300,20 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_blob_counts_each_blob_once_and_never_exceeds_its_budget() {
+        let kept = Mutex::new(HashMap::new());
+        let bytes = AtomicU64::new(0);
+        cache_blob(&kept, &bytes, 1, Arc::new(vec![0; 7]), 10);
+        cache_blob(&kept, &bytes, 1, Arc::new(vec![0; 7]), 10);
+        cache_blob(&kept, &bytes, 2, Arc::new(vec![0; 4]), 10);
+        assert_eq!(bytes.load(Relaxed), 7);
+        assert_eq!(kept.lock().unwrap().len(), 1);
+        cache_blob(&kept, &bytes, 3, Arc::new(vec![0; 4]), 10);
+        assert_eq!(bytes.load(Relaxed), 7);
+        assert!(!kept.lock().unwrap().contains_key(&3));
+    }
 
     #[test]
     fn index_lines_read_back() {
