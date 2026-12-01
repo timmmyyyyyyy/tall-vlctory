@@ -5530,7 +5530,27 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let removed = buffers().remove(&(start, resource));
+    let Some(end) = removed.map(|entry| entry.end) else {
+        return;
+    };
+
+    // Exact-view shadows are keyed by virtual address, not by the title
+    // resource that owned that address. Retire overlapping cache entries
+    // when the resource goes away so a later allocation reusing the same
+    // address cannot inherit its old bytes or a stale refusal.
+    {
+        let mut exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        exact.1.retain(|&(address, len), _| {
+            address.saturating_add(len) <= start || address >= end
+        });
+    }
+    {
+        let mut refused = EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        refused.retain(|&(address, len), _| {
+            address.saturating_add(len) <= start || address >= end
+        });
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
