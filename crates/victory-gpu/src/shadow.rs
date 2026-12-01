@@ -279,6 +279,17 @@ impl LocalVramLedger {
     }
 
     fn reserve(&mut self, memory: Option<[u64; 4]>, size: u64, percent: u64, strict: bool) -> bool {
+        self.reserve_with_headroom(memory, size, percent, strict, 0)
+    }
+
+    fn reserve_with_headroom(
+        &mut self,
+        memory: Option<[u64; 4]>,
+        size: u64,
+        percent: u64,
+        strict: bool,
+        headroom: u64,
+    ) -> bool {
         let Some([budget, used, ..]) = memory else {
             return false;
         };
@@ -286,13 +297,16 @@ impl LocalVramLedger {
             return false;
         }
         if self.reserved == 0 {
+            // Keep the real DXGI usage as the baseline. Headroom is an
+            // admission margin, not memory already in use.
             self.baseline_usage = used;
         }
         let Some(next) = self.reserved.checked_add(size) else {
             return false;
         };
         let effective = u128::from(used).max(u128::from(self.baseline_usage) + u128::from(next));
-        let limit = u128::from(budget) * u128::from(percent) / 100;
+        let limit = (u128::from(budget) * u128::from(percent) / 100)
+            .saturating_sub(u128::from(headroom));
         let exceeds = if strict { effective >= limit } else { effective > limit };
         if exceeds {
             return false;
@@ -316,6 +330,19 @@ static LOCAL_VRAM_LEDGER: Mutex<LocalVramLedger> = Mutex::new(LocalVramLedger {
 
 fn reserve_local_vram(memory: Option<[u64; 4]>, size: u64, percent: u64, strict: bool) -> bool {
     LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).reserve(memory, size, percent, strict)
+}
+
+fn reserve_local_vram_with_headroom(
+    memory: Option<[u64; 4]>,
+    size: u64,
+    percent: u64,
+    strict: bool,
+    headroom: u64,
+) -> bool {
+    LOCAL_VRAM_LEDGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve_with_headroom(memory, size, percent, strict, headroom)
 }
 
 fn release_local_vram(size: u64) {
@@ -691,10 +718,7 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
     // this, title-buffer copies can consume that reservation first and leave
     // targets unable to allocate in the same world-load burst.
     let target_headroom = crate::resource::targets_room_kept();
-    let admission_memory = memory.map(|[budget, used, shared_budget, shared_used]| {
-        [budget, used.saturating_add(target_headroom), shared_budget, shared_used]
-    });
-    if !reserve_local_vram(admission_memory, allocation_bytes, hundredths, false) {
+    if !reserve_local_vram_with_headroom(memory, allocation_bytes, hundredths, false, target_headroom) {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
