@@ -210,6 +210,11 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     if budget == 0 {
         return NORMAL_MS;
     }
+    // The non-keep/legacy sweep path also needs pending local allocations.
+    // DXGI CurrentUsage can lag CreateCommittedResource/CreateHeap; without
+    // the shared ledger this path sees artificially low pressure and keeps
+    // idle local allocations for too long when VICTORY_TEXTURE_KEEP=0.
+    let used = crate::shadow::local_vram_usage(used);
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
     if used_pct >= 85 {
         HIGH_MS
