@@ -795,6 +795,36 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
 }
+/// A title pipeline referenced by a recorded draw state. The state stores
+/// its interface address and can ask for its host translation again after a
+/// command-list cut, so the title may not destroy the object until list reset.
+#[cfg(windows)]
+pub(crate) struct RetainedPipeline(usize);
+
+// SAFETY: only the reference count is touched; Pipeline teardown is thread-safe.
+#[cfg(windows)]
+unsafe impl Send for RetainedPipeline {}
+#[cfg(windows)]
+unsafe impl Sync for RetainedPipeline {}
+
+#[cfg(windows)]
+impl RetainedPipeline {
+    pub(crate) fn new(this: This) -> Option<Self> {
+        if this.is_null() {
+            return None;
+        }
+        object::add_ref(this);
+        Some(Self(this as usize))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RetainedPipeline {
+    fn drop(&mut self) {
+        object::release_boxed::<Pipeline>(self.0 as This);
+    }
+}
+
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
