@@ -8199,23 +8199,31 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
+        let (buffer, at, data, _) = self.scratch_at(len)?;
         // SAFETY: a live buffer.
         Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
     }
 
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
-    /// slot to hold: the slot outlives the list's use of it.
-    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
+    /// slot to hold: the slot outlives the list's use of it. Its admission
+    /// guard is returned too, so the slot can keep accounting for the local
+    /// allocation after this list gives the scratch chunk back to the pool.
+    pub(crate) fn scratch_held(
+        &self,
+        len: u64,
+    ) -> Option<(ID3D12Resource, u64, *mut u8, crate::shadow::LocalVramReservation)> {
+        let (buffer, at, data, reservation) = self.scratch_at(len)?;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+        Some((buffer, gpu, data, reservation))
     }
 
-    /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
-    /// pointer.
-    fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    /// [`HostList::scratch`]: the buffer, offset, CPU pointer, and shared
+    /// admission guard for the backing GPU_UPLOAD allocation.
+    fn scratch_at(
+        &self,
+        len: u64,
+    ) -> Option<(ID3D12Resource, u64, *mut u8, crate::shadow::LocalVramReservation)> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
@@ -8226,8 +8234,8 @@ impl HostList {
             name(&buffer, || format!("list scratch {len:#x} (GPU_UPLOAD local)"));
             let mut deferred = self.deferred();
             deferred.hold_upload(buffer.clone(), len);
-            deferred.local_reservations.push(reservation);
-            return Some((buffer, 0, data));
+            deferred.local_reservations.push(reservation.clone());
+            return Some((buffer, 0, data, reservation));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -8244,10 +8252,15 @@ impl HostList {
             s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
+        let chunk = &s.chunks[s.current].0;
+        let (data, buffer, reservation) = (
+            chunk.data,
+            chunk.buffer.clone(),
+            chunk._local_vram_reservation.clone(),
+        );
         let at = s.used;
         s.used += len;
-        Some((buffer, at, (data + at as usize) as *mut u8))
+        Some((buffer, at, (data + at as usize) as *mut u8, reservation))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
