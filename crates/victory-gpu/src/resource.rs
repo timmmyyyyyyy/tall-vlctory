@@ -100,9 +100,20 @@ pub(crate) struct ResourceDesc {
 
 #[cfg(windows)]
 impl ResourceDesc {
-    /// Width, height, format and levels (`crate::texstore`).
-    pub(crate) fn shape(&self) -> [u32; 4] {
-        [self.width as u32, self.height, self.format, u32::from(self.mip_levels)]
+    /// Every field that can change the console-to-host texture layout,
+    /// for the persistent texture store's cache key.
+    pub(crate) fn shape(&self) -> [u32; 9] {
+        [
+            self.dimension,
+            self.width as u32,
+            self.height,
+            u32::from(self.depth_or_array_size),
+            u32::from(self.mip_levels),
+            self.format,
+            self.sample_count,
+            self.layout,
+            self.flags,
+        ]
     }
 
     /// The equivalent host D3D12 descriptor. The console descriptor has the
