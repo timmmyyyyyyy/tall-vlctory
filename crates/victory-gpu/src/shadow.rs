@@ -337,10 +337,6 @@ static LOCAL_VRAM_LEDGER: Mutex<LocalVramLedger> = Mutex::new(LocalVramLedger {
     reserved: 0,
 });
 
-fn reserve_local_vram(memory: Option<[u64; 4]>, size: u64, percent: u64, strict: bool) -> bool {
-    LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).reserve(memory, size, percent, strict)
-}
-
 fn reserve_local_vram_with_headroom(
     memory: Option<[u64; 4]>,
     size: u64,
