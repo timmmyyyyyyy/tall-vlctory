@@ -3512,6 +3512,21 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+
+    // Exact-view shadows have their own cache and are not in LOOSE. Trim
+    // them under the same local-VRAM pressure policy; otherwise a stream of
+    // repeated exact-view cache hits can keep old local resources alive
+    // forever because exact() only used to prune on a cache miss.
+    let exact_gone = exact_let_go_idle(idle_ms, local_release);
+    if !exact_gone.is_empty() {
+        let (count, bytes) = (exact_gone.len(), exact_gone.iter().map(|s| s.len).sum::<u64>());
+        crate::host::trail(|| {
+            format!("sweep: {count} idle exact-view shadows let go ({} KiB), held by no list and no slot", bytes >> 10)
+        });
+    }
+    for shadow in exact_gone {
+        crate::host::retire(shadow);
+    }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -6151,6 +6166,79 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // The caller handles the missing shadow; logging every rejected range
     // here floods the log and mislabels budget refusals as mapping failures.
     None
+}
+
+/// Local bytes held by an exact-view shadow, including the optional
+/// GPU-side before/hash twin for views declared writable.
+fn exact_local_allocation_bytes(shadow: &Shadow) -> u64 {
+    shadow.card.as_ref().map_or(0, |card| {
+        card.local_vram_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .fold(0u64, |total, reservation| total.saturating_add(reservation.bytes))
+    })
+}
+
+/// Remove idle exact-view resources when local VRAM pressure requires it.
+/// Descriptor/list references pin the shadow; only map-only entries whose
+/// GPU resource has no other COM references are eligible.
+fn exact_let_go_idle(idle_ms: u64, local_release: u64) -> Vec<Arc<Shadow>> {
+    const IDLE_FRAMES: u64 = 4;
+    if local_release == u64::MAX {
+        return Vec::new();
+    }
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, map) = &mut *guard;
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let retained_local = map.values().fold(0u64, |total, (shadow, _)| {
+        total.saturating_add(exact_local_allocation_bytes(shadow))
+    });
+    let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
+        .iter()
+        .filter(|(_, (shadow, _))| {
+            Arc::strong_count(shadow) == 1
+                && crate::host::references(&shadow.buffer) == 1
+                && crate::host::long_ago(shadow.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+        })
+        .map(|(&key, (shadow, _))| {
+            (
+                shadow.used.load(Ordering::Relaxed),
+                key,
+                Arc::as_ptr(shadow) as usize,
+                exact_local_allocation_bytes(shadow),
+            )
+        })
+        .collect();
+    eligible.sort_unstable_by_key(|entry| entry.0);
+    let eligible_local = eligible.iter().fold(0u64, |total, entry| total.saturating_add(entry.3));
+    let keep = window_evictable_keep(
+        retained_local,
+        eligible_local,
+        retained_local.saturating_sub(local_release),
+    );
+    let entries: Vec<(u64, u64, usize)> = eligible
+        .iter()
+        .map(|entry| (entry.0, entry.3, entry.2))
+        .collect();
+    let victims = window_victims(&entries, keep);
+    if victims.is_empty() {
+        return Vec::new();
+    }
+    let victim_ids: std::collections::HashSet<usize> =
+        victims.into_iter().map(|i| entries[i].2).collect();
+    let mut gone = Vec::with_capacity(victim_ids.len());
+    map.retain(|_, (shadow, _)| {
+        if victim_ids.contains(&(Arc::as_ptr(shadow) as usize)) {
+            gone.push(shadow.clone());
+            false
+        } else {
+            true
+        }
+    });
+    gone
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
