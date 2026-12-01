@@ -40,36 +40,20 @@ readback resource paired with it.
 ## Loose title-memory windows
 
 Windows outside registered title buffers (for example, title-owned vertex,
-index, and constant data) try local placement before any direct in-place
-mapping. They first try a CPU-write/GPU-read GPU_UPLOAD resource when admitted
-by `VICTORY_WINDOWS_BAR_MB` (512 MiB by default), then a DEFAULT-heap local
-copy when admitted by `VICTORY_CARD_WINDOWS_MB` (512 MiB by default) and the
-live local-VRAM budget. Direct renderer-port/in-place mappings are considered
-only after both local paths decline the window and the policy permits an L0
-backing. If the CPU staging mirror for a DEFAULT-heap copy cannot be admitted,
-the local side is released.
+index, and constant data) use CPU-mapped GPU_UPLOAD resources only. The
+`VICTORY_WINDOWS_BAR_MB` working-set cap defaults to 512 MiB; 0 disables
+this path. Each allocation must also pass the live local-VRAM admission check
+and preserve render-target headroom. If GPU_UPLOAD is unsupported, disabled,
+or cannot be admitted/created, the loose window is refused. It is not rebound
+to an L0 upload buffer or mapped directly from title/system memory.
 
-There are three distinct outcomes:
-
-1. A local copy is created: shaders use the DEFAULT-heap resource and the
-   CPU mirror remains in L0 for title-memory refreshes.
-2. The configured local-window cap is already full (or local copies are
-   disabled/unsupported): the policy may use the bounded L0 window path.
-3. Local-VRAM admission or DEFAULT-resource creation was attempted and
-   failed: the window is refused instead of silently falling back to an
-   L0 shader-visible resource.
-
-`VICTORY_WINDOWS_OWN=1` additionally makes local placement mandatory even
-when the configured window cap is full. When a local window is required,
-direct in-place/renderer-port mappings are skipped because they do not pass
-through the local-VRAM admission path.
-
-The `VICTORY_WINDOWS_BAR_MB` path uses a GPU_UPLOAD heap only when the
-adapter reports GPU-upload support and the local budget admits it; its default
-cap is 512 MiB, and setting it to 0 disables it. These windows are CPU-written
-and shader-read-only, so their GPU_UPLOAD resources do not request unordered
-access. On a discrete adapter, GPU_UPLOAD is CPU-write optimized and
-GPU-resident; it is not a CPU-readback path.
+GPU_UPLOAD requests the CPU-write-optimized, CPU-mappable heap type intended
+for adapter-local memory on supported discrete GPUs. The local-VRAM
+reservation is an application admission ledger, not a physical residency pin:
+WDDM may still migrate or back GPU_UPLOAD allocations in system memory under
+external pressure. Thus the code avoids intentional L0 fallback and admits
+these resources against local budget, but cannot guarantee that WDDM will
+never place them in system RAM.
 
 ## Intentional L0 resources
 
