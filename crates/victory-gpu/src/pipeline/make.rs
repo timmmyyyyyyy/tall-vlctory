@@ -86,7 +86,7 @@ impl Pending {
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
             #[cfg(feature = "diagnostics")]
-            HostPipeline::clear_failure();
+            super::host::clear_failure();
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
@@ -100,7 +100,7 @@ impl Pending {
                 let began = Instant::now();
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
                 #[cfg(feature = "diagnostics")]
-                if let Some(reason) = HostPipeline::take_failure() {
+                if let Some(reason) = super::host::take_failure() {
                     let _ = self.failure.set(reason);
                 }
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
