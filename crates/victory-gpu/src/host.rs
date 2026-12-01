@@ -1097,10 +1097,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let dedicated_vram = adapter.as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .map_or(0, |desc| desc.DedicatedVideoMemory);
-        if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let dedicated_vram = adapter_desc.as_ref().map_or(0, |desc| desc.DedicatedVideoMemory);
+        if let Some(desc) = adapter_desc {
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
                 adapter = name.trim_end_matches('\0'),
