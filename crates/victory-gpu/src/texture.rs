@@ -2023,7 +2023,13 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let Some((buffer, data)) = host.upload_buffer(total) else {
+                // A failed L0 staging allocation is temporary in the same way
+                // as a refused pool growth: leave the texture slot due so a
+                // later pass can retry instead of treating the upload as served.
+                crate::residency::note_staging_deferred();
+                return None;
+            };
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
