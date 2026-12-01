@@ -605,7 +605,7 @@ fn sweep() {
 /// segment. This is independent of physical-RAM pressure: L0 upload heaps
 /// consume the shared GPU-memory budget even when Windows reports abundant
 /// free system RAM.
-fn shared_memory_pressured(
+pub(crate) fn shared_memory_pressured(
     memory: Option<[u64; 4]>,
     total_physical: u64,
     uma: bool,
