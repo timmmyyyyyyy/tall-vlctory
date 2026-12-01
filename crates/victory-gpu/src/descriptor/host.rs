@@ -3091,6 +3091,28 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_with_owner(index, buffer, offset, len, None);
+    }
+
+    pub(crate) fn raw_at_shadow(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+    ) {
+        self.raw_at_with_owner(index, buffer, offset, len, Some(shadow));
+    }
+
+    fn raw_at_with_owner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    ) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3114,7 +3136,12 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        let resource = Some(buffer.clone());
+        let kept = shadow.map_or_else(
+            || Kept::bare(resource.clone()),
+            |shadow| Kept::with_owner(resource.clone(), shadow),
+        );
+        self.keep_made(index, Some(kept));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3131,6 +3158,28 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_uav_at_with_owner(index, buffer, offset, len, None);
+    }
+
+    pub(crate) fn raw_uav_at_shadow(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+    ) {
+        self.raw_uav_at_with_owner(index, buffer, offset, len, Some(shadow));
+    }
+
+    fn raw_uav_at_with_owner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    ) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -3157,7 +3206,12 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, Some(buffer.clone()));
+        let resource = Some(buffer.clone());
+        let kept = shadow.map_or_else(
+            || Kept::bare(resource.clone()),
+            |shadow| Kept::with_owner(resource.clone(), shadow),
+        );
+        self.keep_made(index, Some(kept));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3207,7 +3261,14 @@ impl HostHeap {
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
-    pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+    pub(crate) fn constant_at(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        size: u32,
+        reservation: Option<crate::shadow::LocalVramReservation>,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -3245,7 +3306,15 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        let kept = if holds {
+            Some(match reservation {
+                Some(reservation) => Kept::with_owner(Some(buffer.clone()), std::sync::Arc::new(reservation)),
+                None => Kept::bare(Some(buffer.clone())),
+            })
+        } else {
+            None
+        };
+        self.keep_made(index, kept);
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -3255,7 +3324,14 @@ impl HostHeap {
     /// constant buffer view of them where that can be (on 256 bytes), else a
     /// null one. Whether the twin was made (`false`: the caller copies the
     /// bytes as before).
-    pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+    pub(crate) fn constant_raw_at(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        gpu: u64,
+        size: u32,
+    ) -> bool {
         let Some(host) = host() else { return false };
         let Some(twin) = self.twin(index) else { return false };
         // SAFETY: a live buffer.
@@ -3299,7 +3375,10 @@ impl HostHeap {
         if let Some((_, _, data, _)) = &self.strides {
             clear_view_metadata(*data, index);
         }
-        self.keep(index, Some(buffer.clone()));
+        self.keep_made(
+            index,
+            Some(Kept::with_owner(Some(buffer.clone()), shadow)),
+        );
         true
     }
 
