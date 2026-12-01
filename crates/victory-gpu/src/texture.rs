@@ -533,6 +533,17 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
 }
 
+/// Texture staging is an upload cache, not the texture's live GPU copy.
+/// Bound its idle lifetime even on high-RAM machines: retaining detiled
+/// upload data for minutes can add gigabytes to the adapter's non-local
+/// segment. Active textures remain cached; only staging unused for this
+/// interval is eligible for release.
+const STAGING_IDLE_MAX_MS: u64 = 10_000;
+
+fn staging_idle_ms(avail_phys: Option<u64>) -> u64 {
+    crate::host::ram_idle_ms(avail_phys).min(STAGING_IDLE_MAX_MS)
+}
+
 /// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
 /// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
 /// texture, kept so that an unchanged texture is not uploaded again, and
@@ -550,7 +561,7 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let idle_ms = staging_idle_ms(crate::host::available_physical_ram());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
@@ -2392,5 +2403,16 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod staging_retention_tests {
+    #[test]
+    fn texture_staging_idle_cache_is_bounded_on_high_ram_hosts() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB)), 10_000);
+        assert!(super::staging_idle_ms(None) <= 10_000);
     }
 }
