@@ -1224,22 +1224,74 @@ fn create() -> windows::core::Result<Host> {
         if (15 * (1u64 << 30)..17 * (1u64 << 30)).contains(&(dedicated_vram as u64))
             && let Some(adapter) = adapter.as_ref()
         {
-            const LOCAL_RESERVATION: u64 = 15 * (1u64 << 30) + (512 << 20);
-            match unsafe {
-                adapter.SetVideoMemoryReservation(
+            const TARGET_RESERVATION: u64 = 15 * (1u64 << 30) + (512 << 20);
+            // DXGI exposes a per-process limit for reservations. Requesting
+            // the physical 15.5 GiB target unconditionally commonly fails:
+            // AvailableForReservation can be much smaller (for example when
+            // other GPU workloads already hold memory). Never request more
+            // than DXGI says this process may reserve.
+            let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let queried = unsafe {
+                adapter.QueryVideoMemoryInfo(
                     0,
                     DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                    LOCAL_RESERVATION,
+                    &mut before,
                 )
-            } {
-                Ok(()) => tracing::info!(
-                    reservation_mb = LOCAL_RESERVATION >> 20,
-                    "requested a 15.5 GiB local DXGI video-memory reservation for the 16 GiB adapter"
-                ),
+            };
+            match queried {
+                Ok(()) => {
+                    let request = TARGET_RESERVATION.min(before.AvailableForReservation);
+                    if request == 0 {
+                        tracing::warn!(
+                            available_mb = before.AvailableForReservation >> 20,
+                            current_reservation_mb = before.CurrentReservation >> 20,
+                            target_mb = TARGET_RESERVATION >> 20,
+                            "DXGI reports no local video memory available for reservation"
+                        );
+                    } else {
+                        match unsafe {
+                            adapter.SetVideoMemoryReservation(
+                                0,
+                                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                request,
+                            )
+                        } {
+                            Ok(()) => {
+                                let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                                let verified = unsafe {
+                                    adapter.QueryVideoMemoryInfo(
+                                        0,
+                                        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                        &mut after,
+                                    )
+                                };
+                                if verified.is_ok() {
+                                    tracing::info!(
+                                        target_mb = TARGET_RESERVATION >> 20,
+                                        requested_mb = request >> 20,
+                                        current_reservation_mb = after.CurrentReservation >> 20,
+                                        available_before_mb = before.AvailableForReservation >> 20,
+                                        "DXGI local video-memory reservation accepted; verified current reservation"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        requested_mb = request >> 20,
+                                        "DXGI accepted the local reservation but read-back verification failed"
+                                    );
+                                }
+                            }
+                            Err(error) => tracing::warn!(
+                                error = %error,
+                                requested_mb = request >> 20,
+                                available_mb = before.AvailableForReservation >> 20,
+                                "DXGI rejected the local video-memory reservation"
+                            ),
+                        }
+                    }
+                }
                 Err(error) => tracing::warn!(
                     error = %error,
-                    reservation_mb = LOCAL_RESERVATION >> 20,
-                    "could not set the requested local DXGI video-memory reservation"
+                    "could not query DXGI local reservation capacity; no reservation requested"
                 ),
             }
         }
