@@ -353,11 +353,10 @@ pub(crate) fn reserve_tile_heap(
 /// and baseline plus outstanding reservations avoids counting a reservation
 /// twice once DXGI catches up.
 pub(crate) fn local_vram_usage(used: u64) -> u64 {
-    let ledger = LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
-    if ledger.reserved == 0 {
-        return used;
-    }
-    used.max(ledger.baseline_usage.saturating_add(ledger.reserved))
+    LOCAL_VRAM_LEDGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .effective_usage(used)
 }
 
 pub(crate) struct LocalVramReservation {
