@@ -229,12 +229,12 @@ fn total_decimal_byte_array_literals(content: &[u8]) -> usize {
     let mut total = 0usize;
     let mut at = 0;
     while at < content.len() {
-        if content[at] == b'[' {
-            if let Some((count, end)) = decimal_byte_array(content, at + 1) {
-                total = total.saturating_add(count);
-                at = end;
-                continue;
-            }
+        if content[at] == b'['
+            && let Some((count, end)) = decimal_byte_array(content, at + 1)
+        {
+            total = total.saturating_add(count);
+            at = end;
+            continue;
         }
         at += 1;
     }
