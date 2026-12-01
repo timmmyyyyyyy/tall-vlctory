@@ -130,6 +130,8 @@ struct Card {
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
     before: Mutex<Option<ID3D12Resource>>,
+    /// Exact D3D12 allocation bytes charged for the optional before twin.
+    before_allocation_bytes: AtomicU64,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -3159,7 +3161,10 @@ impl Drop for Shadow {
                 }
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
-                CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                CARD_BYTES[1].fetch_sub(
+                    card.before_allocation_bytes.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
             }
         }
     }
@@ -5157,6 +5162,7 @@ impl Shadow {
         if before.is_some() {
             card.local_vram_reservations.lock().unwrap_or_else(|e| e.into_inner())
                 .push(LocalVramReservation { bytes: allocation_bytes });
+            card.before_allocation_bytes.store(allocation_bytes, Ordering::Relaxed);
             CARD_BYTES[1].fetch_add(allocation_bytes, Ordering::Relaxed);
         } else {
             release_local_vram(allocation_bytes);
@@ -5375,6 +5381,7 @@ impl Shadow {
             shadow.card = Some(Card {
                 staging: none(),
                 before: Mutex::default(),
+                before_allocation_bytes: AtomicU64::new(0),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -5534,6 +5541,7 @@ mod land_tests {
         shadow.card = Some(Card {
             staging: buffer,
             before: Mutex::default(),
+            before_allocation_bytes: AtomicU64::new(0),
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
@@ -6305,6 +6313,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let card = Some(Card {
         staging: staging.clone(),
         before: Mutex::default(),
+        before_allocation_bytes: AtomicU64::new(0),
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
