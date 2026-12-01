@@ -32,12 +32,11 @@ const BLOCK: u64 = 64 << 20;
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
-/// Empty staging blocks are CPU-visible allocations charged to the host-visible
-/// segment (non-local on discrete adapters, local on UMA). Do not retain any
-/// by default: once their pieces have
-/// rested, release the blocks instead of keeping up to 512 MiB of shared
-/// memory resident. Users may opt into a bounded cache with
-/// `VICTORY_STAGE_POOL_MB`.
+/// Empty staging blocks are GPU_UPLOAD allocations charged to the local
+/// segment on discrete adapters (and the unified local segment on UMA).
+/// Do not retain any by default: once their pieces have rested, release the
+/// blocks instead of keeping up to 512 MiB of adapter-local memory resident.
+/// Users may opt into a bounded cache with `VICTORY_STAGE_POOL_MB`.
 const STAGING_KEPT: usize = 8;
 /// Default empty staging-cache budget: none. An explicit
 /// VICTORY_STAGE_POOL_MB may opt into at most STAGING_KEPT blocks.
@@ -81,9 +80,6 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         [budget, used, shared_budget, shared_used]
     });
     let pressure = residency && crate::residency::pressured();
-    let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
-    let uma = crate::host::host().is_some_and(|host| host.unified_memory());
-    let shared_pressure = crate::host::shared_memory_pressured(memory, total_physical, uma);
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
@@ -94,20 +90,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
-    // Staging blocks are system-memory allocations visible in DXGI's
-    // non-local segment, not harmless local-VRAM cache. Sweep them on every
-    // budget tick even when the optional residency policy is disabled.
+    // Staging blocks are GPU_UPLOAD allocations, so their retention follows
+    // the adapter-local segment rather than the non-local system-memory
+    // budget. Sweep them on every budget tick, even when optional residency
+    // policy is disabled.
     // The default retention cap is zero; an explicit VICTORY_STAGE_POOL_MB
     // opt-in is still bounded by STAGING_KEPT.
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = staging_retention_limit(
             memory,
             limit,
-            (residency && crate::residency::critical_commit())
-                || pressure
-                || shared_pressure
-                || crate::host::host_ram_pressured(),
-            uma,
+            (residency && crate::residency::critical_commit()) || pressure,
         );
         pool.reclaim(tick, staging_limit, true);
     }
@@ -124,26 +117,19 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     }
 }
 
-/// Staging blocks live in the host-visible segment (non-local on discrete
-/// adapters, local on UMA). Their retention must follow that segment's budget,
-/// not blindly reuse the adapter-local VRAM watermark. Missing telemetry is
-/// conservatively: do not keep idle system-memory staging blocks.
+/// GPU_UPLOAD staging blocks use adapter-local memory on discrete adapters
+/// and the unified local segment on UMA. Their retention follows the local
+/// budget; missing telemetry is conservatively treated as no spare capacity.
 fn staging_retention_limit(
     memory: Option<[u64; 4]>,
     local_limit: usize,
     critical: bool,
-    uma: bool,
 ) -> usize {
     if critical {
         return 0;
     }
-    let Some([local_budget, local_used, non_local_budget, non_local_used]) = memory else {
+    let Some([budget, used, ..]) = memory else {
         return 0;
-    };
-    let (budget, used) = if uma {
-        (local_budget, local_used)
-    } else {
-        (non_local_budget, non_local_used)
     };
     if budget != 0 && u128::from(used) * 100 < u128::from(budget) * 85 {
         local_limit.min(staging_spares())
@@ -451,9 +437,9 @@ impl<B: Clone> Pool<B> {
     }
 }
 
-/// A mapped upload buffer's memory.
+/// A mapped GPU_UPLOAD buffer's memory and its local-budget reservation.
 #[derive(Clone)]
-struct Upload(ID3D12Resource, *mut u8);
+struct Upload(ID3D12Resource, *mut u8, std::sync::Arc<crate::shadow::LocalVramReservation>);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
@@ -550,9 +536,9 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
+        let (buffer, data, reservation) = host.mapped_card_buffer_reserved(BLOCK, false)?;
+        crate::host::name(&buffer, || "texture staging (GPU_UPLOAD local block)".into());
+        Some(Upload(buffer, data, std::sync::Arc::new(reservation)))
     })?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
@@ -901,18 +887,18 @@ mod tests {
     }
 
     #[test]
-    fn staging_retention_follows_non_local_not_local_vram_pressure() {
-        let roomy_shared = Some([16 << 30, 15 << 30, 32 << 30, 8 << 30]);
-        let pressured_shared = Some([16 << 30, 2 << 30, 8 << 30, 7 << 30]);
-        assert_eq!(staging_retention_limit(roomy_shared, SPARE_KEPT, false, false), staging_spares());
-        assert_eq!(staging_retention_limit(pressured_shared, SPARE_KEPT, false, false), 0);
-        assert_eq!(staging_retention_limit(None, SPARE_KEPT, false, false), 0);
-        assert_eq!(staging_retention_limit(Some([1, 0, 0, 0]), SPARE_KEPT, false, false), 0);
-        assert_eq!(staging_retention_limit(roomy_shared, SPARE_KEPT, true, false), 0);
+    fn gpu_upload_staging_retention_follows_local_vram_pressure() {
+        let roomy_local = Some([16 << 30, 8 << 30, 32 << 30, 31 << 30]);
+        let pressured_local = Some([16 << 30, 15 << 30, 32 << 30, 1 << 30]);
+        assert_eq!(staging_retention_limit(roomy_local, SPARE_KEPT, false), staging_spares());
+        assert_eq!(staging_retention_limit(pressured_local, SPARE_KEPT, false), 0);
+        assert_eq!(staging_retention_limit(None, SPARE_KEPT, false), 0);
+        assert_eq!(staging_retention_limit(Some([1, 0, 0, 0]), SPARE_KEPT, false), 0);
+        assert_eq!(staging_retention_limit(roomy_local, SPARE_KEPT, true), 0);
         let roomy_uma = Some([32 << 30, 8 << 30, 0, 0]);
         let pressured_uma = Some([32 << 30, 28 << 30, 0, 0]);
-        assert_eq!(staging_retention_limit(roomy_uma, SPARE_KEPT, false, true), staging_spares());
-        assert_eq!(staging_retention_limit(pressured_uma, SPARE_KEPT, false, true), 0);
+        assert_eq!(staging_retention_limit(roomy_uma, SPARE_KEPT, false), staging_spares());
+        assert_eq!(staging_retention_limit(pressured_uma, SPARE_KEPT, false), 0);
     }
 
     #[test]
