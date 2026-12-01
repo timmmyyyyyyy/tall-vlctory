@@ -13139,20 +13139,29 @@ mod shared_memory_pressure_tests {
     use super::shared_memory_pressured;
 
     #[test]
-    fn shared_segment_pressure_uses_the_effective_host_visible_cap() {
+    fn discrete_shared_pressure_uses_the_one_gib_l0_cap_not_dxgi_budget() {
         const GIB: u64 = 1 << 30;
-        // On a 64 GiB discrete-GPU host the cap is 8 GiB, even if DXGI
-        // advertises a much larger non-local budget.
+        const MIB: u64 = 1 << 20;
+        // The 1 GiB discrete L0 cap is tighter than a 32 GiB DXGI
+        // non-local budget. Below 85% of that cap there is no pressure.
         assert!(!shared_memory_pressured(
-            Some([16 * GIB, 15 * GIB, 32 * GIB, 6 * GIB]),
+            Some([16 * GIB, 15 * GIB, 32 * GIB, 800 * MIB]),
             64 * GIB,
             false,
         ));
+        // The pressure watermark is 85% of the effective 1 GiB cap.
         assert!(shared_memory_pressured(
-            Some([16 * GIB, 2 * GIB, 32 * GIB, 7 * GIB]),
+            Some([16 * GIB, 2 * GIB, 32 * GIB, 871 * MIB]),
             64 * GIB,
             false,
         ));
+        // A high DXGI allowance cannot make 6 GiB of L0 staging admissible.
+        assert!(shared_memory_pressured(
+            Some([16 * GIB, 2 * GIB, 32 * GIB, 6 * GIB]),
+            64 * GIB,
+            false,
+        ));
+        // A smaller DXGI non-local budget is still authoritative.
         assert!(shared_memory_pressured(
             Some([16 * GIB, 2 * GIB, 8 * GIB, 7 * GIB]),
             64 * GIB,
@@ -13160,7 +13169,13 @@ mod shared_memory_pressure_tests {
         ));
         assert!(shared_memory_pressured(None, 64 * GIB, false));
         assert!(shared_memory_pressured(Some([16 * GIB, 2 * GIB, 0, 0]), 64 * GIB, false));
-        // UMA's larger shared pool follows its separate half-RAM limit.
+    }
+
+    #[test]
+    fn uma_host_visible_pressure_uses_half_of_physical_ram() {
+        const GIB: u64 = 1 << 30;
+        // UMA's L0 and local memory share one pool with a separate half-RAM
+        // limit; 28 GiB exceeds the 85% pressure watermark of a 32 GiB cap.
         assert!(shared_memory_pressured(
             Some([64 * GIB, 28 * GIB, 0, 0]),
             64 * GIB,
