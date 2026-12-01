@@ -105,6 +105,48 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Remove shader containers/translations that are held only by the
+/// process-wide deduplication map. Active title pipeline objects and pending
+/// builds keep their own Arcs, so they are never evicted by this sweep.
+#[cfg(windows)]
+fn trim_unused_shader_entries(
+    shaders: &mut HashMap<[u8; 32], Arc<Shader>>,
+) -> [u64; 4] {
+    let mut released = [0u64; 4];
+    shaders.retain(|_, shader| {
+        if Arc::strong_count(shader) > 1 {
+            return true;
+        }
+        released[0] += 1;
+        released[1] = released[1].saturating_add(shader.container.len() as u64);
+        if let Some(translated) = shader.translated.get().and_then(Option::as_ref) {
+            released[2] += 1;
+            released[3] = released[3].saturating_add(translated.host.dxil.len() as u64);
+        }
+        false
+    });
+    released
+}
+
+/// Drop only cache-owned shader data during host RAM/commit pressure.
+/// Pipelines and in-flight compilation jobs keep their Arcs and remain valid;
+/// a later recreation can use the persistent shader cache or translate again.
+#[cfg(windows)]
+pub(crate) fn trim_unused_shaders() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let mut cache = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shaders) = cache.as_mut() else {
+        return [0; 4];
+    };
+    let released = trim_unused_shader_entries(shaders);
+    KEPT[0].fetch_sub(released[0], Relaxed);
+    KEPT[1].fetch_sub(released[1], Relaxed);
+    KEPT[2].fetch_sub(released[2], Relaxed);
+    KEPT[3].fetch_sub(released[3], Relaxed);
+    released
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -824,6 +866,46 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shader_cache_pressure_trim_keeps_live_pipelines_and_releases_unused_entries() {
+        let make_shader = |bytes: &[u8]| {
+            let container = bytes.to_vec();
+            let hash = blake3::hash(&container);
+            Arc::new(Shader {
+                stage: "vertex",
+                hash: hash.to_hex()[..16].to_owned(),
+                content_hash: *hash.as_bytes(),
+                container,
+                ambient: None,
+                probe: None,
+                translated: OnceLock::new(),
+            })
+        };
+
+        let unused_bytes = b"unused shader held only by the deduplication cache";
+        let live_bytes = b"shader still referenced by a live pipeline";
+        let unused = make_shader(unused_bytes);
+        let live = make_shader(live_bytes);
+        let unused_key = unused.content_hash;
+        let live_key = live.content_hash;
+        let unused_weak = Arc::downgrade(&unused);
+        let live_weak = Arc::downgrade(&live);
+        let live_pipeline_reference = live.clone();
+        let mut cache = HashMap::from([
+            (unused_key, unused),
+            (live_key, live),
+        ]);
+        drop(cache.get(&unused_key).cloned());
+        let released = trim_unused_shader_entries(&mut cache);
+        assert_eq!(released[0], 1);
+        assert_eq!(released[1], unused_bytes.len() as u64);
+        assert!(unused_weak.upgrade().is_none());
+        assert!(live_weak.upgrade().is_some());
+        assert!(cache.contains_key(&live_key));
+        assert!(Arc::ptr_eq(cache.get(&live_key).unwrap(), &live_pipeline_reference));
     }
 
     #[test]

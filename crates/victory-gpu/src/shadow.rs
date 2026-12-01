@@ -3602,6 +3602,16 @@ pub(crate) fn let_go_idle() {
                 "released idle CPU snapshot buffers under host RAM pressure"
             );
         }
+        let shaders = crate::pipeline::trim_unused_shaders();
+        if shaders[0] != 0 {
+            tracing::info!(
+                shader_entries = shaders[0],
+                shader_containers_mib = shaders[1] >> 20,
+                translations = shaders[2],
+                translated_dxil_mib = shaders[3] >> 20,
+                "released unused shader cache entries under host RAM pressure"
+            );
+        }
     }
     if shared_pressure {
         // Loose title-memory windows own full-size L0 staging copies. When
