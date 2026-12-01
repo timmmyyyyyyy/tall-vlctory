@@ -3237,12 +3237,17 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The byte ceiling for loose L0 title-window copies. The default is at
 /// most a quarter of physical RAM and never more than 8 GiB; an explicit
 /// positive MiB value overrides it.
+fn default_window_budget_bytes(total_physical: Option<u64>) -> u64 {
+    const MIN: u64 = 256 << 20;
+    const MAX: u64 = 512 << 20;
+    total_physical.map_or(MAX, |total| (total / 32).clamp(MIN, MAX))
+}
+
 fn window_budget() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        let default = crate::host::ram_sample()
-            .map(|(_, _, _, _, total, _)| (total / 4).min(8 << 30))
-            .unwrap_or(4 << 30);
+        let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total);
+        let default = default_window_budget_bytes(total_physical);
         std::env::var("VICTORY_WINDOW_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -6198,13 +6203,21 @@ mod exact_shadow_admission_tests {
 
 #[cfg(test)]
 mod window_l0_admission_tests {
-    use super::window_l0_admits;
+    use super::{default_window_budget_bytes, window_l0_admits};
 
     #[test]
     fn loose_l0_windows_obey_the_aggregate_byte_budget() {
         assert!(window_l0_admits(6, 4, 10));
         assert!(!window_l0_admits(7, 4, 10));
         assert!(!window_l0_admits(u64::MAX, 1, u64::MAX));
+    }
+
+    #[test]
+    fn default_loose_l0_budget_is_bounded_on_large_hosts() {
+        assert_eq!(default_window_budget_bytes(None), 512 << 20);
+        assert_eq!(default_window_budget_bytes(Some(8 << 30)), 256 << 20);
+        assert_eq!(default_window_budget_bytes(Some(16 << 30)), 512 << 20);
+        assert_eq!(default_window_budget_bytes(Some(64 << 30)), 512 << 20);
     }
 }
 
