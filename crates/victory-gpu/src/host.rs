@@ -11000,7 +11000,7 @@ impl Host {
         for (name, group) in [("local", own), ("non-local", shared)] {
             if let Some(group) = group {
                 tracing::info!(
-                    "video memory as the system counts it, {}: {} segment: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+                    "video memory as the system counts it, {}: {} segment: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved",
                     when,
                     name,
                     group.Budget >> 20,
