@@ -114,7 +114,7 @@ struct Store {
     kept_bytes: AtomicU64,
     jobs: Mutex<mpsc::SyncSender<Job>>,
     /// Shape-specific blob identities already queued or attempted this run.
-    seen: Mutex<std::collections::HashSet<(u128, Shape)>>,
+    seen: Mutex<std::collections::HashSet<u128>>,
 }
 
 /// Since the start: entries found at startup, textures kept, keys asked,
@@ -383,15 +383,14 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     let blob = blob_id(shape, tiled);
     {
         let mut seen = store.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (blob, shape);
-        if seen.contains(&key) {
+        if seen.contains(&blob) {
             return;
         }
         if seen.len() >= INDEX_MAX_ENTRIES {
             JOBS_SKIPPED.fetch_add(1, Relaxed);
             return;
         }
-        seen.insert(key);
+        seen.insert(blob);
     }
     // The worker holds both a private copy of the tiled input and the
     // detiled prefix at once. The latter is sized by the D3D12 footprint
@@ -580,13 +579,14 @@ mod tests {
     #[test]
     fn identical_blob_bytes_are_kept_for_each_texture_shape() {
         let mut seen = std::collections::HashSet::new();
-        let blob = 0x1234u128;
         let first = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
-        let same = first;
         let other = Shape { width: 32, height: 128, ..first };
-        assert!(seen.insert((blob, first)));
-        assert!(!seen.insert((blob, same)));
-        assert!(seen.insert((blob, other)));
+        let first_blob = blob_id(first, &[1, 2, 3]);
+        let same_blob = blob_id(first, &[1, 2, 3]);
+        let other_blob = blob_id(other, &[1, 2, 3]);
+        assert!(seen.insert(first_blob));
+        assert!(!seen.insert(same_blob));
+        assert!(seen.insert(other_blob));
     }
 
     #[test]
