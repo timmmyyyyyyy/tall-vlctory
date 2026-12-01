@@ -5937,6 +5937,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        shadow.mapped_allocation_bytes = reservation.bytes;
         shadow.local_vram_reservation = Some(reservation);
         let shadow = Arc::new(shadow);
         note(&shadow);
