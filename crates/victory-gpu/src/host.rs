@@ -10050,7 +10050,7 @@ impl Host {
     /// The D3D12 allocation size for a CPU-visible upload, readback, or L0
     /// buffer. Small committed buffers still consume a heap-aligned allocation
     /// (commonly 64 KiB); admission must reserve that size, not only the width.
-    fn host_visible_allocation_size(&self, size: u64) -> Option<u64> {
+    pub(crate) fn host_visible_allocation_size(&self, size: u64) -> Option<u64> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
