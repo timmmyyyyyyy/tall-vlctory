@@ -665,6 +665,7 @@ struct Buffers {
     pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
+    _card_local_reservation: crate::shadow::LocalVramReservation,
     /// The upload written last.
     turn: usize,
     /// It is not in the card's buffer yet.
@@ -682,28 +683,21 @@ impl Buffers {
         let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut card: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
-                .ok()?;
-        }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
+        // The panel is a copy source on every draw. Keep its backing buffer
+        // in DEFAULT/local memory and account its full allocation against the
+        // same admission ledger as the title's other device-local resources.
+        let (card, card_local_reservation) = host.uav_buffer_reserved(bytes)?;
+        Some(Buffers {
+            format,
+            scale,
+            pitch,
+            uploads,
+            card,
+            _card_local_reservation: card_local_reservation,
+            turn: 0,
+            fresh: false,
+            uploaded: false,
+        })
     }
 
     fn write(&mut self, snap: &Snapshot) {
