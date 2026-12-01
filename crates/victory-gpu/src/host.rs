@@ -11249,10 +11249,10 @@ fn video_memory_from_segments(
 }
 
 impl Host {
-    /// The card's memory as the system accounts it to this process, in
-    /// bytes: the budget and the use of the card's own memory, then of the
-    /// PC's memory shared with the card (where the system moves what does
-    /// not fit on the card).
+    /// The memory DXGI accounts to this process: local-segment budget and
+    /// usage, then non-local-segment budget and usage. On a discrete adapter,
+    /// the non-local segment is system RAM, not additional VRAM; it includes
+    /// explicit L0 upload/readback staging as well as any WDDM migration.
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
         let dedicated_vram = self.dedicated_vram;
@@ -11293,7 +11293,7 @@ impl Host {
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
             tracing::info!(
-                "the system changed the budget of the card's memory from {} MB to {} MB (frame {}); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",
+                "the system changed the budget of the card's local memory from {} MB to {} MB (frame {}); at the last look {} MB of local and {} MB of non-local system memory were in use",
                 last[0] >> 20,
                 own.Budget >> 20,
                 crate::frame::current(),
