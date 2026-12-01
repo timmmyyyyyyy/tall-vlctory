@@ -9732,7 +9732,7 @@ impl Host {
         match made {
             Ok(()) => {
                 MADE[0].fetch_add(1, Ordering::Relaxed);
-                MADE[1].fetch_add(size, Ordering::Relaxed);
+                MADE[1].fetch_add(admission_size, Ordering::Relaxed);
                 Some((buffer?, data.cast()))
             }
             Err(e) => {
@@ -10939,7 +10939,7 @@ impl Host {
             Ok(()) => {
                 let buffer = buffer?;
                 MADE[2].fetch_add(1, Ordering::Relaxed);
-                MADE[3].fetch_add(size, Ordering::Relaxed);
+                MADE[3].fetch_add(admission_size, Ordering::Relaxed);
                 Some((buffer, data.cast()))
             }
             Err(e) => {
