@@ -362,7 +362,7 @@ pub(crate) fn reserve_local_allocation(
     memory: Option<[u64; 4]>,
     bytes: u64,
 ) -> Option<LocalVramReservation> {
-    if !reserve_local_vram(memory, bytes, LOCAL_VRAM_ADMISSION_PERCENT, true) {
+    if !reserve_local_vram(memory, bytes, crate::host::local_vram_admission_percent(), true) {
         return None;
     }
     Some(LocalVramReservation { bytes })
@@ -751,7 +751,14 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
-    let hundredths = if card_room_kept_on() { LOCAL_VRAM_ADMISSION_PERCENT } else { 80 };
+    let admission_percent = crate::host::local_vram_admission_percent();
+    let hundredths = if admission_percent == 100 {
+        100
+    } else if card_room_kept_on() {
+        admission_percent
+    } else {
+        80
+    };
     let memory = host.video_memory();
     let [budget, used, ..] = memory?;
     let allocation_bytes = host.uav_allocation_size(size)?;
@@ -966,8 +973,8 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     // Stop at the same 85% watermark used by the VRAM cleanup policy. If
     // GPU_UPLOAD resources push the local segment over budget, WDDM may migrate them to system memory
     // and turn every GPU access into a high-latency transfer.
-    const LOCAL_ADMISSION_PERCENT: u64 = LOCAL_VRAM_ADMISSION_PERCENT;
-    if !reserve_local_vram(memory, allocation_bytes, LOCAL_ADMISSION_PERCENT, true) {
+    let admission_percent = crate::host::local_vram_admission_percent();
+    if !reserve_local_vram(memory, allocation_bytes, admission_percent, true) {
         window_admission_rejected(allocation_bytes);
         return None;
     }
@@ -5048,7 +5055,7 @@ impl Shadow {
         let Some(allocation_bytes) = host.uav_allocation_size(bytes) else {
             return false;
         };
-        if !reserve_local_vram(host.video_memory(), allocation_bytes, LOCAL_VRAM_ADMISSION_PERCENT, false) {
+        if !reserve_local_vram(host.video_memory(), allocation_bytes, crate::host::local_vram_admission_percent(), false) {
             return false;
         }
         *before = make(card.size);
@@ -6125,7 +6132,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let allocation_bytes = host.uav_allocation_size(len)?;
-    if !reserve_local_vram(host.video_memory(), allocation_bytes, LOCAL_VRAM_ADMISSION_PERCENT, true) {
+    if !reserve_local_vram(host.video_memory(), allocation_bytes, crate::host::local_vram_admission_percent(), true) {
         return None;
     }
     if !reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
