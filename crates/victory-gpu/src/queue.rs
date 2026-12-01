@@ -1342,6 +1342,27 @@ mod tests {
         assert_eq!(object::release_boxed::<Queue>(q), 0);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn asynchronous_queue_identity_is_not_reused_after_release() {
+        let null = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut first = null;
+        let mut second = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut first), S_OK);
+        let first_id = queue(first).id;
+        assert_eq!(object::release_boxed::<Queue>(first), 0);
+
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut second), S_OK);
+        assert_ne!(queue(second).id, first_id);
+        assert_eq!(object::release_boxed::<Queue>(second), 0);
+    }
+
     #[test]
     fn queue_signals_complete_at_once() {
         let null = std::ptr::null();
