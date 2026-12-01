@@ -876,12 +876,13 @@ static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|m| m[0]);
-        let default = default_window_card_budget_bytes(budget);
+        // Start with a fixed 1 GiB GPU_UPLOAD loose-window working set.
+        // Keep the environment override so hardware-specific testing can tune it.
+        const DEFAULT_MAPPED_WINDOW_MIB: u64 = 1024;
         std::env::var("VICTORY_WINDOWS_BAR_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(default, |mb| mb.saturating_mul(1 << 20))
+            .map_or(DEFAULT_MAPPED_WINDOW_MIB << 20, |mb| mb.saturating_mul(1 << 20))
     })
 }
 
