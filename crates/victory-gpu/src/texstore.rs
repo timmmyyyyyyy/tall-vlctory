@@ -79,6 +79,7 @@ impl Drop for JobBudget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
     pub(crate) dimension: u32,
+    pub(crate) alignment: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) depth: u32,
@@ -179,6 +180,7 @@ pub(crate) fn trim_unused_cache() -> u64 {
 fn blob_id(shape: Shape, tiled: &[u8]) -> u128 {
     let mut hash = blake3::Hasher::new();
     hash.update(b"victory-texture-store-v3\\0");
+    hash.update(&shape.alignment.to_le_bytes());
     for field in [
         shape.dimension,
         shape.width,
@@ -199,8 +201,9 @@ fn blob_id(shape: Shape, tiled: &[u8]) -> u128 {
 
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
-        "v3 {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
+        "v3 {} {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
         key.shape.dimension,
+        key.shape.alignment,
         key.shape.width,
         key.shape.height,
         key.shape.depth,
@@ -226,6 +229,7 @@ fn parse_line(line: &str) -> Option<(Key, Entry)> {
     let mut n = || p.next();
     let shape = Shape {
         dimension: n()?.parse().ok()?,
+        alignment: n()?.parse().ok()?,
         width: n()?.parse().ok()?,
         height: n()?.parse().ok()?,
         depth: n()?.parse().ok()?,
@@ -486,7 +490,7 @@ mod tests {
 
     #[test]
     fn blob_identity_includes_layout_as_well_as_tiled_bytes() {
-        let first = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let first = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
         let other = Shape { layout: 0x106, ..first };
         assert_eq!(blob_id(first, &[1, 2, 3]), blob_id(first, &[1, 2, 3]));
         assert_ne!(blob_id(first, &[1, 2, 3]), blob_id(other, &[1, 2, 3]));
