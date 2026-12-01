@@ -5670,7 +5670,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // reservation rather than failing before attempting the VRAM path.
         let card_allocation = card_for(size);
         if card_copy && card_allocation.is_none() {
-            entry.card_refused = true;
+            // Do not memoize a transient host/device-not-ready condition.
+            // Only a live, queryable adapter with the card path initialized
+            // can produce a stable admission refusal for this allocation.
+            entry.card_refused = host().is_some_and(|h| h.card_ready() && h.video_memory().is_some());
             static REFUSED: AtomicU64 = AtomicU64::new(0);
             let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
