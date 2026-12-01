@@ -1500,7 +1500,9 @@ impl State {
                 continue;
             }
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
+                // This input slot is required by the pipeline. Submitting
+                // with its zero-initialized view would read unrelated memory.
+                return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
