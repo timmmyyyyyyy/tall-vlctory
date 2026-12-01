@@ -1669,6 +1669,12 @@ impl State {
                 }
                 let title_heap = crate::descriptor::heap(h as This);
                 if let Some(host_heap) = title_heap.host() {
+                    // Keep the Rust owner as well as the COM descriptor heap:
+                    // its per-slot resource references must survive title-heap
+                    // release until every recording using these descriptors resets.
+                    if let Some(owner) = title_heap.host_owner() {
+                        list.keep_owner(owner);
+                    }
                     if title_heap.samplers() {
                         sampler_heap = Some(host_heap.heap.clone());
                     } else {
