@@ -421,6 +421,27 @@ static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Live device-local bytes reserved by by-address shadows.
 static BY_ADDRESS_CARD_USED: AtomicU64 = AtomicU64::new(0);
 
+/// The by-address shadow has a full-size CPU-visible L0 staging mirror
+/// paired with its device-local shader resource. Keep the default mirror
+/// working set bounded; users who have measured sufficient non-local
+/// headroom can raise it explicitly with VICTORY_MEMORY_CARD_MB.
+fn by_address_card_budget_bytes(override_mb: Option<u64>) -> u64 {
+    override_mb.unwrap_or(512).saturating_mul(1 << 20)
+}
+
+#[cfg(test)]
+mod by_address_budget_limit_tests {
+    use super::by_address_card_budget_bytes;
+
+    #[test]
+    fn by_address_mirror_budget_defaults_to_half_gib_and_override_is_saturating() {
+        assert_eq!(by_address_card_budget_bytes(None), 512 << 20);
+        assert_eq!(by_address_card_budget_bytes(Some(0)), 0);
+        assert_eq!(by_address_card_budget_bytes(Some(1024)), 1024 << 20);
+        assert_eq!(by_address_card_budget_bytes(Some(u64::MAX)), u64::MAX);
+    }
+}
+
 /// Reserve live bytes against the by-address local-VRAM allowance.
 fn reserve_by_address_card(used: &AtomicU64, len: u64, most: u64) -> bool {
     let mut current = used.load(Ordering::Relaxed);
@@ -6220,14 +6241,16 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most so much on the card's own memory (4 GiB unless
-    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room.
-    // Further by-address requests are refused: they never bind the L0
-    // staging resource as the shader-visible working copy.
+    // The by-address path allocates a full-size L0 CPU staging mirror as
+    // well as its local shader resource. Keep that shared-memory mirror
+    // budget to 512 MiB by default; users may raise it explicitly after
+    // checking their non-local DXGI budget and system-RAM headroom.
+    // Further requests are refused rather than growing shared memory without
+    // bound or exposing the L0 staging resource to shaders.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        by_address_card_budget_bytes(mb)
     });
     let allocation_bytes = host.uav_allocation_size(len)?;
     if !reserve_local_vram_with_headroom(
