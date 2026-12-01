@@ -1481,7 +1481,8 @@ fn video_memory_percent() -> u64 {
         .and_then(|[budget, used, ..]| {
             // Match texture admission: include layer-owned local allocations
             // that DXGI has not yet reflected in CurrentUsage.
-            let used = crate::shadow::local_vram_usage(used);
+            let used = crate::shadow::local_vram_usage(used)
+                .saturating_add(crate::shadow::protected_local_vram_headroom());
             (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64)
         })
         // Unknown local-memory pressure must not be treated as an empty card.
