@@ -867,13 +867,13 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         return None;
     }
     let memory = host.video_memory();
-    if !reserve_local_vram(memory, allocation_bytes, 80, false) {
+    if !reserve_local_vram(memory, allocation_bytes, 97, true) {
         tracing::debug!(
             requested_bytes = allocation_bytes,
             logical_bytes = size,
             local_budget_bytes = memory.map(|m| m[0]),
             local_usage_bytes = memory.map(|m| m[1]),
-            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 80 / 100),
+            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 97 / 100),
             card_live_bytes = card_live,
             mapped_live_bytes = mapped_live,
             per_path_cap_bytes = most,
@@ -930,13 +930,13 @@ fn window_room_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReserva
         return Ok(None);
     }
     let memory = host.video_memory();
-    if !reserve_local_vram(memory, allocation_bytes, 80, false) {
+    if !reserve_local_vram(memory, allocation_bytes, 97, true) {
         tracing::warn!(
             requested_bytes = allocation_bytes,
             logical_bytes = size,
             local_budget_bytes = memory.map(|m| m[0]),
             local_usage_bytes = memory.map(|m| m[1]),
-            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 80 / 100),
+            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 97 / 100),
             card_live_bytes = card_live,
             mapped_live_bytes = mapped_live,
             per_path_cap_bytes = most,
