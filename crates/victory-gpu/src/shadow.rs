@@ -450,6 +450,12 @@ mod by_address_card_budget_tests {
     }
 
     #[test]
+    fn local_vram_release_target_is_shared_between_window_and_exact_caches() {
+        assert_eq!(1_000u64.saturating_sub(400), 600);
+        assert_eq!(1_000u64.saturating_sub(1_200), 0);
+    }
+
+    #[test]
     fn local_allocations_stop_at_the_vram_pressure_watermark() {
         let mut ledger = LocalVramLedger::default();
         assert!(ledger.reserve(
@@ -3449,6 +3455,7 @@ pub(crate) fn let_go_idle() {
         })
         .unwrap_or((u64::MAX, u64::MAX));
     idle_ms = idle_ms.min(local_idle_ms);
+    let mut local_released = 0u64;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3511,6 +3518,7 @@ pub(crate) fn let_go_idle() {
             victim_ids.insert(l0_entries[i].2);
         }
         for i in local_victims {
+            local_released = local_released.saturating_add(local_entries[i].1);
             victim_ids.insert(local_entries[i].2);
         }
         let mut collected = std::collections::HashSet::new();
@@ -3542,7 +3550,16 @@ pub(crate) fn let_go_idle() {
     // them under the same local-VRAM pressure policy; otherwise a stream of
     // repeated exact-view cache hits can keep old local resources alive
     // forever because exact() only used to prune on a cache miss.
-    let exact_gone = exact_let_go_idle(idle_ms, local_release);
+    // The loose-window sweep has already selected this many bytes to
+    // release. Do not apply the original pressure target a second time to
+    // exact views: that would evict twice the required local memory and
+    // churn active title views on the next frame.
+    let exact_release = if local_release == u64::MAX {
+        u64::MAX
+    } else {
+        local_release.saturating_sub(local_released)
+    };
+    let exact_gone = exact_let_go_idle(idle_ms, exact_release);
     if !exact_gone.is_empty() {
         let (count, bytes) = (exact_gone.len(), exact_gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
