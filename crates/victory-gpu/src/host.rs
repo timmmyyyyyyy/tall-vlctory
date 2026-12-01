@@ -1268,7 +1268,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 fn local_vram_admission_percent_for(dedicated_vram: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
-        95
+        100
     } else {
         crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT
     }
@@ -1287,8 +1287,8 @@ mod local_vram_admission_tests {
     #[test]
     fn sixteen_gib_adapters_preserve_live_wddm_budget_headroom() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(local_vram_admission_percent_for(16 * GIB), 95);
-        assert_eq!(local_vram_admission_percent_for(15 * GIB), 95);
+        assert_eq!(local_vram_admission_percent_for(16 * GIB), 100);
+        assert_eq!(local_vram_admission_percent_for(15 * GIB), 100);
         assert_eq!(local_vram_admission_percent_for(17 * GIB), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
         assert_eq!(local_vram_admission_percent_for(8 * GIB), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
     }
