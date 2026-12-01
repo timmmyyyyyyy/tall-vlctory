@@ -2562,25 +2562,51 @@ mod allocation_costs {
 
 #[cfg(test)]
 mod staging_retention_tests {
+    use super::staging_idle_ms;
+
     #[test]
-    fn texture_staging_idle_cache_follows_non_local_budget_pressure() {
+    fn discrete_staging_retention_honors_the_one_gib_effective_l0_cap() {
         const GIB: u64 = 1 << 30;
-        let memory = |percent: u64| Some([16 * GIB, 8 * GIB, 16 * GIB, 16 * GIB * percent / 100]);
-        // With 256 GiB of RAM, the 90% DXGI budget is the tighter
-        // host-visible limit (14.4 GiB), so the 75% retention tier is
-        // reachable before the 85%-of-effective-limit pressure watermark.
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(50), false, false, false), 10_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(75), false, false, false), 5_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(76), false, false, false), 5_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(80), false, true, false), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(87), false, false, false), 2_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(95), false, false, false), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), None, false, true, false), 1_000);
-        // The effective 8 GiB host-visible cap triggers cleanup even when
-        // the DXGI non-local segment itself is only 25% occupied.
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), Some([16 * GIB, 8 * GIB, 32 * GIB, 7 * GIB]), false, true, false), 1_000);
-        assert_eq!(super::staging_idle_ms(None, memory(25), false, false, false), 10_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(25), false, false, true), 1_000);
+        const MIB: u64 = 1 << 20;
+        // DXGI advertises 32 GiB, but the discrete adapter's effective
+        // host-visible cap is 1 GiB. The 85% pressure watermark therefore
+        // arrives while DXGI reports only about 2.5% non-local usage.
+        let memory = |used| Some([16 * GIB, 8 * GIB, 32 * GIB, used]);
+        assert_eq!(
+            staging_idle_ms(Some(64 * GIB), memory(800 * MIB), false, false, false),
+            10_000,
+        );
+        assert_eq!(
+            staging_idle_ms(Some(64 * GIB), memory(871 * MIB), false, true, false),
+            1_000,
+        );
+        // High non-local usage must still force immediate cache trimming.
+        assert_eq!(
+            staging_idle_ms(Some(64 * GIB), memory(6 * GIB), false, true, false),
+            1_000,
+        );
+        assert_eq!(
+            staging_idle_ms(Some(64 * GIB), None, false, true, false),
+            1_000,
+        );
+        assert_eq!(staging_idle_ms(None, memory(800 * MIB), false, false, false), 2_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(800 * MIB), false, false, true), 1_000);
+    }
+
+    #[test]
+    fn uma_staging_retention_uses_the_shared_local_memory_pool() {
+        const GIB: u64 = 1 << 30;
+        let memory = |used| Some([64 * GIB, used, 0, 0]);
+        // UMA uses half of physical RAM as its host-visible cap; pressure
+        // trims CPU-visible staging even when the non-local segment is absent.
+        assert_eq!(
+            staging_idle_ms(Some(64 * GIB), memory(20 * GIB), true, false, false),
+            10_000,
+        );
+        assert_eq!(
+            staging_idle_ms(Some(64 * GIB), memory(28 * GIB), true, true, false),
+            1_000,
+        );
     }
 }
 
