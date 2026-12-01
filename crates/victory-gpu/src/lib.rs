@@ -50,8 +50,10 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+#[allow(dead_code)] // Dormant opt-in implementation; no production caller currently enables it.
 mod inplace;
 #[cfg(windows)]
+#[allow(dead_code)] // Dormant renderer-port implementation; retained for its opt-in path.
 mod port;
 #[cfg(windows)]
 mod port_cbv;
