@@ -47,6 +47,12 @@ const MOST: u64 = 512 << 20;
 /// Our buffers are made in sizes of powers of two from this on.
 const LEAST: u64 = 4 << 20;
 
+/// The idle-slot cache is bounded independently by count and local-VRAM
+/// bytes. A burst of concurrent submissions must not pin one bounce buffer
+/// per worker forever after those submissions have completed.
+const FREE_SLOTS: usize = 8;
+const FREE_BYTES: u64 = 512 << 20;
+
 /// One submission's: a copy list and our buffer in the card's memory.
 pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
@@ -76,6 +82,22 @@ struct Queue {
 
 // SAFETY: as `Slot`.
 unsafe impl Send for Queue {}
+
+fn free_cache_fits(count: usize, bytes: u64, next: u64) -> bool {
+    count < FREE_SLOTS && bytes.checked_add(next).is_some_and(|total| total <= FREE_BYTES)
+}
+
+/// Return a completed slot to the bounded cache, or drop its resources and
+/// local-VRAM reservation once the cache is full.
+fn keep_free(queue: &mut Queue, slot: Slot) {
+    let bytes = queue.free.iter().fold(0u64, |sum, cached| {
+        sum.saturating_add(cached.bounce.as_ref().map_or(0, |bounce| bounce.1))
+    });
+    let next = slot.bounce.as_ref().map_or(0, |bounce| bounce.1);
+    if free_cache_fits(queue.free.len(), bytes, next) {
+        queue.free.push(slot);
+    }
+}
 
 /// `None` inside: none could be made (then nothing goes this way).
 static QUEUE: Mutex<Option<Option<Queue>>> = Mutex::new(None);
@@ -161,7 +183,7 @@ pub(super) unsafe fn send(
         slot.bounce = None;
         slot._reservation = None;
         let Some((made, reservation)) = host.uav_buffer_reserved(size) else {
-            q.free.push(slot);
+            keep_free(q, slot);
             STATS[3].fetch_add(1, Relaxed);
             return None;
         };
@@ -202,7 +224,7 @@ pub(super) unsafe fn send(
             // Retain them until process exit rather than recycle live memory.
             std::mem::forget(slot);
         } else {
-            q.free.push(slot);
+            keep_free(q, slot);
         }
         STATS[3].fetch_add(1, Relaxed);
         return None;
@@ -248,7 +270,7 @@ pub(super) unsafe fn send(
 pub(super) fn give_back(slot: Slot) {
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
-        q.free.push(slot);
+        keep_free(q, slot);
     }
 }
 
@@ -261,5 +283,18 @@ pub(super) fn line(frames: f64) {
              {copies:.0} ranges, {:.1} MB; {before:.1} submissions sent up on the drawing queue (too big, or nothing to send with)",
             bytes / 1048576.0
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{free_cache_fits, FREE_BYTES, FREE_SLOTS};
+
+    #[test]
+    fn idle_slot_cache_is_bounded_by_bytes_and_count() {
+        assert!(free_cache_fits(0, 0, FREE_BYTES));
+        assert!(!free_cache_fits(1, FREE_BYTES, 1));
+        assert!(!free_cache_fits(FREE_SLOTS, 0, 0));
+        assert!(!free_cache_fits(0, u64::MAX, 1));
     }
 }
