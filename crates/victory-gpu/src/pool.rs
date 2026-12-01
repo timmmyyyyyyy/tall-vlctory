@@ -505,6 +505,12 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// Allocation bytes currently occupied by texture pieces in the pooled
+/// DEFAULT heaps. The full heap blocks are reported separately by memory().
+pub(crate) fn held_texture_bytes() -> u64 {
+    HELD.load(Ordering::Relaxed)
+}
+
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {

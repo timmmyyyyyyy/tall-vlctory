@@ -494,8 +494,24 @@ fn display_gib(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "N/A".to_owned(), |n| format!("{:.1}", gib(n)))
 }
 
+/// DXGI QueryVideoMemoryInfo::CurrentUsage is this process's usage, not the
+/// adapter-wide total shown by Task Manager's GPU performance graph.
 fn near_vram_budget(used: u64, dxgi_budget: u64) -> bool {
     dxgi_budget != 0 && used as f64 / dxgi_budget as f64 >= 0.92
+}
+
+/// Count full backing heaps for pooled textures plus filled textures that
+/// use their own committed allocations. filled_tex includes both groups:
+/// max(pool, filled) drops committed textures when the pool blocks are larger.
+fn texture_vram_bytes(
+    filled_tex: u64,
+    pool_bytes: u64,
+    pool_held_bytes: u64,
+    tiled_bytes: u64,
+) -> u64 {
+    pool_bytes
+        .saturating_add(filled_tex.saturating_sub(pool_held_bytes))
+        .saturating_add(tiled_bytes)
 }
 
 fn video_memory_lines(
@@ -505,7 +521,7 @@ fn video_memory_lines(
 ) -> [String; 2] {
     [
         format!(
-            "LOCAL {} | DXGI {} GiB",
+            "PROC LOCAL {} | DXGI {} GiB",
             display_gib(local.map(|s| s.0)),
             display_gib(local.map(|s| s.1)),
         ),
@@ -823,7 +839,12 @@ impl Panel {
         let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
         let rt_bytes = all_tex.saturating_sub(filled_tex);
         let pool_bytes = crate::pool::memory()[0] << 20;
-        let tex_bytes = filled_tex.max(pool_bytes) + crate::tiles::given_total();
+        let tex_bytes = texture_vram_bytes(
+            filled_tex,
+            pool_bytes,
+            crate::pool::held_texture_bytes(),
+            crate::tiles::given_total(),
+        );
         let [buf_bytes, bvh_bytes] = crate::shadow::vram_breakdown();
         let known = rt_bytes + tex_bytes + buf_bytes + bvh_bytes;
         let other = local.map(|s| s.CurrentUsage.saturating_sub(known));
@@ -986,14 +1007,28 @@ mod tests {
     #[test]
     fn video_memory_keeps_budget_capacity_and_usage_distinct() {
         let lines = video_memory_lines(Some((17 << 30, 12 << 30)), Some(16 << 30), Some(1 << 29));
-        assert_eq!(lines, ["LOCAL 17.0 | DXGI 12.0 GiB", "DED CAP 16.0 | NON-LOCAL 0.5 GiB"]);
+        assert_eq!(lines, ["PROC LOCAL 17.0 | DXGI 12.0 GiB", "DED CAP 16.0 | NON-LOCAL 0.5 GiB"]);
         let dxgi = video_memory_lines(Some((8 << 30, 7 << 30)), Some(8 << 30), None);
-        assert_eq!(dxgi[0], "LOCAL 8.0 | DXGI 7.0 GiB");
+        assert_eq!(dxgi[0], "PROC LOCAL 8.0 | DXGI 7.0 GiB");
         let width = (BASE_W - 104 - 10) / 12;
         let large = video_memory_lines(Some((512 << 30, 256 << 30)), Some(768 << 30), Some(128 << 30));
         for line in large {
             assert!(line.len() <= width as usize, "{line}");
         }
+    }
+
+    #[test]
+    fn texture_breakdown_counts_pooled_backing_and_committed_textures_separately() {
+        let gib = 1u64 << 30;
+        // 10.9 GiB of pooled blocks, 10.0 GiB occupied by pooled textures,
+        // and 3.8 GiB of independently committed filled textures. The
+        // previous max(pool, filled) calculation reported only 10.9 GiB.
+        assert_eq!(
+            texture_vram_bytes(13_800 * (1 << 20), 10_900 * (1 << 20), 10_000 * (1 << 20), 0),
+            14_700 * (1 << 20),
+        );
+        assert_eq!(texture_vram_bytes(2 * gib, 4 * gib, 2 * gib, 0), 4 * gib);
+        assert_eq!(texture_vram_bytes(0, 0, 0, gib), gib);
     }
 
     #[test]
