@@ -3148,6 +3148,47 @@ fn flying() -> bool {
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
+/// Whether refreshing a mapped GPU_UPLOAD shadow would overwrite bytes that
+/// an earlier in-flight submission may still be reading. Such resources are
+/// written by the CPU directly, so ordinary queue ordering of the new list
+/// cannot protect the previous flight from the concurrent CPU write.
+fn mapped_refresh_in_flight(runs: &[&HostList]) -> bool {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let current: HashSet<usize> = runs
+        .iter()
+        .flat_map(|list| list.deferred().copies.iter())
+        .filter_map(|step| match step {
+            Step::Refresh(shadow, ..) if shadow.mapped() => Some(Arc::as_ptr(shadow) as usize),
+            _ => None,
+        })
+        .collect();
+    if current.is_empty() {
+        return false;
+    }
+
+    let line = line();
+    // A relay may have taken flights out of the queue line while it lands
+    // them. Do not race that in-progress completion either.
+    if line.settling {
+        return true;
+    }
+    line.line.iter().any(|item| {
+        let Late::Run(flight) = item else {
+            return false;
+        };
+        flight.lists.iter().any(|detached| {
+            detached.host().deferred().copies.iter().any(|step| match step {
+                Step::Refresh(shadow, ..) if shadow.mapped() => {
+                    current.contains(&(Arc::as_ptr(shadow) as usize))
+                }
+                _ => false,
+            })
+        })
+    })
+}
+
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
@@ -5992,6 +6033,13 @@ impl Host {
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
+        // GPU_UPLOAD resources are directly CPU-mapped in local VRAM. A
+        // refresh writes that same allocation, so wait only when an earlier
+        // flight retained a refresh of this exact shadow; unrelated flights
+        // remain overlapped.
+        if late && mapped_refresh_in_flight(runs) {
+            self.settle(&mut submitted, WHY_READ);
+        }
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
