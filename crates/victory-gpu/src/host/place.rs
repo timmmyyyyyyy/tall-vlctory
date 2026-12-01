@@ -352,7 +352,7 @@ mod tests {
         let used = || host.video_memory().map_or(0, |m| m[1] >> 20);
         let before = used();
         let t = std::time::Instant::now();
-        let card: Vec<_> = (0..N).map(|_| host.uav_buffer(1 << 16)).collect();
+        let card: Vec<_> = (0..N).map(|_| host.uav_buffer_reserved(1 << 16)).collect();
         let card_us = t.elapsed().as_micros() as f64 / N as f64;
         let after = used();
         let t = std::time::Instant::now();
