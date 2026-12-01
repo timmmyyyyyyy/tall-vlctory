@@ -3156,14 +3156,14 @@ fn mapped_refresh_in_flight(runs: &[&HostList]) -> bool {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    let current: HashSet<usize> = runs
-        .iter()
-        .flat_map(|list| list.deferred().copies.iter())
-        .filter_map(|step| match step {
+    let mut current = HashSet::new();
+    for list in runs {
+        let deferred = list.deferred();
+        current.extend(deferred.copies.iter().filter_map(|step| match step {
             Step::Refresh(shadow, ..) if shadow.mapped() => Some(Arc::as_ptr(shadow) as usize),
             _ => None,
-        })
-        .collect();
+        }));
+    }
     if current.is_empty() {
         return false;
     }
