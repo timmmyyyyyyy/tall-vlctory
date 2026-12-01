@@ -583,8 +583,13 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    let video_memory = host().and_then(|h| h.video_memory());
-    if crate::residency::pressured() || shared_memory_pressured(video_memory) {
+    let (video_memory, uma) = host()
+        .map(|h| (h.video_memory(), h.unified_memory()))
+        .unwrap_or((None, false));
+    let total_physical = ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+    if crate::residency::pressured()
+        || shared_memory_pressured(video_memory, total_physical, uma)
+    {
         // Shared-segment pressure must release idle L0 upload caches too;
         // system-RAM pressure alone does not reveal WDDM's non-local budget.
         trim_spare_chunks();
@@ -600,13 +605,18 @@ fn sweep() {
 /// segment. This is independent of physical-RAM pressure: L0 upload heaps
 /// consume the shared GPU-memory budget even when Windows reports abundant
 /// free system RAM.
-fn shared_memory_pressured(memory: Option<[u64; 4]>) -> bool {
-    match memory {
-        Some([_, _, budget, used]) if budget != 0 => {
-            u128::from(used) * 100 >= u128::from(budget) * 85
-        }
-        _ => false,
-    }
+fn shared_memory_pressured(
+    memory: Option<[u64; 4]>,
+    total_physical: u64,
+    uma: bool,
+) -> bool {
+    let Some([_, _, budget, used]) = memory else {
+        return false;
+    };
+    let Some(limit) = host_visible_memory_limit(budget, total_physical, uma) else {
+        return false;
+    };
+    u128::from(used) * 100 >= limit * 85
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -10462,6 +10472,21 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 
 const HOST_VISIBLE_BUDGET_PERCENT: u64 = 90;
 
+fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
+    if budget == 0 || total_physical == 0 {
+        return None;
+    }
+    let dxgi_limit = u128::from(budget) * u128::from(HOST_VISIBLE_BUDGET_PERCENT) / 100;
+    // A discrete GPU's L0 upload/readback allocations are system RAM, not
+    // spare VRAM. Limit this workload to one eighth of physical RAM rather
+    // than one quarter: on a 64 GiB host the old rule admitted 16 GiB of
+    // shared allocations, which is enough to consume a large part of the
+    // machine's memory and create severe paging pressure. UMA still uses
+    // one half because its local and host memory are the same pool.
+    let host_limit = u128::from(total_physical) / if uma { 2 } else { 8 };
+    Some(dxgi_limit.min(host_limit))
+}
+
 fn host_visible_memory_fits(
     budget: u64,
     used: u64,
@@ -10469,15 +10494,11 @@ fn host_visible_memory_fits(
     total_physical: u64,
     uma: bool,
 ) -> bool {
-    if budget == 0 || total_physical == 0 {
-        return false;
-    }
-    let dxgi_limit = u128::from(budget) * u128::from(HOST_VISIBLE_BUDGET_PERCENT) / 100;
-    let host_limit = u128::from(total_physical) / if uma { 2 } else { 4 };
-    let limit = dxgi_limit.min(host_limit);
-    u128::from(used)
-        .checked_add(u128::from(requested))
-        .is_some_and(|projected| projected <= limit)
+    host_visible_memory_limit(budget, total_physical, uma).is_some_and(|limit| {
+        u128::from(used)
+            .checked_add(u128::from(requested))
+            .is_some_and(|projected| projected <= limit)
+    })
 }
 
 fn host_visible_memory_segment(
@@ -12135,14 +12156,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn host_visible_allocations_preserve_dxgi_and_system_memory_budgets() {
         const GIB: u64 = 1 << 30;
-        assert!(super::host_visible_memory_fits(16 * GIB, 8 * GIB, 6 * GIB, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(16 * GIB, 8 * GIB, 7 * GIB, 64 * GIB, false));
+        // Discrete GPU: 1/8 of 64 GiB = 8 GiB, further bounded by DXGI.
+        assert!(super::host_visible_memory_fits(16 * GIB, 1 * GIB, 6 * GIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(16 * GIB, 2 * GIB, 7 * GIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, 15 * GIB, 1, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(0, 0, 1, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, u64::MAX, 1, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(64 * GIB, 12 * GIB, 5 * GIB, 64 * GIB, false));
-        assert!(super::host_visible_memory_fits(64 * GIB, 8 * GIB, 8 * GIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(64 * GIB, 4 * GIB, 5 * GIB, 64 * GIB, false));
+        assert!(super::host_visible_memory_fits(64 * GIB, 4 * GIB, 4 * GIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(64 * GIB, 0, 1, 0, false));
+        // UMA: 1/2 of 32 GiB = 16 GiB.
         assert!(super::host_visible_memory_fits(64 * GIB, 8 * GIB, 8 * GIB, 32 * GIB, true));
         assert!(!super::host_visible_memory_fits(64 * GIB, 8 * GIB, 9 * GIB, 32 * GIB, true));
     }
@@ -12231,12 +12254,32 @@ mod shared_memory_pressure_tests {
     use super::shared_memory_pressured;
 
     #[test]
-    fn shared_segment_pressure_is_independent_of_local_vram() {
+    fn shared_segment_pressure_uses_the_effective_host_visible_cap() {
         const GIB: u64 = 1 << 30;
-        assert!(!shared_memory_pressured(Some([16 * GIB, 15 * GIB, 32 * GIB, 20 * GIB])));
-        assert!(shared_memory_pressured(Some([16 * GIB, 2 * GIB, 32 * GIB, 28 * GIB])));
-        assert!(shared_memory_pressured(Some([16 * GIB, 2 * GIB, 8 * GIB, 7 * GIB])));
-        assert!(!shared_memory_pressured(None));
-        assert!(!shared_memory_pressured(Some([16 * GIB, 2 * GIB, 0, 0])));
+        // On a 64 GiB discrete-GPU host the cap is 8 GiB, even if DXGI
+        // advertises a much larger non-local budget.
+        assert!(!shared_memory_pressured(
+            Some([16 * GIB, 15 * GIB, 32 * GIB, 6 * GIB]),
+            64 * GIB,
+            false,
+        ));
+        assert!(shared_memory_pressured(
+            Some([16 * GIB, 2 * GIB, 32 * GIB, 7 * GIB]),
+            64 * GIB,
+            false,
+        ));
+        assert!(shared_memory_pressured(
+            Some([16 * GIB, 2 * GIB, 8 * GIB, 7 * GIB]),
+            64 * GIB,
+            false,
+        ));
+        assert!(!shared_memory_pressured(None, 64 * GIB, false));
+        assert!(!shared_memory_pressured(Some([16 * GIB, 2 * GIB, 0, 0]), 64 * GIB, false));
+        // UMA's larger shared pool follows its separate half-RAM limit.
+        assert!(shared_memory_pressured(
+            Some([16 * GIB, 2 * GIB, 64 * GIB, 28 * GIB]),
+            64 * GIB,
+            true,
+        ));
     }
 }
