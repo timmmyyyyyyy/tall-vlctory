@@ -3090,6 +3090,7 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
+    #[cfg(test)]
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         self.raw_at_with_owner(index, buffer, offset, len, None);
     }
