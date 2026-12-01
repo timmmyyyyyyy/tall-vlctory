@@ -6297,7 +6297,7 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod exact_shadow_admission_tests {
-    use super::{card_compare_size_supported, card_copy_required, exact_bytes_fit};
+    use super::{CARD_COMPARE_MAX_BYTES, card_compare_size_supported, card_copy_required, exact_bytes_fit};
 
     #[test]
     fn exact_shadows_obey_live_byte_budget() {
