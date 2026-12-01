@@ -151,15 +151,14 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// keeps up to 768 MiB normally and zero while the effective shared-memory
 /// admission budget is pressured.
 fn kept() -> u64 {
-    if on_card() {
-        return 256 << 20;
-    }
     let (video_memory, uma) = crate::host::host()
         .map(|host| (host.video_memory(), host.unified_memory()))
         .unwrap_or((None, false));
     let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
-    if crate::host::shared_memory_pressured(video_memory, total_physical, uma) {
+    if crate::host::shared_memory_pressured(video_memory, total_physical, uma) && (!on_card() || uma) {
         0
+    } else if on_card() {
+        256 << 20
     } else {
         768 << 20
     }
