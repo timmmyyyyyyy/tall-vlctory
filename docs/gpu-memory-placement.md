@@ -40,9 +40,14 @@ readback resource paired with it.
 ## Loose title-memory windows
 
 Windows outside registered title buffers (for example, title-owned vertex,
-index, and constant data) use a DEFAULT-heap local copy when admitted by
-`VICTORY_CARD_WINDOWS_MB` and the live local-VRAM budget. If the CPU staging
-mirror cannot be admitted, the local side is released.
+index, and constant data) try local placement before any direct in-place
+mapping. They first try a CPU-write/GPU-read GPU_UPLOAD resource when admitted
+by `VICTORY_WINDOWS_BAR_MB` (512 MiB by default), then a DEFAULT-heap local
+copy when admitted by `VICTORY_CARD_WINDOWS_MB` (512 MiB by default) and the
+live local-VRAM budget. Direct renderer-port/in-place mappings are considered
+only after both local paths decline the window and the policy permits an L0
+backing. If the CPU staging mirror for a DEFAULT-heap copy cannot be admitted,
+the local side is released.
 
 There are three distinct outcomes:
 
@@ -59,10 +64,12 @@ when the configured window cap is full. When a local window is required,
 direct in-place/renderer-port mappings are skipped because they do not pass
 through the local-VRAM admission path.
 
-The optional `VICTORY_WINDOWS_BAR_MB` path uses a GPU_UPLOAD heap only when
-the adapter reports GPU-upload support and the local budget admits it. On a
-discrete adapter, GPU_UPLOAD is CPU-write optimized and GPU-resident; it is
-not a CPU-readback path.
+The `VICTORY_WINDOWS_BAR_MB` path uses a GPU_UPLOAD heap only when the
+adapter reports GPU-upload support and the local budget admits it; its default
+cap is 512 MiB, and setting it to 0 disables it. These windows are CPU-written
+and shader-read-only, so their GPU_UPLOAD resources do not request unordered
+access. On a discrete adapter, GPU_UPLOAD is CPU-write optimized and
+GPU-resident; it is not a CPU-readback path.
 
 ## Intentional L0 resources
 
