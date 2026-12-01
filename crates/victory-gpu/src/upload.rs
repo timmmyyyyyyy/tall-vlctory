@@ -26,8 +26,9 @@ const MAX_ARENA_BYTES: usize = 3 << 30;
 
 struct Arena {
     at: usize,
-    /// Per block whether it is handed out.
-    taken: Vec<bool>,
+    /// Per block, the first block's index plus one for its owning allocation;
+    /// zero means free. Adjacent allocations must remain distinguishable.
+    owners: Vec<usize>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -47,10 +48,10 @@ fn low() -> bool {
 }
 
 /// The first place of `n` free blocks side by side.
-fn gap(taken: &[bool], n: usize) -> Option<usize> {
+fn gap(owners: &[usize], n: usize) -> Option<usize> {
     let mut free = 0;
-    for (i, &t) in taken.iter().enumerate() {
-        free = if t { 0 } else { free + 1 };
+    for (i, &owner) in owners.iter().enumerate() {
+        free = if owner != 0 { 0 } else { free + 1 };
         if free == n {
             return Some(i + 1 - n);
         }
@@ -60,12 +61,27 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
 
 fn retained_arena_bytes(arenas: &[Arena]) -> Option<usize> {
     arenas.iter().try_fold(0usize, |total, arena| {
-        total.checked_add(arena.taken.len().checked_mul(BLOCK)?)
+        total.checked_add(arena.owners.len().checked_mul(BLOCK)?)
     })
 }
 
 fn can_add_arena(retained: usize, requested: usize) -> bool {
     retained.checked_add(requested).is_some_and(|total| total <= MAX_ARENA_BYTES)
+}
+
+/// The exact allocation span containing a block, without absorbing a
+/// neighbouring allocation that happens to be adjacent in the arena.
+fn allocation_span(owners: &[usize], index: usize) -> Option<(usize, usize)> {
+    let owner = *owners.get(index)?;
+    if owner == 0 {
+        return None;
+    }
+    let first = owner - 1;
+    if owners.get(first) != Some(&owner) {
+        return None;
+    }
+    let blocks = owners[first..].iter().take_while(|&&other| other == owner).count();
+    (blocks > 0).then_some((first, blocks))
 }
 
 /// A committed, write-watched title-address range that is released unless
@@ -147,7 +163,7 @@ impl Upload {
         }
         let n = len.max(1).div_ceil(BLOCK);
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
+        let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.owners, n)?)));
         let (a, first) = match found {
             Some(place) => place,
             None => {
@@ -171,12 +187,12 @@ impl Upload {
                 let at = reserve(bytes)?;
                 crate::shadow::register(at, at as u64, bytes as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
+                arenas.push(Arena { at, owners: vec![0; blocks] });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
-        arena.taken[first..first + n].fill(true);
+        arena.owners[first..first + n].fill(first + 1);
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -195,9 +211,12 @@ impl Drop for Upload {
     fn drop(&mut self) {
         let Kind::Low(at, len) = self.0 else { return };
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
+        if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.owners.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
-            arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+            let end = first + len.max(1).div_ceil(BLOCK);
+            if arena.owners.get(first) == Some(&(first + 1)) {
+                arena.owners[first..end].fill(0);
+            }
         }
     }
 }
@@ -206,10 +225,10 @@ impl Drop for Upload {
 /// [`BLOCK`]s).
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
-    let arena = arenas.iter().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&address))?;
-    let first = (address - arena.at) / BLOCK;
-    let n = arena.taken[first..].iter().take_while(|t| **t).count();
-    (n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
+    let arena = arenas.iter().find(|a| (a.at..a.at + a.owners.len() * BLOCK).contains(&address))?;
+    let index = (address - arena.at) / BLOCK;
+    let (first, n) = allocation_span(&arena.owners, index)?;
+    Some((arena.at + first * BLOCK, n * BLOCK))
 }
 
 #[cfg(test)]
@@ -226,8 +245,8 @@ mod tests {
     #[test]
     fn retained_upload_arena_bytes_are_summed_without_overflow() {
         let arenas = [
-            Arena { at: 0, taken: vec![false; 4] },
-            Arena { at: 4 * BLOCK, taken: vec![false; 8] },
+            Arena { at: 0, owners: vec![0; 4] },
+            Arena { at: 4 * BLOCK, owners: vec![0; 8] },
         ];
         assert_eq!(retained_arena_bytes(&arenas), Some(12 * BLOCK));
     }
@@ -297,6 +316,17 @@ mod tests {
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
         drop(b);
+    }
+
+    #[test]
+    fn adjacent_upload_allocations_keep_distinct_spans() {
+        let owners = [1, 1, 3, 3, 5, 0];
+        assert_eq!(allocation_span(&owners, 0), Some((0, 2)));
+        assert_eq!(allocation_span(&owners, 1), Some((0, 2)));
+        assert_eq!(allocation_span(&owners, 2), Some((2, 2)));
+        assert_eq!(allocation_span(&owners, 3), Some((2, 2)));
+        assert_eq!(allocation_span(&owners, 4), Some((4, 1)));
+        assert_eq!(allocation_span(&owners, 5), None);
     }
 
     #[test]
