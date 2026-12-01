@@ -132,7 +132,9 @@ pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
 /// A submission's look at what it sends up, until it has run.
 pub(super) struct Looks {
     found: (ID3D12Resource, usize),
+    _found_local_reservation: crate::shadow::LocalVramReservation,
     _bytes: ID3D12Resource,
+    _bytes_local_reservation: crate::shadow::LocalVramReservation,
     /// Per answer: the copy, and the bytes looked at.
     of: Vec<(std::sync::Arc<Shadow>, usize)>,
 }
@@ -172,9 +174,15 @@ pub(super) fn record(
         return None;
     }
     let pass = pass(host)?;
-    let (bytes, to) = host.shared_buffer(total.min(MOST) as u64)?;
+    // Both resources are directly bound as shader SRV/UAV. They must live
+    // in the adapter-local GPU_UPLOAD heap, not shared_buffer's L0 heap:
+    // an L0 UAV here makes this diagnostic's dispatches execute against
+    // system memory and can itself trigger non-local migration under load.
+    let (bytes, to, bytes_local_reservation) =
+        host.mapped_card_buffer_reserved(total.min(MOST) as u64, false)?;
     let size = (all.len() as u64 * ANSWER).next_multiple_of(256);
-    let (found, answers) = host.shared_buffer(size)?;
+    let (found, answers, found_local_reservation) =
+        host.mapped_card_buffer_reserved(size, true)?;
     // SAFETY: mappings of the sizes asked for; an open list, whose compute
     // state is set whole by what follows; live buffers, the ranges in them.
     unsafe {
@@ -205,7 +213,9 @@ pub(super) fn record(
     }
     Some(Looks {
         found: (found, answers as usize),
+        _found_local_reservation: found_local_reservation,
         _bytes: bytes,
+        _bytes_local_reservation: bytes_local_reservation,
         of: all.into_iter().map(|(s, t)| (s, t.was.len())).collect(),
     })
 }
@@ -530,7 +540,11 @@ fn look(host: &Host) -> Option<u64> {
         return Some(0);
     }
     let size = (pieces.len() as u64 * ANSWER).next_multiple_of(256);
-    let (found, answers) = host.shared_buffer(size)?;
+    // This resource is bound as a root UAV by the comparison shader.
+    // Keep it in adapter-local GPU_UPLOAD memory, not the L0 shared-buffer
+    // heap, so the diagnostic does not create shader-visible system RAM.
+    let (found, answers, _found_local_reservation) =
+        host.mapped_card_buffer_reserved(size, true)?;
     // SAFETY: a mapping of that size.
     unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
     run(host, |list| {
