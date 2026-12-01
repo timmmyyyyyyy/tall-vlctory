@@ -2401,7 +2401,7 @@ impl HostHeap {
             };
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
-                self.keep(slot, kept);
+                self.keep_made(slot, Some(kept));
                 remade += 1;
             }
         }
@@ -2625,7 +2625,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
-                self.keep(f.index, kept);
+                self.keep_made(f.index, Some(kept));
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3050,7 +3050,7 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        self.keep_made(index, resource.map(Kept::bare));
+        self.keep_made(index, resource.map(|resource| Kept::bare(Some(resource))));
     }
 
     /// Keeps both the COM resource and its owner wrapper until the slot is
@@ -5940,7 +5940,7 @@ mod tests {
             View::Placed(false, resource, desc)
         };
         let width = |v: &View| {
-            let made = make(v, at).expect("a view").expect("a buffer");
+            let made = make(v, at).expect("a view").resource.expect("a buffer");
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
@@ -5961,7 +5961,7 @@ mod tests {
         let made = make(&v, at);
         let refreshed = buffer_copy(&v);
         crate::shadow::unregister(key, start);
-        let made = made.expect("a view").expect("a buffer");
+        let made = made.expect("a view").resource.expect("a buffer");
         let (copy, address, bytes) = refreshed.unwrap();
         assert_eq!((address, bytes), (start + 456, 3 * 456));
         assert_eq!(made, copy.buffer, "the descriptor and refresh share a copy");
