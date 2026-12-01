@@ -210,13 +210,27 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 }
 
 /// The submission has run.
+fn trim_smallest_over_budget<T>(
+    items: &mut Vec<T>,
+    limit: u64,
+    size: impl Fn(&T) -> u64,
+) {
+    // Largest first; discard from the end so the most useful reusable
+    // buffers survive when the cache reaches its byte limit.
+    items.sort_by_key(|item| std::cmp::Reverse(size(item)));
+    let mut bytes = items.iter().fold(0u64, |sum, item| sum.saturating_add(size(item)));
+    while bytes > limit {
+        let Some(item) = items.pop() else {
+            break;
+        };
+        bytes = bytes.saturating_sub(size(&item));
+    }
+}
+
 pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
-    }
+    trim_smallest_over_budget(&mut spare, kept(), |memory| memory.size);
 }
 
 fn trim_spare_inner() {
@@ -415,7 +429,7 @@ impl Own {
 
 #[cfg(test)]
 mod allocation_size_tests {
-    use super::send_allocation_size;
+    use super::{send_allocation_size, trim_smallest_over_budget};
 
     #[test]
     fn send_upload_capacity_uses_four_mib_steps_not_power_of_two_doubling() {
@@ -425,5 +439,26 @@ mod allocation_size_tests {
         assert_eq!(send_allocation_size((15 << 20) + 1), 16 << 20);
         assert_eq!(send_allocation_size((16 << 20) + 1), 20 << 20);
         assert_eq!(send_allocation_size(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn send_cache_discards_smallest_buffers_first() {
+        let mut sizes = vec![200, 600];
+        trim_smallest_over_budget(&mut sizes, 768, |size| *size);
+        assert_eq!(sizes, vec![600]);
+    }
+
+    #[test]
+    fn send_cache_drops_a_single_buffer_larger_than_its_limit() {
+        let mut sizes = vec![900];
+        trim_smallest_over_budget(&mut sizes, 768, |size| *size);
+        assert!(sizes.is_empty());
+    }
+
+    #[test]
+    fn send_cache_byte_accounting_saturates() {
+        let mut sizes = vec![u64::MAX, 1];
+        trim_smallest_over_budget(&mut sizes, 768, |size| *size);
+        assert!(sizes.is_empty());
     }
 }
