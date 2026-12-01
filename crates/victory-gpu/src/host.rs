@@ -10489,7 +10489,15 @@ fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
     const RESERVE: u64 = 512 << 20;
     const TARGET: u64 = 15 * GIB + (512 << 20);
     if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
-        dedicated_vram.saturating_sub(RESERVE).min(TARGET)
+        // Adapter descriptors report slightly less than the marketed 16 GiB
+        // capacity (for example, 15,679 MiB after subtracting the reserve).
+        // Do not subtract the reserve when the physical allocation is already
+        // large enough to sustain the requested 15.5 GiB compatibility budget.
+        if dedicated_vram >= TARGET {
+            TARGET
+        } else {
+            dedicated_vram.saturating_sub(RESERVE)
+        }
     } else {
         dxgi_budget
     }
@@ -11901,8 +11909,12 @@ mod local_vram_budget_tests {
     #[test]
     fn sixteen_gib_card_gets_a_15_point_5_gib_admission_budget() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 15 * GIB + (512 << 20));
-        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 15 * GIB + (512 << 20));
+        let target = 15 * GIB + (512 << 20);
+        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), target);
+        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), target);
+        // Regression: DXGI's adapter descriptor reports 15,679 MiB on this
+        // nominal 16 GiB card. Subtracting 512 MiB again underbudgets it.
+        assert_eq!(local_vram_budget(11 * GIB, 15_679 * (1 << 20)), target);
     }
 
     #[test]
