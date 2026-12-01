@@ -10472,7 +10472,7 @@ fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     const RESERVE: u64 = 512 << 20;
     const TARGET: u64 = 15 * GIB + (512 << 20);
-    if dedicated_vram >= 15 * GIB && dedicated_vram < 17 * GIB {
+    if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
         dedicated_vram.saturating_sub(RESERVE).min(TARGET)
     } else {
         dxgi_budget
