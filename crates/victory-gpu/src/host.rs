@@ -7512,14 +7512,27 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// A mapped upload-heap buffer of `size` bytes, alive until the list
+    /// is reset. CPU-filled uploads are read by the GPU, not written by it,
+    /// so they must use an UPLOAD heap even when card steps are enabled.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = host.upload_buffer(size)?;
         name(&buffer, || format!("list upload {size:#x}"));
+        self.deferred().hold_upload(buffer.clone(), size);
+        Some((buffer, data))
+    }
+
+    /// A mapped copy-destination buffer for a fill that card steps may
+    /// execute on the GPU. Unlike ordinary uploads, this needs a CPU-visible
+    /// DEFAULT-like L0 resource in COMMON state; UPLOAD heaps cannot be copy
+    /// destinations. Use it only for the explicit card-fill path.
+    pub(crate) fn upload_card_fill(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let (buffer, data) = if card_steps::stage() > 1 {
+            host.shared_buffer(size)?
+        } else {
+            host.upload_buffer(size)?
+        };
+        name(&buffer, || format!("list card-fill upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
     }
