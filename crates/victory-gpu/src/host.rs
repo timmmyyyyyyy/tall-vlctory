@@ -9381,7 +9381,7 @@ impl Host {
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
-        let _admission = self.admit_non_local(size)?;
+        let (serial, host_admission) = self.admit_non_local(size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -9401,23 +9401,26 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
+        // SAFETY: plain creation of an upload buffer. Keep admission serialized
+        // through creation, but never through residency or mapping work.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+            self.device.CreateCommittedResource(
+                &heap,
+                not_resident(),
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
         };
+        drop(serial);
+        drop(host_admission);
+        let made = made.and_then(|()| {
+            let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+            resident(&self.device, b)?;
+            // Mapping is CPU-side setup and must not serialize other L0 admissions.
+            unsafe { b.Map(0, None, Some(&mut data)) }
+        });
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
@@ -10452,7 +10455,7 @@ impl Host {
     /// Starts in the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
-        let _admission = self.admit_non_local(size)?;
+        let (serial, host_admission) = self.admit_non_local(size)?;
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10477,24 +10480,28 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        // SAFETY: plain creation of a CPU-visible staging buffer. Admission is
+        // serialized only until the committed resource exists; the queue wait
+        // in mapped() must not hold the global admission lock.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+            self.device.CreateCommittedResource(
+                &heap,
+                not_resident(),
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
         };
+        drop(serial);
+        drop(host_admission);
+        let made = made.and_then(|()| {
+            let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+            resident(&self.device, b)?;
+            mapped(&self.device)?;
+            // Mapping is CPU-side setup after the global admission lock is released.
+            unsafe { b.Map(0, None, Some(&mut data)) }
+        });
         #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
