@@ -122,8 +122,8 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 pub(super) struct Memory {
     /// Shader/copy source: always adapter-local on discrete GPUs.
     buffer: ID3D12Resource,
-    /// CPU-written L0 staging for the local DEFAULT resource, absent when
-    /// the CPU writes directly to a GPU_UPLOAD resource.
+    /// L0 compatibility staging for adapters without GPU_UPLOAD; absent when
+    /// the CPU writes directly to adapter-local GPU_UPLOAD memory.
     staging: Option<ID3D12Resource>,
     data: usize,
     size: u64,
@@ -157,18 +157,6 @@ fn shared_cache_limit() -> u64 {
     }
 }
 
-/// Whether the memory lies in the card's memory, written by the CPU through
-/// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
-/// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
-/// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
-/// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
-fn on_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
-}
-
 fn memory(host: &Host, size: u64, needs_shader: bool) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -180,23 +168,19 @@ fn memory(host: &Host, size: u64, needs_shader: bool) -> Option<Memory> {
     // A small 4 MiB step avoids the near-2x capacity waste of power-of-two
     // rounding while still allowing the next similar submission to reuse it.
     let size = send_allocation_size(size);
-    // GPU_UPLOAD is the fast CPU-write path when explicitly requested and
-    // locally admitted. Otherwise, use L0 UPLOAD staging. Only pair metadata
-    // consumed by the scatter shader needs a DEFAULT/L1 companion; long copy
-    // runs can use UPLOAD as an explicit CopyBufferRegion source.
-    let mapped = if on_card() {
-        host.mapped_card_allocation_size(size, false)
-            .and_then(|bytes| {
-                crate::shadow::reserve_local_allocation_with_headroom(
-                    host.video_memory(),
-                    bytes,
-                    crate::shadow::protected_local_vram_headroom(),
-                )
-            })
-            .and_then(|reservation| {
-                host.mapped_card_buffer(size, false)
-                    .map(|(buffer, data)| (buffer, data, reservation))
-            })
+    // CPU-written submission staging belongs in adapter-local GPU_UPLOAD
+    // memory whenever the device supports it. This is the default rather than
+    // an opt-in BAR path: ordinary UPLOAD heaps on a discrete adapter consume
+    // the non-local segment and are precisely the avoidable L0 staging this
+    // path is meant to eliminate.
+    //
+    // If GPU_UPLOAD is supported but local admission fails, do not silently
+    // spill this staging allocation back into L0. Let the send fail so the
+    // caller can defer/retry under the normal memory-pressure policy. L0
+    // UPLOAD remains the compatibility path only for devices without GPU_UPLOAD.
+    let mapped = if host.mapped_card_memory() {
+        let (buffer, data, reservation) = host.mapped_card_buffer_reserved(size, false)?;
+        Some((buffer, data, reservation))
     } else {
         None
     };
@@ -208,7 +192,7 @@ fn memory(host: &Host, size: u64, needs_shader: bool) -> Option<Memory> {
                 let (buffer, reservation) = host.uav_buffer_reserved(size)?;
                 (buffer, Some(staging), data, true, Some(reservation))
             } else {
-                // Copy-only sends need no shader-readable local companion.
+                // Compatibility path for adapters without GPU_UPLOAD.
                 (staging.clone(), Some(staging), data, false, None)
             }
         }
