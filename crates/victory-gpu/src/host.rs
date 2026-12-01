@@ -10609,11 +10609,27 @@ fn next_host_ram_pressure(was: bool, available_physical: u64, available_commit: 
 /// feature is disabled.
 fn refresh_host_ram_pressure(sample: Option<(u64, u64, u64, u64, u64, u64)>) -> bool {
     let was = HOST_RAM_PRESSURED.load(Ordering::Relaxed);
-    let pressured = match sample {
-        Some((_, _, physical, commit, _, _)) => next_host_ram_pressure(was, physical, commit),
-        None => true,
+    let (pressured, sample_values) = match sample {
+        Some((_, _, physical, commit, _, _)) => (
+            next_host_ram_pressure(was, physical, commit),
+            Some((physical, commit)),
+        ),
+        None => (true, None),
     };
     HOST_RAM_PRESSURED.store(pressured, Ordering::Relaxed);
+    if pressured && !was && !crate::residency::on() {
+        if let Some((physical, commit)) = sample_values {
+            tracing::warn!(
+                physical_free_mib = physical >> 20,
+                available_commit_mib = commit >> 20,
+                title_shadow_span_mib = crate::shadow::live_span_bytes() >> 20,
+                texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+                "host RAM pressure: trimming idle host-visible GPU storage without VICTORY_RESIDENCY"
+            );
+        } else {
+            tracing::warn!("host RAM telemetry unavailable: releasing idle host-visible GPU caches");
+        }
+    }
     pressured
 }
 
