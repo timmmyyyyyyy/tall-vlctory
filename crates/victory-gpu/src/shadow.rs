@@ -874,10 +874,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     }
     let memory = host.video_memory();
     // GPU_UPLOAD is adapter-local memory on the supported discrete-GPU path.
-    // Keep a real margin for budget changes; at 99%, one ordinary budget
-    // reduction can leave these BAR-backed resources over budget, where WDDM
-    // may migrate them to system memory and turn every GPU access into a
-    // high-latency transfer.
+    // Keep a 5% margin for budget changes. If GPU_UPLOAD resources push
+    // the local segment over budget, WDDM may migrate them to system memory
+    // and turn every GPU access into a high-latency transfer.
     const LOCAL_ADMISSION_PERCENT: u64 = 95;
     if !reserve_local_vram(memory, allocation_bytes, LOCAL_ADMISSION_PERCENT, true) {
         tracing::debug!(
