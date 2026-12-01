@@ -2415,6 +2415,9 @@ pub(crate) fn trim_shared_spare() {
     send::trim_shared_spare();
     trim_card_fetch_buffer();
     TRIM_RELAY_FETCH.store(true, Ordering::Release);
+    // Pair the notification with the mutex used by the worker's wait, so a
+    // pressure signal cannot land between its flag check and Condvar::wait.
+    let _line = line();
     RELAY_MOVED.notify_all();
 }
 
