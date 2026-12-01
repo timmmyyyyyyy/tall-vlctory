@@ -170,6 +170,30 @@ impl Notes {
         self.read(shard_of(page)).parts_since(page, taken)
     }
 
+    /// Forget write-watch notes for pages [`first`, `last`) after the
+    /// title releases or unmaps that virtual range. The journal is held
+    /// alone, so no part lock is needed and all stale per-page metadata goes.
+    fn forget(&mut self, first: usize, last: usize) -> usize {
+        let shards = shards_of(first, last);
+        let mut removed = 0;
+        for index in 0..SHARDS {
+            if shards & (1u64 << index) == 0 {
+                continue;
+            }
+            let shard = self.0[index].get_mut().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let page = shard.written.range(first..last).next().map(|(&page, _)| page);
+                let Some(page) = page else {
+                    break;
+                };
+                shard.written.remove(&page);
+                shard.parts.remove(&page);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
@@ -225,6 +249,41 @@ impl Notes {
             }
         }
         held
+    }
+}
+
+#[cfg(test)]
+mod note_retention_tests {
+    use super::{Notes, SHARD_SHIFT, WHOLE};
+
+    #[test]
+    fn unmapping_forgets_page_and_partial_write_notes_across_shards() {
+        let first = (SHARD_SHIFT as usize * 2) - 1;
+        let last = first + 4;
+        let mut notes = Notes::new();
+
+        for page in first - 1..=last {
+            notes.note(page, 0b0101, page as u64 + 1);
+        }
+        assert_eq!(notes.range(first, last).len(), 4);
+
+        assert_eq!(notes.forget(first, last), 4);
+        assert!(notes.range(first, last).is_empty());
+        assert_eq!(notes.range(first - 1, last + 1).len(), 2);
+        for page in first..last {
+            assert_eq!(notes.parts_since(page, 0), WHOLE);
+            let shard = notes.0[super::shard_of(page)].get_mut().unwrap_or_else(|e| e.into_inner());
+            assert!(!shard.parts.contains_key(&page), "partial notes for {page} remained");
+        }
+    }
+
+    #[test]
+    fn empty_or_reversed_forget_range_is_a_noop() {
+        let mut notes = Notes::new();
+        notes.note(10, 0b11, 1);
+        assert_eq!(notes.forget(10, 10), 0);
+        assert_eq!(notes.forget(11, 10), 0);
+        assert_eq!(notes.range(10, 11).len(), 1);
     }
 }
 
@@ -3621,6 +3680,20 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// next write to it an access violation nobody takes (`on_write` finds it
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
+/// Remove the write-watch history for a virtual range being released.
+/// Called while the title's mapping is held exclusive, before its address can
+/// be reused for unrelated memory.
+fn forget_writes(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    if first < last {
+        journal_mut().notes.forget(first, last);
+    }
+}
+
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
@@ -3633,6 +3706,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    forget_writes(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3657,10 +3731,14 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
+    if end > at {
+        forget_writes(at, end - at);
+    }
     if len != 0 {
-        forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+        forget_views(at / BLOCK, end.div_ceil(BLOCK));
+    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) && end > at {
+        forget_views(at / BLOCK, end.div_ceil(BLOCK).max(at / BLOCK + 1));
     }
     let mut g = guards();
     let first = at / BLOCK;
@@ -3668,11 +3746,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
     };
-    let end = if len != 0 {
-        at.saturating_add(len).div_ceil(BLOCK)
-    } else {
-        allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
-    };
+    let end = end.div_ceil(BLOCK);
     if noted >= end {
         return;
     }
