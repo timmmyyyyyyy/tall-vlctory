@@ -96,13 +96,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // The default retention cap is zero; an explicit VICTORY_STAGE_POOL_MB
     // opt-in is still bounded by STAGING_KEPT.
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if residency && crate::residency::critical_commit() {
-            0
-        } else if pressure {
-            0
-        } else {
-            limit
-        };
+        let staging_limit = staging_retention_limit(
+            memory,
+            limit,
+            (residency && crate::residency::critical_commit()) || pressure,
+        );
         pool.reclaim(tick, staging_limit, true);
     }
 }
@@ -115,6 +113,22 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
+    }
+}
+
+/// Staging blocks live in the non-local segment. Their retention must follow
+/// that segment's budget, not the adapter-local VRAM watermark used for
+/// texture heaps. Missing/zero shared-budget telemetry is treated
+/// conservatively: do not keep idle system-memory staging blocks.
+fn staging_retention_limit(memory: Option<[u64; 4]>, local_limit: usize, critical: bool) -> usize {
+    if critical {
+        return 0;
+    }
+    match memory {
+        Some([_, _, budget, used]) if budget != 0 && u128::from(used) * 100 < u128::from(budget) * 85 => {
+            local_limit.min(staging_spares())
+        }
+        _ => 0,
     }
 }
 
@@ -864,6 +878,17 @@ mod tests {
         // residency being enabled.
         pool.reclaim(0, SPARE, true);
         assert_eq!(pool.blocks(), SPARE);
+    }
+
+    #[test]
+    fn staging_retention_follows_non_local_not_local_vram_pressure() {
+        let roomy_shared = Some([16 << 30, 15 << 30, 32 << 30, 8 << 30]);
+        let pressured_shared = Some([16 << 30, 2 << 30, 8 << 30, 7 << 30]);
+        assert_eq!(staging_retention_limit(roomy_shared, SPARE_KEPT, false), staging_spares());
+        assert_eq!(staging_retention_limit(pressured_shared, SPARE_KEPT, false), 0);
+        assert_eq!(staging_retention_limit(None, SPARE_KEPT, false), 0);
+        assert_eq!(staging_retention_limit(Some([1, 0, 0, 0]), SPARE_KEPT, false), 0);
+        assert_eq!(staging_retention_limit(roomy_shared, SPARE_KEPT, true), 0);
     }
 
     #[test]
