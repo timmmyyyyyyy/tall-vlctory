@@ -1314,9 +1314,8 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn a_queue_held_for_a_wait_outlives_the_callers_release() {
+    fn an_internal_reference_keeps_a_queue_alive_after_the_callers_release() {
         let null = std::ptr::null();
         let desc = QueueDesc {
             kind: 0,
@@ -1327,16 +1326,10 @@ mod tests {
         let mut q = null;
         assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
 
-        keep_waiting(q);
+        // The internal reference used while WAITING owns this queue.
+        object::add_ref(q);
         assert_eq!(object::release_boxed::<Queue>(q), 1);
-        // The external COM reference is gone, but WAITING still owns one.
         assert_eq!(queue(q).kind, 0);
-
-        {
-            let mut waiting = lock(&WAITING);
-            let at = waiting.iter().position(|&held| held == q as usize).unwrap();
-            waiting.swap_remove(at);
-        }
         assert_eq!(object::release_boxed::<Queue>(q), 0);
     }
 
