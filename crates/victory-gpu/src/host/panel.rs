@@ -469,6 +469,7 @@ struct Snapshot {
     gpu_name: String,
     // Byte counts. A failed query is distinct from a measured zero.
     vram_local: Option<(u64, u64)>, // process usage, OS budget
+    vram_local_budget: Option<u64>,   // effective allocator admission budget
     vram_dedicated: Option<u64>,    // adapter capacity
     vram_shared: Option<u64>,       // process non-local usage
     vram_rt_gb: f64,
@@ -496,6 +497,7 @@ fn display_gib(bytes: Option<u64>) -> String {
 
 fn video_memory_lines(
     local: Option<(u64, u64)>,
+    effective_local_budget: Option<u64>,
     dedicated: Option<u64>,
     shared: Option<u64>,
 ) -> [String; 2] {
@@ -503,7 +505,7 @@ fn video_memory_lines(
         format!(
             "LOCAL {} | BUDGET {} GiB",
             display_gib(local.map(|s| s.0)),
-            display_gib(local.map(|s| s.1)),
+            display_gib(local.map(|s| effective_local_budget.unwrap_or(s.1))),
         ),
         format!("DED CAP {} | SHARED {} GiB", display_gib(dedicated), display_gib(shared)),
     ]
@@ -609,7 +611,12 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     let near_budget = s.vram_local.is_some_and(|(used, budget)| {
         budget != 0 && used as f64 / budget as f64 >= 0.92
     });
-    let [local, capacity] = video_memory_lines(s.vram_local, s.vram_dedicated, s.vram_shared);
+    let [local, capacity] = video_memory_lines(
+        s.vram_local,
+        s.vram_local_budget,
+        s.vram_dedicated,
+        s.vram_shared,
+    );
     c.text_sep(val_x, 196, 2, if near_budget { ORANGE } else { WHITE }, &local);
     c.text_sep(val_x, 216, 2, WHITE, &capacity);
 
@@ -802,6 +809,10 @@ impl Panel {
 
         let private = process_private_bytes();
         let [local, shared] = host.sample_video_memory();
+        // Show the allocator's effective admission budget, not DXGI's volatile
+        // per-process budget. DXGI can cut its reported budget during world
+        // loading while the adapter still has the physical capacity we admit.
+        let effective_local_budget = host.video_memory().map(|memory| memory[0]);
         let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
         let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
         let rt_bytes = all_tex.saturating_sub(filled_tex);
@@ -827,6 +838,7 @@ impl Panel {
             height: self.last_size.1,
             gpu_name,
             vram_local: local.map(|s| (s.CurrentUsage, s.Budget)),
+            vram_local_budget: effective_local_budget,
             vram_dedicated: dedicated,
             vram_shared: shared.map(|s| s.CurrentUsage),
             vram_rt_gb: gib(rt_bytes),
@@ -968,8 +980,16 @@ mod tests {
 
     #[test]
     fn video_memory_keeps_budget_capacity_and_usage_distinct() {
-        let lines = video_memory_lines(Some((17 << 30, 16 << 30)), Some(24 << 30), Some(1 << 29));
-        assert_eq!(lines, ["LOCAL 17.0 | BUDGET 16.0 GiB", "DED CAP 24.0 | SHARED 0.5 GiB"]);
+        let lines = video_memory_lines(
+            Some((17 << 30, 12 << 30)),
+            Some(15 * (1 << 30) + (512 << 20)),
+            Some(16 << 30),
+            Some(1 << 29),
+        );
+        assert_eq!(lines, ["LOCAL 17.0 | BUDGET 15.5 GiB", "DED CAP 16.0 | SHARED 0.5 GiB"]);
+        // Adapters without an override continue to display their live DXGI budget.
+        let dxgi = video_memory_lines(Some((8 << 30, 7 << 30)), None, Some(8 << 30), None);
+        assert_eq!(dxgi[0], "LOCAL 8.0 | BUDGET 7.0 GiB");
         let width = (BASE_W - 104 - 10) / 12;
         let large = video_memory_lines(Some((512 << 30, 256 << 30)), Some(768 << 30), Some(128 << 30));
         for line in large {
@@ -1005,6 +1025,7 @@ mod tests {
             height: 1440,
             gpu_name: "AMD RADEON RX 9070 XT".into(),
             vram_local: Some((11 << 30, 13 << 30)),
+            vram_local_budget: Some(15 * (1 << 30) + (512 << 20)),
             vram_dedicated: Some(16 << 30),
             vram_shared: Some(4 << 30),
             vram_rt_gb: 2.8,
