@@ -139,6 +139,8 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// Unique lease identity for this host heap's page-write history.
     page_write_id: u64,
+    /// Whether this view heap has a placed texture and therefore a page-write list.
+    page_writes_kept: std::sync::atomic::AtomicBool,
     /// Last remap range this heap's texture pass consumed.
     remap_cursor: Mutex<u64>,
     /// Where the raw twins of the title's slots start
@@ -1830,7 +1832,7 @@ mod mirror_later_tests {
 
 impl Drop for HostHeap {
     fn drop(&mut self) {
-        if !self.sampler {
+        if self.page_writes_kept.load(std::sync::atomic::Ordering::Acquire) {
             PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.page_write_id);
         }
     }
@@ -1954,6 +1956,7 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             page_write_id,
+            page_writes_kept: std::sync::atomic::AtomicBool::new(false),
             remap_cursor: Mutex::new(0),
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -1990,12 +1993,6 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
         };
-        // Keep a distinct page-write history for every view heap. A heap
-        // created after an earlier write will make its first texture from
-        // the current bytes, so it needs only writes from this point on.
-        if !sampler {
-            PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).entry(page_write_id).or_default();
-        }
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
@@ -2976,6 +2973,17 @@ impl HostHeap {
             });
             match span {
                 Some((start, end, first, held)) => {
+                    // Register only heaps that actually hold placed textures.
+                    // Take the registry lock before noting the first span: a
+                    // concurrent DirectStorage completion is then either
+                    // before this view exists, or retained for this heap.
+                    if !self.page_writes_kept.load(std::sync::atomic::Ordering::Acquire) {
+                        let mut histories = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+                        if !self.page_writes_kept.load(std::sync::atomic::Ordering::Relaxed) {
+                            histories.entry(self.page_write_id).or_default();
+                            self.page_writes_kept.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
