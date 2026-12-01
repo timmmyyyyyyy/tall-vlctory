@@ -355,16 +355,6 @@ fn release_local_vram(size: u64) {
     LOCAL_VRAM_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).release(size);
 }
 
-/// Reserve a complete on-demand tile heap against the adapter's local
-/// budget. The reservation lives as long as the pool heap, not merely as
-/// long as the texture runs that currently occupy it.
-pub(crate) fn reserve_local_allocation(
-    memory: Option<[u64; 4]>,
-    bytes: u64,
-) -> Option<LocalVramReservation> {
-    reserve_local_allocation_with_headroom(memory, bytes, 0)
-}
-
 /// Reserve a local allocation while preserving space for allocations that
 /// the texture queue has explicitly earmarked for render targets.
 pub(crate) fn reserve_local_allocation_with_headroom(
