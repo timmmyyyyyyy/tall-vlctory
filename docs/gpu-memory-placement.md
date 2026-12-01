@@ -63,7 +63,10 @@ resource, or where it is a transfer resource rather than the shader's main
 working set:
 
 * CPU mirrors paired with local title-buffer/window copies;
-* UPLOAD staging for CPU-to-GPU copies;
+* UPLOAD staging for CPU-to-GPU copies. In the submission-send path,
+  payloads are copied from L0 UPLOAD staging into a DEFAULT/L1 buffer before
+  shader reads or GPU-side copy operations; the up-queue path copies the
+  staging payload into its own local bounce buffer first;
 * READBACK staging for GPU-to-CPU copies;
 * the small by-address fault slots, which shaders write and the CPU drains
   once per frame;
