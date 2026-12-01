@@ -781,17 +781,8 @@ fn discard_window_card_allocation(size: u64, reservation: Option<LocalVramReserv
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)> {
-    let there = window_room_for(size);
-    if let Some((buffer, reservation)) = there {
-        return Some((buffer, Some(reservation)));
-    }
-    if !windows_own() || !cards() {
-        return None;
-    }
-    // Do not put a window's shader-visible copy in L0 when its local
-    // allocation path refused it.
-    None
+fn window_card_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReservation)>, ()> {
+    window_room_for(size)
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -851,32 +842,43 @@ fn windows_own() -> bool {
 }
 
 /// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
+fn window_room_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReservation)>, ()> {
     let most = window_card_most();
     if most == 0 || !cards() {
-        return None;
+        return Ok(None);
     }
-    let host = host()?;
+    let Some(host) = host() else { return Ok(None) };
     if !host.card_ready() {
-        return None;
+        return Ok(None);
     }
-    let allocation_bytes = host.uav_allocation_size(size)?;
+    let allocation_bytes = host.uav_allocation_size(size).ok_or(())?;
+    // A window outside the configured local-copy cap is intentionally left
+    // on the ordinary L0 path. Failure to reserve or create a requested
+    // local allocation is different: the caller must not silently fall back.
+    if !window_card_cap_allows(WINDOW_CARD_BYTES.load(Ordering::Relaxed), allocation_bytes, most) {
+        return Ok(None);
+    }
     if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
-        return None;
+        return Err(());
     }
-    if WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed) + allocation_bytes > most {
+    let live = WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+    if !window_card_cap_allows(live, allocation_bytes, most) {
         WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
-        return None;
+        return Ok(None);
     }
     LOCAL_WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
+    let Some(buffer) = host.uav_buffer(size) else {
         LOCAL_WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
-    }
-    buffer.map(|buffer| (buffer, LocalVramReservation { bytes: allocation_bytes }))
+        return Err(());
+    };
+    Ok(Some((buffer, LocalVramReservation { bytes: allocation_bytes })))
+}
+
+fn window_card_cap_allows(live: u64, requested: u64, cap: u64) -> bool {
+    live.checked_add(requested).is_some_and(|total| total <= cap)
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -6019,7 +6021,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // an L0 shader-visible resource. When VICTORY_WINDOWS_OWN is enabled, a
     // failed requested local allocation is fatal for this window: do not
     // silently turn it into a PCIe-backed L0 resource.
-    let mut card_allocation = window_card_for(len);
+    let mut card_allocation = match window_card_for(len) {
+        Ok(Some((buffer, reservation))) => Some((buffer, Some(reservation))),
+        Ok(None) => None,
+        Err(()) => {
+            tracing::warn!(
+                start = format_args!("{start:#x}"),
+                len,
+                "refusing loose-window L0 shader-visible fallback because device-local admission or creation failed"
+            );
+            return None;
+        }
+    };
     if require_local_window && card_allocation.is_none() {
         tracing::warn!(
             start = format_args!("{start:#x}"),
@@ -6279,7 +6292,14 @@ mod exact_shadow_admission_tests {
 
 #[cfg(test)]
 mod window_card_admission_tests {
-    use super::window_card_required;
+    use super::{window_card_cap_allows, window_card_required};
+
+    #[test]
+    fn local_window_budget_distinguishes_cap_from_allocation_failure() {
+        assert!(window_card_cap_allows(0, 4, 4));
+        assert!(!window_card_cap_allows(1, 4, 4));
+        assert!(!window_card_cap_allows(u64::MAX, 1, u64::MAX));
+    }
 
     #[test]
     fn local_windows_are_required_only_when_the_policy_requests_them() {
