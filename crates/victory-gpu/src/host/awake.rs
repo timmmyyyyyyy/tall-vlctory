@@ -106,7 +106,11 @@ impl Drop for Awake {
 pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 'static) -> Option<Awake> {
     let host = crate::host::host()?;
     let allocation_bytes = host.uav_allocation_size(256)?;
-    let reservation = crate::shadow::reserve_local_allocation(host.video_memory(), allocation_bytes)?;
+    let reservation = crate::shadow::reserve_local_allocation_with_headroom(
+        host.video_memory(),
+        allocation_bytes,
+        crate::resource::targets_room_kept(),
+    )?;
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (device, ended) = (device.clone(), stop.clone());
     let thread = std::thread::Builder::new()
