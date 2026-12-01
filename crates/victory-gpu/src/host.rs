@@ -9622,9 +9622,31 @@ impl Host {
         }
     }
 
+    /// The D3D12 allocation size for an upload/L0 buffer. Small committed
+    /// buffers still consume a heap-aligned allocation (commonly 64 KiB);
+    /// admission must reserve that size, not only the logical byte width.
+    fn host_visible_allocation_size(&self, size: u64) -> Option<u64> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        // SAFETY: a plain allocation-size query for the upload and custom-L0
+        // buffer descriptions used below.
+        let info = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) };
+        (info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
+    }
+
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
-        let (serial, host_admission, non_local_admission) = self.admit_non_local(size)?;
+        let admission_size = self.host_visible_allocation_size(size)?;
+        let (serial, host_admission, non_local_admission) = self.admit_non_local(admission_size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -10777,7 +10799,8 @@ impl Host {
     /// Starts in the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
-        let (serial, host_admission, non_local_admission) = self.admit_non_local(size)?;
+        let admission_size = self.host_visible_allocation_size(size)?;
+        let (serial, host_admission, non_local_admission) = self.admit_non_local(admission_size)?;
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
