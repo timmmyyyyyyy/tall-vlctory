@@ -1242,11 +1242,11 @@ fn create() -> windows::core::Result<Host> {
         if let Some(target_reservation) = local_vram_physical_ceiling(dedicated_vram as u64)
             && let Some(adapter) = adapter.as_ref()
         {
-            // DXGI exposes a per-process limit for reservations. Requesting
-            // the physical 15.5 GiB target unconditionally commonly fails:
-            // AvailableForReservation can be much smaller (for example when
-            // other GPU workloads already hold memory). Never request more
-            // than DXGI says this process may reserve.
+            // The physical target is bounded by the adapter's actual
+            // dedicated capacity (minus 512 MiB, capped at 15.5 GiB). DXGI
+            // supplies a separate per-process AvailableForReservation value;
+            // it is not derived from Budget - CurrentUsage. Request only the
+            // lower of the physical target and that OS-provided limit.
             let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             let queried = adapter.QueryVideoMemoryInfo(
                 0,
@@ -1255,7 +1255,7 @@ fn create() -> windows::core::Result<Host> {
             );
             match queried {
                 Ok(()) => {
-                    let request = target_reservation.min(before.AvailableForReservation);
+                    let request = reservation_request_bytes(target_reservation, before.AvailableForReservation);
                     if request == 0 {
                         tracing::warn!(
                             available_mb = before.AvailableForReservation >> 20,
@@ -10987,12 +10987,9 @@ impl Drop for NonLocalAdmission {
     }
 }
 
-/// The local admission ceiling is bounded by BOTH the OS's live DXGI
-/// budget and the adapter's physical capacity. A 16 GiB card may have a
-/// 15.5 GiB physical ceiling, but that does not override a smaller WDDM
-/// process budget: admitting beyond DXGI's budget invites paging/migration
-/// into the non-local system-memory segment.
 /// Physical local-VRAM target shared by admission and the DXGI reservation.
+/// The supported 15-17 GiB adapter band is capped at 15.5 GiB and keeps
+/// 512 MiB below the reported dedicated capacity.
 fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
     const DRIVER_RESERVE: u64 = 512 << 20;
@@ -11002,6 +10999,15 @@ fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
         .then(|| dedicated_vram.saturating_sub(DRIVER_RESERVE).min(TARGET))
 }
 
+/// Cap the physical target by the OS-reported per-process reservation capacity.
+/// This is intentionally not calculated from DXGI Budget or CurrentUsage.
+fn reservation_request_bytes(target: u64, available_for_reservation: u64) -> u64 {
+    target.min(available_for_reservation)
+}
+
+/// The local admission ceiling is bounded by BOTH the OS's live DXGI
+/// budget and the adapter's physical capacity. A smaller WDDM process
+/// budget remains authoritative for allocations, regardless of reservation.
 fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
     local_vram_physical_ceiling(dedicated_vram)
         .map_or(dxgi_budget, |physical_ceiling| dxgi_budget.min(physical_ceiling))
@@ -12471,9 +12477,9 @@ mod local_vram_budget_tests {
         assert_eq!(super::local_vram_physical_ceiling(17 * GIB), None);
 
         let target = super::local_vram_physical_ceiling(16 * GIB).unwrap();
-        assert_eq!(target.min(0), 0);
-        assert_eq!(target.min(7 * GIB), 7 * GIB);
-        assert_eq!(target.min(16 * GIB), target);
+        assert_eq!(super::reservation_request_bytes(target, 0), 0);
+        assert_eq!(super::reservation_request_bytes(target, 7 * GIB), 7 * GIB);
+        assert_eq!(super::reservation_request_bytes(target, 16 * GIB), target);
     }
 
     #[test]
