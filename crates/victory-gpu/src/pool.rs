@@ -56,6 +56,11 @@ fn staging_spares() -> usize {
     })
 }
 
+fn staging_pool_limit_configured() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("VICTORY_STAGE_POOL_MB").is_some())
+}
+
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
@@ -71,10 +76,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if residency && let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
-    // Staging blocks are host-visible system memory. Sweep them even when
-    // pressure-aware residency is disabled: the configured cap is a retention
-    // policy, not a request to change which live staging pieces are allocated.
-    if let Ok(mut pool) = STAGING.try_lock() {
+    // A configured staging cap is enforced periodically even without the
+    // optional residency policy. With no cap configured, preserve the prior
+    // allocation-triggered reclamation behavior.
+    if (residency || staging_pool_limit_configured()) && let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if residency && crate::residency::critical_commit() {
             0
         } else if pressure {
