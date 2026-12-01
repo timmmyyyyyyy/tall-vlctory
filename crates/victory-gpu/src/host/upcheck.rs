@@ -523,48 +523,68 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
 fn look(host: &Host) -> Option<u64> {
     let pass = pass(host)?;
     let copies = crate::shadow::carded_copies();
-    // (copy, offset, bytes)
-    let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
+    // Keep this optional diagnostic's working set bounded. Its CPU-side
+    // reference bytes are copied into a local GPU_UPLOAD resource before the
+    // dispatch; binding the ordinary shared_buffer staging heap as an SRV
+    // silently puts shader reads in the non-local/system-memory segment.
+    const MOST: usize = 128 << 20;
+    // (copy, offset, bytes, packed offset in the local reference buffer)
+    let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize, usize)> = Vec::new();
+    let mut reference_bytes = 0usize;
     for shadow in &copies {
         // What has not gone up yet differs rightly.
         let dirty = shadow.card_dirty_now();
         let len = shadow.span().1 as usize & !3;
         for at in (0..len).step_by(PIECE) {
             let n = PIECE.min(len - at);
-            if !dirty.iter().any(|&(a, b)| a < at + n && b > at) {
-                pieces.push((shadow.clone(), at, n));
+            if dirty.iter().any(|&(a, b)| a < at + n && b > at)
+                || reference_bytes.saturating_add(n) > MOST
+            {
+                continue;
             }
+            pieces.push((shadow.clone(), at, n, reference_bytes));
+            reference_bytes += n;
         }
     }
     if pieces.is_empty() {
         return Some(0);
     }
     let size = (pieces.len() as u64 * ANSWER).next_multiple_of(256);
-    // This resource is bound as a root UAV by the comparison shader.
-    // Keep it in adapter-local GPU_UPLOAD memory, not the L0 shared-buffer
-    // heap, so the diagnostic does not create shader-visible system RAM.
+    // The shader reads the packed CPU reference as an SRV and writes the
+    // results as a UAV. Both must be local GPU_UPLOAD resources; L0
+    // shared_buffer allocations are reserved for CPU staging/readback only.
+    let (reference, reference_data, _reference_local_reservation) =
+        host.mapped_card_buffer_reserved(reference_bytes as u64, false)?;
     let (found, answers, _found_local_reservation) =
         host.mapped_card_buffer_reserved(size, true)?;
-    // SAFETY: a mapping of that size.
-    unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
+    // SAFETY: the mapping holds each packed reference range and all answers.
+    unsafe {
+        std::ptr::write_bytes(answers, 0, size as usize);
+        for (shadow, at, n, packed_at) in &pieces {
+            std::ptr::copy_nonoverlapping(
+                shadow.card_data().add(*at),
+                reference_data.add(*packed_at),
+                *n,
+            );
+        }
+    }
     run(host, |list| {
-        // SAFETY: an open list; live buffers (held by `pieces`).
+        // SAFETY: an open list; live buffers (held by pieces) and mapped
+        // local GPU_UPLOAD resources retained until this synchronous run ends.
         unsafe {
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pass.pso);
+            list.SetComputeRootShaderResourceView(2, reference.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
-            let mut bound = 0;
-            for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
-                    continue;
-                };
-                if bound != shadow.id() {
-                    bound = shadow.id();
-                    list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                    list.SetComputeRootShaderResourceView(2, staging.GetGPUVirtualAddress());
-                }
-                let at = *at as u32;
-                let constants = [at, (*n / 4) as u32, at, at, (i as u64 * ANSWER) as u32];
+            for (i, (shadow, at, n, packed_at)) in pieces.iter().enumerate() {
+                list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                let constants = [
+                    *at as u32,
+                    (*n / 4) as u32,
+                    *packed_at as u32,
+                    *packed_at as u32,
+                    (i as u64 * ANSWER) as u32,
+                ];
                 list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                 list.Dispatch((*n / 4).div_ceil(64) as u32, 1, 1);
             }
@@ -583,7 +603,7 @@ fn look(host: &Host) -> Option<u64> {
             words: a[0],
         })
         .collect();
-    let bytes: u64 = pieces.iter().map(|p| p.2 as u64).sum();
+    let bytes: u64 = reference_bytes as u64;
     let words: u64 = differs.iter().map(|d| u64::from(d.words)).sum();
     tracing::info!(
         frame = crate::frame::current(),
