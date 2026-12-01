@@ -7196,10 +7196,12 @@ impl HostList {
         self.stamps
             .get_or_init(|| {
                 let host = host()?;
-                // The diagnostics readback is non-local L0 memory too. Keep
-                // it inside the same host-visible budget as ordinary
-                // readback allocations instead of bypassing admission.
-                let _admission = host.admit_non_local(u64::from(STAMPS) * 8)?;
+                // The diagnostics readback is non-local L0 memory too.
+                // Charge its D3D12 allocation size (64 KiB aligned), not
+                // just the timestamp payload, against the host-visible cap.
+                let bytes = u64::from(STAMPS) * 8;
+                let allocation = host.host_visible_allocation_size(bytes)?;
+                let _admission = host.admit_non_local(allocation)?;
                 let device = &host.device;
                 let mut heap: Option<ID3D12QueryHeap> = None;
                 let mut back: Option<ID3D12Resource> = None;
