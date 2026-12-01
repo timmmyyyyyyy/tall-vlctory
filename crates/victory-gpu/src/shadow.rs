@@ -6113,9 +6113,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let (tick, map) = &mut *guard;
     *tick += 1;
     let now = *tick;
-    if let Some(&(failed_budget, failed_used)) = EXACT_REFUSED
-        .lock().unwrap_or_else(|e| e.into_inner()).get(&(address, len))
-    {
+    let refused_at = {
+        let refused = EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        refused.get(&(address, len)).copied()
+    };
+    if let Some((failed_budget, failed_used)) = refused_at {
         let current = host().and_then(|h| h.video_memory());
         let recovered = current.is_some_and(|[budget, used, ..]| {
             budget != failed_budget || used.saturating_add(64 << 20) < failed_used
