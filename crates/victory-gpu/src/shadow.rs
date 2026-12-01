@@ -702,7 +702,14 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
     let memory = host.video_memory();
     let [budget, used, ..] = memory?;
     let allocation_bytes = host.uav_allocation_size(size)?;
-    if !reserve_local_vram(memory, allocation_bytes, hundredths, false) {
+    // Keep the render-target headroom promised to the texture queue. Without
+    // this, title-buffer copies can consume that reservation first and leave
+    // targets unable to allocate in the same world-load burst.
+    let target_headroom = crate::resource::targets_room_kept();
+    let admission_memory = memory.map(|[budget, used, shared_budget, shared_used]| {
+        [budget, used.saturating_add(target_headroom), shared_budget, shared_used]
+    });
+    if !reserve_local_vram(admission_memory, allocation_bytes, hundredths, false) {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
