@@ -6032,6 +6032,27 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // an L0 shader-visible resource. When VICTORY_WINDOWS_OWN is enabled, a
     // failed requested local allocation is fatal for this window: do not
     // silently turn it into a PCIe-backed L0 resource.
+    // Every copied window has a CPU-visible staging side, including those
+    // whose shader-visible side is in local VRAM. Admit that L0 mirror before
+    // attempting a potentially expensive device-local allocation. The write
+    // lock on LOOSE makes this check and the eventual insertion atomic with
+    // respect to other loose-window admissions.
+    let budget = window_budget();
+    let retained = window_l0_bytes(&map);
+    if !window_l0_admits(retained, len, budget) {
+        tracing::warn!(
+            start = format_args!("{start:#x}"),
+            requested_mib = len >> 20,
+            retained_mib = retained >> 20,
+            budget_mib = budget >> 20,
+            "loose title-window CPU staging budget exhausted"
+        );
+        return None;
+    }
+    // Prefer a device-local shader-visible copy before creating an L0
+    // shader-visible resource. When VICTORY_WINDOWS_OWN is enabled, a failed
+    // requested local allocation is fatal for this window: do not silently
+    // turn it into a PCIe-backed L0 resource.
     let mut card_allocation = match window_card_for(len) {
         Ok(Some((buffer, reservation))) => Some((buffer, Some(reservation))),
         Ok(None) => None,
@@ -6049,23 +6070,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             start = format_args!("{start:#x}"),
             len,
             "refusing loose-window L0 shader-visible fallback because device-local allocation was required"
-        );
-        return None;
-    }
-    // Every copied window has a CPU-visible staging side, including those
-    // whose shader-visible side is in local VRAM. Keep that L0 mirror under
-    // the same aggregate budget, and roll back the local side on refusal.
-    let budget = window_budget();
-    let retained = window_l0_bytes(&map);
-    if !window_l0_admits(retained, len, budget) {
-        if let Some((_, reservation)) = card_allocation.take() {
-            discard_window_card_allocation(len, reservation);
-        }
-        tracing::warn!(
-            requested_mib = len >> 20,
-            retained_mib = retained >> 20,
-            budget_mib = budget >> 20,
-            "loose title-window CPU staging budget exhausted"
         );
         return None;
     }
