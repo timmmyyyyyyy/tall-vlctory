@@ -870,9 +870,9 @@ fn window_room_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReserva
         return Ok(None);
     }
     let allocation_bytes = host.uav_allocation_size(size).ok_or(())?;
-    // A window outside the configured local-copy cap is intentionally left
-    // on the ordinary L0 path. Failure to reserve or create a requested
-    // local allocation is different: the caller must not silently fall back.
+    // A window outside the configured local-copy cap is not copied to L1.
+    // The caller may use the L0 path only when the explicit policy opt-out
+    // permits it; the default policy refuses the window instead.
     if !window_card_cap_allows(WINDOW_CARD_BYTES.load(Ordering::Relaxed), allocation_bytes, most) {
         return Ok(None);
     }
@@ -5890,8 +5890,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     // At most so much on the card's own memory (4 GiB unless
-    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
+    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room.
+    // Further by-address requests are refused: they never bind the L0
+    // staging resource as the shader-visible working copy.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
