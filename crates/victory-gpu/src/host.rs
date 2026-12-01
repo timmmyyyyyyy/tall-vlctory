@@ -11014,9 +11014,9 @@ mod host_ram_allocation_tests {
     #[test]
     fn l0_allocations_preserve_physical_and_commit_headroom() {
         const GIB: u64 = 1 << 30;
-        assert!(host_ram_allocation_fits(1 * GIB, 8 * GIB, 9 * GIB));
+        assert!(host_ram_allocation_fits(GIB, 8 * GIB, 9 * GIB));
         assert!(!host_ram_allocation_fits(6 * GIB, 8 * GIB, 9 * GIB));
-        assert!(!host_ram_allocation_fits(1 * GIB, 8 * GIB, 4 * GIB));
+        assert!(!host_ram_allocation_fits(GIB, 8 * GIB, 4 * GIB));
         assert!(!host_ram_allocation_fits(1, 3 * HOST_RAM_GIB, 8 * GIB));
         assert!(!host_ram_allocation_fits(1, 8 * GIB, 4 * HOST_RAM_GIB));
     }
