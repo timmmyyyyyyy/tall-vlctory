@@ -65,6 +65,42 @@ pub(crate) struct Host {
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
 }
 
+/// Rolls back a process-wide DXGI reservation if host initialization fails
+/// after setting it. On success the reservation remains for the process life.
+struct LocalReservationRollback {
+    adapter: IDXGIAdapter3,
+    previous: u64,
+    committed: bool,
+}
+
+impl LocalReservationRollback {
+    fn new(adapter: IDXGIAdapter3, previous: u64) -> Self {
+        Self { adapter, previous, committed: false }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for LocalReservationRollback {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Err(error) = self.adapter.SetVideoMemoryReservation(
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                self.previous,
+            )
+        {
+            tracing::warn!(
+                error = %error,
+                previous_reservation_mb = self.previous >> 20,
+                "failed to restore the previous DXGI local-memory reservation after host initialization failed"
+            );
+        }
+    }
+}
+
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
 // free-threaded; the event handle is only waited on under `submitted`.
 unsafe impl Send for Host {}
@@ -1239,6 +1275,7 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let dedicated_vram = adapter_desc.as_ref().map_or(0, |desc| desc.DedicatedVideoMemory);
+        let mut reservation_rollback: Option<LocalReservationRollback> = None;
         if let Some(target_reservation) = local_vram_physical_ceiling(dedicated_vram as u64)
             && let Some(adapter) = adapter.as_ref()
         {
@@ -1270,6 +1307,10 @@ fn create() -> windows::core::Result<Host> {
                             request,
                         ) {
                             Ok(()) => {
+                                reservation_rollback = Some(LocalReservationRollback::new(
+                                    adapter.clone(),
+                                    before.CurrentReservation,
+                                ));
                                 let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
                                 let verified = adapter.QueryVideoMemoryInfo(
                                     0,
@@ -1391,19 +1432,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
-        // Said once here rather than only as one refusal per pipeline
-        // (#168): without these flags nothing the title draws is made.
-        if let Some(why) =
-            crate::pipeline::host::runtime_refuses(crate::pipeline::host::DIRECTLY_INDEXED)
-        {
-            tracing::error!(
-                %why,
-                "the D3D12 runtime refuses directly indexed descriptor heaps (shader model 6.6), \
-                 so every host pipeline will be refused; Windows 10's in-box runtime does this, \
-                 and only a newer D3D12 runtime (the Agility SDK) takes them"
-            );
-        }
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1421,7 +1450,23 @@ fn create() -> windows::core::Result<Host> {
             dedicated_vram: dedicated_vram as u64,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
-        })
+        };
+        if let Some(rollback) = reservation_rollback.as_mut() {
+            rollback.commit();
+        }
+        // Said once here rather than only as one refusal per pipeline
+        // (#168): without these flags nothing the title draws is made.
+        if let Some(why) =
+            crate::pipeline::host::runtime_refuses(crate::pipeline::host::DIRECTLY_INDEXED)
+        {
+            tracing::error!(
+                %why,
+                "the D3D12 runtime refuses directly indexed descriptor heaps (shader model 6.6), \
+                 so every host pipeline will be refused; Windows 10's in-box runtime does this, \
+                 and only a newer D3D12 runtime (the Agility SDK) takes them"
+            );
+        }
+        Ok(host)
     }
 }
 
