@@ -21,9 +21,9 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -40,6 +40,9 @@ pub(crate) struct Pending {
     /// Why host pipeline construction failed, when diagnostics are enabled.
     #[cfg(feature = "diagnostics")]
     failure: OnceLock<String>,
+    /// Full-content identity used only for sharing equivalent in-memory work.
+    /// `key` remains the existing 128-bit on-disk pipeline-library key.
+    identity: [u8; 32],
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -61,7 +64,19 @@ impl Pending {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let description = graphics.as_ref().map(|g| g.describe()).unwrap_or_default();
+        key.update(description.as_bytes());
+        // Keep the persisted key unchanged, but use full shader-container
+        // hashes for in-memory identity so sharing cannot inherit its shorter
+        // shader-name fingerprints.
+        let mut identity = blake3::Hasher::new();
+        for shader in &shaders {
+            identity.update(shader.stage.as_bytes());
+            identity.update(blake3::hash(&shader.container).as_bytes());
+        }
+        identity.update(description.as_bytes());
+        let identity = *identity.finalize().as_bytes();
+        let key = key.finalize();
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             shaders,
@@ -71,7 +86,8 @@ impl Pending {
             made: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             failure: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            identity,
+            key: key.to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
     }
@@ -116,6 +132,29 @@ impl Pending {
 
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
+/// Equivalent live title pipeline objects share one translation/PSO build.
+/// Weak entries avoid turning the cache into a process-lifetime owner of every
+/// pipeline the title ever created; expired keys are pruned periodically.
+static SHARED_PENDING: Mutex<Option<HashMap<[u8; 32], Weak<Pending>>>> = Mutex::new(None);
+static SHARED_PENDING_INSERTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Return the existing in-flight or completed host pipeline for an identical
+/// shader set and graphics state, or publish a new shared pending build.
+pub(crate) fn shared(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Arc<Pending> {
+    let candidate = Pending::new(shaders, graphics);
+    let mut cache = SHARED_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(existing) = cache.get(&candidate.identity).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let pending = Arc::new(candidate);
+    cache.insert(pending.identity, Arc::downgrade(&pending));
+    if SHARED_PENDING_INSERTIONS.fetch_add(1, Ordering::Relaxed) & 0xff == 0xff {
+        cache.retain(|_, entry| entry.strong_count() != 0);
+    }
+    pending
+}
+
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed or hung on
@@ -863,5 +902,42 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+}
+
+
+#[cfg(test)]
+mod shared_pending_tests {
+    use super::shared;
+    use crate::pipeline::Shader;
+    use std::sync::{Arc, OnceLock};
+
+    fn shader(bytes: &[u8]) -> Arc<Shader> {
+        let container = bytes.to_vec();
+        let hash = blake3::hash(&container).to_hex()[..16].to_owned();
+        Arc::new(Shader {
+            stage: "vertex",
+            hash,
+            container,
+            ambient: None,
+            probe: None,
+            translated: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn identical_live_pipelines_share_one_pending_build() {
+        let first = shared(vec![shader(&[0x91, 0x27])], None);
+        let second = shared(vec![shader(&[0x91, 0x27])], None);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn shader_or_graphics_state_changes_do_not_share_a_pending_build() {
+        let plain = shared(vec![shader(&[0x92, 0x28])], None);
+        let other_shader = shared(vec![shader(&[0x93, 0x29])], None);
+        let graphics = shared(vec![shader(&[0x92, 0x28])], Some(Box::default()));
+        assert!(!Arc::ptr_eq(&plain, &other_shader));
+        assert!(!Arc::ptr_eq(&plain, &graphics));
     }
 }
