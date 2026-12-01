@@ -5810,62 +5810,50 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let (staging, data) = host.shared_buffer(len)?;
     let allocation_bytes = host.uav_allocation_size(len)?;
-    let room = reserve_local_vram(host.video_memory(), allocation_bytes, 97, true);
-    let on_card = if room && reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
-        match host.uav_buffer(len) {
-            Some(buffer) => Some((buffer, LocalVramReservation { bytes: allocation_bytes })),
-            None => {
-                // Failed device-local allocations must not consume either
-                // live allowance.
-                release_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes);
-                release_local_vram(allocation_bytes);
-                None
-            }
-        }
-    } else {
-        if room {
-            release_local_vram(allocation_bytes);
-        }
-        None
-    };
-
-    // Keep the two-resource Card path only when the second resource really
-    // is device-local. If it fails, the first shared resource already has a
-    // CPU mapping and a GPU virtual address; allocating another L0 resource
-    // would duplicate the entire range without providing a separate memory
-    // tier. The ordinary Shadow snapshot/copy-back path handles shader writes
-    // to this single shared resource.
-    let (buffer, card, local_vram_reservation) = match on_card {
-        Some((buffer, reservation)) => {
-            BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-            WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-            LOCAL_WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-            (
-                buffer,
-                Some(Card {
-                    staging: staging.clone(),
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                    touched: Default::default(),
-                    size: len,
-                    local_vram_reservations: Mutex::default(),
-                    local_vram: true,
-                }),
-                Some(reservation),
-            )
-        }
-        None => (staging.clone(), None, None),
-    };
-
-    if card.is_some() {
-        crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    } else {
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address, shared L0"));
+    if !reserve_local_vram(host.video_memory(), allocation_bytes, 97, true) {
+        return None;
     }
+    if !reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
+        release_local_vram(allocation_bytes);
+        return None;
+    }
+    let (buffer, reservation) = match host.uav_buffer(len) {
+        Some(buffer) => (buffer, LocalVramReservation { bytes: allocation_bytes }),
+        None => {
+            release_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes);
+            release_local_vram(allocation_bytes);
+            return None;
+        }
+    };
+    // The L0 resource is CPU staging only. It is created after the local
+    // shader-visible resource succeeds, so failure cannot leave an L0-only
+    // by-address shadow behind.
+    let (staging, data) = match host.shared_buffer(len) {
+        Some(staging) => staging,
+        None => {
+            release_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes);
+            drop(reservation);
+            return None;
+        }
+    };
+    BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    LOCAL_WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    let card = Some(Card {
+        staging: staging.clone(),
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        size: len,
+        local_vram_reservations: Mutex::default(),
+        local_vram: true,
+    });
+    let (buffer, local_vram_reservation) = (buffer, Some(reservation));
+
+    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
 
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
