@@ -1064,9 +1064,9 @@ extern "system" fn copy_texture_region(
                     let Some((buffer, staging)) = list.upload_card_fill(host, bytes) else {
                         return;
                     };
-                    // The list owns this mapped D3D12 upload buffer. Wine can
-                    // report its address as MEM_FREE, so use the host-upload
-                    // path.
+                    // The list owns this mapped CPU-visible staging resource.
+                    // With card steps it must also be a copy destination, so
+                    // the prepended card list can fill it before this list reads it.
                     list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
                     buffer
                 }
