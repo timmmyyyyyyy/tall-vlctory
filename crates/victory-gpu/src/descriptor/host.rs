@@ -2943,7 +2943,7 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.keep(index, kept.flatten());
+        self.keep_made(index, kept);
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -2992,7 +2992,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
+            self.keep_made(index, Some(made.kept.clone()));
             Some(made.listed)
         })
     }
@@ -3575,7 +3575,7 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep_made(index, kept);
             self.quick_is(index, cache_key);
             drop(held);
             self.unmake_stale(index, stale);
@@ -4221,7 +4221,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Kept::with_owner(Some(shadow.buffer.clone()), shadow))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -4359,7 +4359,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Kept::with_owner(Some(shadow.buffer.clone()), shadow))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -4609,7 +4609,7 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some(Kept::with_owner(Some(shadow.buffer.clone()), shadow))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -4691,7 +4691,7 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some(Kept::with_owner(Some(texture.clone()), copy))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -4702,7 +4702,7 @@ fn make_twinned(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at, twin, retryable)
@@ -4724,22 +4724,29 @@ fn make_twinned(
                 }
             }
             let mut desc = desc.as_ref().map(uav_desc);
-            // A depth texture's unordered access is its colour twin's: the
-            // host gives a depth texture none.
-            let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
-                // A view of the depth plane of a texture with a stencil
-                // plane: of that plane's own twin.
-                .or_else(|| {
-                    let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
-                });
-            let texture = match twin {
-                Some((twin, view)) => {
+            let twin_owner = crate::resource::twin(resource);
+            let mut owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>> = Vec::new();
+            owners.push(copy.clone());
+            // A depth texture's unordered access is its colour twin, or
+            // the depth plane's own twin for a depth-stencil texture. Keep
+            // the Twin Arc with the selected COM resource so its reservation
+            // and plane/colour wrappers cannot disappear while the slot does.
+            let texture = if let Some(twin) = twin_owner.as_ref() {
+                if let Some(view) = twin_uav(&twin.colour.texture, desc.as_ref()) {
                     desc = Some(view);
-                    twin
+                    owners.push(twin.clone());
+                    &twin.colour.texture
+                } else if let Some(plane) = twin.plane.as_ref()
+                    && let Some(view) = twin_uav(&plane.texture, desc.as_ref())
+                {
+                    desc = Some(view);
+                    owners.push(twin.clone());
+                    &plane.texture
+                } else {
+                    &copy.texture
                 }
-                None => texture,
+            } else {
+                &copy.texture
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
@@ -4753,7 +4760,7 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some(Kept::with_owners(Some(texture.clone()), owners))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -4764,13 +4771,13 @@ fn make_twinned(
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some(Kept::bare(None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some(Kept::bare(None))
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
