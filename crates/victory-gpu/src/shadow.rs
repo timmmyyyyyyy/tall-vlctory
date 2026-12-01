@@ -470,6 +470,17 @@ mod by_address_card_budget_tests {
     }
 
     #[test]
+    fn target_headroom_does_not_enter_the_usage_baseline() {
+        let mut ledger = LocalVramLedger::default();
+        assert!(ledger.reserve_with_headroom(Some([100, 40, 0, 0]), 20, 80, false, 10));
+        assert_eq!(ledger.baseline_usage, 40);
+        // DXGI has caught up with the first allocation. A later allocation
+        // must not count the admission margin as pre-existing usage.
+        assert!(ledger.reserve(Some([100, 60, 0, 0]), 11, 80, false));
+        assert_eq!(ledger.effective_usage(60), 71);
+    }
+
+    #[test]
     fn dxgi_usage_above_the_tracked_floor_is_never_hidden() {
         let mut ledger = LocalVramLedger::default();
         assert!(ledger.reserve(Some([200, 100, 0, 0]), 20, 97, true));
