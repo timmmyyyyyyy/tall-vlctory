@@ -1995,7 +1995,7 @@ fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
         return false;
     }
     let effective_used = texture_sweep_effective_usage(used, card_reserved, target_reserved);
-    let hard_ceiling = budget / 100 * 97;
+    let hard_ceiling = budget / 100 * crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT;
     if let Some(limit) = limit {
         return filled < limit && effective_used < hard_ceiling;
     }
@@ -2065,15 +2065,25 @@ mod texture_room_admission_tests {
 
     #[test]
     fn normal_admission_uses_configured_soft_threshold() {
-        assert!(texture_room_admitted(room(16_000, 14_000, 3_000, None, 2_000, 90)));
-        assert!(!texture_room_admitted(room(16_000, 14_500, 3_000, None, 2_000, 90)));
+        assert!(texture_room_admitted(room(16_000, 13_000, 3_000, None, 2_000, 85)));
+        assert!(!texture_room_admitted(room(16_000, 13_700, 3_000, None, 2_000, 85)));
     }
 
     #[test]
     fn explicit_texture_limit_does_not_bypass_adapter_headroom() {
-        assert!(texture_room_admitted(room(16_000, 14_000, 999, Some(1_000), 2_000, 90)));
-        assert!(!texture_room_admitted(room(16_000, 15_600, 999, Some(1_000), 2_000, 90)));
-        assert!(!texture_room_admitted(room(16_000, 14_000, 1_000, Some(1_000), 2_000, 90)));
+        assert!(texture_room_admitted(room(16_000, 13_000, 999, Some(1_000), 2_000, 85)));
+        assert!(!texture_room_admitted(room(16_000, 15_600, 999, Some(1_000), 2_000, 85)));
+        assert!(!texture_room_admitted(room(16_000, 13_000, 1_000, Some(1_000), 2_000, 85)));
+    }
+
+    #[test]
+    fn texture_queue_stops_before_local_vram_pressure_watermark() {
+        let mut admission = room(16_000, 13_600, 0, None, 2_000, 97);
+        assert!(!texture_room_admitted(admission));
+        admission.used = 13_500;
+        assert!(!texture_room_admitted(admission));
+        admission.used = 13_000;
+        assert!(texture_room_admitted(admission));
     }
 
     #[test]
@@ -2151,8 +2161,8 @@ pub(crate) fn room_lately() -> bool {
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 90 unless
-/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
+/// textures picked by index are made ([`room`]): 85 unless
+/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 85). The hard local ceiling stays at 85%. At 90 about a
 /// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
@@ -2164,7 +2174,7 @@ fn room_percent() -> u64 {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+            .map_or(crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT, |percent| percent.clamp(50, crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT))
     })
 }
 
