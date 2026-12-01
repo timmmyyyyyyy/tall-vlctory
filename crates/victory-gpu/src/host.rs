@@ -8160,12 +8160,12 @@ impl HostList {
     /// from a locally admitted GPU_UPLOAD allocation.
     pub(crate) fn upload_card_fill(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let (buffer, data, reservation) = if card_steps::stage() > 1 {
-            (host.shared_buffer(size)?, None)
+            let (buffer, data) = host.shared_buffer(size)?;
+            (buffer, data, None)
         } else {
             let (buffer, data, reservation) = host.mapped_card_buffer_reserved(size, false)?;
-            ( (buffer, data), Some(reservation) )
+            (buffer, data, Some(reservation))
         };
-        let (buffer, data) = buffer;
         name(&buffer, || format!("list card-fill upload {size:#x}"));
         let mut deferred = self.deferred();
         deferred.hold_upload(buffer.clone(), size);
