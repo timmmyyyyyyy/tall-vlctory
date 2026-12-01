@@ -36,7 +36,11 @@ const SHORT: usize = 256;
 fn send_allocation_size(requested: u64) -> u64 {
     const MIN: u64 = 8 << 20;
     const GRANULARITY: u64 = 4 << 20;
-    requested.max(MIN).next_multiple_of(GRANULARITY)
+    let requested = requested.max(MIN);
+    requested
+        .checked_add(GRANULARITY - 1)
+        .map(|rounded| rounded / GRANULARITY * GRANULARITY)
+        .unwrap_or(requested)
 }
 
 #[cfg(test)]
@@ -50,6 +54,7 @@ mod allocation_size_tests {
         assert_eq!(send_allocation_size((8 << 20) + 1), 12 << 20);
         assert_eq!(send_allocation_size((15 << 20) + 1), 16 << 20);
         assert_eq!(send_allocation_size((16 << 20) + 1), 20 << 20);
+        assert_eq!(send_allocation_size(u64::MAX), u64::MAX);
     }
 }
 
@@ -178,8 +183,8 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
+    // A small 4 MiB step avoids the near-2x capacity waste of power-of-two
+    // rounding while still allowing the next similar submission to reuse it.
     let size = send_allocation_size(size);
     // GPU_UPLOAD is local VRAM on supported discrete adapters, but it
     // still needs explicit admission: without the reservation WDDM can
