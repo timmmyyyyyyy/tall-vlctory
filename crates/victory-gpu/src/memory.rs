@@ -160,7 +160,7 @@ struct Memory {
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
     /// The shader-written fault queue is a GPU_UPLOAD resource in local VRAM.
-    faults_local_reservation: crate::shadow::LocalVramReservation,
+    _faults_local_reservation: crate::shadow::LocalVramReservation,
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
@@ -268,7 +268,7 @@ impl Memory {
         Some(Memory {
             directory: (entries_at as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
-            faults_local_reservation,
+            _faults_local_reservation: faults_local_reservation,
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),

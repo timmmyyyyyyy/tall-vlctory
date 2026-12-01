@@ -1132,10 +1132,6 @@ impl TextureQueue {
     }
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
-    fn all_due(&self, frame: u64) -> Due {
-        self.all_due_and_census(frame).0
-    }
-
     /// Collect due slots and the frame census in one pass. Both values are
     /// consumed together by the submission path; walking the entire queue
     /// twice needlessly doubles its per-frame bookkeeping work.
