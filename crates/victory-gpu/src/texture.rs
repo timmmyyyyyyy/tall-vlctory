@@ -558,22 +558,31 @@ fn staging_idle_ms(
     // gigabytes of staging resident precisely when the GPU needs that
     // segment back.
     let shared_limit = match video_memory {
-        Some([_, _, budget, used]) if budget != 0 => {
-            let used = u128::from(used);
-            let budget = u128::from(budget);
-            if used * 100 >= budget * 90 {
-                1_000
-            } else if used * 100 >= budget * 85 {
-                2_000
-            } else if used * 100 >= budget * 75 {
-                5_000
+        Some([local_budget, local_used, non_local_budget, non_local_used]) => {
+            let (budget, used) = if uma {
+                (local_budget, local_used)
             } else {
-                STAGING_IDLE_MAX_MS
+                (non_local_budget, non_local_used)
+            };
+            if budget == 0 {
+                // Without host-visible-segment telemetry, avoid the
+                // 10-second cache lifetime: residency cannot be verified.
+                2_000
+            } else {
+                let used = u128::from(used);
+                let budget = u128::from(budget);
+                if used * 100 >= budget * 90 {
+                    1_000
+                } else if used * 100 >= budget * 85 {
+                    2_000
+                } else if used * 100 >= budget * 75 {
+                    5_000
+                } else {
+                    STAGING_IDLE_MAX_MS
+                }
             }
         }
-        // Without shared-segment telemetry, avoid the 10-second cache
-        // lifetime: the staging allocation's residency cannot be verified.
-        _ => 2_000,
+        None => 2_000,
     };
     let shared_limit = if crate::host::shared_memory_pressured(video_memory, total_physical, uma) {
         shared_limit.min(1_000)
