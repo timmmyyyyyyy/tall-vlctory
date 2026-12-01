@@ -67,6 +67,21 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A queue kept in WAITING must outlive the caller's COM reference: its
+/// held lists and waits still belong to it. The matching reference is
+/// released only after release_held removes the queue from WAITING.
+#[cfg(windows)]
+fn keep_waiting(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        object::add_ref(this);
+        waiting.push(this as usize);
+    }
+}
+
 /// Whether queues wait for fences. `VICTORY_QUEUE_WAIT=0`: they do not,
 /// and every submission runs when it is made (as before).
 #[cfg(windows)]
@@ -196,10 +211,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push(Held::Run(taken, order));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        keep_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -278,10 +290,7 @@ fn submit_split(this: This, lists: &[This]) {
             from = to;
         }
         lock(&queue(this).held).extend(pieces);
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        keep_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
@@ -322,6 +331,7 @@ pub(crate) fn release_held(all: bool) {
     }
     let _looking = crate::timeline::span("looking at what queues hold");
     let _one = lock(&RELEASING);
+    let mut release_refs: Vec<This> = Vec::new();
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -423,12 +433,20 @@ pub(crate) fn release_held(all: bool) {
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                let mut waiting = lock(&WAITING);
+                if let Some(at) = waiting.iter().position(|&w| w == q) {
+                    waiting.swap_remove(at);
+                    release_refs.push(q as This);
+                }
             }
         }
         if !moved {
             break;
         }
+    }
+    drop(_one);
+    for queue in release_refs {
+        object::release_boxed::<Queue>(queue);
     }
 }
 
@@ -555,12 +573,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
-    #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
-    }
-    left
+    object::release_boxed::<Queue>(this)
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -598,10 +611,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                     tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
                 }
                 lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
+                keep_waiting(this);
             }
         }
         let kept = hold(this, || {
@@ -798,12 +808,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind && waits() {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            keep_waiting(this);
             // The fence may have got there meanwhile.
             release_held(false);
         }
