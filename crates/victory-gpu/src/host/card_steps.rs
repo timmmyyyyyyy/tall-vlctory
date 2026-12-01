@@ -2,7 +2,7 @@
 //! still write, done on the card in the flights' order instead of on the
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::*;
@@ -203,7 +203,7 @@ fn overlaps_from_other_shadow(
     writers.sort_unstable_by_key(|writer| writer.1);
     reads.sort_unstable_by_key(|read| read.2);
 
-    let mut greatest: HashMap<usize, usize> = HashMap::new();
+    let mut greatest: HashMap<usize, usize> = HashMap::default();
     let mut active: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut next = 0;
 
