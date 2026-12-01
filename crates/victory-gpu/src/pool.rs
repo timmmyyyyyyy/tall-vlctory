@@ -104,6 +104,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             memory,
             limit,
             (residency && crate::residency::critical_commit()) || pressure || shared_pressure,
+            uma,
         );
         pool.reclaim(tick, staging_limit, true);
     }
@@ -124,15 +125,27 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// adapters, local on UMA). Their retention must follow that segment's budget,
 /// not blindly reuse the adapter-local VRAM watermark. Missing telemetry is
 /// conservatively: do not keep idle system-memory staging blocks.
-fn staging_retention_limit(memory: Option<[u64; 4]>, local_limit: usize, critical: bool) -> usize {
+fn staging_retention_limit(
+    memory: Option<[u64; 4]>,
+    local_limit: usize,
+    critical: bool,
+    uma: bool,
+) -> usize {
     if critical {
         return 0;
     }
-    match memory {
-        Some([_, _, budget, used]) if budget != 0 && u128::from(used) * 100 < u128::from(budget) * 85 => {
-            local_limit.min(staging_spares())
-        }
-        _ => 0,
+    let Some([local_budget, local_used, non_local_budget, non_local_used]) = memory else {
+        return 0;
+    };
+    let (budget, used) = if uma {
+        (local_budget, local_used)
+    } else {
+        (non_local_budget, non_local_used)
+    };
+    if budget != 0 && u128::from(used) * 100 < u128::from(budget) * 85 {
+        local_limit.min(staging_spares())
+    } else {
+        0
     }
 }
 
@@ -888,11 +901,15 @@ mod tests {
     fn staging_retention_follows_non_local_not_local_vram_pressure() {
         let roomy_shared = Some([16 << 30, 15 << 30, 32 << 30, 8 << 30]);
         let pressured_shared = Some([16 << 30, 2 << 30, 8 << 30, 7 << 30]);
-        assert_eq!(staging_retention_limit(roomy_shared, SPARE_KEPT, false), staging_spares());
-        assert_eq!(staging_retention_limit(pressured_shared, SPARE_KEPT, false), 0);
-        assert_eq!(staging_retention_limit(None, SPARE_KEPT, false), 0);
-        assert_eq!(staging_retention_limit(Some([1, 0, 0, 0]), SPARE_KEPT, false), 0);
-        assert_eq!(staging_retention_limit(roomy_shared, SPARE_KEPT, true), 0);
+        assert_eq!(staging_retention_limit(roomy_shared, SPARE_KEPT, false, false), staging_spares());
+        assert_eq!(staging_retention_limit(pressured_shared, SPARE_KEPT, false, false), 0);
+        assert_eq!(staging_retention_limit(None, SPARE_KEPT, false, false), 0);
+        assert_eq!(staging_retention_limit(Some([1, 0, 0, 0]), SPARE_KEPT, false, false), 0);
+        assert_eq!(staging_retention_limit(roomy_shared, SPARE_KEPT, true, false), 0);
+        let roomy_uma = Some([32 << 30, 8 << 30, 0, 0]);
+        let pressured_uma = Some([32 << 30, 28 << 30, 0, 0]);
+        assert_eq!(staging_retention_limit(roomy_uma, SPARE_KEPT, false, true), staging_spares());
+        assert_eq!(staging_retention_limit(pressured_uma, SPARE_KEPT, false, true), 0);
     }
 
     #[test]
