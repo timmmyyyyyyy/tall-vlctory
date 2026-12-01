@@ -393,6 +393,10 @@ pub(crate) struct State {
     topology_set: bool,
     target_handles: Vec<u64>,
     depth_handle: u64,
+    /// Descriptor records captured when the title set them. A cut may replay
+    /// this state after the title has overwritten the original descriptor slots.
+    target_records: Vec<Option<crate::descriptor::RtvRecord>>,
+    depth_record: Option<crate::descriptor::RtvRecord>,
     targets_set: bool,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
@@ -1197,19 +1201,42 @@ impl State {
     /// (25,662 times in a frame of another fork). `VICTORY_BIND_CACHE=0`
     /// sets them every time.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        let records = handles
+            .iter()
+            .map(|&handle| crate::descriptor::rtv_record(handle))
+            .collect();
+        let depth_record = crate::descriptor::dsv_record(depth);
+        self.set_target_records(list, handles, depth, records, depth_record);
+    }
+
+    /// Binds captured records, not a second read of descriptor memory. A cut
+    /// can happen after the title rewrites those slots; replay must restore
+    /// the targets that the commands before and after that cut were recorded
+    /// against, rather than whatever a later descriptor write replaced them
+    /// with.
+    fn set_target_records(
+        &mut self,
+        list: &HostList,
+        handles: &[u64],
+        depth: u64,
+        records: Vec<Option<crate::descriptor::RtvRecord>>,
+        depth_record: Option<crate::descriptor::RtvRecord>,
+    ) {
         let Some(host) = crate::host::host() else {
             return;
         };
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
+        self.target_records = records.clone();
+        self.depth_record = depth_record;
         self.targets_set = true;
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         let mut incomplete = false;
-        for &h in handles {
-            let Some(record) = crate::descriptor::rtv_record(h) else {
+        for (&h, record) in handles.iter().zip(records) {
+            let Some(record) = record else {
                 once!(
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
@@ -1242,7 +1269,7 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+        let dsv = depth_record.and_then(|record| {
             // Depth state and target descriptors are replayed with the list.
             list.keep_resource(record.resource);
             let texture = crate::resource::host_resource(record.resource)?;
@@ -1364,7 +1391,8 @@ impl State {
         self.host_targets = None;
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+            let records = std::mem::take(&mut self.target_records);
+            self.set_target_records(list, &handles, self.depth_handle, records, self.depth_record);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
