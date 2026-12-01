@@ -1124,8 +1124,7 @@ impl State {
         };
     }
 
-    pub(crate) fn set_pipeline(&mut self, list: &HostList, pipeline: This) {
-        list.keep_pipeline(pipeline);
+    pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }
 
