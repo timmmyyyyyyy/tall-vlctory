@@ -112,11 +112,26 @@ impl Heap {
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
-        let at = handle.checked_sub(self.start)?;
-        let index = at / step;
-        (index < u64::from(self.desc.count)).then_some(index as u32)
+        descriptor_index(
+            self.start,
+            handle,
+            self.desc.count,
+            u64::from(increment(self.desc.kind)?),
+        )
     }
+}
+
+/// Resolve a descriptor handle only when it names the start of a slot.
+fn descriptor_index(start: u64, handle: u64, count: u32, step: u64) -> Option<u32> {
+    if step == 0 {
+        return None;
+    }
+    let offset = handle.checked_sub(start)?;
+    if offset % step != 0 {
+        return None;
+    }
+    let index = offset / step;
+    (index < u64::from(count)).then_some(index as u32)
 }
 
 const VIEWS_KIND: u32 = 0;
@@ -1834,6 +1849,22 @@ mod tests {
             ),
             5..5
         );
+    }
+
+    #[test]
+    fn descriptor_indices_require_aligned_in_range_handles() {
+        let start = 0x1000;
+        let count = 3;
+        let step = 32;
+
+        assert_eq!(descriptor_index(start, start, count, step), Some(0));
+        assert_eq!(descriptor_index(start, start + 32, count, step), Some(1));
+        assert_eq!(descriptor_index(start, start + 64, count, step), Some(2));
+        assert_eq!(descriptor_index(start, start + 31, count, step), None);
+        assert_eq!(descriptor_index(start, start + 33, count, step), None);
+        assert_eq!(descriptor_index(start, start + 96, count, step), None);
+        assert_eq!(descriptor_index(start, start - 1, count, step), None);
+        assert_eq!(descriptor_index(start, start, count, 0), None);
     }
 
     #[test]
