@@ -481,9 +481,12 @@ mod tests {
     fn identical_blob_bytes_are_kept_for_each_texture_shape() {
         let mut seen = std::collections::HashSet::new();
         let blob = 0x1234u128;
-        assert!(seen.insert((blob, [64, 64, 1, 7])));
-        assert!(!seen.insert((blob, [64, 64, 1, 7])));
-        assert!(seen.insert((blob, [32, 128, 1, 7])));
+        let first = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let same = first;
+        let other = Shape { width: 32, height: 128, ..first };
+        assert!(seen.insert((blob, first)));
+        assert!(!seen.insert((blob, same)));
+        assert!(seen.insert((blob, other)));
     }
 
     #[test]
