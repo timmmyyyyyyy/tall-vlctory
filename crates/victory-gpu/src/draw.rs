@@ -1217,6 +1217,9 @@ impl State {
                 incomplete = true;
                 continue;
             };
+            // The state is replayed at list cuts and may still name this
+            // title resource after the caller releases its reference.
+            list.keep_resource(record.resource);
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot so later outputs cannot slide left.
@@ -1240,6 +1243,8 @@ impl State {
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+            // Depth state and target descriptors are replayed with the list.
+            list.keep_resource(record.resource);
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
