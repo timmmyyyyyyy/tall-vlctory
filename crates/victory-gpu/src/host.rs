@@ -11008,6 +11008,27 @@ pub(crate) fn host_ram_pressured() -> bool {
 }
 
 #[cfg(test)]
+mod host_visible_projected_usage_tests {
+    use super::host_visible_projected_used;
+
+    #[test]
+    fn discrete_l0_admission_ignores_local_vram_ledger_and_headroom() {
+        assert_eq!(host_visible_projected_used(500, 900, 40, 100, 200, false), 540);
+    }
+
+    #[test]
+    fn uma_l0_admission_includes_local_ledger_and_reserved_texture_room() {
+        assert_eq!(host_visible_projected_used(500, 700, 40, 100, 200, true), 1_040);
+    }
+
+    #[test]
+    fn pending_l0_allocations_are_counted_on_both_memory_architectures() {
+        assert_eq!(host_visible_projected_used(500, 700, 50, 0, 0, false), 550);
+        assert_eq!(host_visible_projected_used(500, 700, 50, 0, 0, true), 750);
+    }
+}
+
+#[cfg(test)]
 mod host_ram_allocation_tests {
     use super::{HOST_RAM_GIB, host_ram_allocation_fits};
 
@@ -11077,6 +11098,29 @@ fn host_visible_memory_fits(
             .checked_add(u128::from(requested))
             .is_some_and(|projected| projected <= limit)
     })
+}
+
+/// Account for both DXGI's sample and this layer's outstanding local
+/// reservations when host-visible L0 allocations share UMA's local segment.
+/// On discrete adapters, L0 lives in the non-local segment and local-VRAM
+/// reservations must not be charged against it.
+fn host_visible_projected_used(
+    dxgi_used: u64,
+    local_accounted_used: u64,
+    pending: u64,
+    card_room: u64,
+    target_room: u64,
+    uma: bool,
+) -> u64 {
+    let segment_used = if uma {
+        local_accounted_used
+            .max(dxgi_used)
+            .saturating_add(card_room)
+            .saturating_add(target_room)
+    } else {
+        dxgi_used
+    };
+    segment_used.saturating_add(pending)
 }
 
 fn host_visible_memory_segment(
@@ -11415,7 +11459,19 @@ impl Host {
             return None;
         }
         let pending = NON_LOCAL_PENDING.load(Ordering::Relaxed);
-        let projected_used = used.saturating_add(pending);
+        let local_accounted_used = if uma {
+            crate::shadow::local_vram_usage(used)
+        } else {
+            used
+        };
+        let projected_used = host_visible_projected_used(
+            used,
+            local_accounted_used,
+            pending,
+            if uma { crate::shadow::card_room_kept() } else { 0 },
+            if uma { crate::resource::targets_room_kept() } else { 0 },
+            uma,
+        );
         let host = crate::resource::HostMemoryAdmission::new(size)?;
         if !host_visible_memory_fits(budget, projected_used, size, total_physical, uma) {
             let host_limit = total_physical / if uma { 2 } else { 8 };
@@ -11424,6 +11480,7 @@ impl Host {
                 requested_mib = size >> 20,
                 budget_mib = budget >> 20,
                 used_mib = used >> 20,
+                admission_used_mib = projected_used >> 20,
                 pending_mib = pending >> 20,
                 host_limit_mib = host_limit >> 20,
                 effective_limit_mib = effective_limit >> 20,
