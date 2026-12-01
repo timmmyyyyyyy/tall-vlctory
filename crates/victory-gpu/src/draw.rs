@@ -1159,7 +1159,8 @@ impl State {
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
-    pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+    pub(crate) fn set_view(&mut self, list: &HostList, compute: bool, slot: u32, address: u64) {
+        list.keep_resources_at(address);
         set(self.roots(compute), slot, Root::View(address));
     }
 
@@ -1178,9 +1179,10 @@ impl State {
         }
     }
 
-    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+    pub(crate) fn set_vertex_buffers(&mut self, list: &HostList, start: u32, views: &[VertexView]) {
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+                list.keep_resources_at(v.address);
                 *slot = *v;
             }
         }
@@ -1192,7 +1194,10 @@ impl State {
         }
     }
 
-    pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+    pub(crate) fn set_index_buffer(&mut self, list: &HostList, view: Option<&IndexView>) {
+        if let Some(view) = view {
+            list.keep_resources_at(view.address);
+        }
         self.index = view.copied().unwrap_or_default();
     }
 
