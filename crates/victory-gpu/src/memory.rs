@@ -257,7 +257,7 @@ impl Memory {
         let faults_local_reservation = crate::shadow::reserve_local_allocation_with_headroom(
             host.video_memory(),
             faults_allocation,
-            crate::resource::targets_room_kept(),
+            crate::shadow::protected_local_vram_headroom(),
         )?;
         let (faults, data) = host.mapped_card_buffer(faults_size, true)?;
         crate::host::name(&faults, || "title memory by address: faults (GPU_UPLOAD local)".into());
