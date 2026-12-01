@@ -2172,8 +2172,20 @@ impl HostHeap {
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
+        // Keep the same lock order as refresh_remapped: per-heap cursor,
+        // then the shared sequenced remap queue.
+        let cursor = *self.remap_cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let remapped = REMAPPED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest
+            != cursor;
+        let page_written = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.page_write_id)
+            .is_some_and(|ranges| !ranges.is_empty());
+        (writes, remapped || page_written)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
