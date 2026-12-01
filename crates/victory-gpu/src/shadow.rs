@@ -784,8 +784,8 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a loose window must have a device-local shader-visible resource.
-/// Local placement is the default whenever the local-copy policy is enabled;
-/// `VICTORY_CARD_WINDOWS_MB=0` is the explicit opt-out.
+/// The mapped and copied paths share a local budget; L0 fallback is permitted
+/// only when both `VICTORY_CARD_WINDOWS_MB` and `VICTORY_WINDOWS_BAR_MB` are 0.
 fn window_card_required(cards_enabled: bool, most: u64) -> bool {
     cards_enabled && most != 0
 }
