@@ -1963,6 +1963,7 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 }
 
 /// The inputs to the texture-copy admission decision.
+#[derive(Clone, Copy)]
 struct TextureRoomAdmission {
     budget: u64,
     used: u64,
