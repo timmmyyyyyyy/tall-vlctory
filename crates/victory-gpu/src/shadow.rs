@@ -6093,7 +6093,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let (buffer, card) = match card_for(allocation_bytes) {
         Some((on_card, local_vram_reservation)) => {
             crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x} on the card"));
-            let allocation_bytes = local_vram_reservation.as_ref().map_or(allocation_bytes, |r| r.bytes);
+            let reserved_bytes = local_vram_reservation.as_ref().map_or(allocation_bytes, |r| r.bytes);
             (on_card, Some(Card {
                 staging,
                 before: Mutex::default(),
@@ -6101,7 +6101,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: allocation_bytes,
-                allocation_bytes,
+                allocation_bytes: reserved_bytes,
                 local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
                 local_vram: true,
             }))
