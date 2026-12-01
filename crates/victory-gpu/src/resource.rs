@@ -2078,6 +2078,15 @@ mod texture_room_admission_tests {
     }
 
     #[test]
+    fn card_and_target_allowances_are_reserved_before_texture_admission() {
+        let mut admission = room(1_000, 700, 0, None, 0, 100);
+        admission.card_reserved = 100;
+        admission.target_reserved = 200;
+        admission.admission_percent = 100;
+        assert!(!texture_room_admitted(admission));
+    }
+
+    #[test]
     fn floor_does_not_bypass_hard_local_budget_ceiling() {
         assert!(texture_room_admitted(room(16_000, 10_000, 100, None, 2_000, 90)));
         assert!(!texture_room_admitted(room(16_000, 15_600, 100, None, 2_000, 90)));
