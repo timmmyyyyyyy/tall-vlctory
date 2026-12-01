@@ -1767,14 +1767,14 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(true, slot, address));
+        with_state(this, |list, s| s.set_view(list, true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+        with_state(this, |list, s| s.set_view(list, false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_state(this, |list, s| s.set_index_buffer(list, unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -1782,11 +1782,11 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_state(this, |_, s| {
+        with_state(this, |list, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
-                s.set_vertex_buffers(start, items(views, count));
+                s.set_vertex_buffers(list, start, items(views, count));
             }
         });
     }
