@@ -1973,6 +1973,13 @@ struct TextureRoomAdmission {
 /// Decide whether another texture copy fits both its class allowance and
 /// the adapter's current local-memory headroom. The texture floor is a
 /// priority allowance, not permission to pass the hard local-memory ceiling.
+fn texture_sweep_effective_usage(used: u64, card_reserved: u64, target_reserved: u64) -> u64 {
+    // DXGI CurrentUsage includes complete DEFAULT heap allocations. Free
+    // ranges inside a partially occupied texture-pool heap still consume
+    // local VRAM and must not be discounted when deciding what to evict.
+    used.saturating_add(card_reserved).saturating_add(target_reserved)
+}
+
 fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
     let TextureRoomAdmission {
         budget,
@@ -1987,11 +1994,7 @@ fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
     if budget == 0 {
         return false;
     }
-    // DXGI CurrentUsage includes entire allocated heaps, including unused
-    // texture-pool ranges. Subtracting free pool capacity undercounts use.
-    let effective_used = used
-        .saturating_add(card_reserved)
-        .saturating_add(target_reserved);
+    let effective_used = texture_sweep_effective_usage(used, card_reserved, target_reserved);
     let hard_ceiling = budget / 100 * 97;
     if let Some(limit) = limit {
         return filled < limit && effective_used < hard_ceiling;
@@ -2071,6 +2074,16 @@ mod texture_room_admission_tests {
         assert!(texture_room_admitted(room(16_000, 14_000, 999, Some(1_000), 2_000, 90)));
         assert!(!texture_room_admitted(room(16_000, 15_600, 999, Some(1_000), 2_000, 90)));
         assert!(!texture_room_admitted(room(16_000, 14_000, 1_000, Some(1_000), 2_000, 90)));
+    }
+
+    #[test]
+    fn texture_sweep_counts_full_allocated_texture_heaps() {
+        // The DXGI usage already includes free space inside a partially
+        // occupied placed-resource heap. A 3 GiB free range is still charged.
+        assert_eq!(
+            texture_sweep_effective_usage(12 << 30, 512 << 20, 1 << 30),
+            (12 << 30) + (512 << 20) + (1 << 30),
+        );
     }
 
     #[test]
@@ -2420,9 +2433,17 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+            // Use the actual local-segment usage, not just live texture
+            // payload bytes. DXGI charges each whole texture heap, including
+            // free ranges in partially occupied 64 MiB pool blocks. Discounting
+            // those ranges here kept the texture sweep asleep while WDDM had
+            // already pushed the local segment over budget.
+            let used = crate::shadow::local_vram_usage(used);
+            let used = texture_sweep_effective_usage(
+                used,
+                crate::shadow::card_room_kept(),
+                targets_room_kept(),
+            );
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
