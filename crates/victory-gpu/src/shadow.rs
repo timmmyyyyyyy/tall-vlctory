@@ -866,7 +866,20 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     {
         return None;
     }
-    if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
+    let memory = host.video_memory();
+    if !reserve_local_vram(memory, allocation_bytes, 80, false) {
+        tracing::debug!(
+            requested_bytes = allocation_bytes,
+            logical_bytes = size,
+            local_budget_bytes = memory.map(|m| m[0]),
+            local_usage_bytes = memory.map(|m| m[1]),
+            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 80 / 100),
+            card_live_bytes = card_live,
+            mapped_live_bytes = mapped_live,
+            per_path_cap_bytes = most,
+            aggregate_cap_bytes = total_most,
+            "loose-window GPU_UPLOAD allocation rejected by local-VRAM admission"
+        );
         return None;
     }
     let mapped_live = WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
@@ -898,7 +911,13 @@ fn window_room_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReserva
     if !host.card_ready() {
         return Ok(None);
     }
-    let allocation_bytes = host.uav_allocation_size(size).ok_or(())?;
+    let Some(allocation_bytes) = host.uav_allocation_size(size) else {
+        tracing::warn!(
+            size,
+            "D3D12 returned an invalid allocation size for a loose-window DEFAULT-heap buffer"
+        );
+        return Err(());
+    };
     // A window outside the configured local-copy cap is not copied to L1.
     // The caller may use the L0 path only when the explicit policy opt-out
     // permits it; the default policy refuses the window instead.
@@ -910,7 +929,20 @@ fn window_room_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReserva
     {
         return Ok(None);
     }
-    if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
+    let memory = host.video_memory();
+    if !reserve_local_vram(memory, allocation_bytes, 80, false) {
+        tracing::warn!(
+            requested_bytes = allocation_bytes,
+            logical_bytes = size,
+            local_budget_bytes = memory.map(|m| m[0]),
+            local_usage_bytes = memory.map(|m| m[1]),
+            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 80 / 100),
+            card_live_bytes = card_live,
+            mapped_live_bytes = mapped_live,
+            per_path_cap_bytes = most,
+            aggregate_cap_bytes = total_most,
+            "loose-window DEFAULT-heap allocation rejected by local-VRAM admission"
+        );
         return Err(());
     }
     let live = WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
