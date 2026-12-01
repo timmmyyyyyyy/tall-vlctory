@@ -85,18 +85,23 @@ impl LocalReservationRollback {
 
 impl Drop for LocalReservationRollback {
     fn drop(&mut self) {
-        if !self.committed
-            && let Err(error) = self.adapter.SetVideoMemoryReservation(
-                0,
-                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                self.previous,
-            )
-        {
-            tracing::warn!(
-                error = %error,
-                previous_reservation_mb = self.previous >> 20,
-                "failed to restore the previous DXGI local-memory reservation after host initialization failed"
-            );
+        if !self.committed {
+            // SAFETY: this guard owns a live adapter interface; node zero and
+            // the local segment identify the reservation recorded at creation.
+            let restored = unsafe {
+                self.adapter.SetVideoMemoryReservation(
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                    self.previous,
+                )
+            };
+            if let Err(error) = restored {
+                tracing::warn!(
+                    error = %error,
+                    previous_reservation_mb = self.previous >> 20,
+                    "failed to restore the previous DXGI local-memory reservation after host initialization failed"
+                );
+            }
         }
     }
 }
@@ -11229,18 +11234,28 @@ impl Host {
         let Some(adapter) = self.adapter.as_ref() else {
             return;
         };
-        match adapter.SetVideoMemoryReservation(
-            0,
-            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-            request,
-        ) {
+        // SAFETY: the adapter interface is live; node zero and the local
+        // segment are valid for this single-node host device.
+        let set = unsafe {
+            adapter.SetVideoMemoryReservation(
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                request,
+            )
+        };
+        match set {
             Ok(()) => {
                 let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                match adapter.QueryVideoMemoryInfo(
-                    0,
-                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                    &mut after,
-                ) {
+                // SAFETY: the adapter is live and `after` is writable for
+                // the duration of the DXGI query.
+                let verified = unsafe {
+                    adapter.QueryVideoMemoryInfo(
+                        0,
+                        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                        &mut after,
+                    )
+                };
+                match verified {
                     Ok(()) if after.CurrentReservation == request => {
                         if request < target {
                             tracing::warn!(
