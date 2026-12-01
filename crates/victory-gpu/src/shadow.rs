@@ -6031,7 +6031,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // A disabled or exhausted GPU_UPLOAD window is an expected refusal.
     // The caller handles the missing shadow; logging every rejected range
     // here floods the log and mislabels budget refusals as mapping failures.
-    return None;
+    None
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
