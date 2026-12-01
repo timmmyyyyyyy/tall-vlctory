@@ -365,7 +365,23 @@ pub(crate) fn reserve_local_allocation(
     memory: Option<[u64; 4]>,
     bytes: u64,
 ) -> Option<LocalVramReservation> {
-    if !reserve_local_vram(memory, bytes, crate::host::local_vram_admission_percent(), true) {
+    reserve_local_allocation_with_headroom(memory, bytes, 0)
+}
+
+/// Reserve a local allocation while preserving space for allocations that
+/// the texture queue has explicitly earmarked for render targets.
+pub(crate) fn reserve_local_allocation_with_headroom(
+    memory: Option<[u64; 4]>,
+    bytes: u64,
+    headroom: u64,
+) -> Option<LocalVramReservation> {
+    if !reserve_local_vram_with_headroom(
+        memory,
+        bytes,
+        crate::host::local_vram_admission_percent(),
+        true,
+        headroom,
+    ) {
         return None;
     }
     Some(LocalVramReservation { bytes })
