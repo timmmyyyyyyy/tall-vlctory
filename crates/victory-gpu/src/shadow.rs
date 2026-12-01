@@ -6027,12 +6027,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(shadow);
     }
 
-    tracing::warn!(
-        start = format_args!("{start:#x}"),
-        len,
-        gpu_upload_supported = host().is_some_and(|h| h.mapped_card_memory()),
-        "refusing loose shader window: GPU_UPLOAD device-local mapping unavailable; no DEFAULT-heap staging or L0 fallback is permitted"
-    );
+    // A disabled or exhausted GPU_UPLOAD window is an expected refusal.
+    // The caller handles the missing shadow; logging every rejected range
+    // here floods the log and mislabels budget refusals as mapping failures.
     return None;
 }
 
