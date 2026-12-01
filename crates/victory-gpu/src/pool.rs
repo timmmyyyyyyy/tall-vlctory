@@ -130,6 +130,7 @@ fn spares_with_keep(memory: Option<[u64; 4]>, keep: bool, kept: usize) -> usize 
     }
 }
 
+#[cfg(test)]
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     spares_with_keep(memory, keep, SPARE_KEPT)
 }
