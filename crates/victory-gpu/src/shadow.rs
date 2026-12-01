@@ -245,9 +245,9 @@ fn card_limits() -> (u64, u64) {
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
             env_mb("VICTORY_CARD_BUFFERS_MB"),
         );
-        // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
-        // least size in KiB, so that it can go under 1 MiB: 64 is every title
-        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
+        // `VICTORY_CARD_BUFFERS_MIN_KB` sets an optional threshold in KiB.
+        // The default admits every buffer and exact view; raising this can
+        // reserve local VRAM for only larger title allocations.
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
         if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
@@ -6200,29 +6200,30 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure) and <= 12 GiB keep the 12 GB baseline.
-        assert_eq!(default_card_limits_mb(None), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
+        // Unknown (WARP / query failure) and <= 12 GiB keep the 512 MiB cap.
+        assert_eq!(default_card_limits_mb(None), (0, 512));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (0, 512));
+        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (0, 512));
+        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (0, 512));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (0, 2048));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (0, 2048));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (0, 2048));
+        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (0, 2048));
 
-        // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
-        assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
-        assert_eq!(default_card_limits_mb(Some(24 * GIB)), (1, 6144));
-        assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));
-        assert_eq!(default_card_limits_mb(Some(48 * GIB)), (1, 8192));
+        // 24–32+ GB tier (>= 20 GiB): 25% of budget capped at 8192 MiB.
+        assert_eq!(default_card_limits_mb(Some(20 * GIB)), (0, 5120));
+        assert_eq!(default_card_limits_mb(Some(24 * GIB)), (0, 6144));
+        assert_eq!(default_card_limits_mb(Some(32 * GIB)), (0, 8192));
+        assert_eq!(default_card_limits_mb(Some(48 * GIB)), (0, 8192));
 
-        // Explicit env overrides always win, clamp min to >= 1 MiB, and saturate on overflow.
+        // Explicit overrides always win; the minimum is clamped to one
+        // D3D12 buffer alignment unit, and byte conversion saturates.
         assert_eq!(resolve_card_limits(Some(32 * GIB), Some(8), Some(4096)), (8 * MIB, 4096 * MIB));
-        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
+        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (256, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
-        assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+        assert_eq!(resolve_card_limits(None, None, None), (256, 512 * MIB));
     }
 
     /// An ask that may take any window takes the longest that holds all of
