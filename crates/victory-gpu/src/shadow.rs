@@ -661,10 +661,8 @@ fn card_room_kept_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
 }
 
-/// Title buffers big enough for a copy in the card's memory that were
-/// turned down for want of room, since the start, and their bytes: their
-/// copies stay in the PC's memory for as long as the title keeps the
-/// buffers, so no room is kept for them any more.
+/// Writable title-buffer copies currently refused by local-VRAM admission,
+/// and the bytes of room their pending copies no longer need to reserve.
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The bytes of the card's memory the texture queue leaves free for card
@@ -5776,6 +5774,27 @@ struct Entry {
     local_mapping_unavailable: bool,
     /// Temporary local GPU_UPLOAD admission or allocation failure.
     retry: Option<BufferRetry>,
+    /// Bytes of optional writable-copy room released after this entry failed
+    /// to obtain its local shadow. Restored if a retry later succeeds.
+    card_room_refused_bytes: u64,
+}
+
+fn card_room_refuse(entry: &mut Entry, bytes: u64) {
+    if !entry.shader_writable || bytes == 0 || entry.card_room_refused_bytes != 0 {
+        return;
+    }
+    entry.card_room_refused_bytes = bytes;
+    CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+    CARD_REFUSED[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+fn card_room_restore(entry: &mut Entry) {
+    let bytes = std::mem::take(&mut entry.card_room_refused_bytes);
+    if bytes == 0 {
+        return;
+    }
+    CARD_REFUSED[0].fetch_sub(1, Ordering::Relaxed);
+    CARD_REFUSED[1].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -5899,6 +5918,7 @@ pub(crate) fn register_with_access(
             shader_writable,
             local_mapping_unavailable: false,
             retry: None,
+            card_room_refused_bytes: 0,
         },
     );
 }
@@ -5906,9 +5926,11 @@ pub(crate) fn register_with_access(
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let removed = buffers().remove(&(start, resource));
-    let Some(end) = removed.map(|entry| entry.end) else {
+    let Some(mut entry) = removed else {
         return;
     };
+    card_room_restore(&mut entry);
+    let end = entry.end;
 
     // Exact-view shadows are keyed by virtual address, not by the title
     // resource that owned that address. Retire overlapping cache entries
@@ -6072,6 +6094,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let size = len.next_multiple_of(1 << 16);
         let Some(host) = host() else {
             entry.retry = Some(buffer_retry_snapshot());
+            card_room_refuse(entry, size);
             return None;
         };
         // Persistent title-buffer shadows must always be local. If the
@@ -6079,6 +6102,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // a DEFAULT+L0 mirror or bind a system-memory resource to shaders.
         if entry.shader_writable && !card_compare_size_supported(size) {
             entry.local_mapping_unavailable = true;
+            card_room_refuse(entry, size);
             return None;
         }
         if !entry.shader_writable && !host.mapped_card_memory() {
@@ -6094,6 +6118,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shader_writable,
         ) else {
             entry.retry = Some(buffer_retry_snapshot());
+            card_room_refuse(entry, size);
             static LOCAL_REFUSED: AtomicU64 = AtomicU64::new(0);
             let n = LOCAL_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
@@ -6120,6 +6145,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         });
         let shadow = Arc::new(shadow);
         note_carded(&shadow);
+        card_room_restore(entry);
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
