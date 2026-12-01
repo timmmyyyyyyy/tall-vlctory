@@ -1533,7 +1533,7 @@ fn create() -> windows::core::Result<Host> {
         if let Some(rollback) = reservation_rollback.as_mut() {
             rollback.commit();
         }
-
+        Ok(host)
     }
 }
 
