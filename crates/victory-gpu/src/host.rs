@@ -644,7 +644,12 @@ pub(crate) fn shared_memory_pressured(
     let (budget, used) = if uma {
         // UMA local usage includes CPU-visible GPU_UPLOAD allocations tracked
         // by the local ledger, even before DXGI CurrentUsage catches up.
-        (local_budget, crate::shadow::local_vram_usage(local_used))
+        (
+            local_budget,
+            crate::shadow::local_vram_usage(local_used)
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(crate::resource::targets_room_kept()),
+        )
     } else {
         (non_local_budget, non_local_used)
     };
