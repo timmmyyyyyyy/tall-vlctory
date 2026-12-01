@@ -6106,7 +6106,14 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, true)
+}
+
+/// Find or create a shadow only for a registered title buffer. Writable root
+/// UAVs must not create a read-only loose GPU_UPLOAD window before being
+/// rejected for lacking unordered-access capability.
+pub(crate) fn find_buffer(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup(address, len, false, false)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6131,7 +6138,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, true)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -6140,7 +6147,7 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, any: bool, allow_loose: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -6160,7 +6167,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return if allow_loose { loose(address, end, len <= 1, any) } else { None };
             }
         }
     }
@@ -6173,7 +6180,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return if allow_loose { loose(address, end, len <= 1, any) } else { None };
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
