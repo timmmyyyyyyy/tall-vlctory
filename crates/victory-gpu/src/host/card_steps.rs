@@ -595,6 +595,7 @@ fn record(
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    _reservation: crate::shadow::LocalVramReservation,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -866,10 +867,10 @@ impl Host {
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let (between, reservation) = self.uav_buffer_reserved(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        Some(Own { list, between, _reservation: reservation })
     }
 }
 
