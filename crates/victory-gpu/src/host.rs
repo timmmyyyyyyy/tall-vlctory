@@ -593,7 +593,9 @@ fn sweep() {
         // host-RAM pressure should release it without evicting local scratch.
         trim_shared_spare(uma);
     }
-    if local_memory_pressured(video_memory) || (uma && shared_pressure) {
+    if local_memory_pressured(video_memory)
+        || (uma && (shared_pressure || crate::residency::pressured()))
+    {
         // UMA local heaps and L0 uploads share physical system memory, so a
         // host-visible cap hit must also release idle local-segment caches.
         trim_spare_chunks();
