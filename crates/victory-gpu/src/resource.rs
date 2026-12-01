@@ -2176,20 +2176,20 @@ pub(crate) fn room_lately() -> bool {
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 85 unless
-/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 85). The hard local ceiling stays at 85%. At 90 about a
-/// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
-/// textures wait (runs 170-174); the card copies of title buffers from
-/// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
+/// textures picked by index are made ([`room`]). The default and maximum
+/// follow the adapter's local-VRAM admission watermark: 85% on ordinary
+/// adapters, or the full effective DXGI budget on supported 16 GiB cards.
+/// `VICTORY_TEXTURE_ROOM_PERCENT` may lower that threshold, but cannot
+/// raise it above the adapter-specific watermark.
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
+        let maximum = crate::host::local_vram_admission_percent();
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT, |percent| percent.clamp(50, crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT))
+            .map_or(maximum, |percent| percent.clamp(50, maximum))
     })
 }
 
