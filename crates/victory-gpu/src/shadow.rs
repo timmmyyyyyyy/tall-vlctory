@@ -617,6 +617,13 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Whether a shader-visible title-buffer copy must be device-local.
+/// When this is true, falling back to the CPU-visible L0 staging resource
+/// would put the GPU's working set over the bus and defeat the card-copy path.
+fn card_copy_required(cards_enabled: bool, size: u64, least: u64, all: bool) -> bool {
+    cards_enabled && (size >= least || all)
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
@@ -5575,7 +5582,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. A buffer eligible for a card copy skips this so its CPU
         // staging side stays separate from the device-local working copy.
-        let card_copy = cards() && (size >= card_limits().0 || card_all());
+        let card_copy = card_copy_required(cards(), size, card_limits().0, card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -5590,7 +5597,21 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let card_allocation = card_for(size);
+        if card_copy && card_allocation.is_none() {
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    size,
+                    "refusing title-buffer L0 shader-visible fallback because device-local admission failed"
+                );
+            }
+            return None;
+        }
+        let (buffer, card) = match card_allocation {
             Some((on_card, local_vram_reservation)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -6090,7 +6111,18 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // admission or allocation fails, the L0 resource remains the fallback.
     let (staging, data) = host()?.shared_buffer(allocation_bytes)?;
     crate::host::name(&staging, || format!("title view {address:#x}+{len:#x} staging"));
-    let (buffer, card) = match card_for(allocation_bytes) {
+    let card_copy = card_copy_required(cards(), allocation_bytes, card_limits().0, card_all());
+    let card_allocation = card_for(allocation_bytes);
+    if card_copy && card_allocation.is_none() {
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            len,
+            allocation_bytes,
+            "refusing exact-view L0 shader-visible fallback because device-local admission failed"
+        );
+        return None;
+    }
+    let (buffer, card) = match card_allocation {
         Some((on_card, local_vram_reservation)) => {
             crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x} on the card"));
             let reserved_bytes = local_vram_reservation.as_ref().map_or(allocation_bytes, |r| r.bytes);
@@ -6146,13 +6178,21 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod exact_shadow_admission_tests {
-    use super::exact_bytes_fit;
+    use super::{card_copy_required, exact_bytes_fit};
 
     #[test]
     fn exact_shadows_obey_live_byte_budget() {
         assert!(exact_bytes_fit(512, 512, 1024));
         assert!(!exact_bytes_fit(513, 512, 1024));
         assert!(!exact_bytes_fit(u64::MAX, 1, u64::MAX));
+    }
+
+    #[test]
+    fn eligible_title_shadows_require_device_local_memory() {
+        assert!(card_copy_required(true, 64, 0, false));
+        assert!(!card_copy_required(false, 64, 0, false));
+        assert!(!card_copy_required(true, 63, 64, false));
+        assert!(card_copy_required(true, 1, 64, true));
     }
 }
 
