@@ -1124,7 +1124,8 @@ impl State {
         };
     }
 
-    pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+    pub(crate) fn set_pipeline(&mut self, list: &HostList, pipeline: This) {
+        list.keep_pipeline(pipeline);
         self.pipeline = pipeline as usize;
     }
 
@@ -1136,10 +1137,11 @@ impl State {
         self.host_heaps_set = false;
     }
 
-    pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+    pub(crate) fn set_heaps(&mut self, list: &HostList, heaps: &[This]) {
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
+                list.keep_descriptor_heap(h);
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
@@ -1685,6 +1687,7 @@ impl State {
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
+            list.keep_descriptor_heap(heap as This);
             self.heaps[0] = heap;
         }
         // Heaps first: a root signature with directly indexed heaps must be
