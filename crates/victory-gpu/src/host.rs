@@ -590,6 +590,27 @@ fn sweep() {
     let total_physical = ram.map(|(_, _, _, _, total, _)| total).unwrap_or(0);
     let ram_pressure = refresh_host_ram_pressure(ram);
     let shared_pressure = shared_memory_pressured(video_memory, total_physical, uma);
+    let was_shared_pressure = HOST_VISIBLE_PRESSURED.load(Ordering::Relaxed);
+    if shared_pressure && !was_shared_pressure {
+        if let Some([local_budget, local_used, non_local_budget, non_local_used]) = video_memory {
+            let (budget, used) = if uma {
+                (local_budget, local_used)
+            } else {
+                (non_local_budget, non_local_used)
+            };
+            let limit = host_visible_memory_limit(budget, total_physical, uma).unwrap_or(0);
+            tracing::warn!(
+                uma,
+                budget_mib = budget >> 20,
+                used_mib = used >> 20,
+                pending_mib = NON_LOCAL_PENDING.load(Ordering::Relaxed) >> 20,
+                effective_limit_mib = limit >> 20,
+                "host-visible GPU memory pressure: trimming idle L0 storage"
+            );
+        } else {
+            tracing::warn!("host-visible GPU memory telemetry unavailable: releasing idle L0 caches");
+        }
+    }
     let host_visible_pressure = crate::residency::pressured() || shared_pressure || ram_pressure;
     let local_pressure = local_memory_pressured(video_memory) || (uma && host_visible_pressure);
     HOST_VISIBLE_PRESSURED.store(host_visible_pressure, Ordering::Relaxed);
