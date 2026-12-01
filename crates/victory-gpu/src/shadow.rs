@@ -5103,7 +5103,13 @@ impl Shadow {
         let Some(allocation_bytes) = host.uav_allocation_size(bytes) else {
             return false;
         };
-        if !reserve_local_vram(host.video_memory(), allocation_bytes, crate::host::local_vram_admission_percent(), false) {
+        if !reserve_local_vram_with_headroom(
+            host.video_memory(),
+            allocation_bytes,
+            crate::host::local_vram_admission_percent(),
+            false,
+            crate::resource::targets_room_kept(),
+        ) {
             return false;
         }
         *before = make(card.size);
@@ -6217,7 +6223,13 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let allocation_bytes = host.uav_allocation_size(len)?;
-    if !reserve_local_vram(host.video_memory(), allocation_bytes, crate::host::local_vram_admission_percent(), true) {
+    if !reserve_local_vram_with_headroom(
+        host.video_memory(),
+        allocation_bytes,
+        crate::host::local_vram_admission_percent(),
+        true,
+        crate::resource::targets_room_kept(),
+    ) {
         return None;
     }
     if !reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
