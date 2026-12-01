@@ -1996,12 +1996,13 @@ fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
         limit,
         floor,
         percent,
+        admission_percent,
     } = room;
     if budget == 0 {
         return false;
     }
     let effective_used = texture_sweep_effective_usage(used, card_reserved, target_reserved);
-    let hard_ceiling = budget / 100 * room.admission_percent;
+    let hard_ceiling = budget / 100 * admission_percent;
     if let Some(limit) = limit {
         return filled < limit && effective_used < hard_ceiling;
     }
