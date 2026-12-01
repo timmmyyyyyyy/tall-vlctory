@@ -58,14 +58,17 @@ use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::{Placed, cover, stretch};
 
+#[allow(dead_code)]
 const K64: u64 = 64 << 10;
 
 /// The ported memory lies below this: the title's graphics memory for
 /// 32-bit addresses, which only that heap is.
+#[allow(dead_code)]
 const LOW: u64 = 1 << 32;
 
 /// The most bytes of one region: its pages are locked into the PC's memory
 /// while the heap stands.
+#[allow(dead_code)]
 const MOST: u64 = 512 << 20;
 
 /// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
@@ -82,6 +85,7 @@ pub(crate) fn on() -> bool {
 struct Region {
     start: u64,
     end: u64,
+    #[allow(dead_code)]
     heap: ID3D12Heap,
 }
 
@@ -104,6 +108,7 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
+#[allow(dead_code)]
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
 }
@@ -111,6 +116,7 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
+#[allow(dead_code)]
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
         return None;
@@ -143,6 +149,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// [`place_for`]'s work: the region holding the pages of `[start, start +
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
+#[allow(dead_code)]
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
@@ -169,6 +176,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
+#[allow(dead_code)]
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
@@ -226,6 +234,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
 }
 
 /// Whether every page of `[at, at + len)` is committed.
+#[allow(dead_code)]
 fn committed(at: usize, len: usize) -> bool {
     let mut here = at;
     while here < at + len {
