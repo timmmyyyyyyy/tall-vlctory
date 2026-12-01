@@ -608,7 +608,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
 
     // VRAM
     c.text(14, 196, 2, LABEL, "VRAM");
-    let near_budget = s.vram_local.is_some_and(|(used, budget)| {
+    let near_budget = s.vram_local.is_some_and(|(used, dxgi_budget)| {
+        let budget = s.vram_local_budget.unwrap_or(dxgi_budget);
         budget != 0 && used as f64 / budget as f64 >= 0.92
     });
     let [local, capacity] = video_memory_lines(
@@ -991,7 +992,7 @@ mod tests {
         let dxgi = video_memory_lines(Some((8 << 30, 7 << 30)), None, Some(8 << 30), None);
         assert_eq!(dxgi[0], "LOCAL 8.0 | BUDGET 7.0 GiB");
         let width = (BASE_W - 104 - 10) / 12;
-        let large = video_memory_lines(Some((512 << 30, 256 << 30)), Some(768 << 30), Some(128 << 30));
+        let large = video_memory_lines(Some((512 << 30, 256 << 30)), None, Some(768 << 30), Some(128 << 30));
         for line in large {
             assert!(line.len() <= width as usize, "{line}");
         }
@@ -1000,11 +1001,11 @@ mod tests {
     #[test]
     fn missing_video_memory_samples_stay_unknown() {
         assert_eq!(
-            video_memory_lines(None, Some(0), Some(0)),
+            video_memory_lines(None, None, Some(0), Some(0)),
             ["LOCAL N/A | BUDGET N/A GiB", "DED CAP 0.0 | SHARED 0.0 GiB"],
         );
         assert_eq!(
-            video_memory_lines(Some((0, 1 << 30)), None, None),
+            video_memory_lines(Some((0, 1 << 30)), None, None, None),
             ["LOCAL 0.0 | BUDGET 1.0 GiB", "DED CAP N/A | SHARED N/A GiB"],
         );
     }
