@@ -3683,9 +3683,9 @@ pub(crate) fn let_go_idle() {
     }
 
     // Exact-view shadows have their own cache and are not in LOOSE. Trim
-    // them under the same local-VRAM pressure policy; otherwise a stream of
-    // repeated exact-view cache hits can keep old local resources alive
-    // forever because exact() only used to prune on a cache miss.
+    // them under local-VRAM or shared-L0 pressure; otherwise a stream of
+    // repeated exact-view cache hits can keep old local resources and their
+    // CPU-visible staging mirrors alive indefinitely.
     // The loose-window sweep has already selected this many bytes to
     // release. Do not apply the original pressure target a second time to
     // exact views: that would evict twice the required local memory and
@@ -6422,9 +6422,9 @@ fn exact_l0_allocation_bytes(shadow: &Shadow) -> u64 {
     shadow.card.as_ref().map_or(0, |card| card.size)
 }
 
-/// Remove idle exact-view resources when local VRAM pressure requires it.
-/// Descriptor/list references pin the shadow; only map-only entries whose
-/// GPU resource has no other COM references are eligible.
+/// Remove idle exact-view resources when local VRAM or shared L0 pressure
+/// requires it. Descriptor/list references pin the shadow; only map-only
+/// entries whose GPU resource has no other COM references are eligible.
 fn exact_let_go_idle(idle_ms: u64, local_release: u64, shared_pressure: bool) -> Vec<Arc<Shadow>> {
     const IDLE_FRAMES: u64 = 4;
     if local_release == u64::MAX && !shared_pressure {
