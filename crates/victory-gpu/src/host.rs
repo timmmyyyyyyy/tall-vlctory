@@ -12009,18 +12009,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn local_and_non_local_memory_queries_are_independent() {
         use super::video_memory_from_segments;
         assert_eq!(
-            video_memory_from_segments(Some((100, 40)), None),
+            video_memory_from_segments(Some((100, 40)), None, 0),
             Some([100, 40, 0, 0]),
             "a failed non-local query must preserve local telemetry"
         );
         assert_eq!(
-            video_memory_from_segments(None, Some((200, 80))),
+            video_memory_from_segments(None, Some((200, 80)), 0),
             None,
             "a non-local result cannot stand in for local VRAM telemetry"
         );
-        assert_eq!(video_memory_from_segments(None, None), None);
+        assert_eq!(video_memory_from_segments(None, None, 0), None);
         assert_eq!(
-            video_memory_from_segments(Some((100, 40)), Some((200, 80))),
+            video_memory_from_segments(Some((100, 40)), Some((200, 80)), 0),
             Some([100, 40, 200, 80])
         );
     }
