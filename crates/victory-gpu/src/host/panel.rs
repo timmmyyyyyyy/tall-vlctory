@@ -495,6 +495,11 @@ fn display_gib(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "N/A".to_owned(), |n| format!("{:.1}", gib(n)))
 }
 
+fn near_vram_budget(used: u64, dxgi_budget: u64, effective_budget: Option<u64>) -> bool {
+    let budget = effective_budget.unwrap_or(dxgi_budget);
+    budget != 0 && used as f64 / budget as f64 >= 0.92
+}
+
 fn video_memory_lines(
     local: Option<(u64, u64)>,
     effective_local_budget: Option<u64>,
@@ -608,10 +613,9 @@ fn paint_hud(s: &Snapshot) -> Canvas {
 
     // VRAM
     c.text(14, 196, 2, LABEL, "VRAM");
-    let near_budget = s.vram_local.is_some_and(|(used, dxgi_budget)| {
-        let budget = s.vram_local_budget.unwrap_or(dxgi_budget);
-        budget != 0 && used as f64 / budget as f64 >= 0.92
-    });
+    let near_budget = s
+        .vram_local
+        .is_some_and(|(used, dxgi_budget)| near_vram_budget(used, dxgi_budget, s.vram_local_budget));
     let [local, capacity] = video_memory_lines(
         s.vram_local,
         s.vram_local_budget,
@@ -996,6 +1000,17 @@ mod tests {
         for line in large {
             assert!(line.len() <= width as usize, "{line}");
         }
+    }
+
+    #[test]
+    fn vram_pressure_uses_the_effective_admission_budget() {
+        let gib = 1u64 << 30;
+        // 12.8 GiB used is above a dynamic 12 GiB DXGI budget, but below
+        // the 92% warning threshold of the effective 15.5 GiB budget.
+        assert!(!near_vram_budget(12_800 * (1 << 20), 12 * gib, Some(15 * gib + (512 << 20))));
+        assert!(near_vram_budget(14 * gib + (512 << 20), 12 * gib, Some(15 * gib + (512 << 20))));
+        assert!(near_vram_budget(7 * gib, 7 * gib, None));
+        assert!(!near_vram_budget(0, 0, None));
     }
 
     #[test]
