@@ -1350,15 +1350,11 @@ fn create() -> windows::core::Result<Host> {
             );
             match queried {
                 Ok(()) => {
-                    let request = reservation_request_bytes(target_reservation, before.AvailableForReservation);
-                    if request == 0 {
-                        tracing::warn!(
-                            available_mb = before.AvailableForReservation >> 20,
-                            current_reservation_mb = before.CurrentReservation >> 20,
-                            target_mb = target_reservation >> 20,
-                            "DXGI reports no local video memory available for reservation"
-                        );
-                    } else {
+                    if let Some(request) = local_reservation_growth_request(
+                        target_reservation,
+                        before.AvailableForReservation,
+                        before.CurrentReservation,
+                    ) {
                         match adapter.SetVideoMemoryReservation(
                             0,
                             DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
@@ -1413,6 +1409,19 @@ fn create() -> windows::core::Result<Host> {
                                 "DXGI rejected the local video-memory reservation"
                             ),
                         }
+                    } else if before.CurrentReservation >= target_reservation {
+                        tracing::info!(
+                            target_mb = target_reservation >> 20,
+                            current_reservation_mb = before.CurrentReservation >> 20,
+                            "existing DXGI local video-memory reservation already meets the adapter-safe target"
+                        );
+                    } else {
+                        tracing::warn!(
+                            target_mb = target_reservation >> 20,
+                            available_mb = before.AvailableForReservation >> 20,
+                            current_reservation_mb = before.CurrentReservation >> 20,
+                            "DXGI reports no additional local video memory available for reservation"
+                        );
                     }
                 }
                 Err(error) => tracing::warn!(
@@ -1490,6 +1499,18 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
+        // Said once here rather than only as one refusal per pipeline
+        // (#168): without these flags nothing the title draws is made.
+        if let Some(why) =
+            crate::pipeline::host::runtime_refuses(crate::pipeline::host::DIRECTLY_INDEXED)
+        {
+            tracing::error!(
+                %why,
+                "the D3D12 runtime refuses directly indexed descriptor heaps (shader model 6.6), \
+                 so every host pipeline will be refused; Windows 10's in-box runtime does this, \
+                 and only a newer D3D12 runtime (the Agility SDK) takes them"
+            );
+        }
         let host = Host {
             device,
             queue,
@@ -1512,19 +1533,7 @@ fn create() -> windows::core::Result<Host> {
         if let Some(rollback) = reservation_rollback.as_mut() {
             rollback.commit();
         }
-        // Said once here rather than only as one refusal per pipeline
-        // (#168): without these flags nothing the title draws is made.
-        if let Some(why) =
-            crate::pipeline::host::runtime_refuses(crate::pipeline::host::DIRECTLY_INDEXED)
-        {
-            tracing::error!(
-                %why,
-                "the D3D12 runtime refuses directly indexed descriptor heaps (shader model 6.6), \
-                 so every host pipeline will be refused; Windows 10's in-box runtime does this, \
-                 and only a newer D3D12 runtime (the Agility SDK) takes them"
-            );
-        }
-        Ok(host)
+
     }
 }
 
