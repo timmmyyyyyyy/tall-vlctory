@@ -2389,9 +2389,9 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
-        // Idle list scratch is now GPU_UPLOAD memory in the local segment.
-        // Release its optional cache before refusing texture uploads when
-        // the local budget is exhausted, then sample admission again.
+        // Idle list scratch and other optional local-VRAM caches can pin
+        // the budget after their submissions finish. Release them before
+        // refusing texture uploads, then sample admission again.
         if !room && memory.is_some() {
             crate::host::trim_spare_chunks();
             // Empty texture-pool heaps are another idle local-VRAM cache.
