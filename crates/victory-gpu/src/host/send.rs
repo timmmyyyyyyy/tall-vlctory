@@ -157,7 +157,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
                 crate::shadow::reserve_local_allocation_with_headroom(
                     host.video_memory(),
                     bytes,
-                    crate::resource::targets_room_kept(),
+                    crate::shadow::protected_local_vram_headroom(),
                 )
             })
             .and_then(|reservation| {
