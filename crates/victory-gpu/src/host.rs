@@ -2130,11 +2130,13 @@ impl Drop for Counted {
     }
 }
 
-/// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping.
+/// A locally admitted GPU_UPLOAD chunk for list scratch: the CPU writes
+/// its persistent mapping and the GPU reads it directly (for example as a
+/// root CBV). The reservation prevents WDDM from paging it out to system RAM.
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
+    _local_vram_reservation: crate::shadow::LocalVramReservation,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2150,7 +2152,8 @@ struct Scratch {
     used: u64,
 }
 
-// SAFETY: the chunk pointers are persistent mappings of upload buffers.
+// SAFETY: the chunk pointers are persistent mappings of GPU_UPLOAD buffers
+// whose resources and local-VRAM reservations travel together.
 unsafe impl Send for Scratch {}
 
 impl Drop for Scratch {
@@ -2226,13 +2229,18 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
-    name(&buffer, || "list scratch".into());
+    // Scratch is bound directly by GPU virtual address (root CBVs among
+    // its callers), so an ordinary UPLOAD heap would put shader reads in
+    // L0/system RAM. Use a locally-admitted GPU_UPLOAD resource only; when
+    // the local segment cannot hold it, fail the caller rather than bind L0.
+    let (buffer, data, reservation) = host.mapped_card_buffer_reserved(size, false)?;
+    name(&buffer, || "list scratch (GPU_UPLOAD local)".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
         buffer,
         data: data as usize,
+        _local_vram_reservation: reservation,
     })
 }
 
@@ -7540,9 +7548,13 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
-            name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
+            // Like pooled scratch chunks, this allocation is shader-visible:
+            // it must be local GPU_UPLOAD memory, never an L0 UPLOAD buffer.
+            let (buffer, data, reservation) = host.mapped_card_buffer_reserved(len, false)?;
+            name(&buffer, || format!("list scratch {len:#x} (GPU_UPLOAD local)"));
+            let mut deferred = self.deferred();
+            deferred.hold_upload(buffer.clone(), len);
+            deferred.local_reservations.push(reservation);
             return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
