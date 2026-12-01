@@ -591,7 +591,7 @@ fn sweep() {
     if crate::residency::pressured() || shared_pressure {
         // This cache is L0 when BAR-backed sending is off. Shared-segment or
         // host-RAM pressure should release it without evicting local scratch.
-        send::trim_shared_spare();
+        trim_shared_spare();
     }
     if local_memory_pressured(video_memory) {
         trim_spare_chunks();
@@ -2397,8 +2397,13 @@ pub(crate) fn trim_spare_chunks() {
     // The send cache has separate local-VRAM and L0 variants; exactly one
     // applies for the configured backing mode.
     send::trim_local_spare();
-    send::trim_shared_spare();
     upq::trim_spare();
+}
+
+/// Releases idle L0 send/fetch buffers under shared-segment or host-RAM
+/// pressure without evicting unrelated local-VRAM scratch.
+pub(crate) fn trim_shared_spare() {
+    send::trim_shared_spare();
     trim_card_fetch_buffer();
     TRIM_RELAY_FETCH.store(true, Ordering::Release);
     RELAY_MOVED.notify_all();
