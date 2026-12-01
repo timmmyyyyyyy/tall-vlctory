@@ -786,7 +786,7 @@ static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Whether a loose window must have a device-local shader-visible resource.
 /// Local placement is the default whenever the local-copy policy is enabled;
 /// `VICTORY_CARD_WINDOWS_MB=0` is the explicit opt-out.
-fn window_card_required(_own: bool, cards_enabled: bool, most: u64) -> bool {
+fn window_card_required(cards_enabled: bool, most: u64) -> bool {
     cards_enabled && most != 0
 }
 
@@ -857,16 +857,6 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         release_local_vram(allocation_bytes);
     }
     made.map(|(buffer, data)| (buffer, data, LocalVramReservation { bytes: allocation_bytes }))
-}
-
-/// Whether windows outside buffers have two sides too, so that submissions
-/// in the air read the bytes they were prepared with (`VICTORY_WINDOWS_OWN=1`;
-/// off by default: it takes the windows' bytes again, 3.3 GB in capture
-/// replay2, and what changes in them under submissions in the air is what the
-/// title's CPU writes, which it does not while they read it).
-fn windows_own() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
 /// [`window_card_for`] in the card's own memory.
@@ -6017,7 +6007,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    let require_local_window = window_card_required(windows_own(), cards(), window_card_most());
+    let require_local_window = window_card_required(cards(), window_card_most());
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data, reservation)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -6346,10 +6336,9 @@ mod window_card_admission_tests {
 
     #[test]
     fn local_windows_are_required_by_default_when_local_copies_are_enabled() {
-        assert!(window_card_required(false, true, 512 << 20));
-        assert!(window_card_required(true, true, 512 << 20));
-        assert!(!window_card_required(false, false, 512 << 20));
-        assert!(!window_card_required(true, true, 0));
+        assert!(window_card_required(true, 512 << 20));
+        assert!(!window_card_required(false, 512 << 20));
+        assert!(!window_card_required(true, 0));
     }
 
     #[test]
