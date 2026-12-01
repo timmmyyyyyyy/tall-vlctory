@@ -5909,27 +5909,30 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(shadow);
             return entry.shadow.clone();
         }
-        // In place, if asked for and the memory can be opened
-        // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. A buffer eligible for a card copy skips this so its CPU
-        // staging side stays separate from the device-local working copy.
         let card_copy = card_copy_required(cards(), size, card_limits().0, card_all());
-        // A direct mapping of title memory has no local-VRAM admission
-        // guarantee. Do not let either in-place path bypass the required
-        // device-local copy for buffers selected by the card policy.
-        if !card_copy && let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
+
+        // No shader-visible shadow may be backed by an L0 resource. The
+        // read-only GPU_UPLOAD path above is independently admitted in local
+        // VRAM; every remaining buffer needs the local DEFAULT-heap card
+        // resource and its L0 resource is staging only. Do not fall through
+        // to title-memory placement or shared_buffer as a shader resource.
+        if !card_copy {
+            static L0_REFUSED: AtomicU64 = AtomicU64::new(0);
+            let n = L0_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    size,
+                    "refusing title buffer because no locally backed shader resource is permitted"
+                );
+            }
+            return None;
         }
-        if !card_copy && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-            return entry.shadow.clone();
-        }
-        // Admit and create the shader-visible local resource first. If the
-        // CPU mirror cannot be created afterwards, release the local budget
-        // reservation rather than failing before attempting the VRAM path.
-        let card_allocation = card_for(size);
-        if card_copy && card_allocation.is_none() {
+
+        // Admit and create the shader-visible local resource first. Its
+        // paired L0 allocation is CPU staging only, never bound to shaders.
+        let Some((on_card, local_vram_reservation)) = card_for(size) else {
             // Do not memoize a transient host/device-not-ready condition.
             // Only a live, queryable adapter with the card path initialized
             // can produce a stable admission refusal for this allocation.
@@ -5941,45 +5944,40 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     start = format_args!("{:#x}", key.0),
                     len,
                     size,
-                    "refusing title-buffer L0 shader-visible fallback because device-local admission failed"
+                    "refusing title buffer because device-local admission failed"
                 );
             }
             return None;
-        }
-        let (buffer, data, card) = match card_allocation {
-            Some((on_card, local_vram_reservation)) => {
-                let Some((staging, data)) = host()?.shared_buffer(size) else {
-                    discard_card_allocation(size, local_vram_reservation);
-                    return None;
-                };
-                crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x} CPU staging", key.0));
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let local_vram = local_vram_reservation.is_some();
-                let allocation_bytes = local_vram_reservation.as_ref().map_or(size, |r| r.bytes);
-                let card = Card {
-                    staging,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                    touched: Default::default(),
-                    size,
-                    allocation_bytes,
-                    local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
-                    local_vram,
-                };
-                (on_card, data, Some(card))
-            }
-            None => {
-                let (buffer, data) = host()?.shared_buffer(size)?;
-                crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-                (buffer, data, None)
-            }
         };
+        let Some(host) = host() else {
+            discard_card_allocation(size, local_vram_reservation);
+            return None;
+        };
+        let Some((staging, data)) = host.shared_buffer(size) else {
+            discard_card_allocation(size, local_vram_reservation);
+            return None;
+        };
+        crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x} CPU staging", key.0));
+        crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+        tracing::info!(
+            start = format_args!("{:#x}", key.0),
+            len,
+            "a buffer's host copy is in the card's memory"
+        );
+        let local_vram = local_vram_reservation.is_some();
+        let allocation_bytes = local_vram_reservation.as_ref().map_or(size, |r| r.bytes);
+        let card = Card {
+            staging,
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            size,
+            allocation_bytes,
+            local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
+            local_vram,
+        };
+        let (buffer, data, card) = (on_card, data, Some(card));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         if len >= 16 << 20 {
