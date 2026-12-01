@@ -9407,7 +9407,7 @@ impl Host {
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
-        let (serial, host_admission) = self.admit_non_local(size)?;
+        let (serial, host_admission, non_local_admission) = self.admit_non_local(size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
@@ -9446,6 +9446,7 @@ impl Host {
             // Keep the host-memory reservation until residency is established:
             // DXGI may not include a CREATE_NOT_RESIDENT resource in CurrentUsage.
             drop(host_admission);
+            drop(non_local_admission);
             // Mapping is CPU-side setup and must not serialize other L0 admissions.
             unsafe { b.Map(0, None, Some(&mut data)) }
         });
@@ -10348,6 +10349,36 @@ fn host_visible_memory_segment(
 
 static NON_LOCAL_ADMISSION: Mutex<()> = Mutex::new(());
 
+// Resources created with CREATE_NOT_RESIDENT may not appear in DXGI's
+// CurrentUsage until MakeResident completes. Keep their bytes in admission
+// accounting after releasing the serialization lock, so another creator
+// cannot overcommit the non-local segment while the first is being made resident.
+static NON_LOCAL_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct NonLocalAdmission {
+    bytes: u64,
+}
+
+impl NonLocalAdmission {
+    fn new(bytes: u64) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut pending = NON_LOCAL_PENDING.load(Relaxed);
+        loop {
+            let next = pending.checked_add(bytes)?;
+            match NON_LOCAL_PENDING.compare_exchange_weak(pending, next, Relaxed, Relaxed) {
+                Ok(_) => return Some(Self { bytes }),
+                Err(actual) => pending = actual,
+            }
+        }
+    }
+}
+
+impl Drop for NonLocalAdmission {
+    fn drop(&mut self) {
+        NON_LOCAL_PENDING.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn video_memory_from_segments(
     own: Option<(u64, u64)>,
     shared: Option<(u64, u64)>,
@@ -10450,6 +10481,7 @@ impl Host {
     ) -> Option<(
         std::sync::MutexGuard<'static, ()>,
         crate::resource::HostMemoryAdmission,
+        NonLocalAdmission,
     )> {
         let serial = NON_LOCAL_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
         let [local, non_local] = self.query_video_memory_groups();
@@ -10464,17 +10496,21 @@ impl Host {
             return None;
         };
         let (_, _, _, _, total_physical, _) = crate::host::ram_sample()?;
+        let pending = NON_LOCAL_PENDING.load(Ordering::Relaxed);
+        let projected_used = used.saturating_add(pending);
         let host = crate::resource::HostMemoryAdmission::new(size)?;
-        if !host_visible_memory_fits(budget, used, size, total_physical, uma) {
+        if !host_visible_memory_fits(budget, projected_used, size, total_physical, uma) {
             tracing::warn!(
                 requested_mib = size >> 20,
                 budget_mib = budget >> 20,
                 used_mib = used >> 20,
+                pending_mib = pending >> 20,
                 "no L0 buffer: host-visible memory budget headroom exhausted"
             );
             return None;
         }
-        Some((serial, host))
+        let non_local = NonLocalAdmission::new(size)?;
+        Some((serial, host, non_local))
     }
 
     /// CPU-visible L0 staging/readback storage. This is not a shader
@@ -10483,7 +10519,7 @@ impl Host {
     /// Starts in the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
-        let (serial, host_admission) = self.admit_non_local(size)?;
+        let (serial, host_admission, non_local_admission) = self.admit_non_local(size)?;
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10528,6 +10564,7 @@ impl Host {
             // Keep the host-memory reservation until residency is established;
             // DXGI may not include a CREATE_NOT_RESIDENT resource in CurrentUsage.
             drop(host_admission);
+            drop(non_local_admission);
             mapped(&self.device)?;
             // Mapping is CPU-side setup after the global admission lock is released.
             unsafe { b.Map(0, None, Some(&mut data)) }
