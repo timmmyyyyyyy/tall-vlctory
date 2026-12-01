@@ -1377,6 +1377,8 @@ fn create() -> windows::core::Result<Host> {
                                             target_mb = target_reservation >> 20,
                                             requested_mb = request >> 20,
                                             current_reservation_mb = after.CurrentReservation >> 20,
+                                            budget_mb = before.Budget >> 20,
+                                            current_usage_mb = before.CurrentUsage >> 20,
                                             available_before_mb = before.AvailableForReservation >> 20,
                                             "DXGI accepted a partial local video-memory reservation; available capacity is below the adapter-safe target"
                                         );
@@ -1385,6 +1387,8 @@ fn create() -> windows::core::Result<Host> {
                                             target_mb = target_reservation >> 20,
                                             requested_mb = request >> 20,
                                             current_reservation_mb = after.CurrentReservation >> 20,
+                                            budget_mb = before.Budget >> 20,
+                                            current_usage_mb = before.CurrentUsage >> 20,
                                             available_before_mb = before.AvailableForReservation >> 20,
                                             "DXGI local video-memory reservation accepted and read-back verified"
                                         );
@@ -1412,12 +1416,17 @@ fn create() -> windows::core::Result<Host> {
                     } else if before.CurrentReservation >= target_reservation {
                         tracing::info!(
                             target_mb = target_reservation >> 20,
+                            budget_mb = before.Budget >> 20,
+                            current_usage_mb = before.CurrentUsage >> 20,
+                            available_mb = before.AvailableForReservation >> 20,
                             current_reservation_mb = before.CurrentReservation >> 20,
                             "existing DXGI local video-memory reservation already meets the adapter-safe target"
                         );
                     } else {
                         tracing::warn!(
                             target_mb = target_reservation >> 20,
+                            budget_mb = before.Budget >> 20,
+                            current_usage_mb = before.CurrentUsage >> 20,
                             available_mb = before.AvailableForReservation >> 20,
                             current_reservation_mb = before.CurrentReservation >> 20,
                             "DXGI reports no additional local video memory available for reservation"
@@ -11237,6 +11246,8 @@ impl Host {
                             tracing::warn!(
                                 target_mb = target >> 20,
                                 requested_mb = request >> 20,
+                                budget_mb = info.Budget >> 20,
+                                current_usage_mb = info.CurrentUsage >> 20,
                                 available_mb = info.AvailableForReservation >> 20,
                                 current_reservation_mb = after.CurrentReservation >> 20,
                                 "DXGI increased the local reservation, but available capacity remains below the adapter-safe target"
@@ -11244,6 +11255,9 @@ impl Host {
                         } else {
                             tracing::info!(
                                 target_mb = target >> 20,
+                                budget_mb = info.Budget >> 20,
+                                current_usage_mb = info.CurrentUsage >> 20,
+                                available_mb = info.AvailableForReservation >> 20,
                                 current_reservation_mb = after.CurrentReservation >> 20,
                                 "DXGI local video-memory reservation reached the adapter-safe target"
                             );
