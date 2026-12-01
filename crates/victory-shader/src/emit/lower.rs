@@ -8010,18 +8010,22 @@ impl<'a> Lower<'a> {
         // A compute table CBV's buffer loads are still CBV reads even though
         // the DXIL lowering represents them with a raw-buffer operation.
         // Do not redirect those loads to the renderer-port raw twin.
+        let leaves = src.leaves();
         let compute_table_cbv = self.x.native.stage == HwStage::Cs
-            && src.leaves().iter().all(|leaf| {
+            && !leaves.is_empty()
+            && leaves.iter().all(|leaf| {
                 let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
                     return false;
                 };
                 self.scalar
                     .get(load)
-                    .and_then(|a| self.x.native.layout.get(a.param))
-                    .is_some_and(|p| {
+                    .and_then(|a| self.x.native.layout.get(a.param).map(|p| (a, p)))
+                    .is_some_and(|(a, p)| {
                         p.root == RootType::Table
                             && self.x.native.used.iter().any(|u| {
-                                u.user_data == p.user_data && u.kind == ResourceType::Cbv
+                                u.user_data == p.user_data
+                                    && u.kind == ResourceType::Cbv
+                                    && u.table_offset_dwords.saturating_mul(4) == a.offset
                             })
                     })
             });
