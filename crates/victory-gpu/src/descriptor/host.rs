@@ -455,7 +455,8 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                         Type: D3D12_COMMAND_LIST_TYPE_COPY,
                         ..Default::default()
                     }).ok()?;
-                let allocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+                let allocator: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
                 let to = D3D12_TEXTURE_COPY_LOCATION {
