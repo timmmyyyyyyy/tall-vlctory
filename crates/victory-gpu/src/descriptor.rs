@@ -1791,6 +1791,40 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     let found = object::is(iid, &HEAP_IIDS).then_some(this);
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
+/// A title descriptor heap whose address remains in a recorded draw
+/// state. The host-side Arc is not enough: State::heap_of and dynamic-slot
+/// reclamation still consult the title Heap wrapper after a command-list cut.
+#[cfg(windows)]
+pub(crate) struct RetainedHeap(usize);
+
+// SAFETY: only the COM reference count is touched by this wrapper.
+#[cfg(windows)]
+unsafe impl Send for RetainedHeap {}
+#[cfg(windows)]
+unsafe impl Sync for RetainedHeap {}
+
+#[cfg(windows)]
+impl RetainedHeap {
+    pub(crate) fn new(this: This) -> Option<Self> {
+        if this.is_null() {
+            return None;
+        }
+        object::add_ref(this);
+        Some(Self(this as usize))
+    }
+
+    pub(crate) fn raw(&self) -> usize {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RetainedHeap {
+    fn drop(&mut self) {
+        object::release_boxed::<Heap>(self.0 as This);
+    }
+}
+
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
