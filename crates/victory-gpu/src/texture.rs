@@ -584,7 +584,9 @@ fn staging_idle_ms(
         }
         None => 2_000,
     };
-    let shared_limit = if crate::host::shared_memory_pressured(video_memory, total_physical, uma) {
+    let shared_limit = if crate::host::shared_memory_pressured(video_memory, total_physical, uma)
+        || crate::host::host_ram_pressured()
+    {
         shared_limit.min(1_000)
     } else {
         shared_limit
