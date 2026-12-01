@@ -431,8 +431,11 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             if info.SizeInBytes == 0 || info.SizeInBytes == u64::MAX {
                 return None;
             }
-            let reservation =
-                crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes)?;
+            let reservation = crate::shadow::reserve_local_allocation_with_headroom(
+                host.video_memory(),
+                info.SizeInBytes,
+                crate::resource::targets_room_kept(),
+            )?;
             let (from, data) = host.upload_buffer(256)?;
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
