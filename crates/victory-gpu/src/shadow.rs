@@ -263,10 +263,10 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The subset of card buffer bytes backed by the adapter-local segment.
 static LOCAL_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Hard ceiling for new adapter-local allocations. The cleanup policy starts
-/// reclaiming idle resources at 85%; allowing new allocations up to 97% while
-/// the same segment is already in its pressure band lets the layer race WDDM
-/// into over-budget residency and non-local migration.
+/// Default hard ceiling for new adapter-local allocations. The host raises
+/// this to 100% of its effective budget on supported 16 GiB adapters; that
+/// budget already reserves 512 MiB for the driver and display. Other adapters
+/// retain the conservative 85% watermark.
 pub(crate) const LOCAL_VRAM_ADMISSION_PERCENT: u64 = 85;
 
 /// Device-local bytes admitted by this layer, before DXGI's process-usage sample catches up.
@@ -975,9 +975,10 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     }
     let memory = host.video_memory();
     // GPU_UPLOAD is adapter-local memory on the supported discrete-GPU path.
-    // Stop at the same 85% watermark used by the VRAM cleanup policy. If
-    // GPU_UPLOAD resources push the local segment over budget, WDDM may migrate them to system memory
-    // and turn every GPU access into a high-latency transfer.
+    // Stop at the adapter-specific local-VRAM admission watermark (85% on
+    // ordinary adapters, 100% of the reduced effective budget on 16 GiB cards).
+    // If these resources push the local segment over budget, WDDM may migrate
+    // them to system memory and turn every GPU access into a high-latency transfer.
     let admission_percent = crate::host::local_vram_admission_percent();
     if !reserve_local_vram(memory, allocation_bytes, admission_percent, true) {
         window_admission_rejected(allocation_bytes);
