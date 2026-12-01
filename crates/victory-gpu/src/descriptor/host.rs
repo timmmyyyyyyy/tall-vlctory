@@ -407,11 +407,32 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
-    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    static TEXTURE: std::sync::OnceLock<
+        Option<(ID3D12Resource, crate::shadow::LocalVramReservation)>,
+    > = std::sync::OnceLock::new();
     TEXTURE
         .get_or_init(|| {
             let host = host()?;
             let device = &host.device;
+            let texture_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            // Even the neutral texture is a DEFAULT-heap GPU resource.
+            // Account for its actual D3D12 allocation before creating it.
+            // SAFETY: plain allocation-size query for this texture description.
+            let info = unsafe { device.GetResourceAllocationInfo(0, &[texture_desc]) };
+            if info.SizeInBytes == 0 || info.SizeInBytes == u64::MAX {
+                return None;
+            }
+            let reservation =
+                crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes)?;
             let (from, data) = host.upload_buffer(256)?;
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
@@ -422,26 +443,19 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                     .CreateCommittedResource(
                         &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                         D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                            Width: 1,
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            ..Default::default()
-                        },
+                        &texture_desc,
                         D3D12_RESOURCE_STATE_COMMON,
                         None,
                         &mut made,
                     )
                     .ok()?;
                 let made = made?;
-                let queue: ID3D12CommandQueue = device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
-                    .ok()?;
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+                let queue: ID3D12CommandQueue =
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        ..Default::default()
+                    }).ok()?;
+                let allocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -471,10 +485,11 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 queue.Signal(&fence, 1).ok()?;
                 // (Without an event: this waits.)
                 fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
-                Some(made)
+                Some((made, reservation))
             }
         })
         .as_ref()
+        .map(|(texture, _reservation)| texture)
 }
 
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
