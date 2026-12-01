@@ -6077,11 +6077,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    let require_local_window = window_card_required();
-    // One buffer in the card's memory, filled by the CPU through the bus.
+    // Loose shader windows use exactly one placement: CPU-mapped GPU_UPLOAD.
+    // Do not create a DEFAULT-heap copy with an L0 staging mirror, and do not
+    // expose title/system memory directly to shaders when GPU_UPLOAD fails.
     if let Some((buffer, data, reservation)) = window_mapped_for(len) {
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
-        // SAFETY: a live buffer.
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} GPU_UPLOAD"));
+        // SAFETY: a live GPU_UPLOAD buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
@@ -6093,105 +6094,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    // Prefer a device-local shader-visible copy before charging or creating
-    // an L0 shader-visible resource. When VICTORY_WINDOWS_OWN is enabled, a
-    // failed requested local allocation is fatal for this window: do not
-    // silently turn it into a PCIe-backed L0 resource.
-    let mut card_allocation = match window_card_for(len) {
-        Ok(Some((buffer, reservation))) => Some((buffer, Some(reservation))),
-        Ok(None) => None,
-        Err(()) => {
-            tracing::warn!(
-                start = format_args!("{start:#x}"),
-                len,
-                "refusing loose-window L0 shader-visible fallback because device-local admission or creation failed"
-            );
-            return None;
-        }
-    };
-    // Only after both local-memory paths have been considered may an
-    // optional window use a direct title-memory mapping. Those mappings do
-    // not pass through local-VRAM admission and can leave shader reads on L0.
-    if card_allocation.is_none()
-        && !require_local_window
-        && let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true))
-    {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    if require_local_window && card_allocation.is_none() {
-        tracing::warn!(
-            start = format_args!("{start:#x}"),
-            len,
-            "refusing loose-window L0 shader-visible fallback because device-local allocation was required"
-        );
-        return None;
-    }
-    // Every copied window has a CPU-visible staging side, including those
-    // whose shader-visible side is in local VRAM. Keep that L0 mirror under
-    // the same aggregate budget, and roll back the local side on refusal.
-    let budget = window_budget();
-    let retained = window_l0_bytes(&map);
-    if !window_l0_admits(retained, len, budget) {
-        if let Some((_, reservation)) = card_allocation.take() {
-            discard_window_card_allocation(len, reservation);
-        }
-        tracing::warn!(
-            requested_mib = len >> 20,
-            retained_mib = retained >> 20,
-            budget_mib = budget >> 20,
-            "loose title-window CPU staging budget exhausted"
-        );
-        return None;
-    }
-    let (buffer, data, card) = match card_allocation {
-        Some((on_card, local_vram_reservation)) => {
-            let Some((staging, data)) = host()?.shared_buffer(len) else {
-                discard_window_card_allocation(len, local_vram_reservation);
-                return None;
-            };
-            crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} CPU staging"));
-            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            let local_vram = local_vram_reservation.is_some();
-            let allocation_bytes = local_vram_reservation.as_ref().map_or(len, |r| r.bytes);
-            let card = Card {
-                staging,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                size: len,
-                allocation_bytes,
-                local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
-                local_vram,
-            };
-            (on_card, data, Some(card))
-        }
-        None => {
-            let (buffer, data) = host()?.shared_buffer(len)?;
-            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-            (buffer, data, None)
-        }
-    };
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(
+
+    tracing::warn!(
         start = format_args!("{start:#x}"),
         len,
-        "loose memory copied to the host"
+        gpu_upload_supported = host().is_some_and(|h| h.mapped_card_memory()),
+        "refusing loose shader window: GPU_UPLOAD device-local mapping unavailable; no DEFAULT-heap staging or L0 fallback is permitted"
     );
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-    }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
+    return None;
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
