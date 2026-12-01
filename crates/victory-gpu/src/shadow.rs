@@ -785,13 +785,11 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The subset of window card-side bytes backed by adapter-local memory.
 static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a loose window must have a device-local shader-visible resource.
-/// A configured local-window budget is an explicit L1-only policy, regardless
-/// of whether the optional DEFAULT-heap copy feature is enabled. If neither
-/// local path can provide the resource, refuse it rather than binding shaders
-/// to title memory in L0.
-fn window_card_required(_cards_enabled: bool, most: u64) -> bool {
-    most != 0
+/// Loose windows are shader-visible title memory and must never fall back
+/// to a system-memory mapping. If neither device-local path can provide one,
+/// refuse the window rather than silently binding shaders to L0.
+fn window_card_required() -> bool {
+    true
 }
 
 /// Roll back a local window allocation when its CPU staging side cannot be
@@ -6079,7 +6077,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    let require_local_window = window_card_required(cards(), window_local_most());
+    let require_local_window = window_card_required();
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data, reservation)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
