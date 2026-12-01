@@ -786,13 +786,14 @@ fn window_card_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReserva
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
-/// only writes them, as no shader is declared to write a window; if one were,
-/// its snapshot and compare would read through the bus, right but slow. In a
-/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
-/// instead of 36; filling them costs the CPU what it did.
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 512 MiB
+/// by default, 0 disables it): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no
+/// CPU's side, no copy to send and no list of changes, unlike
+/// [`window_card_most`]. The CPU only writes them, as no shader is declared
+/// to write a window; if one were, its snapshot and compare would read through
+/// the bus, right but slow. In a captured frame the lists take 26 ms of the
+/// card instead of 29, the frame 32 instead of 36; filling them costs the CPU
+/// what it did.
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
@@ -814,7 +815,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         return None;
     }
     let host = host()?;
-    let allocation_bytes = host.uav_allocation_size(size)?;
+    let allocation_bytes = host.mapped_card_allocation_size(size, false)?;
     if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
         return None;
     }
@@ -823,7 +824,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         release_local_vram(allocation_bytes);
         return None;
     }
-    let made = host.mapped_card_buffer(size, true);
+    // Loose windows are CPU-written and shader-read-only; do not request
+    // unordered-access capability on the GPU_UPLOAD resource.
+    let made = host.mapped_card_buffer(size, false);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
