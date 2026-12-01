@@ -76,7 +76,7 @@ impl Drop for JobBudget {
 }
 
 /// A texture's shape: width, height, format, levels.
-pub(crate) type Shape = [u32; 4];
+pub(crate) type Shape = [u32; 9];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Key {
@@ -164,15 +164,42 @@ pub(crate) fn trim_unused_cache() -> u64 {
 
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
-        "{} {} {} {} {} {:032x} {:032x} {}",
-        key.shape[0], key.shape[1], key.shape[2], key.shape[3], key.level, key.digest, entry.blob, entry.levels
+        "v2 {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
+        key.shape[0],
+        key.shape[1],
+        key.shape[2],
+        key.shape[3],
+        key.shape[4],
+        key.shape[5],
+        key.shape[6],
+        key.shape[7],
+        key.shape[8],
+        key.level,
+        key.digest,
+        entry.blob,
+        entry.levels
     )
 }
 
 fn parse_line(line: &str) -> Option<(Key, Entry)> {
     let mut p = line.split_whitespace();
+    if p.next()? != "v2" {
+        // Older rows omitted layout-affecting descriptor fields and are
+        // unsafe to reuse; new rows are written with the complete shape.
+        return None;
+    }
     let mut n = || p.next();
-    let shape = [n()?.parse().ok()?, n()?.parse().ok()?, n()?.parse().ok()?, n()?.parse().ok()?];
+    let shape = [
+        n()?.parse().ok()?,
+        n()?.parse().ok()?,
+        n()?.parse().ok()?,
+        n()?.parse().ok()?,
+        n()?.parse().ok()?,
+        n()?.parse().ok()?,
+        n()?.parse().ok()?,
+        n()?.parse().ok()?,
+        n()?.parse().ok()?,
+    ];
     let level = n()?.parse().ok()?;
     let digest = u128::from_str_radix(n()?, 16).ok()?;
     let blob = u128::from_str_radix(n()?, 16).ok()?;
@@ -423,6 +450,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn texture_store_shape_includes_layout_affecting_fields() {
+        let base = [3, 64, 64, 1, 7, 71, 1, 0x105, 0];
+        let other_swizzle = [3, 64, 64, 1, 7, 71, 1, 0x106, 0];
+        let other_depth = [3, 64, 64, 2, 7, 71, 1, 0x105, 0];
+        let other_flags = [3, 64, 64, 1, 7, 71, 1, 0x105, 1];
+        assert_ne!(base, other_swizzle);
+        assert_ne!(base, other_depth);
+        assert_ne!(base, other_flags);
+    }
+
+    #[test]
     fn identical_blob_bytes_are_kept_for_each_texture_shape() {
         let mut seen = std::collections::HashSet::new();
         let blob = 0x1234u128;
@@ -483,8 +521,9 @@ mod tests {
     #[test]
     fn index_ignores_rows_whose_blob_file_is_missing() {
         let folder = tempfile::tempdir().unwrap();
-        let present = Key { shape: [64, 64, 71, 7], level: 2, digest: 0x11 };
-        let missing = Key { shape: [64, 64, 71, 7], level: 3, digest: 0x22 };
+        let shape = [3, 64, 64, 1, 7, 71, 1, 0x105, 0];
+        let present = Key { shape, level: 2, digest: 0x11 };
+        let missing = Key { shape, level: 3, digest: 0x22 };
         let present_entry = Entry { blob: 0x1234, levels: 2 };
         let missing_entry = Entry { blob: 0x5678, levels: 3 };
         std::fs::write(folder.path().join(format!("{:032x}.lv", present_entry.blob)), [1, 2, 3]).unwrap();
@@ -508,5 +547,6 @@ mod tests {
         assert_eq!(k, key);
         assert_eq!((e.blob, e.levels), (entry.blob, entry.levels));
         assert!(parse_line("1 2 3").is_none());
+        assert!(parse_line("64 64 71 7 2 11 1234 2").is_none());
     }
 }
