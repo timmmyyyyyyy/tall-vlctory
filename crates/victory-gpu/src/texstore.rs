@@ -173,6 +173,30 @@ pub(crate) fn trim_unused_cache() -> u64 {
     released
 }
 
+/// Identify the detiled blob, not just the console bytes: the same
+/// byte sequence interpreted with a different resource descriptor produces
+/// a different host-layout prefix and must never share a cache file.
+fn blob_id(shape: Shape, tiled: &[u8]) -> u128 {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"victory-texture-store-v2\\0");
+    for field in [
+        shape.dimension,
+        shape.width,
+        shape.height,
+        shape.depth,
+        shape.mips,
+        shape.format,
+        shape.samples,
+        shape.layout,
+        shape.flags,
+    ] {
+        hash.update(&field.to_le_bytes());
+    }
+    hash.update(tiled);
+    let digest = hash.finalize();
+    u128::from_le_bytes(digest.as_bytes()[..16].try_into().expect("BLAKE3 digest is 32 bytes"))
+}
+
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
         "v2 {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
@@ -321,7 +345,7 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     let Some(store) = store() else {
         return;
     };
-    let blob = crate::texture::digest(tiled).0;
+    let blob = blob_id(shape, tiled);
     if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert((blob, shape)) {
         return;
     }
@@ -459,6 +483,14 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_identity_includes_layout_as_well_as_tiled_bytes() {
+        let first = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let other = Shape { layout: 0x106, ..first };
+        assert_eq!(blob_id(first, &[1, 2, 3]), blob_id(first, &[1, 2, 3]));
+        assert_ne!(blob_id(first, &[1, 2, 3]), blob_id(other, &[1, 2, 3]));
+    }
 
     #[test]
     fn texture_store_shape_uses_mip_count_not_depth_for_key_levels() {
