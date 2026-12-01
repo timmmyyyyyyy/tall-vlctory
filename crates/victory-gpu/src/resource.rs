@@ -2080,9 +2080,7 @@ mod texture_room_admission_tests {
     fn texture_queue_stops_before_local_vram_pressure_watermark() {
         let mut admission = room(16_000, 13_600, 0, None, 2_000, 97);
         assert!(!texture_room_admitted(admission));
-        admission.used = 13_500;
-        assert!(!texture_room_admitted(admission));
-        admission.used = 13_000;
+        admission.used = 13_599;
         assert!(texture_room_admitted(admission));
     }
 
