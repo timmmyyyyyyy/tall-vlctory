@@ -250,8 +250,10 @@ pub(super) fn trim_local_spare() {
 }
 
 /// Releases L0 idle buffers when shared-segment or host-RAM pressure is high.
-pub(super) fn trim_shared_spare() {
-    if !on_card() {
+pub(super) fn trim_shared_spare(uma: bool) {
+    // On UMA, GPU_UPLOAD-backed send memory is still charged to the same
+    // physical pool as L0; shared pressure therefore applies to either mode.
+    if !on_card() || uma {
         trim_spare_inner();
     }
 }
