@@ -94,6 +94,9 @@ pub(crate) struct Shadow {
     /// This shadow owns a device-local by-address allocation, counted in
     /// BY_ADDRESS_CARD_BYTES (distinct from other card-backed windows).
     by_address_card: bool,
+    /// D3D12 allocation bytes reserved for this by-address resource. This
+    /// can exceed the logical length because committed buffers are aligned.
+    by_address_card_reserved_bytes: u64,
     exact_view_bytes: u64,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
@@ -2919,7 +2922,7 @@ impl Drop for Shadow {
         }
         if self.by_address_card {
             BY_ADDRESS_CARD_BYTES.fetch_sub(self.len, Ordering::Relaxed);
-            release_by_address_card(&BY_ADDRESS_CARD_USED, self.len);
+            release_by_address_card(&BY_ADDRESS_CARD_USED, self.by_address_card_reserved_bytes);
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -3511,6 +3514,7 @@ impl Shadow {
             card: None,
             window: false,
             by_address_card: false,
+            by_address_card_reserved_bytes: 0,
             exact_view_bytes: 0,
             changes_only: Default::default(),
             mapped: false,
@@ -5868,6 +5872,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.by_address_card = card.is_some();
+    shadow.by_address_card_reserved_bytes = if card.is_some() { allocation_bytes } else { 0 };
     shadow.local_vram_reservation = local_vram_reservation;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = card;
