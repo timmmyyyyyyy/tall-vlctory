@@ -764,6 +764,21 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The subset of window card-side bytes backed by adapter-local memory.
 static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the configured window policy requires a local copy rather
+/// than permitting an L0 shader-visible fallback.
+fn window_card_required(own: bool, cards_enabled: bool, most: u64) -> bool {
+    own && cards_enabled && most != 0
+}
+
+/// Roll back a local window allocation when its CPU staging side cannot be
+/// created. The reservation drop releases the shared local-VRAM ledger.
+fn discard_window_card_allocation(size: u64, reservation: Option<LocalVramReservation>) {
+    let allocation_bytes = reservation.as_ref().map_or(size, |r| r.bytes);
+    WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
+    LOCAL_WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    drop(reservation);
+}
+
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
 fn window_card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)> {
@@ -5994,28 +6009,31 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let budget = window_budget();
-    let retained = window_l0_bytes(&map);
-    if !window_l0_admits(retained, len, budget) {
+    // Prefer a device-local shader-visible copy before charging or creating
+    // an L0 shader-visible resource. When VICTORY_WINDOWS_OWN is enabled, a
+    // failed requested local allocation is fatal for this window: do not
+    // silently turn it into a PCIe-backed L0 resource.
+    let card_allocation = window_card_for(len);
+    if window_card_required(windows_own(), cards(), window_card_most()) && card_allocation.is_none() {
         tracing::warn!(
-            requested_mib = len >> 20,
-            retained_mib = retained >> 20,
-            budget_mib = budget >> 20,
-            "loose title-window L0 budget exhausted"
+            start = format_args!("{start:#x}"),
+            len,
+            "refusing loose-window L0 shader-visible fallback because device-local allocation was required"
         );
         return None;
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, data, card) = match card_allocation {
         Some((on_card, local_vram_reservation)) => {
+            let Some((staging, data)) = host()?.shared_buffer(len) else {
+                discard_window_card_allocation(len, local_vram_reservation);
+                return None;
+            };
+            crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} CPU staging"));
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let local_vram = local_vram_reservation.is_some();
             let allocation_bytes = local_vram_reservation.as_ref().map_or(len, |r| r.bytes);
             let card = Card {
-                staging: buffer,
+                staging,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -6025,9 +6043,24 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
                 local_vram,
             };
-            (on_card, Some(card))
+            (on_card, data, Some(card))
         }
-        None => (buffer, None),
+        None => {
+            let budget = window_budget();
+            let retained = window_l0_bytes(&map);
+            if !window_l0_admits(retained, len, budget) {
+                tracing::warn!(
+                    requested_mib = len >> 20,
+                    retained_mib = retained >> 20,
+                    budget_mib = budget >> 20,
+                    "loose title-window L0 budget exhausted"
+                );
+                return None;
+            }
+            let (buffer, data) = host()?.shared_buffer(len)?;
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+            (buffer, data, None)
+        }
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6229,6 +6262,19 @@ mod exact_shadow_admission_tests {
         assert!(!card_copy_required(true, 1 << 30, 64, false));
         assert!(!card_copy_required(true, 1 << 30, 64, true));
         assert!(!card_copy_required(true, (1 << 30) + 1, 64, false));
+    }
+}
+
+#[cfg(test)]
+mod window_card_admission_tests {
+    use super::window_card_required;
+
+    #[test]
+    fn local_windows_are_required_only_when_the_policy_requests_them() {
+        assert!(window_card_required(true, true, 512 << 20));
+        assert!(!window_card_required(false, true, 512 << 20));
+        assert!(!window_card_required(true, false, 512 << 20));
+        assert!(!window_card_required(true, true, 0));
     }
 }
 
