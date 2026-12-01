@@ -279,9 +279,16 @@ fn load_index(folder: &Path) -> HashMap<Key, Entry> {
         let Some((key, entry)) = parse_line(&line) else {
             continue;
         };
-        let exists = *blobs.entry(entry.blob).or_insert_with(|| {
-            folder.join(format!("{:032x}.lv", entry.blob)).is_file()
-        });
+        let exists = match blobs.get(&entry.blob) {
+            Some(&exists) => exists,
+            None => {
+                let exists = folder.join(format!("{:032x}.lv", entry.blob)).is_file();
+                if blobs.len() < INDEX_MAX_ENTRIES {
+                    blobs.insert(entry.blob, exists);
+                }
+                exists
+            }
+        };
         if exists {
             insert_index_bounded(&mut index, key, entry, INDEX_MAX_ENTRIES);
         }
