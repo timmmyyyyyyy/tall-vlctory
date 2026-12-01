@@ -322,9 +322,13 @@ impl HostList {
 
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let size = len.next_multiple_of(1 << 16);
+        let allocation_bytes = host.uav_allocation_size(size)?;
+        let reservation = crate::shadow::reserve_local_allocation(host.video_memory(), allocation_bytes)?;
+        let buffer = host.uav_buffer(size)?;
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
+        self.deferred().local_reservations.push(reservation);
         Some(buffer)
     }
 }
