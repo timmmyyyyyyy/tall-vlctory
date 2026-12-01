@@ -8154,24 +8154,16 @@ impl HostList {
         Some((buffer, data))
     }
 
-    /// CPU-visible storage for a title-buffer fill. When the card-side fill
-    /// pass writes the destination, it must be an L0 DEFAULT-like resource;
-    /// otherwise the CPU writes the bytes and the GPU reads them directly
-    /// from a locally admitted GPU_UPLOAD allocation.
+    /// CPU-visible card-fill storage in adapter-local GPU_UPLOAD memory.
+    /// When the card-side fill pass writes the destination, request the UAV
+    /// resource flag; otherwise it is a CPU-written, GPU-read-only upload.
     pub(crate) fn upload_card_fill(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data, reservation) = if card_steps::stage() > 1 {
-            let (buffer, data) = host.shared_buffer(size)?;
-            (buffer, data, None)
-        } else {
-            let (buffer, data, reservation) = host.mapped_card_buffer_reserved(size, false)?;
-            (buffer, data, Some(reservation))
-        };
-        name(&buffer, || format!("list card-fill upload {size:#x}"));
+        let written = card_steps::stage() > 1;
+        let (buffer, data, reservation) = host.mapped_card_buffer_reserved(size, written)?;
+        name(&buffer, || format!("list card-fill upload {size:#x} (GPU_UPLOAD local)"));
         let mut deferred = self.deferred();
         deferred.hold_upload(buffer.clone(), size);
-        if let Some(reservation) = reservation {
-            deferred.local_reservations.push(reservation);
-        }
+        deferred.local_reservations.push(reservation);
         Some((buffer, data))
     }
 
