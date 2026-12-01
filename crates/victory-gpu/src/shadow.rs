@@ -6684,7 +6684,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)    Some(shadow)
+    Some(shadow)
 }
 
 /// Copies of single views' bytes made since the start.
