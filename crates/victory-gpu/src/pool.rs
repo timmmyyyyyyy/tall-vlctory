@@ -37,7 +37,10 @@ const SPARE_KEPT: usize = 64;
 /// rested, release the blocks instead of keeping up to 512 MiB of shared
 /// memory resident. Users may opt into a bounded cache with
 /// `VICTORY_STAGE_POOL_MB`.
-const STAGING_KEPT: usize = 0;
+const STAGING_KEPT: usize = 8;
+/// Default empty staging-cache budget: none on a discrete GPU. An explicit
+/// VICTORY_STAGE_POOL_MB may opt into at most STAGING_KEPT blocks.
+const STAGING_DEFAULT: usize = 0;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -45,7 +48,7 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// holds 64 MiB blocks; round a requested byte budget up to whole blocks.
 /// Unset retains no empty blocks; set a positive value to opt into caching.
 fn staging_spares_for_mb(mb: Option<u64>) -> usize {
-    let default_mb = (STAGING_KEPT as u64) * (BLOCK >> 20);
+    let default_mb = (STAGING_DEFAULT as u64) * (BLOCK >> 20);
     mb.unwrap_or(default_mb)
         .div_ceil(BLOCK >> 20)
         .min(STAGING_KEPT as u64) as usize
@@ -870,13 +873,13 @@ mod tests {
 
     #[test]
     fn staging_retention_budget_rounds_up_to_whole_blocks_and_never_exceeds_old_cap() {
-        assert_eq!(staging_spares_for_mb(None), 0);
+        assert_eq!(staging_spares_for_mb(None), STAGING_DEFAULT);
         assert_eq!(staging_spares_for_mb(Some(0)), 0);
-        assert_eq!(staging_spares_for_mb(Some(1)), 0);
-        assert_eq!(staging_spares_for_mb(Some(64)), 0);
-        assert_eq!(staging_spares_for_mb(Some(65)), 0);
-        assert_eq!(staging_spares_for_mb(Some(512)), 0);
-        assert_eq!(staging_spares_for_mb(Some(4096)), 0);
+        assert_eq!(staging_spares_for_mb(Some(1)), 1);
+        assert_eq!(staging_spares_for_mb(Some(64)), 1);
+        assert_eq!(staging_spares_for_mb(Some(65)), 2);
+        assert_eq!(staging_spares_for_mb(Some(512)), STAGING_KEPT);
+        assert_eq!(staging_spares_for_mb(Some(4096)), STAGING_KEPT);
     }
 
     #[test]
