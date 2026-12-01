@@ -587,11 +587,13 @@ fn sweep() {
         .map(|h| (h.video_memory(), h.unified_memory()))
         .unwrap_or((None, false));
     let total_physical = ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
-    if crate::residency::pressured()
-        || shared_memory_pressured(video_memory, total_physical, uma)
-    {
-        // Shared-segment pressure must release idle L0 upload caches too;
-        // system-RAM pressure alone does not reveal WDDM's non-local budget.
+    let shared_pressure = shared_memory_pressured(video_memory, total_physical, uma);
+    if crate::residency::pressured() || shared_pressure {
+        // This cache is L0 when BAR-backed sending is off. Shared-segment or
+        // host-RAM pressure should release it without evicting local scratch.
+        send::trim_shared_spare();
+    }
+    if local_memory_pressured(video_memory) {
         trim_spare_chunks();
     }
     crate::pool::room(video_memory);
@@ -599,6 +601,21 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+}
+
+/// Whether local allocations plus the card-copy and render-target
+/// allowances have reached the same 85% watermark used to trim texture heaps.
+pub(crate) fn local_memory_pressured(memory: Option<[u64; 4]>) -> bool {
+    let Some([budget, used, _, _]) = memory else {
+        return false;
+    };
+    if budget == 0 {
+        return false;
+    }
+    let used = crate::shadow::local_vram_usage(used)
+        .saturating_add(crate::shadow::card_room_kept())
+        .saturating_add(crate::resource::targets_room_kept());
+    u128::from(used) * 100 >= u128::from(budget) * 85
 }
 
 /// Whether the process is close to exhausting its DXGI non-local/shared
@@ -2377,7 +2394,7 @@ pub(crate) fn trim_spare_chunks() {
     let batches = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
     drop(batches);
     crate::list::trim_idle();
-    send::trim_spare();
+    send::trim_local_spare();
     upq::trim_spare();
 }
 
