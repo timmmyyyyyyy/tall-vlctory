@@ -1007,7 +1007,7 @@ mod tests {
         let gib = 1u64 << 30;
         // 12.8 GiB used is above a dynamic 12 GiB DXGI budget, but below
         // the 92% warning threshold of the effective 15.5 GiB budget.
-        assert!(!near_vram_budget(12_800 * (1 << 20), 12 * gib, Some(15 * gib + (512 << 20))));
+        assert!(!near_vram_budget(13_129 * (1 << 20), 12 * gib, Some(15 * gib + (512 << 20))));
         assert!(near_vram_budget(14 * gib + (512 << 20), 12 * gib, Some(15 * gib + (512 << 20))));
         assert!(near_vram_budget(7 * gib, 7 * gib, None));
         assert!(!near_vram_budget(0, 0, None));
