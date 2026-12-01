@@ -9583,7 +9583,8 @@ impl Host {
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let size = size.max(1);
-        let _admission = self.admit_non_local(size)?;
+        let admission_size = self.host_visible_allocation_size(size)?;
+        let _admission = self.admit_non_local(admission_size)?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
