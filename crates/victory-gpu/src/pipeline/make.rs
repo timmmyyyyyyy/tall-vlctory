@@ -37,6 +37,9 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Why host pipeline construction failed, when diagnostics are enabled.
+    #[cfg(feature = "diagnostics")]
+    failure: OnceLock<String>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -66,6 +69,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            failure: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -80,14 +85,24 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
+            #[cfg(feature = "diagnostics")]
+            HostPipeline::clear_failure();
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
+                #[cfg(feature = "diagnostics")]
+                {
+                    let _ = self.failure.set("the driver compiler crashed on this pipeline in an earlier run".into());
+                }
                 None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+                #[cfg(feature = "diagnostics")]
+                if let Some(reason) = HostPipeline::take_failure() {
+                    let _ = self.failure.set(reason);
+                }
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
@@ -340,7 +355,11 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
+                format!(
+                    "refused {:?}: {}",
+                    p.shaders,
+                    p.failure.get().map_or("no failure detail was recorded", String::as_str)
+                )
             } else {
                 failed.join(" + ")
             })
