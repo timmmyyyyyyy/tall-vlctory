@@ -519,6 +519,16 @@ mod by_address_card_budget_tests {
     }
 
     #[test]
+    fn target_headroom_blocks_non_target_allocations_before_the_hard_ceiling() {
+        let mut ledger = LocalVramLedger::default();
+        assert!(ledger.reserve_with_headroom(Some([100, 40, 0, 0]), 49, 100, true, 10));
+        // The first allocation leaves only one byte before the protected
+        // target allowance. A further byte would consume that allowance.
+        assert!(!ledger.reserve_with_headroom(Some([100, 40, 0, 0]), 1, 100, true, 10));
+        assert_eq!(ledger.reserved, 49);
+    }
+
+    #[test]
     fn target_headroom_does_not_enter_the_usage_baseline() {
         let mut ledger = LocalVramLedger::default();
         assert!(ledger.reserve_with_headroom(Some([100, 40, 0, 0]), 20, 80, false, 10));
