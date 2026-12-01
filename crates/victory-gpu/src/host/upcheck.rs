@@ -596,7 +596,7 @@ fn look(host: &Host) -> Option<u64> {
         .iter()
         .zip(answers)
         .filter(|(_, a)| a[0] > 0)
-        .map(|((shadow, at, len), a)| Differs {
+        .map(|((shadow, at, len, _packed_at), a)| Differs {
             shadow: shadow.clone(),
             at: *at,
             len: *len,
