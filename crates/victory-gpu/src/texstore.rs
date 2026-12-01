@@ -337,7 +337,7 @@ mod tests {
         let missing_entry = Entry { blob: 0x5678, levels: 3 };
         std::fs::write(folder.path().join(format!("{:032x}.lv", present_entry.blob)), [1, 2, 3]).unwrap();
         let index = format!(
-            "{}\\n{}\\n",
+            "{}\n{}\n",
             line_of(&present, &present_entry),
             line_of(&missing, &missing_entry)
         );
