@@ -11786,11 +11786,43 @@ impl Host {
         written: bool,
     ) -> Option<(ID3D12Resource, *mut u8, crate::shadow::LocalVramReservation)> {
         let allocation_bytes = self.mapped_card_allocation_size(size, written)?;
-        let reservation = crate::shadow::reserve_local_allocation_with_headroom(
-            self.video_memory(),
+        let memory = self.video_memory();
+        let headroom = crate::shadow::protected_local_vram_headroom();
+        let reservation = match crate::shadow::reserve_local_allocation_with_headroom(
+            memory,
             allocation_bytes,
-            crate::shadow::protected_local_vram_headroom(),
-        )?;
+            headroom,
+        ) {
+            Some(reservation) => reservation,
+            None => {
+                // Keep admission failures distinct from D3D12 allocation or
+                // Map failures. These values show the exact local-segment
+                // watermark that rejected this GPU_UPLOAD allocation.
+                static REFUSED: AtomicU64 = AtomicU64::new(0);
+                let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 16 || n.is_power_of_two() {
+                    let [budget, used, ..] = memory.unwrap_or_default();
+                    let effective_used = crate::shadow::local_vram_usage(used);
+                    let percent = local_vram_admission_percent();
+                    let admission_limit = (u128::from(budget) * u128::from(percent) / 100)
+                        .saturating_sub(u128::from(headroom))
+                        .min(u128::from(u64::MAX)) as u64;
+                    tracing::warn!(
+                        logical_bytes = size,
+                        allocation_bytes,
+                        local_budget_mib = budget >> 20,
+                        dxgi_used_mib = used >> 20,
+                        effective_used_mib = effective_used >> 20,
+                        admission_percent = percent,
+                        protected_headroom_mib = headroom >> 20,
+                        admission_limit_mib = admission_limit >> 20,
+                        shader_writable = written,
+                        "GPU_UPLOAD local reservation refused"
+                    );
+                }
+                return None;
+            }
+        };
         let (buffer, data) = self.mapped_card_buffer(size, written)?;
         Some((buffer, data, reservation))
     }
