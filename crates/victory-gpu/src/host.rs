@@ -11345,9 +11345,14 @@ fn register_video_memory_budget_watch(adapter: &IDXGIAdapter3) {
     };
 
     let worker_adapter = adapter.clone();
+    // HANDLE wraps a raw pointer and is not Send; transfer its numeric value
+    // to the worker, then reconstruct the handle there. The event itself
+    // remains owned by the worker until it unregisters the notification.
+    let worker_event = event.0 as usize;
     let worker = std::thread::Builder::new()
         .name("victory-dxgi-budget".into())
         .spawn(move || {
+            let event = windows::Win32::Foundation::HANDLE(worker_event as *mut std::ffi::c_void);
             loop {
                 // SAFETY: the event remains open for the lifetime of this worker.
                 let waited = unsafe { WaitForSingleObject(event, INFINITE) };
