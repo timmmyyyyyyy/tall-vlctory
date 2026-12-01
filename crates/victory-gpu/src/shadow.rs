@@ -3299,6 +3299,12 @@ fn window_l0_admits(retained: u64, requested: u64, budget: u64) -> bool {
     retained.checked_add(requested).is_some_and(|total| total <= budget)
 }
 
+/// Idle-window bytes may only be retained up to the complete working-set
+/// target after accounting for windows pinned by descriptors and lists.
+fn window_evictable_keep(retained: u64, eligible: u64, keep: u64) -> u64 {
+    keep.saturating_sub(retained.saturating_sub(eligible))
+}
+
 fn window_l0_bytes(map: &BTreeMap<(u64, u64), Arc<Shadow>>) -> u64 {
     let mut seen = std::collections::HashSet::new();
     map.values()
@@ -3396,7 +3402,12 @@ pub(crate) fn let_go_idle() {
                 .iter()
                 .map(|&(used, _, id, len)| (used, len, id))
                 .collect();
-            window_victims(&entries, keep)
+            let eligible_bytes = entries.iter().fold(0u64, |total, &(_, bytes, _)| {
+                total.saturating_add(bytes)
+            });
+            let retained = window_l0_bytes(&map);
+            let evictable_keep = window_evictable_keep(retained, eligible_bytes, keep);
+            window_victims(&entries, evictable_keep)
         };
         victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
     };
@@ -6279,7 +6290,7 @@ mod window_l0_admission_tests {
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        tail_of, window_evictable_keep, window_of, window_victims,
     };
 
     #[test]
@@ -6291,6 +6302,19 @@ mod window_tests {
         assert_eq!(window_victims(&entries, 50 * M), vec![0]);
         // A tighter cap takes the newest as well.
         assert_eq!(window_victims(&entries, 20 * M), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn window_eviction_target_accounts_for_pinned_bytes() {
+        const M: u64 = 1 << 20;
+        // 2.5 GiB pinned + 0.5 GiB eligible against a 2 GiB keep target:
+        // all eligible bytes must be evicted, without touching pinned bytes.
+        assert_eq!(window_evictable_keep(3_000 * M, 500 * M, 2_000 * M), 0);
+        // If pinned bytes already fit under the target, retain only the
+        // remaining allowance for eligible windows.
+        assert_eq!(window_evictable_keep(1_500 * M, 500 * M, 2_000 * M), 1_000 * M);
+        // A working set already below the target retains all eligible bytes.
+        assert_eq!(window_evictable_keep(1_000 * M, 500 * M, 2_000 * M), 1_500 * M);
     }
 
     #[test]
