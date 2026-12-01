@@ -454,22 +454,45 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Largest texture-read scratch buffer retained by each submitting thread.
+/// Larger or exceptional texture reads use a temporary allocation that is
+/// dropped at the end of the read instead of permanently raising every
+/// worker's resident-memory high-water mark.
+const READ_CACHE_MAX: usize = 8 << 20;
+
 thread_local! {
-    /// Room to read a texture's memory into: one buffer per submitting
-    /// thread. Each texture kept its own, a second copy in memory of every
-    /// write-watched or partly mapped texture ever sampled, for the run.
+    /// Reusable small read buffer, shared by all textures processed on this
+    /// submitting thread. Large textures never grow this cache.
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
+fn with_read_buffer<R>(cache: &mut Vec<u8>, size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    if size > READ_CACHE_MAX {
+        // Also release a previously oversized cache, should a caller have
+        // grown it before this bounded policy was in effect.
+        if cache.capacity() > READ_CACHE_MAX {
+            *cache = Vec::new();
+        } else {
+            cache.clear();
+        }
+        let mut temporary = vec![0; size];
+        return f(&mut temporary);
+    }
+    if cache.capacity() > READ_CACHE_MAX {
+        *cache = Vec::new();
+    }
+    if cache.len() < size {
+        cache.resize(size, 0);
+    }
+    f(&mut cache[..size])
+}
+
+/// Calls `f` with a reusable, bounded buffer for ordinary texture reads.
+/// Reads larger than `READ_CACHE_MAX` are temporary and released on return.
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
-        }
-        f(&mut read[..size])
+        with_read_buffer(&mut read, size, f)
     })
 }
 
@@ -2487,5 +2510,46 @@ mod staging_retention_tests {
         assert_eq!(super::staging_idle_ms(Some(64 * GIB), Some([16 * GIB, 8 * GIB, 32 * GIB, 7 * GIB]), false, true, false), 1_000);
         assert_eq!(super::staging_idle_ms(None, memory(25), false, false, false), 10_000);
         assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(25), false, false, true), 1_000);
+    }
+}
+
+
+#[cfg(test)]
+mod read_buffer_retention_tests {
+    use super::{READ_CACHE_MAX, with_read_buffer};
+
+    #[test]
+    fn small_reads_reuse_a_bounded_per_thread_buffer() {
+        let mut cache = Vec::new();
+        let first = with_read_buffer(&mut cache, 4096, |bytes| bytes.as_mut_ptr());
+        let capacity = cache.capacity();
+        let second = with_read_buffer(&mut cache, 2048, |bytes| bytes.as_mut_ptr());
+        assert_eq!(first, second);
+        assert_eq!(cache.capacity(), capacity);
+        assert!(cache.capacity() <= READ_CACHE_MAX);
+    }
+
+    #[test]
+    fn large_reads_are_temporary_and_do_not_grow_the_thread_cache() {
+        let mut cache = Vec::new();
+        let before = cache.capacity();
+        let len = READ_CACHE_MAX + 1;
+        with_read_buffer(&mut cache, len, |bytes| {
+            assert_eq!(bytes.len(), len);
+            bytes[0] = 0x5a;
+            bytes[len - 1] = 0xa5;
+        });
+        assert_eq!(cache.capacity(), before);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn oversized_cached_storage_is_released_on_the_next_large_read() {
+        let mut cache = Vec::with_capacity(READ_CACHE_MAX * 2);
+        with_read_buffer(&mut cache, READ_CACHE_MAX + 1, |bytes| {
+            assert_eq!(bytes.len(), READ_CACHE_MAX + 1);
+        });
+        assert!(cache.capacity() <= READ_CACHE_MAX);
+        assert_eq!(cache.len(), 0);
     }
 }
