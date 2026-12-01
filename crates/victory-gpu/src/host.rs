@@ -5150,22 +5150,38 @@ impl Host {
     /// Whether the host has what copies in the card's memory need (three
     /// lists and the compare); made at the first ask. A copy goes to the
     /// card's memory only if it has.
-    #[allow(dead_code)]
     pub(crate) fn card_ready(&self) -> bool {
-        static READY: OnceLock<bool> = OnceLock::new();
-        *READY.get_or_init(|| match self.make_card_work() {
-            Ok(work) => {
-                *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        if work.is_some() {
+            return true;
+        }
+        // Allocation pressure can be temporary. Don't permanently cache an
+        // initialization failure: retry no more than once every five seconds.
+        static LAST_ATTEMPT_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms().max(1);
+        let last = LAST_ATTEMPT_MS.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < 5_000 {
+            return false;
+        }
+        if LAST_ATTEMPT_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        match self.make_card_work() {
+            Ok(made) => {
+                *work = Some(made);
                 true
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "no host copies in the card's memory: the compare could not be made");
+            Err(error) => {
+                tracing::warn!(error = %error, "no host copies in the card's memory: the compare could not be made");
                 false
             }
-        })
+        }
     }
 
-    #[allow(dead_code)]
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
