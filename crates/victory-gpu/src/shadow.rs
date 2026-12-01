@@ -729,8 +729,10 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// Largest 64 KiB-aligned copy whose piece indices and byte offsets fit
 /// CARD_COMPARE's 32-bit arithmetic, including the extra piece when the
 /// title allocation starts at the end of a 64 KiB page.
+#[cfg(test)]
 const CARD_COMPARE_MAX_BYTES: u64 = 0xFFFE_0000;
 
+#[cfg(test)]
 fn card_compare_size_supported(size: u64) -> bool {
     size <= CARD_COMPARE_MAX_BYTES
 }
@@ -766,6 +768,7 @@ fn mapped_local_shadow(
 /// Whether a shader-visible title-buffer copy must be device-local.
 /// Unsupported compare sizes are still required to be local: their caller
 /// will refuse the allocation rather than silently exposing L0 to shaders.
+#[cfg(test)]
 fn card_copy_required(cards_enabled: bool, size: u64, least: u64, all: bool) -> bool {
     cards_enabled && (size >= least || all)
 }
@@ -774,30 +777,9 @@ fn card_copy_required(cards_enabled: bool, size: u64, least: u64, all: bool) -> 
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and the safe 32-bit compare range, and the host has
 /// what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)> {
-    let there = card_room_for(size);
-    if let Some((buffer, reservation)) = there {
-        return Some((buffer, Some(reservation)));
-    }
-    if !card_compare_size_supported(size) {
-        return None;
-    }
-    // Do not turn an optional card copy into shader-visible L0 memory when
-    // the local allocation path refused it.
-    None
-}
-
-
 /// Roll back a card-side allocation that could not be paired with its CPU
 /// staging resource. The reservation's drop releases the shared local-VRAM
 /// ledger; these counters are the card-copy layer's separate accounting.
-fn discard_card_allocation(size: u64, reservation: Option<LocalVramReservation>) {
-    let allocation_bytes = reservation.as_ref().map_or(size, |r| r.bytes);
-    CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
-    LOCAL_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-    drop(reservation);
-}
-
 /// Whether every title buffer's copy has two sides, however small
 /// (`VICTORY_CARD_ALL=1`; off by default).
 ///
@@ -807,85 +789,7 @@ fn discard_card_allocation(size: u64, reservation: Option<LocalVramReservation>)
 /// still read, but its own buffer copies are done by us at preparing
 /// (`crate::host::send` has the order of those right for copies with two
 /// sides), and so are the bytes put in beside shaders' writes.
-fn card_all() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
-}
-
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
-    if !cards() {
-        return None;
-    }
-    let (least, most) = card_limits();
-    if size < least || !card_compare_size_supported(size) {
-        return None;
-    }
-    let host = host()?;
-    if !host.card_ready() {
-        return None;
-    }
-    // Only while the card has room: with this copy on it, a fifth of the
-    // budget the system gives us must still be free. Copies are made when
-    // the world loads, before the textures fill the card; the texture
-    // queue's own rule (`resource::room`: nine tenths of the budget) counts
-    // them, so the card's use stays where it was and the textures' share
-    // shrinks by the copies' bytes, at most `card_limits`' second number.
-    // (With `card_room_kept_on` the texture queue kept this copy's room
-    // free, and the copy may go up to the queue's own line.)
-    let admission_percent = crate::host::local_vram_admission_percent();
-    let hundredths = if admission_percent == 100 {
-        100
-    } else if card_room_kept_on() {
-        admission_percent
-    } else {
-        80
-    };
-    let memory = host.video_memory();
-    let [budget, used, ..] = memory?;
-    let allocation_bytes = host.uav_allocation_size(size)?;
-    // Keep the render-target headroom promised to the texture queue. Without
-    // this, title-buffer copies can consume that reservation first and leave
-    // targets unable to allocate in the same world-load burst.
-    let target_headroom = crate::resource::targets_room_kept();
-    if !reserve_local_vram_with_headroom(memory, allocation_bytes, hundredths, false, target_headroom) {
-        // Said, with the numbers it was decided by: run 193 made 31 copies
-        // of 95 and no line named the others. The first 64, then every
-        // 32nd.
-        let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
-        let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
-        if n <= 64 || n.is_multiple_of(32) {
-            tracing::info!(
-                "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
-                size >> 10,
-                used >> 20,
-                budget >> 20,
-                (budget / 100 * hundredths) >> 20,
-                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
-                most >> 20,
-                n,
-                bytes >> 20,
-                crate::frame::current()
-            );
-        }
-        return None;
-    }
-    if CARD_BYTES[0].fetch_add(allocation_bytes, Ordering::Relaxed) + allocation_bytes > most {
-        CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
-        release_local_vram(allocation_bytes);
-        return None;
-    }
-    LOCAL_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
-        LOCAL_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-        CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
-        release_local_vram(allocation_bytes);
-    }
-    buffer.map(|buffer| (buffer, LocalVramReservation { bytes: allocation_bytes }))
-}
-
 /// The most bytes of windows outside buffers whose copies go to the card's
 /// memory (`VICTORY_CARD_WINDOWS_MB`; 30% of the adapter budget,
 /// clamped to 512 MiB–4 GiB by default; 0 disables local copies).
@@ -6147,7 +6051,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             return None;
         }
         let Some(shadow) = mapped_local_shadow(
-            &host,
+            host,
             key.0,
             len,
             size,
@@ -6349,7 +6253,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
         return None;
     }
-    let Some(mut shadow) = mapped_local_shadow(&host, start, len, len, true, true) else {
+    let Some(mut shadow) = mapped_local_shadow(host, start, len, len, true, true) else {
         release_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes);
         return None;
     };
@@ -6654,14 +6558,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // Exact views are persistent shader-visible allocations too. Keep
     // them in local GPU_UPLOAD memory, never in a second non-local mirror.
-    let Some(host) = host() else {
-        return None;
-    };
+    let host = host()?;
     if !host.mapped_card_memory() {
         return None;
     }
     let Some(mut shadow) = mapped_local_shadow(
-        &host,
+        host,
         address,
         len,
         allocation_bytes,
