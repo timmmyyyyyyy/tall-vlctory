@@ -1076,6 +1076,30 @@ enum PrefillResult {
     Invalid,
 }
 
+/// Cached mip prefills are optional. When the L0 upload allocation is refused,
+/// keep the data but avoid retrying the same allocation on every submitted
+/// frame while memory admission is still under pressure.
+const PREFILL_RETRY_BACKOFF_MS: u64 = 500;
+static PREFILL_RETRY_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn next_prefill_retry_at(now: u64, current: u64) -> u64 {
+    current.max(now.saturating_add(PREFILL_RETRY_BACKOFF_MS))
+}
+
+fn defer_prefill_retry() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = crate::host::coarse_ms();
+    PREFILL_RETRY_AT.fetch_max(
+        next_prefill_retry_at(now, PREFILL_RETRY_AT.load(Relaxed)),
+        Relaxed,
+    );
+}
+
+fn prefill_retry_blocked(now: u64, retry_at: u64) -> bool {
+    now < retry_at
+}
+
 fn prefill_levels(
     host_list: &HostList,
     cmd_list: &ID3D12GraphicsCommandList,
@@ -1084,7 +1108,15 @@ fn prefill_levels(
     bytes: &[u8],
 ) -> PrefillResult {
     use std::sync::atomic::Ordering::Relaxed;
+    if prefill_retry_blocked(
+        crate::host::coarse_ms(),
+        PREFILL_RETRY_AT.load(Relaxed),
+    ) || crate::residency::upload_refused()
+    {
+        return PrefillResult::Retry;
+    }
     let Some(host) = host() else {
+        defer_prefill_retry();
         return PrefillResult::Retry;
     };
     let texture = &copy.texture;
@@ -1103,6 +1135,7 @@ fn prefill_levels(
         return PrefillResult::Invalid;
     }
     let Some((buffer, data)) = host.upload_buffer(total) else {
+        defer_prefill_retry();
         return PrefillResult::Retry;
     };
     // SAFETY: the mapping holds `total` bytes.
@@ -2588,5 +2621,25 @@ mod read_buffer_retention_tests {
         });
         assert!(cache.capacity() <= READ_CACHE_MAX);
         assert_eq!(cache.len(), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod prefill_retry_backoff_tests {
+    use super::{next_prefill_retry_at, prefill_retry_blocked, PREFILL_RETRY_BACKOFF_MS};
+
+    #[test]
+    fn refused_prefill_retries_are_spaced_by_the_backoff() {
+        let retry_at = next_prefill_retry_at(1_000, 0);
+        assert_eq!(retry_at, 1_000 + PREFILL_RETRY_BACKOFF_MS);
+        assert!(prefill_retry_blocked(1_499, retry_at));
+        assert!(!prefill_retry_blocked(1_500, retry_at));
+    }
+
+    #[test]
+    fn a_new_failure_never_shortens_an_existing_backoff() {
+        assert_eq!(next_prefill_retry_at(1_100, 1_700), 1_700);
+        assert_eq!(next_prefill_retry_at(u64::MAX - 10, 0), u64::MAX);
     }
 }
