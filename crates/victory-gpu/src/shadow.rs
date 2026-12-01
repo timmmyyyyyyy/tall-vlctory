@@ -5789,14 +5789,14 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for programs that find memory by address: the structures rays are traced
-/// through, read with every step of every ray. It uses a device-local resource
-/// when the local-memory allowance and allocation permit; otherwise one
-/// shared L0 resource serves both the CPU mapping and GPU virtual address.
+/// through, read with every step of every ray. The shader-visible resource
+/// must be device-local: if local-memory admission or allocation fails, the
+/// shadow is refused rather than binding an L0 staging resource as the GPU
+/// working copy.
 ///
-/// In device-local mode the CPU's side holds the bytes as they were last
-/// taken, and only dwords that changed since go up. In shared fallback mode,
-/// CPU refreshes write directly into the shader-visible resource and the
-/// ordinary snapshot/copy-back path tracks declared shader writes.
+/// The CPU's side holds the bytes as they were last taken, and only dwords
+/// that changed since go up. Shader writes are compared on the card and only
+/// changed pieces are fetched back to the CPU-side staging resource.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
