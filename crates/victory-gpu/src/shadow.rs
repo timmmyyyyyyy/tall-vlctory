@@ -180,9 +180,11 @@ struct Card {
 /// ranges declared as written. A write outside them is seen by later
 /// shaders, as before, and goes back to the title the next time a declared
 /// range holds its piece (before: never).
+/// Device-local shader-visible title-buffer shadows are mandatory.
+/// A discrete adapter's L0 pool is system memory; never expose it directly
+/// as a title shader resource.
 pub(crate) fn cards() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+    true
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -229,37 +231,20 @@ fn resolve_card_limits(
     (min_bytes, max_bytes)
 }
 
-/// The smallest title buffer whose copy goes to the card's memory, and the
-/// most bytes of such copies (their "before" twins not counted: a copy
-/// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults make every title buffer and exact view eligible, with an
-/// aggregate copy cap scaled to the adapter's local VRAM budget (512 MiB on
-/// `<= 12 GiB`, 2048 MiB on 16 GB cards, up to 8192 MiB on larger cards).
-/// Explicit environment variables can raise or lower the eligibility threshold.
+/// The smallest title-buffer and exact-view shadow eligible for device-local
+/// memory is fixed at 256 bytes. No minimum-size override is permitted:
+/// smaller shader-visible shadows must not silently become L0 resources.
+/// `VICTORY_CARD_BUFFERS_MB` controls only the aggregate local-copy cap.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
-            vram_budget,
-            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
-        );
-        // `VICTORY_CARD_BUFFERS_MIN_KB` sets an optional threshold in KiB.
-        // The default admits every buffer and exact view; raising this can
-        // reserve local VRAM for only larger title allocations.
-        // in the PC's memory every load, store and atomic a shader does on
-        // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
-            && kib > 0
-        {
-            min_bytes = kib << 10;
-        }
-        if card_all() {
-            min_bytes = 0;
-        }
+        // Keep every supported title buffer and exact view eligible for
+        // a local shader-visible shadow. Only the aggregate local-copy cap
+        // is configurable; there is no L0 eligibility threshold.
+        let (min_bytes, max_bytes) =
+            resolve_card_limits(vram_budget, None, env_mb("VICTORY_CARD_BUFFERS_MB"));
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
@@ -6286,6 +6271,15 @@ mod exact_shadow_admission_tests {
         assert!(span.first + span.pieces - 1 < u16::MAX as u32);
         let last_piece = span.first + span.pieces - 1;
         assert_eq!((last_piece + 1) * PIECE as u32, 0xFFFF_0000);
+    }
+
+    #[test]
+    fn all_title_shadow_sizes_require_device_local_memory() {
+        for size in [256, 1 << 16, 1 << 20, 64 << 20] {
+            assert!(card_copy_required(true, size, 256, false), "size {size}");
+        }
+        assert!(card_copy_required(true, 256, 256, true));
+        assert!(!card_copy_required(false, 1 << 16, 256, false));
     }
 
     #[test]
