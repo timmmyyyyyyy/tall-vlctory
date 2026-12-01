@@ -8154,18 +8154,24 @@ impl HostList {
         Some((buffer, data))
     }
 
-    /// A mapped copy-destination buffer for a fill that card steps may
-    /// execute on the GPU. Unlike ordinary uploads, this needs a CPU-visible
-    /// DEFAULT-like L0 resource in COMMON state; UPLOAD heaps cannot be copy
-    /// destinations. Use it only for the explicit card-fill path.
+    /// CPU-visible storage for a title-buffer fill. When the card-side fill
+    /// pass writes the destination, it must be an L0 DEFAULT-like resource;
+    /// otherwise the CPU writes the bytes and the GPU reads them directly
+    /// from a locally admitted GPU_UPLOAD allocation.
     pub(crate) fn upload_card_fill(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = if card_steps::stage() > 1 {
-            host.shared_buffer(size)?
+        let (buffer, data, reservation) = if card_steps::stage() > 1 {
+            (host.shared_buffer(size)?, None)
         } else {
-            host.upload_buffer(size)?
+            let (buffer, data, reservation) = host.mapped_card_buffer_reserved(size, false)?;
+            ( (buffer, data), Some(reservation) )
         };
+        let (buffer, data) = buffer;
         name(&buffer, || format!("list card-fill upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let mut deferred = self.deferred();
+        deferred.hold_upload(buffer.clone(), size);
+        if let Some(reservation) = reservation {
+            deferred.local_reservations.push(reservation);
+        }
         Some((buffer, data))
     }
 
