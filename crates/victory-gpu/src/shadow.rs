@@ -3341,6 +3341,16 @@ fn window_l0_bytes(map: &BTreeMap<(u64, u64), Arc<Shadow>>) -> u64 {
         .fold(0u64, |total, shadow| total.saturating_add(shadow.len))
 }
 
+/// The GPU_UPLOAD-backed loose windows occupy the adapter's local segment,
+/// not the PC-memory budget used for L0 staging windows.
+fn window_local_bytes(map: &BTreeMap<(u64, u64), Arc<Shadow>>) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    map.values()
+        .filter(|shadow| shadow.mapped)
+        .filter(|shadow| seen.insert(Arc::as_ptr(shadow) as usize))
+        .fold(0u64, |total, shadow| total.saturating_add(shadow.mapped_allocation_bytes))
+}
+
 /// Oldest eligible copies to remove until their unique bytes fit `keep`.
 /// Entries are `(last-used moment, bytes, unique copy identity)`, already
 /// sorted oldest first; one copy standing under several keys counts once.
@@ -3396,7 +3406,6 @@ pub(crate) fn let_go_idle() {
             crate::host::RamBand::Calm => {}
             crate::host::RamBand::Watch => {
                 idle_ms = idle_ms.min(10_000);
-                keep = budget;
             }
             crate::host::RamBand::High => {
                 idle_ms = idle_ms.min(2_000);
@@ -3404,6 +3413,17 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    // These loose-window shadows are GPU_UPLOAD resources in adapter-local
+    // memory. Their eviction must follow the DXGI local-segment budget too;
+    // basing their lifetime only on system-RAM pressure lets idle BAR-backed
+    // allocations remain resident while local VRAM is over budget.
+    let (local_idle_ms, local_release) = crate::host::host()
+        .and_then(|host| host.video_memory())
+        .map(|[local_budget, local_used, ..]| {
+            crate::host::vram_keep(local_budget, local_vram_usage(local_used))
+        })
+        .unwrap_or((u64::MAX, u64::MAX));
+    idle_ms = idle_ms.min(local_idle_ms);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3411,33 +3431,72 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
+        // Deduplicate aliases before selecting victims. L0 and GPU_UPLOAD
+        // windows have different physical budgets and must be accounted
+        // and evicted independently.
+        let mut seen = std::collections::HashSet::new();
+        let mut eligible: Vec<(u64, (u64, u64), usize, u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
+            .filter_map(|(&key, s)| {
+                let id = Arc::as_ptr(s) as usize;
+                seen.insert(id).then_some((
+                    s.used.load(Ordering::Relaxed),
+                    key,
+                    id,
+                    if s.mapped { 0 } else { s.len },
+                    if s.mapped { s.mapped_allocation_bytes } else { 0 },
+                ))
             })
             .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
-        let victims = if keep == u64::MAX {
-            (0..eligible.len()).collect()
+        eligible.sort_unstable_by_key(|&(used, _, _, _, _)| used);
+
+        let retained_l0 = window_l0_bytes(&map);
+        let eligible_l0 = eligible.iter().fold(0u64, |n, entry| n.saturating_add(entry.3));
+        let l0_keep = window_evictable_keep(retained_l0, eligible_l0, keep);
+        let l0_entries: Vec<(u64, u64, usize)> = eligible.iter()
+            .filter(|entry| entry.3 != 0)
+            .map(|entry| (entry.0, entry.3, entry.2))
+            .collect();
+        let l0_victims = window_victims(&l0_entries, l0_keep);
+
+        let retained_local = window_local_bytes(&map);
+        let eligible_local = eligible.iter().fold(0u64, |n, entry| n.saturating_add(entry.4));
+        let local_keep = if local_release == u64::MAX {
+            u64::MAX
         } else {
-            let entries: Vec<(u64, u64, usize)> = eligible
-                .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
-                .collect();
-            let eligible_bytes = entries.iter().fold(0u64, |total, &(_, bytes, _)| {
-                total.saturating_add(bytes)
-            });
-            let retained = window_l0_bytes(&map);
-            let evictable_keep = window_evictable_keep(retained, eligible_bytes, keep);
-            window_victims(&entries, evictable_keep)
+            window_evictable_keep(
+                retained_local,
+                eligible_local,
+                retained_local.saturating_sub(local_release),
+            )
         };
-        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+        let local_entries: Vec<(u64, u64, usize)> = eligible.iter()
+            .filter(|entry| entry.4 != 0)
+            .map(|entry| (entry.0, entry.4, entry.2))
+            .collect();
+        let local_victims = window_victims(&local_entries, local_keep);
+
+        let mut victim_ids = std::collections::HashSet::new();
+        for i in l0_victims {
+            victim_ids.insert(l0_entries[i].2);
+        }
+        for i in local_victims {
+            victim_ids.insert(local_entries[i].2);
+        }
+        let mut collected = std::collections::HashSet::new();
+        let gone: Vec<Arc<Shadow>> = map.values()
+            .filter_map(|shadow| {
+                let id = Arc::as_ptr(shadow) as usize;
+                (victim_ids.contains(&id) && collected.insert(id)).then(|| shadow.clone())
+            })
+            .collect();
+        map.retain(|_, shadow| !victim_ids.contains(&(Arc::as_ptr(shadow) as usize)));
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -6404,6 +6463,27 @@ mod window_tests {
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_evictable_keep, window_of, window_victims,
     };
+
+    #[test]
+    fn local_vram_pressure_evicts_idle_gpu_upload_windows_separately() {
+        // 120 MiB of GPU_UPLOAD windows are retained, but only 40 MiB can
+        // be evicted because the other 80 MiB are pinned by descriptors/lists.
+        let retained_local = 120u64 << 20;
+        let eligible_local = 40u64 << 20;
+        let requested_release = 64u64 << 20;
+        let keep = window_evictable_keep(
+            retained_local,
+            eligible_local,
+            retained_local.saturating_sub(requested_release),
+        );
+        assert_eq!(keep, 16u64 << 20);
+        let entries = vec![
+            (1, 16u64 << 20, 1),
+            (2, 16u64 << 20, 2),
+            (3, 8u64 << 20, 3),
+        ];
+        assert_eq!(window_victims(&entries, keep), vec![0, 1, 2]);
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {
