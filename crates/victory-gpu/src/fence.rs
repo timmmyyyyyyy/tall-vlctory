@@ -82,6 +82,16 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// Retains a fence while queue work or a deferred signal stores its pointer.
+pub(crate) fn retain(this: This) {
+    object::add_ref(this);
+}
+
+/// Releases a reference retained by queue work or a deferred signal.
+pub(crate) fn release_retained(this: This) {
+    object::release_boxed::<Fence>(this);
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
