@@ -3295,6 +3295,7 @@ fn window_budget() -> u64 {
     })
 }
 
+#[cfg(test)]
 fn window_l0_admits(retained: u64, requested: u64, budget: u64) -> bool {
     retained.checked_add(requested).is_some_and(|total| total <= budget)
 }
