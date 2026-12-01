@@ -2328,19 +2328,26 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 pub(crate) fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
         spare.bytes = 0;
         std::mem::take(&mut spare.kept)
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    if count != 0 {
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    }
     drop(freed);
+
+    // These caches also own optional local-VRAM allocations. Releasing them
+    // before the texture queue retries admission lets the new DXGI sample see
+    // the memory they had pinned.
+    let batches = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(batches);
+    send::trim_spare();
+    upq::trim_spare();
 }
 
 /// A persistently mapped CPU readback buffer. The GPU writes a local
