@@ -38,7 +38,7 @@ const SPARE_KEPT: usize = 64;
 /// memory resident. Users may opt into a bounded cache with
 /// `VICTORY_STAGE_POOL_MB`.
 const STAGING_KEPT: usize = 8;
-/// Default empty staging-cache budget: none on a discrete GPU. An explicit
+/// Default empty staging-cache budget: none. An explicit
 /// VICTORY_STAGE_POOL_MB may opt into at most STAGING_KEPT blocks.
 const STAGING_DEFAULT: usize = 0;
 /// How many are kept now.
