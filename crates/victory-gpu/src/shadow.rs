@@ -6113,6 +6113,21 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// The title buffer objects whose registered GPU-address ranges contain
+/// `address`. Root descriptors and vertex/index views store only GPU
+/// addresses, not COM resource pointers; callers retain every matching
+/// object so a later Resource::Drop cannot unregister/free backing memory
+/// before the recorded list has finished using that address.
+pub(crate) fn resources_at(address: u64) -> Vec<usize> {
+    buffers_read()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .filter(|(_, entry)| entry.end > address)
+        .map(|(key, _)| key.1)
+        .collect()
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
