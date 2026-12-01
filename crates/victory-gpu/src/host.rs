@@ -11310,8 +11310,11 @@ fn local_reservation_growth_request(
 }
 
 fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
-    local_vram_physical_ceiling(dedicated_vram)
-        .map_or(dxgi_budget, |physical_ceiling| dxgi_budget.min(physical_ceiling))
+    // For supported 15-17 GiB discrete adapters, GPU_UPLOAD admission uses
+    // the configured 15.5 GiB physical target rather than the fluctuating
+    // per-process DXGI residency budget. DXGI usage remains the live usage
+    // input, while the 512 MiB protected headroom is applied by admission.
+    local_vram_physical_ceiling(dedicated_vram).unwrap_or(dxgi_budget)
 }
 
 fn video_memory_from_segments(
@@ -13053,29 +13056,27 @@ mod local_vram_budget_tests {
     use super::local_vram_budget;
 
     #[test]
-    fn sixteen_gib_card_never_admits_above_the_live_dxgi_budget() {
+    fn sixteen_gib_card_gpu_upload_budget_uses_the_15_5_gib_physical_target() {
         const GIB: u64 = 1 << 30;
-        let physical_ceiling = 15 * GIB + (512 << 20);
-        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 11 * GIB);
-        assert_eq!(local_vram_budget(12_443 * (1 << 20), 16 * GIB), 12_443 * (1 << 20));
-        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 15 * GIB);
-        assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), physical_ceiling);
-        // The physical cap still accounts for adapters reporting slightly
-        // below marketed capacity (15,679 MiB after the reserve).
+        const MIB: u64 = 1 << 20;
+        let target = 15 * GIB + (512 << 20);
+        assert_eq!(target >> 20, 15_872);
+        assert_eq!(local_vram_budget(11_888 * MIB, 16 * GIB), target);
+        assert_eq!(local_vram_budget(12_443 * MIB, 16 * GIB), target);
+        assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), target);
+        // Reported dedicated capacity still determines the physical target.
         assert_eq!(
-            local_vram_budget(16 * GIB, 16_191 * (1 << 20)),
-            15_679 * (1 << 20)
+            local_vram_budget(16 * GIB, 16_191 * MIB),
+            15_679 * MIB
         );
     }
 
     #[test]
-    fn sixteen_gib_card_budget_is_the_lower_of_dxgi_and_physical_capacity() {
+    fn non_target_adapter_sizes_keep_the_live_dxgi_budget() {
         const GIB: u64 = 1 << 30;
+        assert_eq!(local_vram_budget(9 * GIB, 8 * GIB), 9 * GIB);
+        assert_eq!(local_vram_budget(9 * GIB, 24 * GIB), 9 * GIB);
         assert_eq!(local_vram_budget(10 * GIB, 15 * GIB), 10 * GIB);
-        assert_eq!(
-            local_vram_budget(16 * GIB, 16 * GIB + (256 << 20)),
-            15 * GIB + (512 << 20)
-        );
     }
 
     #[test]
