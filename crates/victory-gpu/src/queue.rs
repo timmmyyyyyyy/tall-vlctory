@@ -62,6 +62,10 @@ impl FenceRef {
         Self(fence as usize)
     }
 
+    pub(crate) fn empty() -> Self {
+        Self(0)
+    }
+
     pub(crate) fn raw(&self) -> usize {
         self.0
     }
@@ -74,7 +78,9 @@ impl FenceRef {
 #[cfg(windows)]
 impl Clone for FenceRef {
     fn clone(&self) -> Self {
-        crate::fence::retain(self.as_this());
+        if self.0 != 0 {
+            crate::fence::retain(self.as_this());
+        }
         Self(self.0)
     }
 }
@@ -82,7 +88,9 @@ impl Clone for FenceRef {
 #[cfg(windows)]
 impl Drop for FenceRef {
     fn drop(&mut self) {
-        crate::fence::release_retained(self.as_this());
+        if self.0 != 0 {
+            crate::fence::release_retained(self.as_this());
+        }
     }
 }
 
