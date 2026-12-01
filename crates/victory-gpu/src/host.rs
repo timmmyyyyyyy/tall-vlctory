@@ -11285,13 +11285,13 @@ impl Host {
         let Some(target) = local_vram_physical_ceiling(self.dedicated_vram) else {
             return;
         };
-        let Some(request) = local_reservation_growth_request(
+        if local_reservation_growth_request(
             target,
             info.AvailableForReservation,
             info.CurrentReservation,
-        ) else {
+        ).is_none() {
             return;
-        };
+        }
 
         // Multiple allocation callers sample video memory concurrently.
         // Serialize updates and re-query after taking the lock: a stale
