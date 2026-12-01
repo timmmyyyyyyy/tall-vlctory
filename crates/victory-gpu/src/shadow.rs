@@ -375,7 +375,7 @@ pub(crate) fn reserve_local_allocation_with_headroom(
     ) {
         return None;
     }
-    Some(LocalVramReservation { bytes })
+    Some(LocalVramReservation::new(bytes))
 }
 
 /// Reserve a complete on-demand tile heap against the adapter's local
@@ -403,17 +403,28 @@ pub(crate) fn local_vram_usage(used: u64) -> u64 {
         .effective_usage(used)
 }
 
+#[derive(Clone)]
 pub(crate) struct LocalVramReservation {
+    inner: Arc<LocalVramReservationInner>,
+}
+
+struct LocalVramReservationInner {
     bytes: u64,
 }
 
 impl LocalVramReservation {
+    fn new(bytes: u64) -> Self {
+        Self {
+            inner: Arc::new(LocalVramReservationInner { bytes }),
+        }
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
-        self.bytes
+        self.inner.bytes
     }
 }
 
-impl Drop for LocalVramReservation {
+impl Drop for LocalVramReservationInner {
     fn drop(&mut self) {
         release_local_vram(self.bytes);
     }
@@ -1018,7 +1029,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         release_local_vram(allocation_bytes);
         window_admission_rejected(allocation_bytes);
     }
-    made.map(|(buffer, data)| (buffer, data, LocalVramReservation { bytes: allocation_bytes }))
+    made.map(|(buffer, data)| (buffer, data, LocalVramReservation::new(allocation_bytes)))
 }
 
 fn window_card_cap_allows(live: u64, requested: u64, cap: u64) -> bool {
@@ -5210,7 +5221,7 @@ impl Shadow {
         *before = make(card.size);
         if before.is_some() {
             card.local_vram_reservations.lock().unwrap_or_else(|e| e.into_inner())
-                .push(LocalVramReservation { bytes: allocation_bytes });
+                .push(LocalVramReservation::new(allocation_bytes));
             card.before_allocation_bytes.store(allocation_bytes, Ordering::Relaxed);
             CARD_BYTES[1].fetch_add(allocation_bytes, Ordering::Relaxed);
         } else {
