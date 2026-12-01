@@ -42,6 +42,9 @@ pub(crate) struct Staging {
     base: u64,
     /// Back in the pool with the last list that names it.
     _piece: Option<crate::pool::StagingPiece>,
+    /// Present for an unpooled GPU_UPLOAD allocation; pooled blocks own
+    /// their reservation in `crate::pool::Upload`.
+    _local_vram_reservation: Option<crate::shadow::LocalVramReservation>,
     data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
@@ -1077,9 +1080,9 @@ enum PrefillResult {
     Invalid,
 }
 
-/// Cached mip prefills are optional. When the L0 upload allocation is refused,
-/// keep the data but avoid retrying the same allocation on every submitted
-/// frame while memory admission is still under pressure.
+/// Cached mip prefills are optional. When a local GPU_UPLOAD allocation is
+/// refused, keep the data but avoid retrying on every submitted frame while
+/// adapter-local memory admission is still under pressure.
 const PREFILL_RETRY_BACKOFF_MS: u64 = 500;
 static PREFILL_RETRY_AT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -1135,13 +1138,14 @@ fn prefill_levels(
     if total == 0 || total as usize > bytes.len() {
         return PrefillResult::Invalid;
     }
-    let Some((buffer, data)) = host.upload_buffer(total) else {
+    let Some((buffer, data, reservation)) = host.mapped_card_buffer_reserved(total, false) else {
         defer_prefill_retry();
         return PrefillResult::Retry;
     };
     // SAFETY: the mapping holds `total` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
     host_list.keep(&buffer);
+    host_list.deferred().local_reservations.push(reservation);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -2074,8 +2078,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+    let (piece, buffer, base, data, local_reservation) = match crate::pool::staging(host, total) {
+        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data, None),
         None => {
             // (`VICTORY_RESIDENCY=1`: no buffer of its own for a texture
             // picked by index while commit is short; it stays due.)
@@ -2086,9 +2090,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let Some((buffer, data)) = host.upload_buffer(total) else {
-                // A failed L0 staging allocation is temporary in the same way
-                // as a refused pool growth: leave the texture slot due so a
+            let Some((buffer, data, reservation)) = host.mapped_card_buffer_reserved(total, false) else {
+                // A failed local GPU_UPLOAD allocation is temporary in the same
+                // way as a refused pool growth: leave the texture slot due so a
                 // later pass can retry instead of treating the upload as served.
                 crate::residency::note_staging_deferred();
                 return None;
@@ -2099,7 +2103,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                     d.Width, d.Height, d.DepthOrArraySize, d.Format.0
                 )
             });
-            (None, buffer, 0, data)
+            (None, buffer, 0, data, Some(reservation))
         }
     };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
@@ -2110,6 +2114,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         buffer,
         base,
         _piece: piece,
+        _local_vram_reservation: local_reservation,
         data,
         footprints,
         rows,
