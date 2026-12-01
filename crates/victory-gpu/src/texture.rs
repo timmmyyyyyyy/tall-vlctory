@@ -566,7 +566,7 @@ pub(crate) fn let_go() -> [u64; 2] {
 
 /// Texture staging is an upload cache, not the texture's live GPU copy.
 /// Bound its idle lifetime even on high-RAM machines: retaining detiled
-/// upload data for minutes can add gigabytes to the adapter's non-local
+/// GPU_UPLOAD data for minutes can add gigabytes to the adapter's local
 /// segment. Active textures remain cached; only staging unused for this
 /// interval is eligible for release.
 const STAGING_IDLE_MAX_MS: u64 = 10_000;
@@ -611,13 +611,14 @@ fn staging_idle_ms(
     ram_limit.min(local_limit)
 }
 
-/// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
-/// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
-/// texture, kept so that an unchanged texture is not uploaded again, and
-/// those of textures no longer sampled were kept for the run (2,246 of
-/// them, 2.1 GB, at the end of run 24). The next list that samples such a
-/// texture makes a staging buffer anew, detiles and uploads once more.
-/// Called before a submission starts, by the thread that submits.
+/// Lets go of staging buffers no list recorded a use of for `IDLE_MS`
+/// and `IDLE_FRAMES` frames and no list holds. A staging buffer is a
+/// GPU_UPLOAD allocation (local VRAM on a discrete adapter, the shared
+/// local pool on UMA), kept so an unchanged texture is not detiled and
+/// uploaded again. Staging for textures no longer sampled was kept for the
+/// run (2,246 of them, 2.1 GB, at the end of run 24). The next list that
+/// samples such a texture makes a staging buffer anew, detiles and uploads
+/// once more. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
