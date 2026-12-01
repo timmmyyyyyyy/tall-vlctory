@@ -2399,6 +2399,9 @@ pub(crate) fn trim_spare_chunks() {
     send::trim_local_spare();
     send::trim_shared_spare();
     upq::trim_spare();
+    trim_card_fetch_buffer();
+    TRIM_RELAY_FETCH.store(true, Ordering::Release);
+    RELAY_MOVED.notify_all();
 }
 
 /// A persistently mapped CPU readback buffer. The GPU writes a local
@@ -2450,6 +2453,20 @@ struct CardWork {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+
+/// Drop the persistent L0 fetch buffer only when no card plan is outstanding
+/// and the buffer is not in use by card_back. try_lock avoids stalling a
+/// submitting or landing thread during the periodic pressure sweep.
+fn trim_card_fetch_buffer() {
+    let Ok(mut guard) = CARD_WORK.try_lock() else {
+        return;
+    };
+    if let Some(work) = guard.as_mut()
+        && work.out == 0
+    {
+        work.fetched = None;
+    }
+}
 
 /// The compare of a declared range of a copy in the card's memory with
 /// its bytes from before, one group per 64 KiB piece (cut at multiples of
@@ -2951,6 +2968,9 @@ fn relay_copy() -> bool {
 /// ([`relay`]); [`LINE_MOVED`] stays the word for the thread that looks at
 /// what queues hold.
 static RELAY_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+/// The relay worker owns its fetch buffer; a pressure sweep asks it to drop
+/// that buffer at the next safe point, after any outstanding GPU wait/merge.
+static TRIM_RELAY_FETCH: AtomicBool = AtomicBool::new(false);
 
 /// Told when flights have landed ([`relay`]): who waits for that looks
 /// again.
@@ -3941,6 +3961,11 @@ fn relay_worker() {
         let next = {
             let mut line = line();
             loop {
+                if TRIM_RELAY_FETCH.swap(false, Ordering::AcqRel)
+                    && let Some(fetch) = fetch.as_mut()
+                {
+                    fetch.buffer = None;
+                }
                 if line.line.is_empty() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
