@@ -2,6 +2,7 @@
 //! still write, done on the card in the flights' order instead of on the
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::*;
@@ -188,6 +189,57 @@ pub(super) fn copies(line: &Line) -> Vec<Writer> {
     flying.flat_map(Taken::copied).chain(landing).collect()
 }
 
+/// Whether any writer interval overlaps a read interval from another shadow.
+///
+/// The query is offline: writers are admitted in start-address order as reads
+/// are visited by end address. For each shadow we retain the greatest end
+/// admitted so far. The two greatest ends from distinct shadows are enough
+/// to answer a refresh query while excluding its own shadow.
+fn overlaps_from_other_shadow(
+    writers: &[(usize, usize, usize)],
+    reads: &mut [(Option<usize>, usize, usize)],
+) -> bool {
+    let mut writers: Vec<_> = writers.iter().copied().filter(|(_, from, to)| from < to).collect();
+    writers.sort_unstable_by_key(|writer| writer.1);
+    reads.sort_unstable_by_key(|read| read.2);
+
+    let mut greatest: HashMap<usize, usize> = HashMap::new();
+    let mut active: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut next = 0;
+
+    for &(own_shadow, from, to) in reads.iter() {
+        if from >= to {
+            continue;
+        }
+        while next < writers.len() && writers[next].1 < to {
+            let (shadow, _, end) = writers[next];
+            let previous = greatest.get(&shadow).copied().unwrap_or(0);
+            if end > previous {
+                if previous != 0 {
+                    active.remove(&(previous, shadow));
+                }
+                greatest.insert(shadow, end);
+                active.insert((end, shadow));
+            }
+            next += 1;
+        }
+
+        let mut largest = active.iter().rev();
+        let Some((end, shadow)) = largest.next().copied() else {
+            continue;
+        };
+        let end = if own_shadow == Some(shadow) {
+            largest.next().map(|(end, _)| *end)
+        } else {
+            Some(end)
+        };
+        if end.is_some_and(|end| end > from) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `runs` refresh another host copy of a destination in `copies`,
 /// or read it in a step that flights are not waited for otherwise
 /// (`Step::Host`): that reads title memory, where the copy is not yet.
@@ -195,15 +247,29 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
     if copies.is_empty() {
         return false;
     }
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            Step::Refresh(shadow, at, len) => copies
-                .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            _ => false,
+
+    let writers: Vec<_> = copies
+        .iter()
+        .map(|writer| {
+            let shadow = writer.shadow.as_ref().map_or(0, |shadow| Arc::as_ptr(shadow) as usize);
+            (shadow, writer.from, writer.to)
         })
-    })
+        .collect();
+    let mut reads = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            match step {
+                Step::Refresh(shadow, at, len) => reads.push((
+                    Some(Arc::as_ptr(shadow) as usize),
+                    *at,
+                    at.saturating_add(*len),
+                )),
+                Step::Host(_, (from, to)) => reads.push((None, *from, *to)),
+                _ => {}
+            }
+        }
+    }
+    overlaps_from_other_shadow(&writers, &mut reads)
 }
 
 /// What a step of a submission does to title memory, as the plan sees it.
@@ -949,6 +1015,29 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_read_overlap_index_preserves_shadow_alias_rules() {
+        let writers = [(11, 100, 200), (22, 150, 250), (0, 300, 400)];
+
+        let mut same_shadow = [(Some(11), 120, 180)];
+        assert!(!overlaps_from_other_shadow(&writers[..1], &mut same_shadow));
+
+        let mut other_shadow = [(Some(11), 180, 220)];
+        assert!(overlaps_from_other_shadow(&writers[..2], &mut other_shadow));
+
+        let mut unknown_writer = [(Some(11), 320, 330)];
+        assert!(overlaps_from_other_shadow(&writers[2..], &mut unknown_writer));
+
+        let mut host_read = [(None, 170, 180)];
+        assert!(overlaps_from_other_shadow(&writers[..2], &mut host_read));
+
+        let mut touching_only = [(Some(11), 200, 210)];
+        assert!(!overlaps_from_other_shadow(&writers[..1], &mut touching_only));
+
+        let mut disjoint = [(Some(11), 500, 600)];
+        assert!(!overlaps_from_other_shadow(&writers, &mut disjoint));
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }
