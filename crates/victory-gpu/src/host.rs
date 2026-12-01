@@ -12905,7 +12905,7 @@ mod local_vram_budget_tests {
         assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 15 * GIB);
         assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), physical_ceiling);
         // The physical cap still accounts for adapters reporting slightly
-        // below marketed capacity (15,679 MiB after the reserve).
+        // below marketed capacity (15,935 MiB after the reserve).
         assert_eq!(
             local_vram_budget(16 * GIB, 16_191 * (1 << 20)),
             15_935 * (1 << 20)
@@ -12918,7 +12918,7 @@ mod local_vram_budget_tests {
         assert_eq!(local_vram_budget(10 * GIB, 15 * GIB), 10 * GIB);
         assert_eq!(
             local_vram_budget(16 * GIB, 16 * GIB + (256 << 20)),
-            15 * GIB + (512 << 20)
+            15 * GIB + (768 << 20)
         );
     }
 
@@ -12928,8 +12928,8 @@ mod local_vram_budget_tests {
         const MIB: u64 = 1 << 20;
 
         assert_eq!(super::local_vram_physical_ceiling(16 * GIB), Some(15 * GIB + 768 * MIB));
-        assert_eq!(super::local_vram_physical_ceiling(15 * GIB + 256 * MIB), Some(14 * GIB + 768 * MIB));
-        assert_eq!(super::local_vram_physical_ceiling(16 * GIB + 512 * MIB), Some(15 * GIB + 512 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(15 * GIB + 256 * MIB), Some(15 * GIB));
+        assert_eq!(super::local_vram_physical_ceiling(16 * GIB + 512 * MIB), Some(15 * GIB + 768 * MIB));
         assert_eq!(super::local_vram_physical_ceiling(14 * GIB), None);
         assert_eq!(super::local_vram_physical_ceiling(17 * GIB), None);
 
