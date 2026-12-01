@@ -735,7 +735,8 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 512 MiB by default, 0 disables local copies).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; one quarter of the adapter budget,
+/// clamped to 512 MiB–4 GiB by default; 0 disables local copies).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -752,10 +753,22 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
+fn default_window_card_budget_bytes(local_vram_budget: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const MIN: u64 = 512 * MIB;
+    const MAX: u64 = 4096 * MIB;
+    local_vram_budget.map_or(MIN, |budget| (budget / 4).clamp(MIN, MAX))
+}
+
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) << 20
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|m| m[0]);
+        let default = default_window_card_budget_bytes(budget);
+        std::env::var("VICTORY_CARD_WINDOWS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(default, |mb| mb.saturating_mul(1 << 20))
     })
 }
 
@@ -764,10 +777,11 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The subset of window card-side bytes backed by adapter-local memory.
 static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the configured window policy requires a local copy rather
-/// than permitting an L0 shader-visible fallback.
-fn window_card_required(own: bool, cards_enabled: bool, most: u64) -> bool {
-    own && cards_enabled && most != 0
+/// Whether a loose window must have a device-local shader-visible resource.
+/// Local placement is the default whenever the local-copy policy is enabled;
+/// `VICTORY_CARD_WINDOWS_MB=0` is the explicit opt-out.
+fn window_card_required(_own: bool, cards_enabled: bool, most: u64) -> bool {
+    cards_enabled && most != 0
 }
 
 /// Roll back a local window allocation when its CPU staging side cannot be
@@ -3268,13 +3282,13 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
-/// The byte ceiling for loose L0 title-window copies. The default is
-/// one thirty-second of physical RAM, clamped to 256–512 MiB; an explicit
-/// positive MiB value overrides it.
+/// The byte ceiling for loose-window CPU staging and any explicitly allowed
+/// L0 copies. The default is one eighth of physical RAM, clamped to
+/// 512 MiB–4 GiB; an explicit positive MiB value overrides it.
 fn default_window_budget_bytes(total_physical: Option<u64>) -> u64 {
-    const MIN: u64 = 256 << 20;
-    const MAX: u64 = 512 << 20;
-    total_physical.map_or(MAX, |total| (total / 32).clamp(MIN, MAX))
+    const MIN: u64 = 512 << 20;
+    const MAX: u64 = 4 << 30;
+    total_physical.map_or(MIN, |total| (total / 8).clamp(MIN, MAX))
 }
 
 fn window_budget() -> u64 {
@@ -6295,7 +6309,7 @@ mod exact_shadow_admission_tests {
 
 #[cfg(test)]
 mod window_card_admission_tests {
-    use super::{window_card_cap_allows, window_card_required};
+    use super::{default_window_card_budget_bytes, window_card_cap_allows, window_card_required};
 
     #[test]
     fn local_window_budget_distinguishes_cap_from_allocation_failure() {
@@ -6305,11 +6319,20 @@ mod window_card_admission_tests {
     }
 
     #[test]
-    fn local_windows_are_required_only_when_the_policy_requests_them() {
+    fn local_windows_are_required_by_default_when_local_copies_are_enabled() {
+        assert!(window_card_required(false, true, 512 << 20));
         assert!(window_card_required(true, true, 512 << 20));
-        assert!(!window_card_required(false, true, 512 << 20));
-        assert!(!window_card_required(true, false, 512 << 20));
+        assert!(!window_card_required(false, false, 512 << 20));
         assert!(!window_card_required(true, true, 0));
+    }
+
+    #[test]
+    fn default_local_window_cap_scales_with_adapter_budget() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_window_card_budget_bytes(None), 512 << 20);
+        assert_eq!(default_window_card_budget_bytes(Some(8 * GIB)), 2 * GIB);
+        assert_eq!(default_window_card_budget_bytes(Some(16 * GIB)), 4 * GIB);
+        assert_eq!(default_window_card_budget_bytes(Some(32 * GIB)), 4 * GIB);
     }
 }
 
@@ -6327,9 +6350,9 @@ mod window_l0_admission_tests {
     #[test]
     fn default_loose_l0_budget_is_bounded_on_large_hosts() {
         assert_eq!(default_window_budget_bytes(None), 512 << 20);
-        assert_eq!(default_window_budget_bytes(Some(8 << 30)), 256 << 20);
-        assert_eq!(default_window_budget_bytes(Some(16 << 30)), 512 << 20);
-        assert_eq!(default_window_budget_bytes(Some(64 << 30)), 512 << 20);
+        assert_eq!(default_window_budget_bytes(Some(8 << 30)), 1 << 30);
+        assert_eq!(default_window_budget_bytes(Some(16 << 30)), 2 << 30);
+        assert_eq!(default_window_budget_bytes(Some(64 << 30)), 4 << 30);
     }
 }
 
