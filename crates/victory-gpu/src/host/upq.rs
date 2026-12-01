@@ -172,6 +172,7 @@ pub(super) unsafe fn send(
     let (bounce, _) = slot.bounce.clone()?;
     // SAFETY: the slot's last submission has run (it came back with its
     // plan); the caller's for the buffers.
+    let mut submitted = false;
     let recorded = unsafe {
         (|| -> windows::core::Result<()> {
             slot.allocator.Reset()?;
@@ -183,7 +184,10 @@ pub(super) unsafe fn send(
             }
             slot.list.Close()?;
             q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
-            q.sent += 1;
+            submitted = true;
+            q.sent = q.sent.checked_add(1).ok_or_else(|| {
+                windows::core::Error::from(windows::Win32::Foundation::E_UNEXPECTED)
+            })?;
             q.queue.Signal(&q.fence, q.sent)?;
             Ok(())
         })()
@@ -191,17 +195,43 @@ pub(super) unsafe fn send(
     if let Err(e) = recorded {
         // (Nothing waits for a copy that was not sent.)
         tracing::warn!(error = %e, "what goes up to copies in the card's memory could not go on the copy queue: as before");
-        q.free.push(slot);
+        if submitted {
+            // ExecuteCommandLists has already handed the list and bounce
+            // buffer to the GPU, but Signal failed: there is no fence value
+            // with which we can prove that either is safe to reuse or drop.
+            // Retain them until process exit rather than recycle live memory.
+            std::mem::forget(slot);
+        } else {
+            q.free.push(slot);
+        }
         STATS[3].fetch_add(1, Relaxed);
         return None;
     }
     // SAFETY: a fence of ours that the copy queue signals.
     if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
-        // The drawing queue cannot be made to wait: wait here, so that
-        // what follows still finds the bytes.
-        tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");
-        // SAFETY: as above; a null event waits until the value is reached.
-        let _ = unsafe { q.fence.SetEventOnCompletion(q.sent, windows::Win32::Foundation::HANDLE::default()) };
+        // A failed queue Wait does not wait for the copy to finish. In
+        // particular, SetEventOnCompletion only registers a notification;
+        // a null HANDLE is not an event and cannot provide CPU synchronization.
+        // Poll the already-signalled fence on the CPU instead. This path is
+        // exceptional (the normal path is the GPU-side queue Wait).
+        tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waiting for its fence on the CPU");
+        loop {
+            // SAFETY: this is the fence created and signalled by our copy queue.
+            let completed = unsafe { q.fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                // D3D12 reports UINT64_MAX when the device has been removed.
+                // Do not submit drawing-queue copies from a buffer whose
+                // contents can no longer be established.
+                tracing::error!("the up queue device was removed while waiting for its fence");
+                std::mem::forget(slot);
+                STATS[3].fetch_add(1, Relaxed);
+                return None;
+            }
+            if completed >= q.sent {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     let mut at = 0u64;
     for (i, r) in ranges.iter().enumerate() {
