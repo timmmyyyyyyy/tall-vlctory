@@ -1221,6 +1221,28 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let dedicated_vram = adapter_desc.as_ref().map_or(0, |desc| desc.DedicatedVideoMemory);
+        if (15 * (1u64 << 30)..17 * (1u64 << 30)).contains(&(dedicated_vram as u64))
+            && let Some(adapter) = adapter.as_ref()
+        {
+            const LOCAL_RESERVATION: u64 = 15 * (1u64 << 30) + (512 << 20);
+            match unsafe {
+                adapter.SetVideoMemoryReservation(
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                    LOCAL_RESERVATION,
+                )
+            } {
+                Ok(()) => tracing::info!(
+                    reservation_mb = LOCAL_RESERVATION >> 20,
+                    "requested a 15.5 GiB local DXGI video-memory reservation for the 16 GiB adapter"
+                ),
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    reservation_mb = LOCAL_RESERVATION >> 20,
+                    "could not set the requested local DXGI video-memory reservation"
+                ),
+            }
+        }
         if let Some(desc) = adapter_desc {
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
@@ -10892,10 +10914,8 @@ impl Host {
         let Some(own) = groups[0].as_ref() else { return groups };
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
-        // has the moment. (It fell from 11,242 MB to some 10,300 MB with
-        // the first world frame in runs 179 to 185, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // has the moment. The 16 GiB adapter's local reservation is requested
+        // during host creation, before the first sample.
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, groups[1].as_ref().map_or(0, |m| m.CurrentUsage)];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
