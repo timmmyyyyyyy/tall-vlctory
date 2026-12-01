@@ -644,6 +644,17 @@ fn card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)>
     None
 }
 
+
+/// Roll back a card-side allocation that could not be paired with its CPU
+/// staging resource. The reservation's drop releases the shared local-VRAM
+/// ledger; these counters are the card-copy layer's separate accounting.
+fn discard_card_allocation(size: u64, reservation: Option<LocalVramReservation>) {
+    let allocation_bytes = reservation.as_ref().map_or(size, |r| r.bytes);
+    CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
+    LOCAL_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    drop(reservation);
+}
+
 /// Whether every title buffer's copy has two sides, however small
 /// (`VICTORY_CARD_ALL=1`; off by default).
 ///
@@ -5601,10 +5612,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
+        // Admit and create the shader-visible local resource first. If the
+        // CPU mirror cannot be created afterwards, release the local budget
+        // reservation rather than failing before attempting the VRAM path.
         let card_allocation = card_for(size);
         if card_copy && card_allocation.is_none() {
             static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -5619,8 +5629,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
             return None;
         }
-        let (buffer, card) = match card_allocation {
+        let (buffer, data, card) = match card_allocation {
             Some((on_card, local_vram_reservation)) => {
+                let Some((staging, data)) = host()?.shared_buffer(size) else {
+                    discard_card_allocation(size, local_vram_reservation);
+                    return None;
+                };
+                crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x} CPU staging", key.0));
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -5630,7 +5645,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 let local_vram = local_vram_reservation.is_some();
                 let allocation_bytes = local_vram_reservation.as_ref().map_or(size, |r| r.bytes);
                 let card = Card {
-                    staging: buffer,
+                    staging,
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
@@ -5640,9 +5655,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
                     local_vram,
                 };
-                (on_card, Some(card))
+                (on_card, data, Some(card))
             }
-            None => (buffer, None),
+            None => {
+                let (buffer, data) = host()?.shared_buffer(size)?;
+                crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+                (buffer, data, None)
+            }
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6114,12 +6133,8 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         );
         return None;
     }
-    // Keep the CPU-visible L0 side for title-memory refreshes. When the
-    // buffer is eligible for a required device-local copy, the refusal below
-    // prevents this L0 resource from becoming shader-visible; otherwise it
-    // remains the shader-visible fallback if no card copy is made.
-    let (staging, data) = host()?.shared_buffer(allocation_bytes)?;
-    crate::host::name(&staging, || format!("title view {address:#x}+{len:#x} staging"));
+    // Admit the shader-visible resource before allocating its CPU mirror.
+    // A failed mirror allocation rolls back the local-VRAM reservation.
     let card_copy = card_copy_required(cards(), allocation_bytes, card_limits().0, card_all());
     let card_allocation = card_for(allocation_bytes);
     if card_copy && card_allocation.is_none() {
@@ -6131,11 +6146,16 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         );
         return None;
     }
-    let (buffer, card) = match card_allocation {
+    let (buffer, data, card) = match card_allocation {
         Some((on_card, local_vram_reservation)) => {
+            let Some((staging, data)) = host()?.shared_buffer(allocation_bytes) else {
+                discard_card_allocation(allocation_bytes, local_vram_reservation);
+                return None;
+            };
+            crate::host::name(&staging, || format!("title view {address:#x}+{len:#x} CPU staging"));
             crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x} on the card"));
             let reserved_bytes = local_vram_reservation.as_ref().map_or(allocation_bytes, |r| r.bytes);
-            (on_card, Some(Card {
+            (on_card, data, Some(Card {
                 staging,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
@@ -6147,7 +6167,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 local_vram: true,
             }))
         }
-        None => (staging, None),
+        None => {
+            let (staging, data) = host()?.shared_buffer(allocation_bytes)?;
+            crate::host::name(&staging, || format!("title view {address:#x}+{len:#x}"));
+            (staging, data, None)
+        }
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
