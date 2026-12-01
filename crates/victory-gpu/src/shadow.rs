@@ -996,7 +996,12 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     // If these resources push the local segment over budget, WDDM may migrate
     // them to system memory and turn every GPU access into a high-latency transfer.
     let admission_percent = crate::host::local_vram_admission_percent();
-    if !reserve_local_vram(memory, allocation_bytes, admission_percent, true) {
+    // GPU_UPLOAD windows compete for the same local segment as render
+    // targets. Preserve the target queue's outstanding allowance just as
+    // title-buffer card copies do; the per-window working-set cap alone is
+    // not a reservation for those targets.
+    let target_headroom = crate::resource::targets_room_kept();
+    if !reserve_local_vram_with_headroom(memory, allocation_bytes, admission_percent, true, target_headroom) {
         window_admission_rejected(allocation_bytes);
         return None;
     }
