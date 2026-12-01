@@ -814,10 +814,11 @@ impl Panel {
 
         let private = process_private_bytes();
         let [local, shared] = host.sample_video_memory();
-        // Show the allocator's effective admission budget, not DXGI's volatile
-        // per-process budget. DXGI can cut its reported budget during world
-        // loading while the adapter still has the physical capacity we admit.
-        let effective_local_budget = host.video_memory().map(|memory| memory[0]);
+        // Apply the same effective budget as the allocators, not DXGI's
+        // volatile per-process budget. Reuse this frame's sample so the HUD
+        // does not issue a second pair of QueryVideoMemoryInfo calls.
+        let effective_local_budget = local
+            .map(|sample| super::local_vram_budget(sample.Budget, host.dedicated_vram));
         let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
         let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
         let rt_bytes = all_tex.saturating_sub(filled_tex);
