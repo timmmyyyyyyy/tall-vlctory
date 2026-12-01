@@ -11912,9 +11912,9 @@ mod local_vram_budget_tests {
         let target = 15 * GIB + (512 << 20);
         assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), target);
         assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), target);
-        // Regression: DXGI's adapter descriptor reports 15,679 MiB on this
+        // Regression: DXGI's adapter descriptor reports 16,191 MiB on this
         // nominal 16 GiB card. Subtracting 512 MiB again underbudgets it.
-        assert_eq!(local_vram_budget(11 * GIB, 15_679 * (1 << 20)), target);
+        assert_eq!(local_vram_budget(11 * GIB, 16_191 * (1 << 20)), target);
     }
 
     #[test]
