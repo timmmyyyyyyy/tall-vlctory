@@ -1673,6 +1673,36 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// Whether a descriptor slot must remain pending until a later
+/// mirror pass. Texture views that lack a host copy wait even when first
+/// encountered by a draw; buffer views are still made only by draws.
+#[cfg(windows)]
+fn mirror_later(for_draw: bool, is_buffer: bool, waiting_texture: bool) -> bool {
+    waiting_texture || (!for_draw && is_buffer)
+}
+
+#[cfg(all(test, windows))]
+mod mirror_later_tests {
+    use super::mirror_later;
+
+    #[test]
+    fn missing_texture_copy_waits_even_when_first_seen_by_a_draw() {
+        assert!(mirror_later(true, false, true));
+    }
+
+    #[test]
+    fn buffer_views_wait_only_until_a_draw() {
+        assert!(mirror_later(false, true, false));
+        assert!(!mirror_later(true, true, false));
+    }
+
+    #[test]
+    fn available_texture_views_do_not_wait() {
+        assert!(!mirror_later(true, false, false));
+        assert!(!mirror_later(false, false, false));
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -3374,11 +3404,14 @@ impl HostHeap {
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
             // here when a draw reads the slot through a table.
-            let waiting = if for_draw { None } else { view.waiting_texture() };
+            // A draw may be the first place a title texture is mirrored.
+            // If its host allocation failed, keep the slot queued even on
+            // this path so a retry can rebuild the null descriptor later.
+            let waiting = view.waiting_texture();
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = mirror_later(for_draw, view.is_buffer(), waiting.is_some());
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
