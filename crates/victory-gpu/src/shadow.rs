@@ -619,26 +619,32 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Largest 64 KiB-aligned copy whose piece indices and byte offsets fit
+/// CARD_COMPARE's 32-bit arithmetic, including the extra piece when the
+/// title allocation starts at the end of a 64 KiB page.
+const CARD_COMPARE_MAX_BYTES: u64 = 0xFFFE_0000;
+
+fn card_compare_size_supported(size: u64) -> bool {
+    size <= CARD_COMPARE_MAX_BYTES
+}
+
 /// Whether a shader-visible title-buffer copy must be device-local.
-/// When this is true, falling back to the CPU-visible L0 staging resource
-/// would put the GPU's working set over the bus and defeat the card-copy path.
+/// Unsupported compare sizes are still required to be local: their caller
+/// will refuse the allocation rather than silently exposing L0 to shaders.
 fn card_copy_required(cards_enabled: bool, size: u64, least: u64, all: bool) -> bool {
-    // `card_for` cannot create a device-local copy at or above 1 GiB.
-    // Such buffers must retain the L0 fallback even when they exceed the
-    // ordinary size threshold or VICTORY_CARD_ALL is enabled.
-    cards_enabled && size < (1 << 30) && (size >= least || all)
+    cards_enabled && (size >= least || all)
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
-/// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
+/// [`card_limits`] and the safe 32-bit compare range, and the host has
+/// what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)> {
     let there = card_room_for(size);
     if let Some((buffer, reservation)) = there {
         return Some((buffer, Some(reservation)));
     }
-    if !card_all() || size >= 1 << 30 {
+    if !card_compare_size_supported(size) {
         return None;
     }
     // Do not turn an optional card copy into shader-visible L0 memory when
@@ -677,7 +683,7 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if size < least || !card_compare_size_supported(size) {
         return None;
     }
     let host = host()?;
@@ -735,7 +741,8 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 512 MiB by default, 0 disables local copies).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; 30% of the adapter budget,
+/// clamped to 512 MiB–4 GiB by default; 0 disables local copies).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -752,10 +759,24 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
+fn default_window_card_budget_bytes(local_vram_budget: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const MIN: u64 = 512 * MIB;
+    const MAX: u64 = 4096 * MIB;
+    local_vram_budget.map_or(MIN, |budget| {
+        ((u128::from(budget) * 30 / 100).min(u128::from(u64::MAX)) as u64).clamp(MIN, MAX)
+    })
+}
+
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512) << 20
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|m| m[0]);
+        let default = default_window_card_budget_bytes(budget);
+        std::env::var("VICTORY_CARD_WINDOWS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(default, |mb| mb.saturating_mul(1 << 20))
     })
 }
 
@@ -764,47 +785,44 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The subset of window card-side bytes backed by adapter-local memory.
 static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the configured window policy requires a local copy rather
-/// than permitting an L0 shader-visible fallback.
-fn window_card_required(own: bool, cards_enabled: bool, most: u64) -> bool {
-    own && cards_enabled && most != 0
-}
-
-/// Roll back a local window allocation when its CPU staging side cannot be
-/// created. The reservation drop releases the shared local-VRAM ledger.
-fn discard_window_card_allocation(size: u64, reservation: Option<LocalVramReservation>) {
-    let allocation_bytes = reservation.as_ref().map_or(size, |r| r.bytes);
-    WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
-    LOCAL_WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-    drop(reservation);
-}
-
-/// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReservation)>, ()> {
-    window_room_for(size)
-}
-
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
-/// only writes them, as no shader is declared to write a window; if one were,
-/// its snapshot and compare would read through the bus, right but slow. In a
-/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
-/// instead of 36; filling them costs the CPU what it did.
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; one
+/// 30% of the adapter budget, clamped to 512 MiB–4 GiB by default, 0
+/// disables it): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU-side mirror,
+/// no copy to send and no list of changes, unlike [`window_card_most`].
+/// The CPU only writes them, as no shader is declared to write a window; if
+/// one were, its snapshot and compare would read through the bus, right but
+/// slow. A captured frame improved from 29 to 26 ms of GPU list time and
+/// 36 to 32 ms overall; CPU fill time was unchanged.
 ///
-/// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
+/// Loose shader windows use this path exclusively; no DEFAULT-heap staging
+/// or system-memory shader fallback is permitted.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|m| m[0]);
+        let default = default_window_card_budget_bytes(budget);
+        std::env::var("VICTORY_WINDOWS_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(default, |mb| mb.saturating_mul(1 << 20))
     })
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// GPU_UPLOAD windows have one independent working-set ceiling.
+fn window_local_most() -> u64 {
+    window_card_most().max(window_mapped_most())
+}
+
+fn window_local_cap_allows(card_live: u64, mapped_live: u64, requested: u64, cap: u64) -> bool {
+    card_live
+        .checked_add(mapped_live)
+        .and_then(|live| live.checked_add(requested))
+        .is_some_and(|total| total <= cap)
+}
 
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
@@ -814,67 +832,57 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         return None;
     }
     let host = host()?;
-    let allocation_bytes = host.uav_allocation_size(size)?;
-    if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
+    let Some(allocation_bytes) = host.mapped_card_allocation_size(size, false) else {
+        tracing::warn!(logical_bytes = size, "D3D12 returned an invalid GPU_UPLOAD allocation size for a loose window");
+        return None;
+    };
+    let card_live = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    let mapped_live = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    let total_most = window_local_most();
+    if !window_card_cap_allows(mapped_live, allocation_bytes, most)
+        || !window_local_cap_allows(card_live, mapped_live, allocation_bytes, total_most)
+    {
+        tracing::warn!(logical_bytes = size, allocation_bytes, mapped_live_bytes = mapped_live, working_set_cap_bytes = most, "loose-window GPU_UPLOAD working-set cap exhausted");
         return None;
     }
-    if WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed) + allocation_bytes > most {
+    let memory = host.video_memory();
+    // DXGI's CurrentUsage already reflects real allocations. Keep a 1% safety
+    // margin for GPU_UPLOAD rather than the generic 3% margin: on a 12 GiB
+    // budget that generic threshold can reject allocations while >200 MiB
+    // remains available, even for a 4 MiB window.
+    if !reserve_local_vram(memory, allocation_bytes, 99, true) {
+        tracing::debug!(
+            requested_bytes = allocation_bytes,
+            logical_bytes = size,
+            local_budget_bytes = memory.map(|m| m[0]),
+            local_usage_bytes = memory.map(|m| m[1]),
+            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 99 / 100),
+            card_live_bytes = card_live,
+            mapped_live_bytes = mapped_live,
+            per_path_cap_bytes = most,
+            aggregate_cap_bytes = total_most,
+            "loose-window GPU_UPLOAD allocation rejected by 99% local-VRAM admission"
+        );
+        return None;
+    }
+    let mapped_live = WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+    let card_live = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    if !window_card_cap_allows(mapped_live, allocation_bytes, most)
+        || !window_local_cap_allows(card_live, mapped_live, allocation_bytes, total_most)
+    {
         WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
         return None;
     }
-    let made = host.mapped_card_buffer(size, true);
+    // Loose windows are CPU-written and shader-read-only; do not request
+    // unordered-access capability on the GPU_UPLOAD resource.
+    let made = host.mapped_card_buffer(size, false);
     if made.is_none() {
+        tracing::warn!(logical_bytes = size, allocation_bytes, "D3D12 GPU_UPLOAD resource creation or mapping failed for a loose window");
         WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
     }
     made.map(|(buffer, data)| (buffer, data, LocalVramReservation { bytes: allocation_bytes }))
-}
-
-/// Whether windows outside buffers have two sides too, so that submissions
-/// in the air read the bytes they were prepared with (`VICTORY_WINDOWS_OWN=1`;
-/// off by default: it takes the windows' bytes again, 3.3 GB in capture
-/// replay2, and what changes in them under submissions in the air is what the
-/// title's CPU writes, which it does not while they read it).
-fn windows_own() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
-}
-
-/// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReservation)>, ()> {
-    let most = window_card_most();
-    if most == 0 || !cards() {
-        return Ok(None);
-    }
-    let Some(host) = host() else { return Ok(None) };
-    if !host.card_ready() {
-        return Ok(None);
-    }
-    let allocation_bytes = host.uav_allocation_size(size).ok_or(())?;
-    // A window outside the configured local-copy cap is intentionally left
-    // on the ordinary L0 path. Failure to reserve or create a requested
-    // local allocation is different: the caller must not silently fall back.
-    if !window_card_cap_allows(WINDOW_CARD_BYTES.load(Ordering::Relaxed), allocation_bytes, most) {
-        return Ok(None);
-    }
-    if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
-        return Err(());
-    }
-    let live = WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
-    if !window_card_cap_allows(live, allocation_bytes, most) {
-        WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
-        release_local_vram(allocation_bytes);
-        return Ok(None);
-    }
-    LOCAL_WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    let Some(buffer) = host.uav_buffer(size) else {
-        LOCAL_WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-        WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
-        release_local_vram(allocation_bytes);
-        return Err(());
-    };
-    Ok(Some((buffer, LocalVramReservation { bytes: allocation_bytes })))
 }
 
 fn window_card_cap_allows(live: u64, requested: u64, cap: u64) -> bool {
@@ -3265,13 +3273,13 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
-/// The byte ceiling for loose L0 title-window copies. The default is
-/// one thirty-second of physical RAM, clamped to 256–512 MiB; an explicit
-/// positive MiB value overrides it.
+/// The byte ceiling for loose-window CPU staging and any explicitly allowed
+/// L0 copies. The default is one eighth of physical RAM, clamped to
+/// 512 MiB–4 GiB; an explicit positive MiB value overrides it.
 fn default_window_budget_bytes(total_physical: Option<u64>) -> u64 {
-    const MIN: u64 = 256 << 20;
-    const MAX: u64 = 512 << 20;
-    total_physical.map_or(MAX, |total| (total / 32).clamp(MIN, MAX))
+    const MIN: u64 = 512 << 20;
+    const MAX: u64 = 4 << 30;
+    total_physical.map_or(MIN, |total| (total / 8).clamp(MIN, MAX))
 }
 
 fn window_budget() -> u64 {
@@ -5883,8 +5891,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     // At most so much on the card's own memory (4 GiB unless
-    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
+    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room.
+    // Further by-address requests are refused: they never bind the L0
+    // staging resource as the shader-visible working copy.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -6000,23 +6009,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // Directly opened title memory has no local-VRAM admission guarantee.
-    // Preserve those opt-in paths only when the window policy permits an
-    // L0-visible backing; a required local window must use a DEFAULT/GPU_UPLOAD
-    // allocation instead.
-    let require_local_window = window_card_required(windows_own(), cards(), window_card_most());
-    if !require_local_window
-        && let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true))
-    {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    // One buffer in the card's memory, filled by the CPU through the bus.
+    // Loose shader windows use exactly one placement: CPU-mapped GPU_UPLOAD.
+    // Do not create a DEFAULT-heap copy with an L0 staging mirror, and do not
+    // expose title/system memory directly to shaders when GPU_UPLOAD fails.
     if let Some((buffer, data, reservation)) = window_mapped_for(len) {
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
-        // SAFETY: a live buffer.
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} GPU_UPLOAD"));
+        // SAFETY: a live GPU_UPLOAD buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
@@ -6028,97 +6026,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    // Prefer a device-local shader-visible copy before charging or creating
-    // an L0 shader-visible resource. When VICTORY_WINDOWS_OWN is enabled, a
-    // failed requested local allocation is fatal for this window: do not
-    // silently turn it into a PCIe-backed L0 resource.
-    // Every copied window has a CPU-visible staging side, including those
-    // whose shader-visible side is in local VRAM. Admit that L0 mirror before
-    // attempting a potentially expensive device-local allocation. The write
-    // lock on LOOSE makes this check and the eventual insertion atomic with
-    // respect to other loose-window admissions.
-    let budget = window_budget();
-    let retained = window_l0_bytes(&map);
-    if !window_l0_admits(retained, len, budget) {
-        tracing::warn!(
-            start = format_args!("{start:#x}"),
-            requested_mib = len >> 20,
-            retained_mib = retained >> 20,
-            budget_mib = budget >> 20,
-            "loose title-window CPU staging budget exhausted"
-        );
-        return None;
-    }
-    // Prefer a device-local shader-visible copy before creating an L0
-    // shader-visible resource. When VICTORY_WINDOWS_OWN is enabled, a failed
-    // requested local allocation is fatal for this window: do not silently
-    // turn it into a PCIe-backed L0 resource.
-    let mut card_allocation = match window_card_for(len) {
-        Ok(Some((buffer, reservation))) => Some((buffer, Some(reservation))),
-        Ok(None) => None,
-        Err(()) => {
-            tracing::warn!(
-                start = format_args!("{start:#x}"),
-                len,
-                "refusing loose-window L0 shader-visible fallback because device-local admission or creation failed"
-            );
-            return None;
-        }
-    };
-    if require_local_window && card_allocation.is_none() {
-        tracing::warn!(
-            start = format_args!("{start:#x}"),
-            len,
-            "refusing loose-window L0 shader-visible fallback because device-local allocation was required"
-        );
-        return None;
-    }
-    let (buffer, data, card) = match card_allocation {
-        Some((on_card, local_vram_reservation)) => {
-            let Some((staging, data)) = host()?.shared_buffer(len) else {
-                discard_window_card_allocation(len, local_vram_reservation);
-                return None;
-            };
-            crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} CPU staging"));
-            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            let local_vram = local_vram_reservation.is_some();
-            let allocation_bytes = local_vram_reservation.as_ref().map_or(len, |r| r.bytes);
-            let card = Card {
-                staging,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                size: len,
-                allocation_bytes,
-                local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
-                local_vram,
-            };
-            (on_card, data, Some(card))
-        }
-        None => {
-            let (buffer, data) = host()?.shared_buffer(len)?;
-            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-            (buffer, data, None)
-        }
-    };
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(
+
+    tracing::warn!(
         start = format_args!("{start:#x}"),
         len,
-        "loose memory copied to the host"
+        gpu_upload_supported = host().is_some_and(|h| h.mapped_card_memory()),
+        "refusing loose shader window: GPU_UPLOAD device-local mapping unavailable; no DEFAULT-heap staging or L0 fallback is permitted"
     );
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-    }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
+    return None;
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
@@ -6284,7 +6199,7 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod exact_shadow_admission_tests {
-    use super::{card_copy_required, exact_bytes_fit};
+    use super::{CARD_COMPARE_MAX_BYTES, card_compare_size_supported, card_copy_required, exact_bytes_fit};
 
     #[test]
     fn exact_shadows_obey_live_byte_budget() {
@@ -6294,20 +6209,37 @@ mod exact_shadow_admission_tests {
     }
 
     #[test]
+    fn card_compare_supports_the_largest_safe_32_bit_buffer() {
+        const PIECE: u64 = 64 << 10;
+        assert_eq!(CARD_COMPARE_MAX_BYTES, 0xFFFE_0000);
+        assert!(card_compare_size_supported(CARD_COMPARE_MAX_BYTES));
+        assert!(!card_compare_size_supported(CARD_COMPARE_MAX_BYTES + PIECE));
+        assert!(!card_compare_size_supported(1 << 32));
+        // A maximally skewed title address consumes one extra 64 KiB piece.
+        let span = super::card_span_of((PIECE - 1) as usize, 0, CARD_COMPARE_MAX_BYTES as usize);
+        assert_eq!(span.pieces, u32::MAX / PIECE as u32);
+        assert!(span.first + span.pieces - 1 < u16::MAX as u32);
+        let last_piece = span.first + span.pieces - 1;
+        assert_eq!((last_piece + 1) * PIECE as u32, 0xFFFF_0000);
+    }
+
+    #[test]
     fn eligible_title_shadows_require_device_local_memory() {
         assert!(card_copy_required(true, 64, 0, false));
         assert!(!card_copy_required(false, 64, 0, false));
         assert!(!card_copy_required(true, 63, 64, false));
         assert!(card_copy_required(true, 1, 64, true));
-        assert!(!card_copy_required(true, 1 << 30, 64, false));
-        assert!(!card_copy_required(true, 1 << 30, 64, true));
-        assert!(!card_copy_required(true, (1 << 30) + 1, 64, false));
+        assert!(card_copy_required(true, 1 << 30, 64, false));
+        assert!(card_copy_required(true, 1 << 30, 64, true));
+        assert!(card_copy_required(true, (1 << 30) + 1, 64, false));
     }
 }
 
 #[cfg(test)]
 mod window_card_admission_tests {
-    use super::{window_card_cap_allows, window_card_required};
+    use super::{
+        default_window_card_budget_bytes, window_card_cap_allows, window_local_cap_allows,
+    };
 
     #[test]
     fn local_window_budget_distinguishes_cap_from_allocation_failure() {
@@ -6317,11 +6249,20 @@ mod window_card_admission_tests {
     }
 
     #[test]
-    fn local_windows_are_required_only_when_the_policy_requests_them() {
-        assert!(window_card_required(true, true, 512 << 20));
-        assert!(!window_card_required(false, true, 512 << 20));
-        assert!(!window_card_required(true, false, 512 << 20));
-        assert!(!window_card_required(true, true, 0));
+    fn mapped_and_copied_windows_share_one_local_budget() {
+        assert!(window_local_cap_allows(2, 2, 4, 8));
+        assert!(!window_local_cap_allows(4, 4, 1, 8));
+        assert!(!window_local_cap_allows(u64::MAX, 1, 0, u64::MAX));
+    }
+
+    #[test]
+    fn default_local_window_cap_scales_with_adapter_budget() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_window_card_budget_bytes(None), 512 << 20);
+        assert_eq!(default_window_card_budget_bytes(Some(8 * GIB)), 2_576_980_377);
+        assert_eq!(default_window_card_budget_bytes(Some(12 * GIB)), 3_865_470_566);
+        assert_eq!(default_window_card_budget_bytes(Some(16 * GIB)), 4 * GIB);
+        assert_eq!(default_window_card_budget_bytes(Some(32 * GIB)), 4 * GIB);
     }
 }
 
@@ -6339,9 +6280,9 @@ mod window_l0_admission_tests {
     #[test]
     fn default_loose_l0_budget_is_bounded_on_large_hosts() {
         assert_eq!(default_window_budget_bytes(None), 512 << 20);
-        assert_eq!(default_window_budget_bytes(Some(8 << 30)), 256 << 20);
-        assert_eq!(default_window_budget_bytes(Some(16 << 30)), 512 << 20);
-        assert_eq!(default_window_budget_bytes(Some(64 << 30)), 512 << 20);
+        assert_eq!(default_window_budget_bytes(Some(8 << 30)), 1 << 30);
+        assert_eq!(default_window_budget_bytes(Some(16 << 30)), 2 << 30);
+        assert_eq!(default_window_budget_bytes(Some(64 << 30)), 4 << 30);
     }
 }
 

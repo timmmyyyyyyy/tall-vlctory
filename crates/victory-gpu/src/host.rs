@@ -10531,6 +10531,29 @@ impl Host {
         (info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
     }
 
+    /// The allocation size for a CPU-mappable GPU_UPLOAD buffer, matching
+    /// the resource flags used by `mapped_card_buffer`.
+    pub(crate) fn mapped_card_allocation_size(&self, size: u64, written: bool) -> Option<u64> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: if written {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            } else {
+                D3D12_RESOURCE_FLAG_NONE
+            },
+            ..Default::default()
+        };
+        // SAFETY: a plain allocation-size query for the matching GPU_UPLOAD buffer.
+        let info = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) };
+        (info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
+    }
+
     /// A device-local UAV buffer admitted against the actual D3D12 allocation
     /// size. The reservation is returned to, and must be retained by, its owner.
     pub(crate) fn uav_buffer_reserved(
