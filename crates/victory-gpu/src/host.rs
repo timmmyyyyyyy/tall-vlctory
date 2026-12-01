@@ -602,11 +602,13 @@ fn sweep() {
         // host-visible cap hit must also release idle local-segment caches.
         trim_spare_chunks();
     }
-    crate::pool::room(video_memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    // Texture eviction returns pieces to the staging pool; sweep the pool
+    // afterwards so now-empty L0 blocks can be released in this same pass.
+    crate::pool::room(video_memory);
 }
 
 /// Whether local allocations plus the card-copy and render-target
