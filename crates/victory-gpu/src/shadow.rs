@@ -148,6 +148,8 @@ struct Card {
     /// allocation size for local resources, or the logical size for paths
     /// whose budget counter was charged by logical bytes.
     allocation_bytes: u64,
+    /// Actual D3D12 allocation size of the CPU-readable L0 staging resource.
+    staging_allocation_bytes: u64,
     /// Local-VRAM bytes reserved by this card side and its optional before twin.
     local_vram_reservations: Mutex<Vec<LocalVramReservation>>,
     /// Whether this card-side resource is actually in the adapter-local segment.
@@ -762,6 +764,7 @@ fn mapped_local_shadow(
         }
         let (buffer, reservation) = host.uav_buffer_reserved(allocation_width)?;
         let allocation_bytes = reservation.bytes;
+        let staging_allocation_bytes = host.host_visible_allocation_size(allocation_width)?;
         if !window {
             let limit = card_limits().1;
             let previous = CARD_BYTES[0].fetch_add(allocation_bytes, Ordering::Relaxed);
@@ -797,6 +800,7 @@ fn mapped_local_shadow(
             touched: Default::default(),
             size: allocation_width,
             allocation_bytes,
+            staging_allocation_bytes,
             local_vram_reservations: Mutex::new(vec![reservation]),
             local_vram: true,
         });
@@ -5400,6 +5404,7 @@ impl Shadow {
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
                 allocation_bytes: 0,
+                staging_allocation_bytes: 0,
                 local_vram_reservations: Mutex::default(),
                 local_vram: true,
             });
@@ -5560,6 +5565,9 @@ mod land_tests {
                 touched: Default::default(),
             size: len as u64,
             allocation_bytes: 0,
+            staging_allocation_bytes: crate::host::host()
+                .and_then(|host| host.host_visible_allocation_size(len as u64))
+                .unwrap_or(len as u64),
             local_vram_reservations: Mutex::default(),
             local_vram: true,
         });
@@ -6394,7 +6402,7 @@ fn exact_local_allocation_bytes(shadow: &Shadow) -> u64 {
 
 /// Exact-view shader-writable shadows retain a CPU-readable L0 staging side.
 fn exact_l0_allocation_bytes(shadow: &Shadow) -> u64 {
-    shadow.card.as_ref().map_or(0, |card| card.size)
+    shadow.card.as_ref().map_or(0, |card| card.staging_allocation_bytes)
 }
 
 /// Remove idle exact-view resources when local VRAM pressure requires it.
