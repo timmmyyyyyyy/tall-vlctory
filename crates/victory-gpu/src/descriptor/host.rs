@@ -1049,6 +1049,10 @@ type Due = [Vec<(u64, u32, u64)>; 2];
 
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
+        // A new write supersedes any old "held for room" entry. Keeping the
+        // old write here retains dead queue metadata until VRAM admission
+        // recovers, which can be a long time under sustained pressure.
+        self.held.remove(&index);
         if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
         }
@@ -1056,6 +1060,7 @@ impl TextureQueue {
 
     fn take_out(&mut self, index: u32) -> bool {
         let was = self.slots.remove(&index).is_some();
+        self.held.remove(&index);
         if was {
             self.queued.set(index, false);
         }
@@ -5736,6 +5741,29 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    #[test]
+    fn held_texture_slots_are_removed_when_replaced_or_completed() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false);
+        q.written(2, 1, 0, false);
+        let due = q.due(1, 8);
+        for &(index, write) in &due {
+            q.hold(index, write, 100);
+        }
+        assert_eq!(q.held.len(), 2);
+
+        // A newer descriptor write supersedes the held write for slot 1.
+        q.written(1, 2, 0, false);
+        assert_eq!(q.held.len(), 1);
+        assert!(!q.held.contains_key(&1));
+
+        // Completing slot 2 removes its held metadata as well.
+        let write = due.iter().find(|&&(index, _)| index == 2).unwrap().1;
+        q.done(2, write);
+        assert!(q.held.is_empty());
+        assert_eq!(q.room(101), 0);
     }
 
     /// Textures of which only the smallest levels are held, packed into
