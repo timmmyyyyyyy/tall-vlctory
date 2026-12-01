@@ -591,9 +591,11 @@ fn sweep() {
     if crate::residency::pressured() || shared_pressure {
         // This cache is L0 when BAR-backed sending is off. Shared-segment or
         // host-RAM pressure should release it without evicting local scratch.
-        trim_shared_spare();
+        trim_shared_spare(uma);
     }
-    if local_memory_pressured(video_memory) {
+    if local_memory_pressured(video_memory) || (uma && shared_pressure) {
+        // UMA local heaps and L0 uploads share physical system memory, so a
+        // host-visible cap hit must also release idle local-segment caches.
         trim_spare_chunks();
     }
     crate::pool::room(video_memory);
@@ -2418,8 +2420,8 @@ pub(crate) fn trim_spare_chunks() {
 
 /// Releases idle L0 send/fetch buffers under shared-segment or host-RAM
 /// pressure without evicting unrelated local-VRAM scratch.
-pub(crate) fn trim_shared_spare() {
-    send::trim_shared_spare();
+pub(crate) fn trim_shared_spare(uma: bool) {
+    send::trim_shared_spare(uma);
     trim_card_fetch_buffer();
     TRIM_RELAY_FETCH.store(true, Ordering::Release);
     // Pair the notification with the mutex used by the worker's wait, so a
