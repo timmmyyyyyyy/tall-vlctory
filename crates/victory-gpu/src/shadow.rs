@@ -6054,6 +6054,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// bytes), each with the asking that last took it; and the askings so far.
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+/// Exact views whose required local allocation was refused, with the
+/// adapter usage at refusal. Suppress duplicate attempts while pressure
+/// remains; retry after at least 64 MiB of local usage has been released.
+static EXACT_REFUSED: Mutex<BTreeMap<(u64, u64), (u64, u64)>> = Mutex::new(BTreeMap::new());
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -6109,6 +6113,18 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let (tick, map) = &mut *guard;
     *tick += 1;
     let now = *tick;
+    if let Some(&(failed_budget, failed_used)) = EXACT_REFUSED
+        .lock().unwrap_or_else(|e| e.into_inner()).get(&(address, len))
+    {
+        let current = host().and_then(|h| h.video_memory());
+        let recovered = current.is_some_and(|[budget, used, ..]| {
+            budget != failed_budget || used.saturating_add(64 << 20) < failed_used
+        });
+        if !recovered {
+            return None;
+        }
+        EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address, len));
+    }
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
@@ -6140,6 +6156,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if card_copy && card_allocation.is_none() {
         // This is an expected fail-closed admission miss: the caller must
         // leave the misaligned descriptor null, never bind an L0 substitute.
+        // Remember the miss so repeated descriptor construction for the same
+        // exact view does not keep retrying the same impossible allocation.
+        if let Some([budget, used, ..]) = host().and_then(|h| h.video_memory()) {
+            EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner())
+                .insert((address, len), (budget, used));
+        }
         return None;
     }
     let (buffer, data, card) = match card_allocation {
