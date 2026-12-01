@@ -832,6 +832,21 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// The two window placement paths share one local working-set ceiling. The
+/// larger configured per-path cap is the aggregate ceiling; otherwise the
+/// default 25% cap would accidentally be available twice (once to GPU_UPLOAD
+/// windows and again to DEFAULT-heap copies).
+fn window_local_most() -> u64 {
+    window_card_most().max(window_mapped_most())
+}
+
+fn window_local_cap_allows(card_live: u64, mapped_live: u64, requested: u64, cap: u64) -> bool {
+    card_live
+        .checked_add(mapped_live)
+        .and_then(|live| live.checked_add(requested))
+        .is_some_and(|total| total <= cap)
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramReservation)> {
@@ -841,10 +856,22 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     }
     let host = host()?;
     let allocation_bytes = host.mapped_card_allocation_size(size, false)?;
+    let card_live = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    let mapped_live = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    let total_most = window_local_most();
+    if !window_card_cap_allows(mapped_live, allocation_bytes, most)
+        || !window_local_cap_allows(card_live, mapped_live, allocation_bytes, total_most)
+    {
+        return None;
+    }
     if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
         return None;
     }
-    if WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed) + allocation_bytes > most {
+    let mapped_live = WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+    let card_live = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    if !window_card_cap_allows(mapped_live, allocation_bytes, most)
+        || !window_local_cap_allows(card_live, mapped_live, allocation_bytes, total_most)
+    {
         WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
         return None;
@@ -873,14 +900,22 @@ fn window_room_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReserva
     // A window outside the configured local-copy cap is not copied to L1.
     // The caller may use the L0 path only when the explicit policy opt-out
     // permits it; the default policy refuses the window instead.
-    if !window_card_cap_allows(WINDOW_CARD_BYTES.load(Ordering::Relaxed), allocation_bytes, most) {
+    let card_live = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    let mapped_live = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    let total_most = window_local_most();
+    if !window_card_cap_allows(card_live, allocation_bytes, most)
+        || !window_local_cap_allows(card_live, mapped_live, allocation_bytes, total_most)
+    {
         return Ok(None);
     }
     if !reserve_local_vram(host.video_memory(), allocation_bytes, 80, false) {
         return Err(());
     }
     let live = WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
-    if !window_card_cap_allows(live, allocation_bytes, most) {
+    let mapped_live = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    if !window_card_cap_allows(live, allocation_bytes, most)
+        || !window_local_cap_allows(live, mapped_live, allocation_bytes, total_most)
+    {
         WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
         return Ok(None);
@@ -6008,7 +6043,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    let require_local_window = window_card_required(cards(), window_card_most());
+    let require_local_window = window_card_required(cards(), window_local_most());
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data, reservation)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -6326,13 +6361,23 @@ mod exact_shadow_admission_tests {
 
 #[cfg(test)]
 mod window_card_admission_tests {
-    use super::{default_window_card_budget_bytes, window_card_cap_allows, window_card_required};
+    use super::{
+        default_window_card_budget_bytes, window_card_cap_allows, window_card_required,
+        window_local_cap_allows,
+    };
 
     #[test]
     fn local_window_budget_distinguishes_cap_from_allocation_failure() {
         assert!(window_card_cap_allows(0, 4, 4));
         assert!(!window_card_cap_allows(1, 4, 4));
         assert!(!window_card_cap_allows(u64::MAX, 1, u64::MAX));
+    }
+
+    #[test]
+    fn mapped_and_copied_windows_share_one_local_budget() {
+        assert!(window_local_cap_allows(2, 2, 4, 8));
+        assert!(!window_local_cap_allows(4, 4, 1, 8));
+        assert!(!window_local_cap_allows(u64::MAX, 1, 0, u64::MAX));
     }
 
     #[test]
