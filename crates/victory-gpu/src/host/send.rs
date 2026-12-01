@@ -110,6 +110,7 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    _local_vram_reservation: Option<crate::shadow::LocalVramReservation>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -146,16 +147,33 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+    // GPU_UPLOAD is local VRAM on supported discrete adapters, but it
+    // still needs explicit admission: without the reservation WDDM can
+    // overcommit the local segment and page this frequently-read source to
+    // system memory.
+    let mapped = if on_card() {
+        host.mapped_card_allocation_size(size, false)
+            .and_then(|bytes| crate::shadow::reserve_local_allocation(host.video_memory(), bytes))
+            .and_then(|reservation| {
+                host.mapped_card_buffer(size, false)
+                    .map(|(buffer, data)| (buffer, data, reservation))
+            })
+    } else {
+        None
+    };
+    let (buffer, data, reservation) = match mapped {
+        Some((buffer, data, reservation)) => (buffer, data, Some(reservation)),
+        None => {
+            let (buffer, data) = host.upload_buffer(size)?;
+            (buffer, data, None)
+        }
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        _local_vram_reservation: reservation,
     })
 }
 
