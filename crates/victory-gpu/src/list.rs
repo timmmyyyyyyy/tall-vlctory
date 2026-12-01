@@ -653,6 +653,10 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         thin: Default::default(),
     });
+    #[cfg(windows)]
+    if let Some(host) = list.host.as_ref() {
+        host.keep_pipeline(pipeline);
+    }
     #[cfg(not(windows))]
     let _ = pipeline;
     list
@@ -1572,7 +1576,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state(this, |list, state| state.set_pipeline(list, pipeline));
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -1716,7 +1720,7 @@ mod state {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state(this, |list, s| s.set_heaps(list, items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         with_state(this, |_, s| s.set_table(true, slot, handle));
