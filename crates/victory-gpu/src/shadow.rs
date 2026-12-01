@@ -653,11 +653,11 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// Local-VRAM space protected for the remaining title-buffer copies and
-/// render targets. Other local allocation classes must not spend either
-/// queue's outstanding allowance.
+/// Local-VRAM space protected for render targets. Optional card-side
+/// copies retain their separate soft allowance in texture admission, but
+/// must not prevent required non-target allocations from being made.
 pub(crate) fn protected_local_vram_headroom() -> u64 {
-    card_room_kept().saturating_add(crate::resource::targets_room_kept())
+    crate::resource::targets_room_kept()
 }
 
 /// The copies in the card's memory.
