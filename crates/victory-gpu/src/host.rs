@@ -605,17 +605,24 @@ fn sweep() {
 
 /// Whether local allocations plus the card-copy and render-target
 /// allowances have reached the same 85% watermark used to trim texture heaps.
+fn local_memory_pressure(budget: u64, used: u64, card_reserved: u64, target_reserved: u64) -> bool {
+    budget == 0
+        || u128::from(used.saturating_add(card_reserved).saturating_add(target_reserved)) * 100
+            >= u128::from(budget) * 85
+}
+
 pub(crate) fn local_memory_pressured(memory: Option<[u64; 4]>) -> bool {
     let Some([budget, used, _, _]) = memory else {
-        return false;
+        // Without a trustworthy budget, idle local allocations are not safe
+        // to retain; new local allocations are refused by the same policy.
+        return true;
     };
-    if budget == 0 {
-        return false;
-    }
-    let used = crate::shadow::local_vram_usage(used)
-        .saturating_add(crate::shadow::card_room_kept())
-        .saturating_add(crate::resource::targets_room_kept());
-    u128::from(used) * 100 >= u128::from(budget) * 85
+    local_memory_pressure(
+        budget,
+        crate::shadow::local_vram_usage(used),
+        crate::shadow::card_room_kept(),
+        crate::resource::targets_room_kept(),
+    )
 }
 
 /// Whether the process is close to exhausting its DXGI non-local/shared
@@ -628,10 +635,12 @@ pub(crate) fn shared_memory_pressured(
     uma: bool,
 ) -> bool {
     let Some([_, _, budget, used]) = memory else {
-        return false;
+        return true;
     };
     let Some(limit) = host_visible_memory_limit(budget, total_physical, uma) else {
-        return false;
+        // Shared allocations are refused when this limit cannot be verified;
+        // idle L0 caches should be released under the same condition.
+        return true;
     };
     // Match admission accounting while CREATE_NOT_RESIDENT allocations are
     // being made and DXGI CurrentUsage has not caught up yet.
@@ -12327,6 +12336,19 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
 
 #[cfg(test)]
+mod local_memory_pressure_tests {
+    use super::local_memory_pressure;
+
+    #[test]
+    fn local_cache_pressure_includes_reserved_headroom_and_unknown_budgets() {
+        const GIB: u64 = 1 << 30;
+        assert!(!local_memory_pressure(16 * GIB, 10 * GIB, 1 * GIB, 2 * GIB));
+        assert!(local_memory_pressure(16 * GIB, 10 * GIB, 2 * GIB, 2 * GIB));
+        assert!(local_memory_pressure(0, 0, 0, 0));
+    }
+}
+
+#[cfg(test)]
 mod shared_memory_pressure_tests {
     use super::shared_memory_pressured;
 
@@ -12350,8 +12372,8 @@ mod shared_memory_pressure_tests {
             64 * GIB,
             false,
         ));
-        assert!(!shared_memory_pressured(None, 64 * GIB, false));
-        assert!(!shared_memory_pressured(Some([16 * GIB, 2 * GIB, 0, 0]), 64 * GIB, false));
+        assert!(shared_memory_pressured(None, 64 * GIB, false));
+        assert!(shared_memory_pressured(Some([16 * GIB, 2 * GIB, 0, 0]), 64 * GIB, false));
         // UMA's larger shared pool follows its separate half-RAM limit.
         assert!(shared_memory_pressured(
             Some([16 * GIB, 2 * GIB, 64 * GIB, 28 * GIB]),
