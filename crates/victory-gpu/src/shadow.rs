@@ -3480,6 +3480,38 @@ fn window_evictable_keep(retained: u64, eligible: u64, keep: u64) -> u64 {
     keep.saturating_sub(retained.saturating_sub(eligible))
 }
 
+/// Local-window retention policy. A missing or zero DXGI local budget means
+/// admission is fail-closed; idle GPU_UPLOAD windows must be released too.
+/// u64::MAX remains the sentinel for a healthy segment that needs no
+/// eviction, while u64::MAX - 1 requests eviction of every eligible byte.
+fn local_window_retention(memory: Option<(u64, u64)>) -> (u64, u64) {
+    match memory {
+        Some((budget, used)) if budget != 0 => crate::host::vram_keep(budget, used),
+        _ => (1_000, u64::MAX - 1),
+    }
+}
+
+#[cfg(test)]
+mod local_window_retention_tests {
+    use super::local_window_retention;
+
+    #[test]
+    fn missing_or_zero_local_budget_evicts_idle_gpu_upload_windows() {
+        let release_all = u64::MAX - 1;
+        assert_eq!(local_window_retention(None), (1_000, release_all));
+        assert_eq!(local_window_retention(Some((0, 0))), (1_000, release_all));
+    }
+
+    #[test]
+    fn healthy_local_budget_keeps_the_existing_vram_retention_policy() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(local_window_retention(Some((16 * GIB, 8 * GIB))), (600_000, u64::MAX));
+        let (idle_ms, release) = local_window_retention(Some((16 * GIB, 15 * GIB)));
+        assert_eq!(idle_ms, 3_000);
+        assert!(release > 0 && release < u64::MAX - 1);
+    }
+}
+
 fn window_l0_bytes(map: &BTreeMap<(u64, u64), Arc<Shadow>>) -> u64 {
     let mut seen = std::collections::HashSet::new();
     map.values()
@@ -3605,15 +3637,13 @@ pub(crate) fn let_go_idle() {
     // memory. Their eviction must follow the DXGI local-segment budget too;
     // basing their lifetime only on system-RAM pressure lets idle BAR-backed
     // allocations remain resident while local VRAM is over budget.
-    let (local_idle_ms, local_release) = video_memory
-        .map(|[local_budget, local_used, ..]| {
-            let used = local_vram_usage(local_used);
-            let used = used
-                .saturating_add(card_room_kept())
-                .saturating_add(crate::resource::targets_room_kept());
-            crate::host::vram_keep(local_budget, used)
-        })
-        .unwrap_or((u64::MAX, u64::MAX));
+    let local_memory = video_memory.map(|[local_budget, local_used, ..]| {
+        let used = local_vram_usage(local_used)
+            .saturating_add(card_room_kept())
+            .saturating_add(crate::resource::targets_room_kept());
+        (local_budget, used)
+    });
+    let (local_idle_ms, local_release) = local_window_retention(local_memory);
     idle_ms = idle_ms.min(local_idle_ms);
     let mut local_released = 0u64;
     let gone: Vec<Arc<Shadow>> = {
