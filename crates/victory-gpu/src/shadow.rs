@@ -6057,7 +6057,7 @@ static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::ne
 /// Exact views whose required local allocation was refused, with the
 /// adapter usage at refusal. Suppress duplicate attempts while pressure
 /// remains; retry after at least 64 MiB of local usage has been released.
-static EXACT_REFUSED: Mutex<BTreeMap<(u64, u64), (u64, u64)>> = Mutex::new(BTreeMap::new());
+static EXACT_REFUSED: Mutex<BTreeMap<(u64, u64), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -6112,10 +6112,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     *tick += 1;
     let now = *tick;
     let refused_at = {
-        let refused = EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut refused = EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        refused.retain(|_, (_, _, expires)| *expires > now);
         refused.get(&(address, len)).copied()
     };
-    if let Some((failed_budget, failed_used)) = refused_at {
+    if let Some((failed_budget, failed_used, _expires)) = refused_at {
         let current = host().and_then(|h| h.video_memory());
         let recovered = current.is_some_and(|[budget, used, ..]| {
             budget != failed_budget || used.saturating_add(64 << 20) < failed_used
@@ -6160,7 +6161,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         // exact view does not keep retrying the same impossible allocation.
         if let Some([budget, used, ..]) = host().and_then(|h| h.video_memory()) {
             EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner())
-                .insert((address, len), (budget, used));
+                .insert((address, len), (budget, used, now.saturating_add(LATELY)));
         }
         return None;
     }
