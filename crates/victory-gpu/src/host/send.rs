@@ -159,6 +159,7 @@ fn kept() -> u64 {
     } else {
         let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
         crate::host::shared_memory_pressured(video_memory, total_physical, uma)
+            || crate::host::host_ram_pressured()
     };
     if pressured {
         0
