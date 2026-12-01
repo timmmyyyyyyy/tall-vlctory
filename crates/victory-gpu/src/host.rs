@@ -10859,7 +10859,11 @@ impl Host {
         written: bool,
     ) -> Option<(ID3D12Resource, *mut u8, crate::shadow::LocalVramReservation)> {
         let allocation_bytes = self.mapped_card_allocation_size(size, written)?;
-        let reservation = crate::shadow::reserve_local_allocation(self.video_memory(), allocation_bytes)?;
+        let reservation = crate::shadow::reserve_local_allocation_with_headroom(
+            self.video_memory(),
+            allocation_bytes,
+            crate::resource::targets_room_kept(),
+        )?;
         let (buffer, data) = self.mapped_card_buffer(size, written)?;
         Some((buffer, data, reservation))
     }
@@ -10871,7 +10875,11 @@ impl Host {
         size: u64,
     ) -> Option<(ID3D12Resource, crate::shadow::LocalVramReservation)> {
         let allocation_bytes = self.uav_allocation_size(size)?;
-        let reservation = crate::shadow::reserve_local_allocation(self.video_memory(), allocation_bytes)?;
+        let reservation = crate::shadow::reserve_local_allocation_with_headroom(
+            self.video_memory(),
+            allocation_bytes,
+            crate::resource::targets_room_kept(),
+        )?;
         let buffer = self.uav_buffer(size)?;
         Some((buffer, reservation))
     }
