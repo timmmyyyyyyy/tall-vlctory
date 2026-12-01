@@ -3888,16 +3888,28 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     if len == 0 {
         return None;
     }
+    // GPU_UPLOAD loose windows are read-only. UAV views must resolve only
+    // registered writable title-buffer shadows, never allocate a loose
+    // read-only window that the later UAV creation will reject.
+    let unordered = matches!(view, View::Unordered(..))
+        || matches!(view, View::Placed(unordered, ..) if *unordered);
+    let find = |address, len| {
+        if unordered {
+            crate::shadow::find_buffer(address, len)
+        } else {
+            crate::shadow::find(address, len)
+        }
+    };
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
+        && let Some(shadow) = find(base, width)
     {
         return Some((view_home(shadow, address, len, view_elements(view)?)?, address, len));
     }
-    let shadow = crate::shadow::find(address, len)?;
+    let shadow = find(address, len)?;
     Some((view_home(shadow, address, len, view_elements(view)?)?, address, len))
 }
 
