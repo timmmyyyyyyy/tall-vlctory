@@ -70,7 +70,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // this, a newly created texture heap can leave the pool at its 4 GiB
     // retention setting until CurrentUsage catches up.
     let memory = memory.map(|[budget, used, shared_budget, shared_used]| {
-        [budget, crate::shadow::local_vram_usage(used), shared_budget, shared_used]
+        let used = crate::shadow::local_vram_usage(used);
+        let used = local_pressure_usage(
+            used,
+            crate::shadow::card_room_kept(),
+            crate::resource::targets_room_kept(),
+        );
+        [budget, used, shared_budget, shared_used]
     });
     let pressure = residency && crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
@@ -96,6 +102,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+}
+
+fn local_pressure_usage(used: u64, card_reserved: u64, target_reserved: u64) -> u64 {
+    used.saturating_add(card_reserved).saturating_add(target_reserved)
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -978,6 +988,13 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn reserved_card_and_target_room_count_toward_pool_pressure() {
+        assert_eq!(local_pressure_usage(80, 5, 10), 95);
+        assert_eq!(local_pressure_usage(u64::MAX - 2, 5, 10), u64::MAX);
+        assert_eq!(spares(Some([100, local_pressure_usage(80, 5, 10), 0, 0]), true), SPARE);
     }
 
     #[test]
