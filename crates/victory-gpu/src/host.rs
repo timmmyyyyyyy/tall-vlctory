@@ -1259,7 +1259,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 /// Keep a live WDDM margin even on 16 GiB adapters. The physical
-/// adapter ceiling leaves 512 MiB below dedicated capacity, but DXGI's
+/// adapter ceiling leaves 256 MiB below dedicated capacity, but DXGI's
 /// per-process Budget can fall substantially below that ceiling while a
 /// title loads. Treating that dynamic budget as 100% allocatable allowed
 /// our reservations to consume the entire process budget, leaving no room
@@ -1367,7 +1367,7 @@ fn create() -> windows::core::Result<Host> {
             && let Some(adapter) = adapter.as_ref()
         {
             // The physical target is bounded by the adapter's actual
-            // dedicated capacity (minus 512 MiB, capped at 15.5 GiB). DXGI
+            // dedicated capacity (minus 256 MiB, capped at 15.75 GiB). DXGI
             // supplies a separate per-process AvailableForReservation value;
             // it is not derived from Budget - CurrentUsage. Request only the
             // lower of the physical target and that OS-provided limit.
@@ -11233,8 +11233,8 @@ impl Drop for NonLocalAdmission {
 }
 
 /// Physical local-VRAM target shared by admission and the DXGI reservation.
-/// The supported 15-17 GiB adapter band is capped at 15.5 GiB and keeps
-/// 512 MiB below the reported dedicated capacity.
+/// The supported 15-17 GiB adapter band is capped at 15.75 GiB and keeps
+/// 256 MiB below the reported dedicated capacity.
 fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
     const DRIVER_RESERVE: u64 = 256 << 20;
