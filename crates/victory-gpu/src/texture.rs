@@ -267,7 +267,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     crate::shadow::reserve_local_allocation_with_headroom(
                         host.video_memory(),
                         allocation.SizeInBytes,
-                        crate::resource::targets_room_kept(),
+                        crate::shadow::protected_local_vram_headroom(),
                     )
                 else {
                     return false;
