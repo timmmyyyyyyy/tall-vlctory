@@ -621,7 +621,10 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// When this is true, falling back to the CPU-visible L0 staging resource
 /// would put the GPU's working set over the bus and defeat the card-copy path.
 fn card_copy_required(cards_enabled: bool, size: u64, least: u64, all: bool) -> bool {
-    cards_enabled && (size >= least || all)
+    // `card_for` cannot create a device-local copy at or above 1 GiB.
+    // Such buffers must retain the L0 fallback even when they exceed the
+    // ordinary size threshold or VICTORY_CARD_ALL is enabled.
+    cards_enabled && size < (1 << 30) && (size >= least || all)
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -6112,8 +6115,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     // Keep the CPU-visible L0 side for title-memory refreshes. When the
-    // adapter has room, shaders use a separate DEFAULT-heap resource; if
-    // admission or allocation fails, the L0 resource remains the fallback.
+    // buffer is eligible for a required device-local copy, the refusal below
+    // prevents this L0 resource from becoming shader-visible; otherwise it
+    // remains the shader-visible fallback if no card copy is made.
     let (staging, data) = host()?.shared_buffer(allocation_bytes)?;
     crate::host::name(&staging, || format!("title view {address:#x}+{len:#x} staging"));
     let card_copy = card_copy_required(cards(), allocation_bytes, card_limits().0, card_all());
@@ -6198,6 +6202,9 @@ mod exact_shadow_admission_tests {
         assert!(!card_copy_required(false, 64, 0, false));
         assert!(!card_copy_required(true, 63, 64, false));
         assert!(card_copy_required(true, 1, 64, true));
+        assert!(!card_copy_required(true, 1 << 30, 64, false));
+        assert!(!card_copy_required(true, 1 << 30, 64, true));
+        assert!(!card_copy_required(true, (1 << 30) + 1, 64, false));
     }
 }
 
