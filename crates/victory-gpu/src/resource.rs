@@ -1475,7 +1475,11 @@ fn video_memory_percent() -> u64 {
     let pct = crate::host::host()
         .and_then(|h| h.video_memory())
         .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
-        .unwrap_or(0);
+        // Unknown local-memory pressure must not be treated as an empty card.
+        // `over_cap` interprets 0% as the least restrictive state (1024px),
+        // which would increase texture residency precisely when telemetry is
+        // unavailable. Use the most conservative mip cap until DXGI recovers.
+        .unwrap_or(100);
     LAST.store((tenth << 8) | pct, Relaxed);
     pct
 }
