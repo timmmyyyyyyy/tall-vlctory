@@ -83,17 +83,50 @@ struct Queue {
 // SAFETY: as `Slot`.
 unsafe impl Send for Queue {}
 
+fn slot_bytes(slot: &Slot) -> u64 {
+    slot.bounce.as_ref().map_or(0, |bounce| bounce.1)
+}
+
+fn choose_slot(sizes: &[u64], needed: u64) -> Option<usize> {
+    let mut fitting: Option<(usize, u64)> = None;
+    let mut largest: Option<(usize, u64)> = None;
+    for (index, &size) in sizes.iter().enumerate() {
+        if largest.is_none_or(|(_, best)| size > best) {
+            largest = Some((index, size));
+        }
+        if size >= needed && fitting.is_none_or(|(_, best)| size < best) {
+            fitting = Some((index, size));
+        }
+    }
+    fitting.or(largest).map(|(index, _)| index)
+}
+
 fn free_cache_fits(count: usize, bytes: u64, next: u64) -> bool {
     count < FREE_SLOTS && bytes.checked_add(next).is_some_and(|total| total <= FREE_BYTES)
 }
 
-/// Return a completed slot to the bounded cache, or drop its resources and
-/// local-VRAM reservation once the cache is full.
+/// Return a completed slot to the bounded cache. Keep the largest useful
+/// buffers when the byte cap is reached; a smaller idle slot must not prevent
+/// reuse of a larger buffer needed by later submissions.
 fn keep_free(queue: &mut Queue, slot: Slot) {
-    let bytes = queue.free.iter().fold(0u64, |sum, cached| {
-        sum.saturating_add(cached.bounce.as_ref().map_or(0, |bounce| bounce.1))
+    let next = slot_bytes(&slot);
+    let mut bytes = queue.free.iter().fold(0u64, |sum, cached| {
+        sum.saturating_add(slot_bytes(cached))
     });
-    let next = slot.bounce.as_ref().map_or(0, |bounce| bounce.1);
+    while !free_cache_fits(queue.free.len(), bytes, next) {
+        let Some((index, smallest)) = queue.free.iter().enumerate()
+            .map(|(index, cached)| (index, slot_bytes(cached)))
+            .min_by_key(|(_, size)| *size)
+        else {
+            break;
+        };
+        if smallest >= next {
+            return;
+        }
+        let dropped = queue.free.swap_remove(index);
+        bytes = bytes.saturating_sub(slot_bytes(&dropped));
+        drop(dropped);
+    }
     if free_cache_fits(queue.free.len(), bytes, next) {
         queue.free.push(slot);
     }
@@ -174,7 +207,9 @@ pub(super) unsafe fn send(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
-    let Some(mut slot) = q.free.pop().or_else(|| make_slot(&host.device)) else {
+    let sizes: Vec<u64> = q.free.iter().map(slot_bytes).collect();
+    let cached = choose_slot(&sizes, total).map(|index| q.free.swap_remove(index));
+    let Some(mut slot) = cached.or_else(|| make_slot(&host.device)) else {
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
@@ -288,7 +323,7 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{free_cache_fits, FREE_BYTES, FREE_SLOTS};
+    use super::{choose_slot, free_cache_fits, FREE_BYTES, FREE_SLOTS};
 
     #[test]
     fn idle_slot_cache_is_bounded_by_bytes_and_count() {
@@ -296,5 +331,16 @@ mod tests {
         assert!(!free_cache_fits(1, FREE_BYTES, 1));
         assert!(!free_cache_fits(FREE_SLOTS, 0, 0));
         assert!(!free_cache_fits(0, u64::MAX, 1));
+    }
+
+    #[test]
+    fn copy_queue_reuses_the_smallest_fitting_buffer() {
+        assert_eq!(choose_slot(&[4, 512, 128, 256], 100), Some(2));
+    }
+
+    #[test]
+    fn copy_queue_grows_the_largest_cached_slot_when_none_fits() {
+        assert_eq!(choose_slot(&[4, 8, 16], 32), Some(2));
+        assert_eq!(choose_slot(&[], 32), None);
     }
 }
