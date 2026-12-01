@@ -433,7 +433,7 @@ fn release_by_address_card(used: &AtomicU64, len: u64) {
 
 #[cfg(test)]
 mod by_address_card_budget_tests {
-    use super::{LocalVramLedger, release_by_address_card, reserve_by_address_card};
+    use super::{LocalVramLedger, LOCAL_VRAM_ADMISSION_PERCENT, release_by_address_card, reserve_by_address_card};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
