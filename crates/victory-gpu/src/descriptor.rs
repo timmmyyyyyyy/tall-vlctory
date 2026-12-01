@@ -852,7 +852,7 @@ fn changed_slots(
 /// The biggest there is. `VICTORY_LENT_HEAP=0`: none, such a dispatch is
 /// dropped, as before.
 #[cfg(windows)]
-pub(crate) fn lent_heap() -> Option<usize> {
+pub(crate) fn lent_heap() -> Option<RetainedHeap> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
         return None;
@@ -860,11 +860,12 @@ pub(crate) fn lent_heap() -> Option<usize> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     heaps
         .iter()
-        // SAFETY: registered heaps are live (removed when dropped).
+        // SAFETY: registered heaps are live (removed when dropped); acquire
+        // the COM reference before releasing the registry's read lock.
         .map(|&(_, _, h)| (h, unsafe { &*(h as *const Heap) }))
         .filter(|(_, heap)| !heap.samplers() && matches!(heap.host.get(), Some(Some(_))))
         .max_by_key(|(_, heap)| heap.desc.count)
-        .map(|(h, _)| h)
+        .and_then(|(h, _)| RetainedHeap::new(h as This))
 }
 
 /// `f` of the title heap at `heap`, if that heap still exists; it stays
