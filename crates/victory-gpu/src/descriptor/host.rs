@@ -169,7 +169,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: Box<[Mutex<Option<Kept>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -3050,28 +3050,40 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_made(index, resource.map(Kept::bare));
+    }
+
+    /// Keeps both the COM resource and its owner wrapper until the slot is
+    /// overwritten. The wrapper may own VRAM reservations or other state
+    /// whose lifetime must match the descriptor's actual resource lifetime.
+    fn keep_made(&self, index: u32, resource: Option<Kept>) {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().zip(resource.as_ref()).is_some_and(|(a, b)| a.same(b))
+                || slot.is_none() && resource.is_none()
+            {
                 return;
             }
             std::mem::replace(&mut *slot, resource)
         };
-        // A running submission may still read the old resource through
-        // this slot.
+        // Retire the wrapper and COM interface together: a running submission
+        // may still read the old descriptor after this slot is rewritten.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            crate::host::retire(old);
         }
     }
 
-    /// What slot `index` views.
+    /// What resource slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept
+            .get(index as usize)?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|kept| kept.resource.clone())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -3931,8 +3943,50 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     ))
 }
 
-/// The host resource a slot made by [`make`] views, if any.
-type Kept = Option<ID3D12Resource>;
+/// The host resource and its Rust-side owner(s) retained by a descriptor
+/// slot. A COM interface clone alone does not retain the admission ledger or
+/// wrapper state associated with a Shadow/HostTexture.
+#[derive(Clone)]
+struct Kept {
+    resource: Option<ID3D12Resource>,
+    owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Kept {
+    fn bare(resource: Option<ID3D12Resource>) -> Self {
+        Self {
+            resource,
+            owners: Vec::new(),
+        }
+    }
+
+    fn with_owner<T: std::any::Any + Send + Sync>(
+        resource: Option<ID3D12Resource>,
+        owner: std::sync::Arc<T>,
+    ) -> Self {
+        Self {
+            resource,
+            owners: vec![owner],
+        }
+    }
+
+    fn with_owners(
+        resource: Option<ID3D12Resource>,
+        owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
+        Self { resource, owners }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        use windows::core::Interface;
+        self.resource.as_ref().map(Interface::as_raw)
+            == other.resource.as_ref().map(Interface::as_raw)
+            && self.owners.len() == other.owners.len()
+            && self.owners.iter().all(|owner| {
+                other.owners.iter().any(|candidate| std::sync::Arc::ptr_eq(owner, candidate))
+            })
+    }
+}
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
