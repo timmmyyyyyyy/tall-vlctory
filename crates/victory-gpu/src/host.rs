@@ -8477,6 +8477,12 @@ impl HostList {
         }
     }
 
+    /// Keeps a local-VRAM admission reservation until this list releases the
+    /// GPU_UPLOAD resource it names.
+    pub(crate) fn keep_local_reservation(&self, reservation: crate::shadow::LocalVramReservation) {
+        self.deferred().local_reservations.push(reservation);
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
