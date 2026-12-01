@@ -1359,11 +1359,11 @@ fn create() -> windows::core::Result<Host> {
         if let Some(target_reservation) = local_vram_physical_ceiling(dedicated_vram as u64)
             && let Some(adapter) = adapter.as_ref()
         {
-            // The physical target is bounded by the adapter's actual
-            // dedicated capacity (minus 512 MiB, capped at 15.5 GiB). DXGI
-            // supplies a separate per-process AvailableForReservation value;
-            // it is not derived from Budget - CurrentUsage. Request only the
-            // lower of the physical target and that OS-provided limit.
+            // The physical/reservation target is bounded by the adapter's
+            // dedicated capacity (minus 512 MiB, capped at 15.5 GiB). This is
+            // only a working-set hint: it does not raise the OS-provided
+            // per-process Budget. Admission below continues to honor that
+            // live Budget independently of the reservation request.
             let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             let queried = adapter.QueryVideoMemoryInfo(
                 0,
@@ -11310,11 +11310,12 @@ fn local_reservation_growth_request(
 }
 
 fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
-    // For supported 15-17 GiB discrete adapters, GPU_UPLOAD admission uses
-    // the configured 15.5 GiB physical target rather than the fluctuating
-    // per-process DXGI residency budget. DXGI usage remains the live usage
-    // input, while the 512 MiB protected headroom is applied by admission.
-    local_vram_physical_ceiling(dedicated_vram).unwrap_or(dxgi_budget)
+    // The 15.5 GiB value is the physical/reservation ceiling, not a replacement
+    // for WDDM's per-process Budget. Over-budget use can stall while Windows
+    // pages other applications' memory, so admission must honor the live DXGI
+    // budget even when the adapter has more physical VRAM available.
+    local_vram_physical_ceiling(dedicated_vram)
+        .map_or(dxgi_budget, |physical_ceiling| dxgi_budget.min(physical_ceiling))
 }
 
 fn video_memory_from_segments(
@@ -13056,15 +13057,16 @@ mod local_vram_budget_tests {
     use super::local_vram_budget;
 
     #[test]
-    fn sixteen_gib_card_gpu_upload_budget_uses_the_15_5_gib_physical_target() {
+    fn sixteen_gib_card_admission_never_exceeds_the_live_dxgi_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        let target = 15 * GIB + (512 << 20);
-        assert_eq!(target >> 20, 15_872);
-        assert_eq!(local_vram_budget(11_888 * MIB, 16 * GIB), target);
-        assert_eq!(local_vram_budget(12_443 * MIB, 16 * GIB), target);
-        assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), target);
-        // Reported dedicated capacity still determines the physical target.
+        let physical_ceiling = 15 * GIB + (512 << 20);
+        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 11 * GIB);
+        assert_eq!(local_vram_budget(12_443 * MIB, 16 * GIB), 12_443 * MIB);
+        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 15 * GIB);
+        assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), physical_ceiling);
+        // The physical cap still accounts for adapters reporting slightly
+        // below marketed capacity (15,679 MiB after the reserve).
         assert_eq!(
             local_vram_budget(16 * GIB, 16_191 * MIB),
             15_679 * MIB
