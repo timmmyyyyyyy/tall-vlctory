@@ -1378,13 +1378,10 @@ fn view_home(
     start: u64,
     len: u64,
     (stride, raw, format): (u32, bool, u32),
-) -> std::sync::Arc<crate::shadow::Shadow> {
+) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
-        return shadow;
+        return Some(shadow);
     };
-    if !view_bytes() {
-        return shadow;
-    }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
     // Pick the same copy when creating the descriptor and when refreshing it,
     // even if the latter lookup comes before the title creates its view heap.
@@ -1393,9 +1390,16 @@ fn view_home(
     }
     let has_raw_twins = victory_shader::emit::raw_views() != 0;
     if !off_elements(offset, stride, raw, element, has_raw_twins) {
-        return shadow;
+        return Some(shadow);
     }
-    crate::shadow::exact(start, len).unwrap_or(shadow)
+    if !view_bytes() {
+        return None;
+    }
+    // The parent copy cannot represent this view's required alignment.
+    // Never substitute it when the dedicated exact-range shadow is refused:
+    // the descriptor must remain null and its range must not be tracked as a
+    // live shader read/write.
+    crate::shadow::exact(start, len)
 }
 
 /// For device-removed reports: what the slots of the title's view heap that
@@ -3746,10 +3750,10 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::find(base, width)
     {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
+        return Some((view_home(shadow, address, len, view_elements(view)?)?, address, len));
     }
     let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+    Some((view_home(shadow, address, len, view_elements(view)?)?, address, len))
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -3909,7 +3913,7 @@ fn buffer_srv(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind)?;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4025,7 +4029,7 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind)?;
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
