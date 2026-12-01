@@ -3695,7 +3695,7 @@ pub(crate) fn let_go_idle() {
     } else {
         local_release.saturating_sub(local_released)
     };
-    let exact_gone = exact_let_go_idle(idle_ms, exact_release);
+    let exact_gone = exact_let_go_idle(idle_ms, exact_release, shared_pressure);
     if !exact_gone.is_empty() {
         let (count, bytes) = (exact_gone.len(), exact_gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -6417,12 +6417,17 @@ fn exact_local_allocation_bytes(shadow: &Shadow) -> u64 {
     })
 }
 
+/// CPU-visible L0 staging bytes held by an exact-view shadow.
+fn exact_l0_allocation_bytes(shadow: &Shadow) -> u64 {
+    shadow.card.as_ref().map_or(0, |card| card.size)
+}
+
 /// Remove idle exact-view resources when local VRAM pressure requires it.
 /// Descriptor/list references pin the shadow; only map-only entries whose
 /// GPU resource has no other COM references are eligible.
-fn exact_let_go_idle(idle_ms: u64, local_release: u64) -> Vec<Arc<Shadow>> {
+fn exact_let_go_idle(idle_ms: u64, local_release: u64, shared_pressure: bool) -> Vec<Arc<Shadow>> {
     const IDLE_FRAMES: u64 = 4;
-    if local_release == u64::MAX {
+    if local_release == u64::MAX && !shared_pressure {
         return Vec::new();
     }
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
@@ -6433,7 +6438,10 @@ fn exact_let_go_idle(idle_ms: u64, local_release: u64) -> Vec<Arc<Shadow>> {
     let retained_local = map.values().fold(0u64, |total, (shadow, _)| {
         total.saturating_add(exact_local_allocation_bytes(shadow))
     });
-    let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
+    let retained_l0 = map.values().fold(0u64, |total, (shadow, _)| {
+        total.saturating_add(exact_l0_allocation_bytes(shadow))
+    });
+    let mut eligible: Vec<(u64, (u64, u64), usize, u64, u64)> = map
         .iter()
         .filter(|(_, (shadow, _))| {
             Arc::strong_count(shadow) == 1
@@ -6446,26 +6454,51 @@ fn exact_let_go_idle(idle_ms: u64, local_release: u64) -> Vec<Arc<Shadow>> {
                 key,
                 Arc::as_ptr(shadow) as usize,
                 exact_local_allocation_bytes(shadow),
+                exact_l0_allocation_bytes(shadow),
             )
         })
         .collect();
     eligible.sort_unstable_by_key(|entry| entry.0);
     let eligible_local = eligible.iter().fold(0u64, |total, entry| total.saturating_add(entry.3));
-    let keep = window_evictable_keep(
-        retained_local,
-        eligible_local,
-        retained_local.saturating_sub(local_release),
-    );
-    let entries: Vec<(u64, u64, usize)> = eligible
+    let local_keep = if local_release == u64::MAX {
+        u64::MAX
+    } else {
+        window_evictable_keep(
+            retained_local,
+            eligible_local,
+            retained_local.saturating_sub(local_release),
+        )
+    };
+    let local_entries: Vec<(u64, u64, usize)> = eligible
         .iter()
+        .filter(|entry| entry.3 != 0)
         .map(|entry| (entry.0, entry.3, entry.2))
         .collect();
-    let victims = window_victims(&entries, keep);
-    if victims.is_empty() {
+    let local_victims = window_victims(&local_entries, local_keep);
+
+    let eligible_l0 = eligible.iter().fold(0u64, |total, entry| total.saturating_add(entry.4));
+    let l0_keep = if shared_pressure {
+        window_evictable_keep(retained_l0, eligible_l0, 0)
+    } else {
+        u64::MAX
+    };
+    let l0_entries: Vec<(u64, u64, usize)> = eligible
+        .iter()
+        .filter(|entry| entry.4 != 0)
+        .map(|entry| (entry.0, entry.4, entry.2))
+        .collect();
+    let l0_victims = window_victims(&l0_entries, l0_keep);
+
+    if local_victims.is_empty() && l0_victims.is_empty() {
         return Vec::new();
     }
-    let victim_ids: std::collections::HashSet<usize> =
-        victims.into_iter().map(|i| entries[i].2).collect();
+    let mut victim_ids = std::collections::HashSet::new();
+    for i in local_victims {
+        victim_ids.insert(local_entries[i].2);
+    }
+    for i in l0_victims {
+        victim_ids.insert(l0_entries[i].2);
+    }
     let mut gone = Vec::with_capacity(victim_ids.len());
     map.retain(|_, (shadow, _)| {
         if victim_ids.contains(&(Arc::as_ptr(shadow) as usize)) {
