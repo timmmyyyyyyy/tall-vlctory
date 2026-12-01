@@ -423,7 +423,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             continue;
         }
         let Some(fresh) = fresh_list() else {
-            continue;
+            crate::host::fail(format_args!(
+                "could not allocate a replacement host list while detaching a submitted command list; refusing to omit queued GPU commands"
+            ));
         };
         // A new host list is open; the title's next call on its list is a
         // reset, which wants it closed.
@@ -495,7 +497,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             continue;
         }
         let Some(fresh) = fresh_list() else {
-            continue;
+            crate::host::fail(format_args!(
+                "could not allocate a replacement host list while detaching a submitted command list; refusing to omit queued GPU commands"
+            ));
         };
         // A new host list is open; the title's next call on its list is a
         // reset, which wants it closed.
