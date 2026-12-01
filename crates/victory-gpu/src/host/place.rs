@@ -327,7 +327,7 @@ impl HostList {
         let reservation = crate::shadow::reserve_local_allocation_with_headroom(
             host.video_memory(),
             allocation_bytes,
-            crate::resource::targets_room_kept(),
+            crate::shadow::protected_local_vram_headroom(),
         )?;
         let buffer = host.uav_buffer(size)?;
         name(&buffer, || "bytes between copies".into());
