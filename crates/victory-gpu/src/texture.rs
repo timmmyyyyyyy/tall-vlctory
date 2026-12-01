@@ -2474,11 +2474,16 @@ mod staging_retention_tests {
     fn texture_staging_idle_cache_follows_non_local_budget_pressure() {
         const GIB: u64 = 1 << 30;
         let memory = |percent: u64| Some([16 * GIB, 8 * GIB, 16 * GIB, 16 * GIB * percent / 100]);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(50), 64 * GIB, false, false), 10_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(80), 64 * GIB, false, false), 5_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(87), 64 * GIB, false, false), 2_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(95), 64 * GIB, false, false), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), None, 64 * GIB, false, false), 2_000);
+        // With 256 GiB of RAM, the 90% DXGI budget is the tighter
+        // host-visible limit (14.4 GiB), so the 75% retention tier is
+        // reachable before the 85%-of-effective-limit pressure watermark.
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(50), 256 * GIB, false, false), 10_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(75), 256 * GIB, false, false), 5_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(76), 256 * GIB, false, false), 5_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(80), 256 * GIB, false, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(87), 256 * GIB, false, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(95), 256 * GIB, false, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), None, 256 * GIB, false, false), 1_000);
         // The effective 8 GiB host-visible cap triggers cleanup even when
         // the DXGI non-local segment itself is only 25% occupied.
         assert_eq!(super::staging_idle_ms(Some(64 * GIB), Some([16 * GIB, 8 * GIB, 32 * GIB, 7 * GIB]), 64 * GIB, false, false), 1_000);
