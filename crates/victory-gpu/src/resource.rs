@@ -2236,7 +2236,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     key[1] = 0;
     key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|placed| placed.resource as This)
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -3433,6 +3433,43 @@ pub(crate) extern "system" fn create_at_address(
     )
 }
 
+/// One process-lifetime placed-texture record. Retain only the first distinct
+/// non-zero filler pair and whether another was observed. The old second tree
+/// stored every raw descriptor variant for the same normalized resource.
+#[derive(Clone, Copy)]
+struct PlacedTexture {
+    resource: usize,
+    first_nonzero_filler: Option<(u32, u32)>,
+    counted_twin: bool,
+}
+
+impl PlacedTexture {
+    fn new(resource: usize, raw: &[u32; 14], normalized: bool) -> Self {
+        let first_nonzero_filler = (normalized && (raw[1] != 0 || raw[13] != 0))
+            .then_some((raw[1], raw[13]));
+        Self { resource, first_nonzero_filler, counted_twin: false }
+    }
+
+    /// True once, when a second distinct non-zero filler pair is observed.
+    fn note_filler(&mut self, raw: &[u32; 14]) -> bool {
+        let next = (raw[1], raw[13]);
+        if next == (0, 0) {
+            return false;
+        }
+        match self.first_nonzero_filler {
+            None => {
+                self.first_nonzero_filler = Some(next);
+                false
+            }
+            Some(first) if first != next && !self.counted_twin => {
+                self.counted_twin = true;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Textures the title placed in its own memory and views without a
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
@@ -3441,14 +3478,8 @@ pub(crate) extern "system" fn create_at_address(
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), PlacedTexture>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
-#[cfg(windows)]
-static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
@@ -3518,7 +3549,7 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    Some(found.resource as This)
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3548,23 +3579,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
-    if raw != key {
-        let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
-            let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
-                let mut blank = *r;
-                blank[1] = 0;
-                blank[13] = 0;
-                blank == key
-            });
-            if others.count() > 1 {
-                PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+    // the log: `placed_filler_twins`). Track the first non-zero filler pair
+    // in the existing resource record instead of retaining every raw variant.
+    if let Some(placed) = map.get_mut(&(address, *desc)) {
+        if raw != key && placed.note_filler(&raw) {
+            PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+        return Some(placed.resource as This);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3584,7 +3605,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
+    map.insert((address, *desc), PlacedTexture::new(out as usize, &raw, raw != key));
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -5131,5 +5152,42 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
+
+#[cfg(test)]
+mod placed_filler_tracking_tests {
+    use super::PlacedTexture;
+
+    #[test]
+    fn tracks_only_one_twin_for_each_normalized_resource() {
+        let mut first = [0u32; 14];
+        first[1] = 0x1234;
+        first[13] = 0x5678;
+        let mut second = [0u32; 14];
+        second[1] = 0x8765;
+        second[13] = 0x4321;
+        let mut third = [0u32; 14];
+        third[1] = 0xaaaa;
+
+        let mut placed = PlacedTexture::new(7, &first, true);
+        assert!(!placed.note_filler(&first));
+        assert!(placed.note_filler(&second));
+        assert!(!placed.note_filler(&third));
+        assert!(!placed.note_filler(&second));
+        assert!(placed.counted_twin);
+    }
+
+    #[test]
+    fn zero_filler_is_not_recorded_as_a_nonzero_variant() {
+        let zero = [0u32; 14];
+        let mut nonzero = zero;
+        nonzero[13] = 1;
+        let mut placed = PlacedTexture::new(9, &zero, true);
+        assert!(!placed.note_filler(&zero));
+        assert!(!placed.note_filler(&nonzero));
+        assert!(!placed.note_filler(&nonzero));
+        assert!(!placed.counted_twin);
     }
 }
