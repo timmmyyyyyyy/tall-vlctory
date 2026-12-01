@@ -11008,6 +11008,15 @@ fn reservation_request_bytes(target: u64, available_for_reservation: u64) -> u64
 /// The local admission ceiling is bounded by BOTH the OS's live DXGI
 /// budget and the adapter's physical capacity. A smaller WDDM process
 /// budget remains authoritative for allocations, regardless of reservation.
+fn local_reservation_growth_request(
+    target: u64,
+    available_for_reservation: u64,
+    current_reservation: u64,
+) -> Option<u64> {
+    let desired = reservation_request_bytes(target, available_for_reservation);
+    (desired > current_reservation).then_some(desired)
+}
+
 fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
     local_vram_physical_ceiling(dedicated_vram)
         .map_or(dxgi_budget, |physical_ceiling| dxgi_budget.min(physical_ceiling))
@@ -11060,10 +11069,14 @@ impl Host {
     fn sample_video_memory(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
         let groups = self.query_video_memory_groups();
         let Some(own) = groups[0].as_ref() else { return groups };
+        // AvailableForReservation can recover after another workload exits or
+        // Windows changes this process's memory allowance. If startup could
+        // reserve only part of the adapter-safe target, grow it when DXGI later
+        // reports more capacity instead of leaving the reservation undersized.
+        self.refresh_local_reservation(own);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
-        // has the moment. The 16 GiB adapter's local reservation is requested
-        // during host creation, before the first sample.
+        // has the moment.
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, groups[1].as_ref().map_or(0, |m| m.CurrentUsage)];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -11079,6 +11092,87 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         groups
+    }
+
+    /// Increase a partial startup reservation when DXGI later exposes more
+    /// reservable local memory. Never lower an existing reservation here:
+    /// this path only repairs a reservation that fell short at initialization.
+    fn refresh_local_reservation(&self, info: &DXGI_QUERY_VIDEO_MEMORY_INFO) {
+        let Some(target) = local_vram_physical_ceiling(self.dedicated_vram) else {
+            return;
+        };
+        let Some(request) = local_reservation_growth_request(
+            target,
+            info.AvailableForReservation,
+            info.CurrentReservation,
+        ) else {
+            return;
+        };
+
+        // Sampling is used by allocation callers, sometimes concurrently.
+        // Retry failed/partial attempts at most once every five seconds.
+        static LAST_ATTEMPT_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms().max(1);
+        let last = LAST_ATTEMPT_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 5_000
+            || LAST_ATTEMPT_MS
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let Some(adapter) = self.adapter.as_ref() else {
+            return;
+        };
+        match adapter.SetVideoMemoryReservation(
+            0,
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            request,
+        ) {
+            Ok(()) => {
+                let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                match adapter.QueryVideoMemoryInfo(
+                    0,
+                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                    &mut after,
+                ) {
+                    Ok(()) if after.CurrentReservation == request => {
+                        if request < target {
+                            tracing::warn!(
+                                target_mb = target >> 20,
+                                requested_mb = request >> 20,
+                                available_mb = info.AvailableForReservation >> 20,
+                                current_reservation_mb = after.CurrentReservation >> 20,
+                                "DXGI increased the local reservation, but available capacity remains below the adapter-safe target"
+                            );
+                        } else {
+                            tracing::info!(
+                                target_mb = target >> 20,
+                                current_reservation_mb = after.CurrentReservation >> 20,
+                                "DXGI local video-memory reservation reached the adapter-safe target"
+                            );
+                        }
+                    }
+                    Ok(()) => tracing::warn!(
+                        requested_mb = request >> 20,
+                        current_reservation_mb = after.CurrentReservation >> 20,
+                        "DXGI local reservation growth did not match the requested amount"
+                    ),
+                    Err(error) => tracing::warn!(
+                        error = %error,
+                        requested_mb = request >> 20,
+                        "DXGI accepted local reservation growth but read-back failed"
+                    ),
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = %error,
+                requested_mb = request >> 20,
+                available_mb = info.AvailableForReservation >> 20,
+                "DXGI rejected local video-memory reservation growth"
+            ),
+        }
     }
 
     fn query_video_memory_groups(&self) -> [Option<DXGI_QUERY_VIDEO_MEMORY_INFO>; 2] {
@@ -12480,6 +12574,10 @@ mod local_vram_budget_tests {
         assert_eq!(super::reservation_request_bytes(target, 0), 0);
         assert_eq!(super::reservation_request_bytes(target, 7 * GIB), 7 * GIB);
         assert_eq!(super::reservation_request_bytes(target, 16 * GIB), target);
+        assert_eq!(super::local_reservation_growth_request(target, 7 * GIB, 0), Some(7 * GIB));
+        assert_eq!(super::local_reservation_growth_request(target, 12 * GIB, 7 * GIB), Some(12 * GIB));
+        assert_eq!(super::local_reservation_growth_request(target, 7 * GIB, 7 * GIB), None);
+        assert_eq!(super::local_reservation_growth_request(target, 4 * GIB, 7 * GIB), None);
     }
 
     #[test]
