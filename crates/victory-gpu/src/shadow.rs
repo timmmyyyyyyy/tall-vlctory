@@ -6114,6 +6114,19 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let (tick, map) = &mut *guard;
     *tick += 1;
     let now = *tick;
+    // Reuse an exact-view allocation that starts at the same title address
+    // and already covers this view. Descriptor creation only needs the
+    // requested byte range; allocating a second resource for a shorter view
+    // of the same base duplicates both the staging and device-local storage.
+    if let Some((shadow, used)) = map
+        .range_mut((address, len)..=(address, u64::MAX))
+        .next()
+        .map(|(_, value)| value)
+    {
+        *used = now;
+        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+        return Some(shadow.clone());
+    }
     let refused_at = {
         let mut refused = EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
         refused.retain(|_, (_, _, expires)| *expires > now);
@@ -6128,11 +6141,6 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             return None;
         }
         EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address, len));
-    }
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
     }
     let allocation_bytes = len.next_multiple_of(256);
     let budget = exact_budget_bytes();
@@ -6234,6 +6242,29 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod exact_shadow_admission_tests {
     use super::{CARD_COMPARE_MAX_BYTES, card_compare_size_supported, card_copy_required, exact_bytes_fit};
+
+    #[test]
+    fn exact_cache_finds_a_larger_view_with_the_same_base() {
+        use std::collections::BTreeMap;
+
+        let mut cache = BTreeMap::new();
+        cache.insert((0x1000_u64, 0x800_u64), ());
+        cache.insert((0x2000_u64, 0x400_u64), ());
+
+        // A shorter view at the same base must reuse the existing allocation.
+        let covering = cache
+            .range((0x1000, 0x200)..=(0x1000, u64::MAX))
+            .next()
+            .map(|(key, _)| *key);
+        assert_eq!(covering, Some((0x1000, 0x800)));
+
+        // A different base is not interchangeable, even if its range overlaps.
+        let other = cache
+            .range((0x1100, 0x100)..=(0x1100, u64::MAX))
+            .next()
+            .map(|(key, _)| *key);
+        assert_eq!(other, None);
+    }
 
     #[test]
     fn exact_shadows_obey_live_byte_budget() {
