@@ -3430,8 +3430,8 @@ pub(crate) fn let_go_idle() {
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
-        }
+            Vec::new()
+        } else {
         // Deduplicate aliases before selecting victims. L0 and GPU_UPLOAD
         // windows have different physical budgets and must be accounted
         // and evicted independently.
@@ -3498,6 +3498,7 @@ pub(crate) fn let_go_idle() {
             .collect();
         map.retain(|_, shadow| !victim_ids.contains(&(Arc::as_ptr(shadow) as usize)));
         gone
+        }
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
