@@ -2589,7 +2589,9 @@ mod staging_retention_tests {
             staging_idle_ms(Some(64 * GIB), None, false, true, false),
             1_000,
         );
-        assert_eq!(staging_idle_ms(None, memory(800 * MIB), false, false, false), 2_000);
+        // Missing physical-RAM telemetry is not itself pressure when
+        // the DXGI segment is known and comfortably below its cap.
+        assert_eq!(staging_idle_ms(None, memory(800 * MIB), false, false, false), 10_000);
         assert_eq!(staging_idle_ms(Some(64 * GIB), memory(800 * MIB), false, false, true), 1_000);
     }
 
