@@ -175,7 +175,16 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {
-            return Some(Upload(Kind::Heap(vec![0; len])));
+            // This fallback is ordinary process-heap memory rather than a
+            // low-address arena, but it still consumes committed host RAM.
+            // Apply the same headroom admission and make allocation failure
+            // recoverable instead of panicking in vec![0; len].
+            let size = len.max(1);
+            let _admission = crate::resource::HostMemoryAdmission::new(size as u64)?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).ok()?;
+            bytes.resize(size, 0);
+            return Some(Upload(Kind::Heap(bytes)));
         }
         let n = len.max(1).div_ceil(BLOCK);
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
