@@ -216,16 +216,26 @@ pub(super) fn give_back(memory: Memory) {
     }
 }
 
-pub(super) fn trim_spare() {
-    // Called by the host's periodic memory-pressure sweep. Default send
-    // buffers are L0 allocations: they must be released for non-local DXGI
-    // pressure as well as ordinary host-RAM pressure. BAR-backed buffers
-    // are also released here to return their local-VRAM reservation.
+fn trim_spare_inner() {
     let freed = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *spare)
     };
     drop(freed);
+}
+
+/// Releases BAR-backed idle buffers when local VRAM is pressured.
+pub(super) fn trim_local_spare() {
+    if on_card() {
+        trim_spare_inner();
+    }
+}
+
+/// Releases L0 idle buffers when shared-segment or host-RAM pressure is high.
+pub(super) fn trim_shared_spare() {
+    if !on_card() {
+        trim_spare_inner();
+    }
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
