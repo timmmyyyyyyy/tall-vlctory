@@ -1576,7 +1576,10 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |list, state| state.set_pipeline(list, pipeline));
+    with_state(this, |list, state| {
+        list.keep_pipeline(pipeline);
+        state.set_pipeline(pipeline);
+    });
     #[cfg(not(windows))]
     let _ = this;
 }
