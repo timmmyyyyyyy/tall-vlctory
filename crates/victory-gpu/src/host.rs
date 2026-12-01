@@ -8533,8 +8533,6 @@ impl HostList {
         }
     }
 
-    /// Keeps a local-VRAM admission reservation until this list releases the
-    /// GPU_UPLOAD resource it names.
     /// Keeps the title's resource object alive until this recording resets.
     /// State replay stores these pointers after the title's original call has
     /// returned; retaining only the host resource is not sufficient.
@@ -8588,6 +8586,8 @@ impl HostList {
         }
     }
 
+    /// Keeps a local-VRAM admission reservation until this list releases
+    /// the GPU_UPLOAD resource it names.
     pub(crate) fn keep_local_reservation(&self, reservation: crate::shadow::LocalVramReservation) {
         self.deferred().local_reservations.push(reservation);
     }
