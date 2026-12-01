@@ -719,6 +719,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     #[cfg(windows)]
     with_state(this, |host, state| {
         host.reset();
+        host.keep_pipeline(pipeline);
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
