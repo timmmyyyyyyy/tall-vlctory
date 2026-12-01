@@ -11008,6 +11008,21 @@ pub(crate) fn host_ram_pressured() -> bool {
 }
 
 #[cfg(test)]
+mod host_ram_allocation_tests {
+    use super::{HOST_RAM_GIB, host_ram_allocation_fits};
+
+    #[test]
+    fn l0_allocations_preserve_physical_and_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert!(host_ram_allocation_fits(1 * GIB, 8 * GIB, 9 * GIB));
+        assert!(!host_ram_allocation_fits(6 * GIB, 8 * GIB, 9 * GIB));
+        assert!(!host_ram_allocation_fits(1 * GIB, 8 * GIB, 4 * GIB));
+        assert!(!host_ram_allocation_fits(1, 3 * HOST_RAM_GIB, 8 * GIB));
+        assert!(!host_ram_allocation_fits(1, 8 * GIB, 4 * HOST_RAM_GIB));
+    }
+}
+
+#[cfg(test)]
 mod host_ram_pressure_tests {
     use super::next_host_ram_pressure;
 
@@ -11020,6 +11035,19 @@ mod host_ram_pressure_tests {
         assert!(!next_host_ram_pressure(true, 5 * GIB, 6 * GIB));
         assert!(next_host_ram_pressure(false, 8 * GIB, 4 * GIB));
     }
+}
+
+/// Keep system RAM and commit headroom for the rest of the process and OS
+/// before admitting another CPU-visible L0 allocation. Total-RAM limits alone
+/// do not stop allocations when the machine is already close to paging.
+fn host_ram_allocation_fits(
+    requested: u64,
+    available_physical: u64,
+    available_commit: u64,
+) -> bool {
+    let physical_headroom = available_physical.saturating_sub(3 * HOST_RAM_GIB);
+    let commit_headroom = available_commit.saturating_sub(4 * HOST_RAM_GIB);
+    requested <= physical_headroom && requested <= commit_headroom
 }
 
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
@@ -11366,7 +11394,26 @@ impl Host {
             tracing::warn!(size, "no L0 buffer: host-visible memory budget unavailable");
             return None;
         };
-        let (_, _, _, _, total_physical, _) = crate::host::ram_sample()?;
+        let ram = crate::host::ram_sample()?;
+        let (_, _, available_physical, available_commit, total_physical, _) = ram;
+        if refresh_host_ram_pressure(Some(ram)) {
+            tracing::warn!(
+                requested_mib = size >> 20,
+                available_physical_mib = available_physical >> 20,
+                available_commit_mib = available_commit >> 20,
+                "no L0 buffer: host RAM or commit pressure is active"
+            );
+            return None;
+        }
+        if !host_ram_allocation_fits(size, available_physical, available_commit) {
+            tracing::warn!(
+                requested_mib = size >> 20,
+                available_physical_mib = available_physical >> 20,
+                available_commit_mib = available_commit >> 20,
+                "no L0 buffer: allocation would consume protected host RAM or commit headroom"
+            );
+            return None;
+        }
         let pending = NON_LOCAL_PENDING.load(Ordering::Relaxed);
         let projected_used = used.saturating_add(pending);
         let host = crate::resource::HostMemoryAdmission::new(size)?;
