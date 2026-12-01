@@ -311,6 +311,18 @@ pub(super) fn give_back(slot: Slot) {
     }
 }
 
+/// Drops completed idle bounce buffers when another allocation needs room.
+pub(super) fn trim_spare() {
+    let slots = {
+        let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(Some(queue)) => std::mem::take(&mut queue.free),
+            _ => Vec::new(),
+        }
+    };
+    drop(slots);
+}
+
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
     let [subs, bytes, copies, before] = [0, 1, 2, 3].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
