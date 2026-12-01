@@ -1690,8 +1690,9 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// object. Partial-read and deferred-level retry state is keyed by this
 /// address, not by the Resource object's COM pointer.
 #[cfg(windows)]
-static TEXTURE_MEMORY_REFS: std::sync::Mutex<std::collections::HashMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::HashMap::new());
+static TEXTURE_MEMORY_REFS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(windows)]
 fn texture_memory_ref_add(refs: &mut std::collections::HashMap<u64, usize>, address: u64) {
