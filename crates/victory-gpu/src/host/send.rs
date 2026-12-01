@@ -169,10 +169,10 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
+fn memory(host: &Host, size: u64, needs_shader: bool) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size && (!needs_shader || m.local_vram)).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
@@ -181,9 +181,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // rounding while still allowing the next similar submission to reuse it.
     let size = send_allocation_size(size);
     // GPU_UPLOAD is the fast CPU-write path when explicitly requested and
-    // locally admitted. Otherwise, keep CPU writes in an L0 UPLOAD staging
-    // buffer, then copy them into a DEFAULT/L1 buffer before any shader reads
-    // or GPU-side copy operations use this payload.
+    // locally admitted. Otherwise, use L0 UPLOAD staging. Only pair metadata
+    // consumed by the scatter shader needs a DEFAULT/L1 companion; long copy
+    // runs can use UPLOAD as an explicit CopyBufferRegion source.
     let mapped = if on_card() {
         host.mapped_card_allocation_size(size, false)
             .and_then(|bytes| {
@@ -200,17 +200,24 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     } else {
         None
     };
-    let (buffer, staging, data, reservation) = match mapped {
-        Some((buffer, data, reservation)) => (buffer, None, data, reservation),
+    let (buffer, staging, data, local_vram, reservation) = match mapped {
+        Some((buffer, data, reservation)) => (buffer, None, data, true, Some(reservation)),
         None => {
             let (staging, data) = host.upload_buffer(size)?;
-            let (buffer, reservation) = host.uav_buffer_reserved(size)?;
-            (buffer, Some(staging), data, reservation)
+            if needs_shader {
+                let (buffer, reservation) = host.uav_buffer_reserved(size)?;
+                (buffer, Some(staging), data, true, Some(reservation))
+            } else {
+                // Copy-only sends need no shader-readable local companion.
+                (staging.clone(), Some(staging), data, false, None)
+            }
         }
     };
-    name(&buffer, || "bytes a submission sends up (local)".into());
+    if local_vram {
+        name(&buffer, || "submission send shader source (local admission)".into());
+    }
     if let Some(staging) = &staging {
-        name(staging, || "bytes a submission sends up (L0 staging)".into());
+        name(staging, || "submission send upload staging (L0)".into());
     }
     let staging_size = if staging.is_some() { size } else { 0 };
     Some(Memory {
@@ -219,8 +226,8 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         data: data as usize,
         size,
         staging_size,
-        local_vram: true,
-        _local_vram_reservation: Some(reservation),
+        local_vram,
+        _local_vram_reservation: reservation,
     })
 }
 
@@ -349,7 +356,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let needs_shader = copies.iter().any(|copy| copy.pairs.1 > 0);
+    let memory = memory(host, at, needs_shader)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -406,21 +414,42 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
-        // With upq, the copy queue reads the CPU staging buffer into its
-        // local bounce resource. Otherwise, copy the staging payload into
-        // this submission's local DEFAULT resource before the GPU consumes it.
-        let source = if let Some(from) = from {
+        // Copy runs may use L0 staging as an explicit copy source. Pair
+        // metadata read by the scatter shader is copied into a local DEFAULT
+        // resource first; the up-queue path instead supplies its local bounce.
+        let has_pairs = self.copies.iter().any(|copy| copy.pairs.1 > 0);
+        let copy_source = from.unwrap_or_else(|| {
+            self.memory.staging.as_ref().unwrap_or(&self.memory.buffer)
+        });
+        let shader_source = if let Some(from) = from {
             from
         } else if let Some(staging) = &self.memory.staging {
-            let local_read = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            // Cached DEFAULT buffers are returned to COMMON at the end of
-            // every recording, so each reuse starts in this state.
-            unsafe {
-                list.ResourceBarrier(&[transition(&self.memory.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyBufferRegion(&self.memory.buffer, 0, staging, 0, self.used);
-                list.ResourceBarrier(&[transition(&self.memory.buffer, D3D12_RESOURCE_STATE_COPY_DEST, local_read)]);
+            if self.memory.local_vram && has_pairs {
+                unsafe {
+                    list.ResourceBarrier(&[transition(
+                        &self.memory.buffer,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    for copy in self.copies.iter().filter(|copy| copy.pairs.1 > 0) {
+                        list.CopyBufferRegion(
+                            &self.memory.buffer,
+                            copy.pairs.0,
+                            staging,
+                            copy.pairs.0,
+                            u64::from(copy.pairs.1) * 8,
+                        );
+                    }
+                    list.ResourceBarrier(&[transition(
+                        &self.memory.buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                &self.memory.buffer
+            } else {
+                staging
             }
-            &self.memory.buffer
         } else {
             &self.memory.buffer
         };
@@ -431,7 +460,7 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, copy_source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -458,7 +487,7 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, shader_source.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -476,9 +505,16 @@ impl Own {
             if !last.is_empty() {
                 list.ResourceBarrier(&last);
             }
-            if from.is_none() && self.memory.staging.is_some() {
-                let local_read = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                list.ResourceBarrier(&[transition(&self.memory.buffer, local_read, D3D12_RESOURCE_STATE_COMMON)]);
+            if from.is_none()
+                && self.memory.staging.is_some()
+                && self.memory.local_vram
+                && has_pairs
+            {
+                list.ResourceBarrier(&[transition(
+                    &self.memory.buffer,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
             }
         }
     }
