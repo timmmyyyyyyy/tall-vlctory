@@ -120,9 +120,14 @@ fn pass(host: &Host) -> Option<&'static Pass> {
 
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
+    /// Shader/copy source: always adapter-local on discrete GPUs.
     buffer: ID3D12Resource,
+    /// CPU-written L0 staging for the local DEFAULT resource, absent when
+    /// the CPU writes directly to a GPU_UPLOAD resource.
+    staging: Option<ID3D12Resource>,
     data: usize,
     size: u64,
+    staging_size: u64,
     local_vram: bool,
     _local_vram_reservation: Option<crate::shadow::LocalVramReservation>,
 }
@@ -175,10 +180,10 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // A small 4 MiB step avoids the near-2x capacity waste of power-of-two
     // rounding while still allowing the next similar submission to reuse it.
     let size = send_allocation_size(size);
-    // GPU_UPLOAD is local VRAM on supported discrete adapters, but it
-    // still needs explicit admission: without the reservation WDDM can
-    // overcommit the local segment and page this frequently-read source to
-    // system memory.
+    // GPU_UPLOAD is the fast CPU-write path when explicitly requested and
+    // locally admitted. Otherwise, keep CPU writes in an L0 UPLOAD staging
+    // buffer, then copy them into a DEFAULT/L1 buffer before any shader reads
+    // or GPU-side copy operations use this payload.
     let mapped = if on_card() {
         host.mapped_card_allocation_size(size, false)
             .and_then(|bytes| {
@@ -195,21 +200,27 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     } else {
         None
     };
-    let (buffer, data, reservation) = match mapped {
-        Some((buffer, data, reservation)) => (buffer, data, Some(reservation)),
+    let (buffer, staging, data, reservation) = match mapped {
+        Some((buffer, data, reservation)) => (buffer, None, data, reservation),
         None => {
-            let (buffer, data) = host.upload_buffer(size)?;
-            (buffer, data, None)
+            let (staging, data) = host.upload_buffer(size)?;
+            let (buffer, reservation) = host.uav_buffer_reserved(size)?;
+            (buffer, Some(staging), data, reservation)
         }
     };
-    name(&buffer, || "bytes a submission sends up".into());
-    let local_vram = reservation.is_some();
+    name(&buffer, || "bytes a submission sends up (local)".into());
+    if let Some(staging) = &staging {
+        name(staging, || "bytes a submission sends up (L0 staging)".into());
+    }
+    let staging_size = if staging.is_some() { size } else { 0 };
     Some(Memory {
         buffer,
+        staging,
         data: data as usize,
         size,
-        local_vram,
-        _local_vram_reservation: reservation,
+        staging_size,
+        local_vram: true,
+        _local_vram_reservation: Some(reservation),
     })
 }
 
@@ -242,7 +253,7 @@ fn trim_smallest_over_budget<T>(
 pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    trim_smallest_over_budget(&mut spare, shared_cache_limit(), |m| m.size, |m| !m.local_vram);
+    trim_smallest_over_budget(&mut spare, shared_cache_limit(), |m| m.staging_size, |m| m.staging.is_some());
     trim_smallest_over_budget(&mut spare, local_cache_limit(), |m| m.size, |m| m.local_vram);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
 }
@@ -271,9 +282,27 @@ pub(super) fn trim_local_spare() {
 
 /// Releases L0 idle buffers under shared-segment or host-RAM pressure.
 pub(super) fn trim_shared_spare(uma: bool) {
-    // On UMA, GPU_UPLOAD-backed send memory is charged to the same physical
-    // pool as L0; shared pressure therefore applies to either backing.
-    trim_spare_class(if uma { None } else { Some(false) });
+    // On UMA, GPU_UPLOAD and DEFAULT allocations share the same physical
+    // pool as L0 staging; shared pressure therefore applies to all entries.
+    // On discrete GPUs, only entries with an L0 staging companion are dropped.
+    if uma {
+        trim_spare_class(None);
+    } else {
+        let freed = {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut freed = Vec::new();
+            let mut index = 0;
+            while index < spare.len() {
+                if spare[index].staging.is_some() {
+                    freed.push(spare.swap_remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            freed
+        };
+        drop(freed);
+    }
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -377,8 +406,24 @@ impl Own {
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
-        // (With `crate::host::upq`: a copy of the memory in the card's.)
-        let source = from.unwrap_or(&self.memory.buffer);
+        // With upq, the copy queue reads the CPU staging buffer into its
+        // local bounce resource. Otherwise, copy the staging payload into
+        // this submission's local DEFAULT resource before the GPU consumes it.
+        let source = if let Some(from) = from {
+            from
+        } else if let Some(staging) = &self.memory.staging {
+            let local_read = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            // Cached DEFAULT buffers are returned to COMMON at the end of
+            // every recording, so each reuse starts in this state.
+            unsafe {
+                list.ResourceBarrier(&[transition(&self.memory.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.CopyBufferRegion(&self.memory.buffer, 0, staging, 0, self.used);
+                list.ResourceBarrier(&[transition(&self.memory.buffer, D3D12_RESOURCE_STATE_COPY_DEST, local_read)]);
+            }
+            &self.memory.buffer
+        } else {
+            &self.memory.buffer
+        };
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -431,12 +476,16 @@ impl Own {
             if !last.is_empty() {
                 list.ResourceBarrier(&last);
             }
+            if from.is_none() && self.memory.staging.is_some() {
+                let local_read = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                list.ResourceBarrier(&[transition(&self.memory.buffer, local_read, D3D12_RESOURCE_STATE_COMMON)]);
+            }
         }
     }
 
     /// The memory and the bytes of it used.
     pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
-        (&self.memory.buffer, self.used)
+        (self.memory.staging.as_ref().unwrap_or(&self.memory.buffer), self.used)
     }
 
     /// The memory, to be kept until the submission has run.
