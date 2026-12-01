@@ -3008,14 +3008,16 @@ fn host_texture_as(
     reserved: bool,
     retryable_failure: &mut bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::shadow::LocalVramReservation>)> {
-    *retryable_failure = false;
+    // The caller initializes this once for the complete attempt. A placed
+    // texture may fail its reserved-resource path and then try the ordinary
+    // committed path; preserve a transient result from either attempt.
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
         return None;
     }
     let Some(host) = crate::host::host() else {
-        *retryable_failure = true;
+        *retryable_failure |= true;
         return None;
     };
     let mut d = *desc;
@@ -3090,7 +3092,7 @@ fn host_texture_as(
     // creation. The ordinary pool is the only allocator supported in this mode.
     if !reserved && crate::pool::existing_only() {
         crate::pool::mark_existing_only_miss();
-        *retryable_failure = true;
+        *retryable_failure |= true;
         return None;
     }
     // Pooled textures use the reservation already held by their backing
@@ -3108,7 +3110,7 @@ fn host_texture_as(
             info.SizeInBytes,
             if fills(desc) { crate::shadow::protected_local_vram_headroom() } else { 0 },
         ) else {
-            *retryable_failure = true;
+            *retryable_failure |= true;
             return None;
         };
         Some(reservation)
@@ -3149,7 +3151,7 @@ fn host_texture_as(
     if let Err(e) = &made {
         // Only E_OUTOFMEMORY is treated as a transient creation failure here;
         // unsupported descriptions stay refused instead of being retried forever.
-        *retryable_failure = host_texture_error_is_retryable(e.code().0);
+        *retryable_failure |= host_texture_error_is_retryable(e.code().0);
         crate::residency::allocation_error(e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
@@ -3158,7 +3160,7 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
-        *retryable_failure = true;
+        *retryable_failure |= true;
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
