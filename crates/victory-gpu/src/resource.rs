@@ -532,7 +532,11 @@ fn twin_texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    let reservation = crate::shadow::reserve_local_allocation_with_headroom(host.video_memory(), info.SizeInBytes, 0)?;
+    let reservation = crate::shadow::reserve_local_allocation_with_headroom(
+        host.video_memory(),
+        info.SizeInBytes,
+        0,
+    )?;
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
@@ -2963,7 +2967,7 @@ fn host_texture_as(
         Some(crate::shadow::reserve_local_allocation_with_headroom(
             host.video_memory(),
             info.SizeInBytes,
-            if fills(desc) { crate::resource::targets_room_kept() } else { 0 },
+            if fills(desc) { targets_room_kept() } else { 0 },
         )?)
     };
     let mut texture: Option<ID3D12Resource> = None;
