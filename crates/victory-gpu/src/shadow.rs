@@ -101,9 +101,12 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
-    /// A window in card memory the CPU maps ([`window_mapped_for`]).
+    /// A GPU_UPLOAD resource the CPU maps directly in adapter-local memory.
+    /// For title buffers this avoids a separate L0 staging resource and
+    /// DEFAULT-heap shader-visible copy; for loose windows see
+    /// [`window_mapped_for`].
     mapped: bool,
-    /// D3D12 allocation bytes charged to WINDOW_MAPPED_BYTES.
+    /// D3D12 allocation bytes charged to the relevant mapped-resource counter.
     mapped_allocation_bytes: u64,
     /// Local-VRAM bytes owned directly by this shadow (mapped or by-address).
     local_vram_reservation: Option<LocalVramReservation>,
@@ -875,6 +878,8 @@ fn window_mapped_most() -> u64 {
 
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// GPU_UPLOAD title-buffer shadows, mapped directly in adapter-local memory.
+static BUFFER_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Per-allocation-size-class backoff after GPU_UPLOAD admission fails.
 /// Repeated 4 MiB windows otherwise retry the same impossible admission on
@@ -3075,7 +3080,11 @@ impl Drop for Shadow {
         }
         let window = self.window;
         if self.mapped {
-            WINDOW_MAPPED_BYTES.fetch_sub(self.mapped_allocation_bytes, Ordering::Relaxed);
+            if window {
+                WINDOW_MAPPED_BYTES.fetch_sub(self.mapped_allocation_bytes, Ordering::Relaxed);
+            } else {
+                BUFFER_MAPPED_BYTES.fetch_sub(self.mapped_allocation_bytes, Ordering::Relaxed);
+            }
         }
         if self.by_address_card {
             BY_ADDRESS_CARD_BYTES.fetch_sub(self.len, Ordering::Relaxed);
@@ -5612,6 +5621,9 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// The title created this buffer with ALLOW_UNORDERED_ACCESS. Such a
+    /// resource must use the separate writable-copy path, not GPU_UPLOAD.
+    shader_writable: bool,
     /// A required device-local copy was refused. Keep the failure attached
     /// to this title allocation so every descriptor/draw lookup does not
     /// repeat the same DXGI admission attempt and inflate CARD_REFUSED.
@@ -5690,11 +5702,22 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_with_access(resource, start, len, true);
+}
+
+/// Register the title buffer with its original D3D12 write permission.
+pub(crate) fn register_with_access(
+    resource: usize,
+    start: u64,
+    len: u64,
+    shader_writable: bool,
+) {
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            shader_writable,
             card_refused: false,
         },
     );
@@ -5859,8 +5882,33 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
-        // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
+
+        // Read-only title buffers can be represented by one CPU-mapped
+        // GPU_UPLOAD resource in adapter-local memory. The CPU writes the
+        // mapped resource directly; there is no separate L0 staging resource
+        // and no second DEFAULT-heap copy. Writable buffers retain the
+        // separate staging/card path below because CPU and shader writes
+        // must be reconciled without racing an in-flight submission.
+        if !entry.shader_writable
+            && let Some((buffer, data, reservation)) =
+                host().and_then(|host| host.mapped_card_buffer_reserved(size, false))
+        {
+            crate::host::name(&buffer, || {
+                format!("title buffer {:#x}+{len:#x} GPU_UPLOAD local", key.0)
+            });
+            // SAFETY: a live, CPU-mapped GPU_UPLOAD buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let allocation_bytes = reservation.bytes;
+            BUFFER_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            shadow.mapped_allocation_bytes = allocation_bytes;
+            shadow.local_vram_reservation = Some(reservation);
+            let shadow = Arc::new(shadow);
+            entry.shadow = Some(shadow);
+            return entry.shadow.clone();
+        }
         // In place, if asked for and the memory can be opened
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. A buffer eligible for a card copy skips this so its CPU
