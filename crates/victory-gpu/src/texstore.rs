@@ -454,12 +454,14 @@ fn kept(
         .filter(|&&(_, bytes)| bytes as usize <= tiled.len())
         .map(|&(level, bytes)| Key { shape, level, digest: crate::texture::digest(&tiled[..bytes as usize]).0 })
         .collect();
-    {
+    let made: Vec<Key> = {
         let index = store.index.lock().unwrap_or_else(|e| e.into_inner());
-        if made.iter().all(|k| index.contains_key(k)) {
+        let missing: Vec<Key> = made.into_iter().filter(|key| !index.contains_key(key)).collect();
+        if missing.is_empty() {
             return None;
         }
-    }
+        missing
+    };
     // Levels `0..top`, the ones a key can stand for.
     let mut levels = vec![0u8; end];
     for (i, &(at, pitch, rows)) in parts.iter().take(top as usize).enumerate() {
