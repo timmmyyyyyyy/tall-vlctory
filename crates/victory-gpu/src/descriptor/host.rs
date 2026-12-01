@@ -1128,7 +1128,7 @@ impl TextureQueue {
     ///   first 3D frames).
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
-        Self::in_order(self.all_due(frame), max)
+        Self::in_order(self.all_due_and_census(frame).0, max)
     }
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
