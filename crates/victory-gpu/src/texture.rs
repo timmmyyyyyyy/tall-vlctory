@@ -1145,7 +1145,7 @@ fn prefill_levels(
     // SAFETY: the mapping holds `total` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
     host_list.keep(&buffer);
-    host_list.deferred().local_reservations.push(reservation);
+    host_list.keep_local_reservation(reservation);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
