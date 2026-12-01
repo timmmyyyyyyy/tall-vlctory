@@ -621,14 +621,9 @@ fn card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)>
     if !card_all() || size >= 1 << 30 {
         return None;
     }
-    // Two sides all the same, the card's in the PC's memory.
-    let host = host()?;
-    if !cards() || !host.card_ready() {
-        return None;
-    }
-    let (buffer, _) = host.shared_buffer(size)?;
-    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some((buffer, None))
+    // Do not turn an optional card copy into shader-visible L0 memory when
+    // the local allocation path refused it.
+    None
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -750,14 +745,9 @@ fn window_card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReserva
     if !windows_own() || !cards() {
         return None;
     }
-    // Two sides all the same, the card's in the PC's memory.
-    let host = host()?;
-    if !host.card_ready() {
-        return None;
-    }
-    let (buffer, _) = host.shared_buffer(size)?;
-    WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    Some((buffer, None))
+    // Do not put a window's shader-visible copy in L0 when its local
+    // allocation path refused it.
+    None
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
