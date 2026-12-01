@@ -8551,6 +8551,16 @@ impl HostList {
         }
     }
 
+    /// Retains any registered title buffer objects containing a GPU
+    /// virtual address stored in replayable draw state. A root/vertex/index
+    /// view carries only the address, so it cannot keep its Resource alive
+    /// by cloning an interface supplied by the caller.
+    pub(crate) fn keep_resources_at(&self, address: u64) {
+        for resource in crate::shadow::resources_at(address) {
+            self.keep_resource(resource as crate::object::This);
+        }
+    }
+
     /// Keeps a title pipeline used by replayable draw state alive through
     /// list reset. Pipeline::host contains the translated pending pipeline,
     /// but State still dereferences the title interface on subsequent draws.
