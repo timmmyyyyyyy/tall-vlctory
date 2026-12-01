@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -316,7 +316,22 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.Signal(&a.fence, a.value)?;
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            // A stalled copy queue must not pin the caller forever. The
+            // ASIDE lock and its resources remain live on timeout, so a later
+            // call can safely observe the same fence and wait again.
+            let waited = WaitForSingleObject(a.event, 250);
+            if waited.0 != 0 {
+                tracing::warn!(
+                    wait_result = waited.0,
+                    fence_value = a.value,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "timed out waiting for the new card-memory mapping"
+                );
+                return Err(windows::core::Error::new(
+                    windows::core::HRESULT(0x8007_05b4u32 as i32),
+                    "timed out waiting for the card-memory mapping",
+                ));
+            }
         }
     }
     let us = started.elapsed().as_micros() as u64;
