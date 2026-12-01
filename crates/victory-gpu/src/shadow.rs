@@ -741,7 +741,7 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; one quarter of the adapter budget,
+/// memory (`VICTORY_CARD_WINDOWS_MB`; 30% of the adapter budget,
 /// clamped to 512 MiB–4 GiB by default; 0 disables local copies).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
@@ -763,7 +763,7 @@ fn default_window_card_budget_bytes(local_vram_budget: Option<u64>) -> u64 {
     const MIB: u64 = 1 << 20;
     const MIN: u64 = 512 * MIB;
     const MAX: u64 = 4096 * MIB;
-    local_vram_budget.map_or(MIN, |budget| (budget / 4).clamp(MIN, MAX))
+    local_vram_budget.map_or(MIN, |budget| (budget * 30 / 100).clamp(MIN, MAX))
 }
 
 fn window_card_most() -> u64 {
@@ -6391,7 +6391,8 @@ mod window_card_admission_tests {
     fn default_local_window_cap_scales_with_adapter_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(default_window_card_budget_bytes(None), 512 << 20);
-        assert_eq!(default_window_card_budget_bytes(Some(8 * GIB)), 2 * GIB);
+        assert_eq!(default_window_card_budget_bytes(Some(8 * GIB)), 2_457_600_000);
+        assert_eq!(default_window_card_budget_bytes(Some(12 * GIB)), 3_865_470_566);
         assert_eq!(default_window_card_budget_bytes(Some(16 * GIB)), 4 * GIB);
         assert_eq!(default_window_card_budget_bytes(Some(32 * GIB)), 4 * GIB);
     }
