@@ -772,7 +772,7 @@ fn mapped_local_shadow(
             return None;
         }
         let (buffer, reservation) = host.uav_buffer_reserved(allocation_width)?;
-        let allocation_bytes = reservation.bytes;
+        let allocation_bytes = reservation.bytes();
         let staging_allocation_bytes = host.host_visible_allocation_size(allocation_width)?;
         if !window {
             let limit = card_limits().1;
@@ -823,7 +823,7 @@ fn mapped_local_shadow(
     let (buffer, data, reservation) = host.mapped_card_buffer_reserved(allocation_width, false)?;
     // SAFETY: buffer is a live mapped GPU_UPLOAD resource.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let allocation_bytes = reservation.bytes;
+    let allocation_bytes = reservation.bytes();
     if window {
         WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
     } else {
@@ -6512,7 +6512,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        shadow.mapped_allocation_bytes = reservation.bytes;
+        shadow.mapped_allocation_bytes = reservation.bytes();
         shadow.local_vram_reservation = Some(reservation);
         let shadow = Arc::new(shadow);
         note(&shadow);
@@ -6537,7 +6537,7 @@ fn exact_local_allocation_bytes(shadow: &Shadow) -> u64 {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .fold(0u64, |total, reservation| total.saturating_add(reservation.bytes))
+                .fold(0u64, |total, reservation| total.saturating_add(reservation.bytes()))
         })
     }
 }
