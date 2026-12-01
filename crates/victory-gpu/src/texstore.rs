@@ -59,6 +59,10 @@ fn reserve_job_bytes_with(pending: &AtomicU64, requested: u64, limit: u64) -> bo
     }
 }
 
+fn job_budget_bytes(tiled_bytes: u64, detiled_bytes: u64) -> Option<u64> {
+    tiled_bytes.checked_add(detiled_bytes)
+}
+
 fn reserve_job_bytes(requested: u64) -> bool {
     reserve_job_bytes_with(&JOB_BYTES_PENDING, requested, JOB_BYTES_LIMIT)
 }
@@ -283,9 +287,23 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
         return;
     }
+    // The worker holds both a private copy of the tiled input and the
+    // detiled prefix at once. The latter is sized by the D3D12 footprint
+    // offset of the largest eligible mip, not by the console tiled size:
+    // row-pitch alignment can make it substantially larger than the input.
+    let Some((top, _)) = key_levels(layout, shape[3]).into_iter().max_by_key(|(level, _)| *level) else {
+        return;
+    };
+    let Some(detiled_bytes) = parts.get(top as usize).map(|(offset, _, _)| *offset) else {
+        JOBS_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    };
+    let Some(requested) = job_budget_bytes(tiled.len() as u64, detiled_bytes) else {
+        JOBS_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    };
     // This store is optional background work. Never block the submission
     // thread or let a slow disk accumulate full texture copies in system RAM.
-    let requested = (tiled.len() as u64).saturating_mul(2);
     if !reserve_job_bytes(requested) {
         JOBS_SKIPPED.fetch_add(1, Relaxed);
         return;
@@ -403,6 +421,12 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_job_budget_covers_tiled_input_and_aligned_detiled_prefix() {
+        assert_eq!(job_budget_bytes(64, 4096), Some(4160));
+        assert_eq!(job_budget_bytes(u64::MAX, 1), None);
+    }
 
     #[test]
     fn store_job_admission_is_bounded_and_releases_pending_bytes() {
