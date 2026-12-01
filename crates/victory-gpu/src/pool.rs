@@ -38,26 +38,44 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
+/// Maximum empty staging blocks retained (`VICTORY_STAGE_POOL_MB`). The pool
+/// holds 64 MiB blocks; round a requested byte budget up to whole blocks.
+/// Unset preserves the previous eight-block ceiling.
+fn staging_spares_for_mb(mb: Option<u64>) -> usize {
+    let default_mb = (STAGING_KEPT as u64) * (BLOCK >> 20);
+    mb.unwrap_or(default_mb)
+        .div_ceil(BLOCK >> 20)
+        .min(STAGING_KEPT as u64) as usize
+}
+
+fn staging_spares() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_STAGE_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        staging_spares_for_mb(mb)
+    })
+}
+
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
-        return;
-    }
+    let residency = crate::residency::on();
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
-    let pressure = crate::residency::pressured();
+    let pressure = residency && crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
-    if let Ok(mut pool) = TEXTURES.try_lock() {
+    if residency && let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    // Staging blocks are host-visible system memory. Sweep them even when
+    // pressure-aware residency is disabled: the configured cap is a retention
+    // policy, not a request to change which live staging pieces are allocated.
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        let staging_limit = if residency && crate::residency::critical_commit() {
             0
         } else if pressure {
             1
@@ -203,6 +221,8 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Staging pools have a separately configurable host-memory retention cap.
+    staging: bool,
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
@@ -210,7 +230,11 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, staging: false, retry_growth_at: 0 }
+    }
+
+    const fn staging(most: usize) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, staging: true, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -347,7 +371,8 @@ impl<B: Clone> Pool<B> {
             }
         }
         // (Without a piece given back too, once there is less room.)
-        let most = limit.min(self.most);
+        let cap = if self.staging { staging_spares() } else { self.most };
+        let most = limit.min(cap);
         if sweep || any || most < self.spare {
             self.spare = most;
             let mut spare = 0;
@@ -380,7 +405,7 @@ struct TextureBlock {
 }
 
 static TEXTURES: Mutex<Pool<TextureBlock>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::staging(STAGING_KEPT));
 
 std::thread_local! {
     /// Restricts texture allocation to free holes in already-resident heaps.
@@ -802,6 +827,17 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_retention_budget_rounds_up_to_whole_blocks_and_never_exceeds_old_cap() {
+        assert_eq!(staging_spares_for_mb(None), STAGING_KEPT);
+        assert_eq!(staging_spares_for_mb(Some(0)), 0);
+        assert_eq!(staging_spares_for_mb(Some(1)), 1);
+        assert_eq!(staging_spares_for_mb(Some(64)), 1);
+        assert_eq!(staging_spares_for_mb(Some(65)), 2);
+        assert_eq!(staging_spares_for_mb(Some(512)), STAGING_KEPT);
+        assert_eq!(staging_spares_for_mb(Some(4096)), STAGING_KEPT);
+    }
 
     #[test]
     fn existing_only_reuses_holes_without_growing_or_setting_backoff() {
