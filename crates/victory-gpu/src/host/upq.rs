@@ -52,6 +52,9 @@ pub(super) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     bounce: Option<(ID3D12Resource, u64)>,
+    /// Keeps the bounce buffer's device-local allocation admitted while the
+    /// slot is in use or retained in the free-slot queue.
+    _reservation: Option<crate::shadow::LocalVramReservation>,
 }
 
 // SAFETY: free-threaded D3D12 objects, used by one submission at a time.
@@ -114,7 +117,7 @@ fn make_slot(device: &ID3D12Device) -> Option<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Slot { allocator, list, bounce: None })
+            Ok(Slot { allocator, list, bounce: None, _reservation: None })
         })()
         .ok()
     }
@@ -156,13 +159,15 @@ pub(super) unsafe fn send(
     if slot.bounce.as_ref().is_none_or(|b| b.1 < total) {
         let size = total.next_power_of_two().max(LEAST);
         slot.bounce = None;
-        let Some(made) = host.uav_buffer(size) else {
+        slot._reservation = None;
+        let Some((made, reservation)) = host.uav_buffer_reserved(size) else {
             q.free.push(slot);
             STATS[3].fetch_add(1, Relaxed);
             return None;
         };
         super::name(&made, || format!("copies in the card's memory: what goes up, {} MB", size >> 20));
         slot.bounce = Some((made, size));
+        slot._reservation = Some(reservation);
     }
     let (bounce, _) = slot.bounce.clone()?;
     // SAFETY: the slot's last submission has run (it came back with its
