@@ -123,6 +123,7 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    local_vram: bool,
     _local_vram_reservation: Option<crate::shadow::LocalVramReservation>,
 }
 
@@ -132,22 +133,14 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most 256 MiB of BAR-backed local memory is retained and 768 MiB
-/// of L0 memory; either cache retains nothing while its backing segment is
-/// pressured (UMA uses the shared/host-visible limit for both).
-fn kept() -> u64 {
-    let pressured = if on_card() {
-        crate::host::local_memory_pressure_active()
-    } else {
-        crate::host::host_visible_memory_pressure_active()
-    };
-    if pressured {
-        0
-    } else if on_card() {
-        256 << 20
-    } else {
-        768 << 20
-    }
+// Retention limits follow the allocation's actual heap, not the BAR option:
+// the BAR path can fall back to an ordinary L0 upload buffer.
+fn local_cache_limit() -> u64 {
+    if crate::host::local_memory_pressure_active() { 0 } else { 256 << 20 }
+}
+
+fn shared_cache_limit() -> u64 {
+    if crate::host::host_visible_memory_pressure_active() { 0 } else { 768 << 20 }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -201,10 +194,12 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         }
     };
     name(&buffer, || "bytes a submission sends up".into());
+    let local_vram = reservation.is_some();
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        local_vram,
         _local_vram_reservation: reservation,
     })
 }
@@ -214,47 +209,62 @@ fn trim_smallest_over_budget<T>(
     items: &mut Vec<T>,
     limit: u64,
     size: impl Fn(&T) -> u64,
+    belongs: impl Fn(&T) -> bool,
 ) {
-    // Largest first; discard from the end so the most useful reusable
-    // buffers survive when the cache reaches its byte limit.
-    items.sort_by_key(|item| std::cmp::Reverse(size(item)));
-    let mut bytes = items.iter().fold(0u64, |sum, item| sum.saturating_add(size(item)));
+    let mut bytes = items
+        .iter()
+        .filter(|item| belongs(item))
+        .fold(0u64, |sum, item| sum.saturating_add(size(item)));
     while bytes > limit {
-        let Some(item) = items.pop() else {
+        let Some(index) = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| belongs(item))
+            .min_by_key(|(_, item)| size(item))
+            .map(|(index, _)| index)
+        else {
             break;
         };
-        bytes = bytes.saturating_sub(size(&item));
+        let dropped = items.swap_remove(index);
+        bytes = bytes.saturating_sub(size(&dropped));
     }
 }
 
 pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    trim_smallest_over_budget(&mut spare, kept(), |memory| memory.size);
+    trim_smallest_over_budget(&mut spare, shared_cache_limit(), |m| m.size, |m| !m.local_vram);
+    trim_smallest_over_budget(&mut spare, local_cache_limit(), |m| m.size, |m| m.local_vram);
+    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
 }
 
-fn trim_spare_inner() {
+fn trim_spare_class(local_vram: Option<bool>) {
     let freed = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *spare)
+        let mut freed = Vec::new();
+        let mut index = 0;
+        while index < spare.len() {
+            if local_vram.is_none_or(|local| spare[index].local_vram == local) {
+                freed.push(spare.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        freed
     };
     drop(freed);
 }
 
 /// Releases BAR-backed idle buffers when local VRAM is pressured.
 pub(super) fn trim_local_spare() {
-    if on_card() {
-        trim_spare_inner();
-    }
+    trim_spare_class(Some(true));
 }
 
-/// Releases L0 idle buffers when shared-segment or host-RAM pressure is high.
+/// Releases L0 idle buffers under shared-segment or host-RAM pressure.
 pub(super) fn trim_shared_spare(uma: bool) {
-    // On UMA, GPU_UPLOAD-backed send memory is still charged to the same
-    // physical pool as L0; shared pressure therefore applies to either mode.
-    if !on_card() || uma {
-        trim_spare_inner();
-    }
+    // On UMA, GPU_UPLOAD-backed send memory is charged to the same physical
+    // pool as L0; shared pressure therefore applies to either backing.
+    trim_spare_class(if uma { None } else { Some(false) });
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -444,21 +454,30 @@ mod allocation_size_tests {
     #[test]
     fn send_cache_discards_smallest_buffers_first() {
         let mut sizes = vec![200, 600];
-        trim_smallest_over_budget(&mut sizes, 768, |size| *size);
+        trim_smallest_over_budget(&mut sizes, 768, |size| *size, |_| true);
         assert_eq!(sizes, vec![600]);
     }
 
     #[test]
     fn send_cache_drops_a_single_buffer_larger_than_its_limit() {
         let mut sizes = vec![900];
-        trim_smallest_over_budget(&mut sizes, 768, |size| *size);
+        trim_smallest_over_budget(&mut sizes, 768, |size| *size, |_| true);
         assert!(sizes.is_empty());
     }
 
     #[test]
     fn send_cache_byte_accounting_saturates() {
         let mut sizes = vec![u64::MAX, 1];
-        trim_smallest_over_budget(&mut sizes, 768, |size| *size);
+        trim_smallest_over_budget(&mut sizes, 768, |size| *size, |_| true);
         assert!(sizes.is_empty());
+    }
+    
+    #[test]
+    fn send_cache_limits_follow_actual_backing_segment() {
+        let mut items = vec![(true, 200u64), (false, 700u64), (false, 100u64)];
+        trim_smallest_over_budget(&mut items, 0, |item| item.1, |item| !item.0);
+        assert_eq!(items, vec![(true, 200)]);
+        trim_smallest_over_budget(&mut items, 0, |item| item.1, |item| item.0);
+        assert!(items.is_empty());
     }
 }
