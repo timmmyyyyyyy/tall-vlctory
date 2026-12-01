@@ -24,7 +24,7 @@
 //! A texture shown wrong would be one of two such. Files are never trimmed.
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -37,6 +37,8 @@ const KEPT: u64 = 4 << 30;
 /// Bound the optional asynchronous disk-store worker's in-memory backlog.
 const JOB_QUEUE_CAPACITY: usize = 2;
 const JOB_BYTES_LIMIT: u64 = 256 << 20;
+/// Bound the persistent key index and per-run deduplication metadata.
+const INDEX_MAX_ENTRIES: usize = 250_000;
 static JOB_BYTES_PENDING: AtomicU64 = AtomicU64::new(0);
 static JOBS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -248,18 +250,40 @@ fn parse_line(line: &str) -> Option<(Key, Entry)> {
 
 /// Load only index rows whose blob is present. A stale row must not make
 /// the store treat a texture as cached when its file cannot be read.
+fn insert_index_bounded(
+    index: &mut HashMap<Key, Entry>,
+    key: Key,
+    entry: Entry,
+    limit: usize,
+) {
+    if limit == 0 {
+        return;
+    }
+    if !index.contains_key(&key) && index.len() >= limit
+        && let Some(oldest) = index.keys().next().copied()
+    {
+        index.remove(&oldest);
+    }
+    index.insert(key, entry);
+}
+
 fn load_index(folder: &Path) -> HashMap<Key, Entry> {
-    let Ok(text) = std::fs::read_to_string(folder.join("index.txt")) else {
+    let Ok(file) = std::fs::File::open(folder.join("index.txt")) else {
         return HashMap::new();
     };
     let mut blobs = HashMap::<u128, bool>::new();
     let mut index = HashMap::new();
-    for (key, entry) in text.lines().filter_map(parse_line) {
+    // Stream the append-only index: never allocate a String proportional to
+    // the entire history of a texture-store folder.
+    for line in std::io::BufReader::new(file).lines().filter_map(Result::ok) {
+        let Some((key, entry)) = parse_line(&line) else {
+            continue;
+        };
         let exists = *blobs.entry(entry.blob).or_insert_with(|| {
             folder.join(format!("{:032x}.lv", entry.blob)).is_file()
         });
         if exists {
-            index.insert(key, entry);
+            insert_index_bounded(&mut index, key, entry, INDEX_MAX_ENTRIES);
         }
     }
     index
@@ -350,8 +374,17 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
         return;
     };
     let blob = blob_id(shape, tiled);
-    if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert((blob, shape)) {
-        return;
+    {
+        let mut seen = store.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (blob, shape);
+        if seen.contains(&key) {
+            return;
+        }
+        if seen.len() >= INDEX_MAX_ENTRIES {
+            JOBS_SKIPPED.fetch_add(1, Relaxed);
+            return;
+        }
+        seen.insert(key);
     }
     // The worker holds both a private copy of the tiled input and the
     // detiled prefix at once. The latter is sized by the D3D12 footprint
@@ -433,7 +466,7 @@ fn kept(
     {
         let mut index = store.index.lock().unwrap_or_else(|e| e.into_inner());
         for (k, e) in &entries {
-            index.insert(*k, *e);
+            insert_index_bounded(&mut index, *k, *e, INDEX_MAX_ENTRIES);
         }
     }
     cache_blob(&store.kept, &store.kept_bytes, blob, bytes.clone(), KEPT);
@@ -487,6 +520,30 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_store_index_is_bounded() {
+        let mut index = HashMap::new();
+        let shape = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        for level in 0..4 {
+            insert_index_bounded(
+                &mut index,
+                Key { shape, level, digest: u128::from(level) },
+                Entry { blob: u128::from(level), levels: level },
+                2,
+            );
+        }
+        assert_eq!(index.len(), 2);
+        assert!(index.contains_key(&Key { shape, level: 3, digest: 3 }));
+        insert_index_bounded(
+            &mut index,
+            Key { shape, level: 3, digest: 3 },
+            Entry { blob: 99, levels: 3 },
+            2,
+        );
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.get(&Key { shape, level: 3, digest: 3 }).unwrap().blob, 99);
+    }
 
     #[test]
     fn blob_identity_includes_layout_as_well_as_tiled_bytes() {
