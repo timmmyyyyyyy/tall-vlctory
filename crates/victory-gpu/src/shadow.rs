@@ -385,13 +385,16 @@ pub(crate) fn reserve_local_allocation_with_headroom(
 }
 
 /// Reserve a complete on-demand tile heap against the adapter's local
-/// budget. The reservation lives as long as the pool heap, not merely as
-/// long as the texture runs that currently occupy it.
+/// budget while preserving the render-target allowance. These heaps contain
+/// sampled textures only (the pool excludes RT/DS textures), so they must not
+/// consume the space kept for render targets that the title creates later.
+/// The reservation lives as long as the pool heap, not merely as long as the
+/// texture runs that currently occupy it.
 pub(crate) fn reserve_tile_heap(
     memory: Option<[u64; 4]>,
     bytes: u64,
 ) -> Option<LocalVramReservation> {
-    reserve_local_allocation(memory, bytes)
+    reserve_local_allocation_with_headroom(memory, bytes, crate::resource::targets_room_kept())
 }
 
 /// Account for device-local allocations admitted by this layer that may not
