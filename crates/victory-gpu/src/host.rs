@@ -1259,13 +1259,19 @@ fn create() -> windows::core::Result<Host> {
                                     DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
                                     &mut after,
                                 );
-                                if verified.is_ok() {
+                                if verified.is_ok() && after.CurrentReservation == request {
                                     tracing::info!(
                                         target_mb = TARGET_RESERVATION >> 20,
                                         requested_mb = request >> 20,
                                         current_reservation_mb = after.CurrentReservation >> 20,
                                         available_before_mb = before.AvailableForReservation >> 20,
-                                        "DXGI local video-memory reservation accepted; verified current reservation"
+                                        "DXGI local video-memory reservation accepted and read-back verified"
+                                    );
+                                } else if verified.is_ok() {
+                                    tracing::warn!(
+                                        requested_mb = request >> 20,
+                                        current_reservation_mb = after.CurrentReservation >> 20,
+                                        "DXGI local reservation read-back did not match the requested amount"
                                     );
                                 } else {
                                     tracing::warn!(
