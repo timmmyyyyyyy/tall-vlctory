@@ -1382,9 +1382,6 @@ fn view_home(
     let Some(offset) = shadow.offset_in(start).map(|_| shadow.offset(start)) else {
         return Some(shadow);
     };
-    if !view_bytes() {
-        return None;
-    }
     let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes);
     // Pick the same copy when creating the descriptor and when refreshing it,
     // even if the latter lookup comes before the title creates its view heap.
@@ -1394,6 +1391,9 @@ fn view_home(
     let has_raw_twins = victory_shader::emit::raw_views() != 0;
     if !off_elements(offset, stride, raw, element, has_raw_twins) {
         return Some(shadow);
+    }
+    if !view_bytes() {
+        return None;
     }
     // The parent copy cannot represent this view's required alignment.
     // Never substitute it when the dedicated exact-range shadow is refused:
