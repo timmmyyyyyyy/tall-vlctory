@@ -147,7 +147,9 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most 256 MiB of BAR-backed local memory is retained; the L0 cache
+/// keeps up to 768 MiB normally and zero while the effective shared-memory
+/// admission budget is pressured.
 fn kept() -> u64 {
     if on_card() {
         return 256 << 20;
