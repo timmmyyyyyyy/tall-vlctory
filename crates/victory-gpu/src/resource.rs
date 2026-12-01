@@ -532,7 +532,7 @@ fn twin_texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    let reservation = crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes)?;
+    let reservation = crate::shadow::reserve_local_allocation_with_headroom(host.video_memory(), info.SizeInBytes, 0)?;
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
@@ -602,7 +602,7 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         }
-        let Some(reservation) = crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes) else {
+        let Some(reservation) = crate::shadow::reserve_local_allocation_with_headroom(host.video_memory(), info.SizeInBytes, 0) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
@@ -629,7 +629,7 @@ fn twin_texture(
         // SAFETY: a plain allocation-size query for the depth-plane twin.
         let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d.host_desc()]) };
         let reservation = (info.SizeInBytes != u64::MAX)
-            .then(|| crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes))
+            .then(|| crate::shadow::reserve_local_allocation_with_headroom(host.video_memory(), info.SizeInBytes, 0))
             .flatten();
         reservation.and_then(|reservation| {
             let mut texture: Option<ID3D12Resource> = None;
@@ -2960,7 +2960,11 @@ fn host_texture_as(
         if info.SizeInBytes == u64::MAX {
             return None;
         }
-        Some(crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes)?)
+        Some(crate::shadow::reserve_local_allocation_with_headroom(
+            host.video_memory(),
+            info.SizeInBytes,
+            if fills(desc) { crate::resource::targets_room_kept() } else { 0 },
+        )?)
     };
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
