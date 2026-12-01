@@ -21,6 +21,7 @@ $settings = @{
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
     VICTORY_STAGE_POOL_MB = '64' # Retain at most one empty 64 MiB texture-upload staging block.
+    VICTORY_ALLOCATOR_TRIM = '1' # Renew host command allocators at safe resets every 30 seconds.
 }
 if ($Build -eq 'diag') { $settings.VICTORY_D3D12_DRED = 'light' }
 if ($Safe) {
