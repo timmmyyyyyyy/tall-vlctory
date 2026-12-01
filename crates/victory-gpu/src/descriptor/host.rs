@@ -267,6 +267,48 @@ fn spans_quick() -> bool {
 /// [`first_viewed`]).
 static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec::new());
 
+/// Keep the registry bounded when title-created descriptor heaps are released.
+/// Lookups need only live span maps; dead Weak entries otherwise accumulated
+/// forever and were scanned on every placed-texture lookup.
+fn remember_spans(
+    heaps: &mut Vec<std::sync::Weak<Mutex<Spans>>>,
+    spans: &std::sync::Arc<Mutex<Spans>>,
+) {
+    if heaps.len() >= 64 {
+        heaps.retain(|heap| heap.strong_count() != 0);
+    }
+    heaps.push(std::sync::Arc::downgrade(spans));
+}
+
+#[cfg(test)]
+mod placed_span_registry_tests {
+    use super::{Spans, remember_spans};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn released_descriptor_heap_span_registrations_do_not_accumulate() {
+        let mut heaps = Vec::new();
+        for _ in 0..256 {
+            let spans = Arc::new(Mutex::new(Spans::default()));
+            remember_spans(&mut heaps, &spans);
+        }
+        assert!(heaps.len() < 64);
+        assert!(heaps.iter().all(|heap| heap.strong_count() == 0));
+    }
+
+    #[test]
+    fn live_descriptor_heap_span_registrations_survive_pruning() {
+        let mut heaps = Vec::new();
+        let live = Arc::new(Mutex::new(Spans::default()));
+        remember_spans(&mut heaps, &live);
+        for _ in 0..128 {
+            let spans = Arc::new(Mutex::new(Spans::default()));
+            remember_spans(&mut heaps, &spans);
+        }
+        assert!(heaps.iter().any(|heap| heap.upgrade().is_some()));
+    }
+}
+
 /// Where the next texture placed inside `[start, end)` starts, past the
 /// first bytes of the one at `start` ([`HEAD`]): what is there of the
 /// texture at `start` ends there, whatever its full size. `None`: no view
@@ -1860,10 +1902,10 @@ impl HostHeap {
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
-                    PLACED_SPANS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(std::sync::Arc::downgrade(&spans));
+                    remember_spans(
+                        &mut PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner()),
+                        &spans,
+                    );
                 }
                 spans
             },
