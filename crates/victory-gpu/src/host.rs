@@ -11074,18 +11074,24 @@ fn host_ram_allocation_fits(
     requested <= physical_headroom && requested <= commit_headroom
 }
 
+const DISCRETE_L0_STAGING_LIMIT: u64 = 1 << 30;
+
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
     if budget == 0 || total_physical == 0 {
         return None;
     }
     let dxgi_limit = u128::from(budget) * u128::from(HOST_VISIBLE_BUDGET_PERCENT) / 100;
-    // A discrete GPU's L0 upload/readback allocations are system RAM, not
-    // spare VRAM. Limit this workload to one eighth of physical RAM rather
-    // than one quarter: on a 64 GiB host the old rule admitted 16 GiB of
-    // shared allocations, which is enough to consume a large part of the
-    // machine's memory and create severe paging pressure. UMA still uses
-    // one half because its local and host memory are the same pool.
-    let host_limit = u128::from(total_physical) / if uma { 2 } else { 8 };
+    // On a discrete GPU, non-local memory is not spare VRAM and must never
+    // back title buffers, by-address arenas, or shader-visible resources.
+    // Persistent GPU resources must be admitted in the local segment.
+    // Retain only a small, hard-capped allowance for temporary upload/readback
+    // staging. UMA uses half of physical RAM because local and host memory
+    // are the same pool.
+    let host_limit = if uma {
+        u128::from(total_physical) / 2
+    } else {
+        u128::from(DISCRETE_L0_STAGING_LIMIT)
+    };
     Some(dxgi_limit.min(host_limit))
 }
 
@@ -11506,7 +11512,7 @@ impl Host {
         );
         let host = crate::resource::HostMemoryAdmission::new(size)?;
         if !host_visible_memory_fits(budget, projected_used, size, total_physical, uma) {
-            let host_limit = total_physical / if uma { 2 } else { 8 };
+            let host_limit = if uma { total_physical / 2 } else { DISCRETE_L0_STAGING_LIMIT };
             let effective_limit = host_visible_memory_limit(budget, total_physical, uma).unwrap_or(0);
             tracing::warn!(
                 requested_mib = size >> 20,
@@ -12994,18 +13000,25 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 
     #[test]
-    fn host_visible_allocations_preserve_dxgi_and_system_memory_budgets() {
+    fn discrete_non_local_memory_is_only_a_small_staging_budget() {
         const GIB: u64 = 1 << 30;
-        // Discrete GPU: 1/8 of 64 GiB = 8 GiB, further bounded by DXGI.
-        assert!(super::host_visible_memory_fits(16 * GIB, GIB, 6 * GIB, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(16 * GIB, 2 * GIB, 7 * GIB, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(16 * GIB, 15 * GIB, 1, 64 * GIB, false));
+        const MIB: u64 = 1 << 20;
+        // Even on a 64 GiB host, discrete L0 staging cannot grow with RAM.
+        assert!(super::host_visible_memory_fits(16 * GIB, 512 * MIB, 512 * MIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(16 * GIB, 512 * MIB, 512 * MIB + 1, 64 * GIB, false));
+        assert!(super::host_visible_memory_fits(16 * GIB, 0, GIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(16 * GIB, 0, GIB + 1, 64 * GIB, false));
+        // DXGI's process budget can impose a lower ceiling than our cap.
+        assert!(super::host_visible_memory_fits(512 * MIB, 0, 460 * MIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(512 * MIB, 0, 461 * MIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(0, 0, 1, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, u64::MAX, 1, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(64 * GIB, 4 * GIB, 5 * GIB, 64 * GIB, false));
-        assert!(super::host_visible_memory_fits(64 * GIB, 4 * GIB, 4 * GIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(64 * GIB, 0, 1, 0, false));
-        // UMA: 1/2 of 32 GiB = 16 GiB.
+    }
+
+    #[test]
+    fn uma_host_visible_memory_keeps_its_unified_pool_limit() {
+        const GIB: u64 = 1 << 30;
         assert!(super::host_visible_memory_fits(64 * GIB, 8 * GIB, 8 * GIB, 32 * GIB, true));
         assert!(!super::host_visible_memory_fits(64 * GIB, 8 * GIB, 9 * GIB, 32 * GIB, true));
     }

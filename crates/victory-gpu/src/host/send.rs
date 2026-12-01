@@ -140,7 +140,16 @@ fn local_cache_limit() -> u64 {
 }
 
 fn shared_cache_limit() -> u64 {
-    if crate::host::host_visible_memory_pressure_active() { 0 } else { 768 << 20 }
+    if crate::host::host_visible_memory_pressure_active() {
+        return 0;
+    }
+    // Keep only one modest transfer buffer on a discrete GPU. This is
+    // temporary upload staging, never persistent title-memory storage.
+    if crate::host::host().is_some_and(|host| !host.unified_memory()) {
+        128 << 20
+    } else {
+        768 << 20
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

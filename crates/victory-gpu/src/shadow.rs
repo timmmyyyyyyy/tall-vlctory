@@ -423,24 +423,23 @@ static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Live device-local bytes reserved by by-address shadows.
 static BY_ADDRESS_CARD_USED: AtomicU64 = AtomicU64::new(0);
 
-/// The by-address shadow has a full-size CPU-visible L0 staging mirror
-/// paired with its device-local shader resource. Keep the default mirror
-/// working set bounded; users who have measured sufficient non-local
-/// headroom can raise it explicitly with VICTORY_MEMORY_CARD_MB.
-fn by_address_card_budget_bytes(override_mb: Option<u64>) -> u64 {
+/// The by-address shadow is a GPU_UPLOAD resource in adapter-local memory.
+/// Keep the default arena working set bounded; users may tune it with
+/// VICTORY_MEMORY_CARD_MB.
+fn by_address_local_budget_bytes(override_mb: Option<u64>) -> u64 {
     override_mb.unwrap_or(4096).saturating_mul(1 << 20)
 }
 
 #[cfg(test)]
 mod by_address_budget_limit_tests {
-    use super::by_address_card_budget_bytes;
+    use super::by_address_local_budget_bytes;
 
     #[test]
-    fn by_address_mirror_budget_preserves_arena_capacity_and_override_is_saturating() {
-        assert_eq!(by_address_card_budget_bytes(None), 4096 << 20);
-        assert_eq!(by_address_card_budget_bytes(Some(0)), 0);
-        assert_eq!(by_address_card_budget_bytes(Some(1024)), 1024 << 20);
-        assert_eq!(by_address_card_budget_bytes(Some(u64::MAX)), u64::MAX);
+    fn by_address_local_budget_preserves_arena_capacity_and_override_is_saturating() {
+        assert_eq!(by_address_local_budget_bytes(None), 4096 << 20);
+        assert_eq!(by_address_local_budget_bytes(Some(0)), 0);
+        assert_eq!(by_address_local_budget_bytes(Some(1024)), 1024 << 20);
+        assert_eq!(by_address_local_budget_bytes(Some(u64::MAX)), u64::MAX);
     }
 }
 
@@ -734,6 +733,34 @@ const CARD_COMPARE_MAX_BYTES: u64 = 0xFFFE_0000;
 
 fn card_compare_size_supported(size: u64) -> bool {
     size <= CARD_COMPARE_MAX_BYTES
+}
+/// Creates a persistent title-memory shadow directly in adapter-local GPU_UPLOAD.
+/// The mapped resource is both the CPU mapping and shader resource; no separate
+/// L0 mirror is allocated. The local reservation lives with the shadow.
+fn mapped_local_shadow(
+    host: &crate::host::Host,
+    start: u64,
+    len: u64,
+    allocation_width: u64,
+    window: bool,
+    shader_writable: bool,
+) -> Option<Shadow> {
+    let (buffer, data, reservation) =
+        host.mapped_card_buffer_reserved(allocation_width, shader_writable)?;
+    // SAFETY: buffer is a live mapped GPU_UPLOAD resource.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let allocation_bytes = reservation.bytes;
+    if window {
+        WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+    } else {
+        BUFFER_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = window;
+    shadow.mapped = true;
+    shadow.mapped_allocation_bytes = allocation_bytes;
+    shadow.local_vram_reservation = Some(reservation);
+    Some(shadow)
 }
 
 /// Whether a shader-visible title-buffer copy must be device-local.
@@ -5785,7 +5812,7 @@ const BUFFER_RETRY_MS: u64 = 1_000;
 const BUFFER_RETRY_RECOVERED_BYTES: u64 = 64 << 20;
 
 fn buffer_retry_snapshot() -> BufferRetry {
-    let memory = host().filter(|h| h.card_ready()).and_then(|h| h.video_memory());
+    let memory = host().and_then(|h| h.video_memory());
     let (local_budget, local_used) = memory.map_or((0, 0), |m| (m[0], m[1]));
     BufferRetry {
         local_budget,
@@ -5809,10 +5836,10 @@ struct Entry {
     /// The title created this buffer with ALLOW_UNORDERED_ACCESS. Such a
     /// resource must use the separate writable-copy path, not GPU_UPLOAD.
     shader_writable: bool,
-    /// A size or compare-range refusal that cannot become valid during this
-    /// title allocation's lifetime.
-    card_refused: bool,
-    /// Temporary local-admission or paired staging-allocation failure.
+    /// GPU_UPLOAD is unsupported on this adapter; this capability refusal
+    /// cannot be repaired by freeing local memory.
+    local_mapping_unavailable: bool,
+    /// Temporary local GPU_UPLOAD admission or allocation failure.
     retry: Option<BufferRetry>,
 }
 
@@ -5935,7 +5962,7 @@ pub(crate) fn register_with_access(
             end: start + len,
             shadow: None,
             shader_writable,
-            card_refused: false,
+            local_mapping_unavailable: false,
             retry: None,
         },
     );
@@ -6095,7 +6122,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
-        if entry.card_refused {
+        if entry.local_mapping_unavailable {
             return None;
         }
         if let Some(retry) = entry.retry {
@@ -6106,136 +6133,46 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.retry = None;
         }
         let len = entry.end - key.0;
-        // Rounded up so that views ending in the buffer's last 256 bytes fit.
+        // Round up so views ending in the final 256 bytes fit.
         let size = len.next_multiple_of(1 << 16);
-
-        // Read-only title buffers can be represented by one CPU-mapped
-        // GPU_UPLOAD resource in adapter-local memory. The CPU writes the
-        // mapped resource directly; there is no separate L0 staging resource
-        // and no second DEFAULT-heap copy. Writable buffers retain the
-        // separate staging/card path below because CPU and shader writes
-        // must be reconciled without racing an in-flight submission.
-        if !entry.shader_writable
-            && let Some((buffer, data, reservation)) =
-                host().and_then(|host| host.mapped_card_buffer_reserved(size, false))
-        {
-            crate::host::name(&buffer, || {
-                format!("title buffer {:#x}+{len:#x} GPU_UPLOAD local", key.0)
-            });
-            // SAFETY: a live, CPU-mapped GPU_UPLOAD buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            let allocation_bytes = reservation.bytes;
-            BUFFER_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
-            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-            shadow.mapped = true;
-            shadow.mapped_allocation_bytes = allocation_bytes;
-            shadow.local_vram_reservation = Some(reservation);
-            let shadow = Arc::new(shadow);
-            entry.shadow = Some(shadow);
-            return entry.shadow.clone();
-        }
-        let card_copy = card_copy_required(cards(), size, card_limits().0, card_all());
-
-        // No shader-visible shadow may be backed by an L0 resource. The
-        // read-only GPU_UPLOAD path above is independently admitted in local
-        // VRAM; every remaining buffer needs the local DEFAULT-heap card
-        // resource and its L0 resource is staging only. Do not fall through
-        // to title-memory placement or shared_buffer as a shader resource.
-        if !card_copy {
-            entry.card_refused = true;
-            static L0_REFUSED: AtomicU64 = AtomicU64::new(0);
-            let n = L0_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 16 || n.is_power_of_two() {
-                tracing::warn!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    size,
-                    "refusing title buffer because no locally backed shader resource is permitted"
-                );
-            }
-            return None;
-        }
-
-        // Admit and create the shader-visible local resource first. Its
-        // paired L0 allocation is CPU staging only, never bound to shaders.
-        let Some((on_card, local_vram_reservation)) = card_for(size) else {
-            // Unsupported sizes and the configured per-buffer cap are
-            // permanent for this title allocation. Budget/usage admission,
-            // aggregate-cap and resource-creation failures are retried.
-            let (_, most) = card_limits();
-            if size > most || !card_compare_size_supported(size) {
-                entry.card_refused = true;
-            } else {
-                entry.retry = Some(buffer_retry_snapshot());
-            }
-            static REFUSED: AtomicU64 = AtomicU64::new(0);
-            let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 16 || n.is_power_of_two() {
-                tracing::warn!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    size,
-                    "refusing title buffer because device-local admission failed"
-                );
-            }
-            return None;
-        };
         let Some(host) = host() else {
-            discard_card_allocation(size, local_vram_reservation);
             entry.retry = Some(buffer_retry_snapshot());
             return None;
         };
-        let Some((staging, data)) = host.shared_buffer(size) else {
-            discard_card_allocation(size, local_vram_reservation);
-            entry.retry = Some(buffer_retry_snapshot());
+        // Persistent title-buffer shadows must always be local. If the
+        // adapter cannot expose GPU_UPLOAD heaps, refuse rather than create
+        // a DEFAULT+L0 mirror or bind a system-memory resource to shaders.
+        if !host.mapped_card_memory() {
+            entry.local_mapping_unavailable = true;
             return None;
-        };
-        crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x} CPU staging", key.0));
-        crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-        tracing::info!(
-            start = format_args!("{:#x}", key.0),
+        }
+        let Some(shadow) = mapped_local_shadow(
+            &host,
+            key.0,
             len,
-            "a buffer's host copy is in the card's memory"
-        );
-        let local_vram = local_vram_reservation.is_some();
-        let allocation_bytes = local_vram_reservation.as_ref().map_or(size, |r| r.bytes);
-        let card = Card {
-            staging,
-            before: Mutex::default(),
-            before_allocation_bytes: AtomicU64::new(0),
-            dirty: Mutex::default(),
-            sent: Mutex::default(),
-            touched: Default::default(),
             size,
-            allocation_bytes,
-            local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
-            local_vram,
+            false,
+            entry.shader_writable,
+        ) else {
+            entry.retry = Some(buffer_retry_snapshot());
+            static LOCAL_REFUSED: AtomicU64 = AtomicU64::new(0);
+            let n = LOCAL_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    size,
+                    shader_writable = entry.shader_writable,
+                    "refusing title buffer: local GPU_UPLOAD admission or allocation failed"
+                );
+            }
+            return None;
         };
-        let (buffer, data, card) = (on_card, data, Some(card));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
-        }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-        }
-        entry.shadow = Some(shadow);
-    }
-    entry.shadow.clone()
+        crate::host::name(&shadow.buffer, || {
+            format!("title buffer {:#x}+{len:#x} GPU_UPLOAD local", key.0)
+        });
+        entry.shadow = Some(Arc::new(shadow));
+    }    entry.shadow.clone()
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -6394,95 +6331,37 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// shadow is refused rather than binding an L0 staging resource as the GPU
 /// working copy.
 ///
-/// The CPU's side holds the bytes as they were last taken, and only dwords
-/// that changed since go up. Shader writes are compared on the card and only
-/// changed pieces are fetched back to the CPU-side staging resource.
+/// The mapped local resource is the CPU shadow and shader resource itself.
+/// Refreshes write it directly; there is no full-size non-local mirror.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
-    if !cards() || !host.card_ready() {
+    if !host.mapped_card_memory() {
         return None;
     }
-    // The by-address path allocates a full-size L0 CPU staging mirror as
-    // well as its local shader resource. Keep the default cap at 4 GiB:
-    // memory.rs may need up to 3 GiB of 64 MiB arenas, plus its directory
-    // and small windows. The global L0 admission ceiling still limits total
-    // process-wide host-visible allocations; users may override this cap.
-    // Further requests are refused rather than growing shared memory without
-    // bound or exposing the L0 staging resource to shaders.
+    // The cap now applies to the single local GPU_UPLOAD allocation per arena.
+    // No full-size L0 staging mirror is created.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        by_address_card_budget_bytes(mb)
+        by_address_local_budget_bytes(mb)
     });
-    let allocation_bytes = host.uav_allocation_size(len)?;
-    if !reserve_local_vram_with_headroom(
-        host.video_memory(),
-        allocation_bytes,
-        crate::host::local_vram_admission_percent(),
-        true,
-        protected_local_vram_headroom(),
-    ) {
-        return None;
-    }
+    let allocation_bytes = host.mapped_card_allocation_size(len, true)?;
     if !reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
-        release_local_vram(allocation_bytes);
         return None;
     }
-    let (buffer, reservation) = match host.uav_buffer(len) {
-        Some(buffer) => (buffer, LocalVramReservation { bytes: allocation_bytes }),
-        None => {
-            release_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes);
-            release_local_vram(allocation_bytes);
-            return None;
-        }
+    let Some(mut shadow) = mapped_local_shadow(&host, start, len, len, true, true) else {
+        release_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes);
+        return None;
     };
-    // The L0 resource is CPU staging only. It is created after the local
-    // shader-visible resource succeeds, so failure cannot leave an L0-only
-    // by-address shadow behind.
-    let (staging, data) = match host.shared_buffer(len) {
-        Some(staging) => staging,
-        None => {
-            release_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes);
-            drop(reservation);
-            return None;
-        }
-    };
-    BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-    LOCAL_WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-    let card = Some(Card {
-        staging: staging.clone(),
-        before: Mutex::default(),
-        before_allocation_bytes: AtomicU64::new(0),
-        dirty: Mutex::default(),
-        sent: Mutex::default(),
-        touched: Default::default(),
-        size: len,
-        allocation_bytes: len,
-        local_vram_reservations: Mutex::default(),
-        local_vram: true,
+    crate::host::name(&shadow.buffer, || {
+        format!("title memory {start:#x}+{len:#x} by address GPU_UPLOAD local")
     });
-    let (buffer, local_vram_reservation) = (buffer, Some(reservation));
-
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.by_address_card = card.is_some();
-    shadow.by_address_card_reserved_bytes = if card.is_some() { allocation_bytes } else { 0 };
-    shadow.local_vram_reservation = local_vram_reservation;
+    BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    shadow.by_address_card = true;
+    shadow.by_address_card_reserved_bytes = allocation_bytes;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.carded() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-    }
-    Some(shadow)
+    Some(Arc::new(shadow))
 }
-
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
@@ -6558,23 +6437,27 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// Local bytes held by an exact-view shadow, including the optional
 /// GPU-side before/hash twin for views declared writable.
 fn exact_local_allocation_bytes(shadow: &Shadow) -> u64 {
-    shadow.card.as_ref().map_or(0, |card| {
-        card.local_vram_reservations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .fold(0u64, |total, reservation| total.saturating_add(reservation.bytes))
-    })
+    if shadow.mapped {
+        shadow.mapped_allocation_bytes
+    } else {
+        shadow.card.as_ref().map_or(0, |card| {
+            card.local_vram_reservations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .fold(0u64, |total, reservation| total.saturating_add(reservation.bytes))
+        })
+    }
 }
 
-/// CPU-visible L0 staging bytes held by an exact-view shadow.
-fn exact_l0_allocation_bytes(shadow: &Shadow) -> u64 {
-    shadow.card.as_ref().map_or(0, |card| card.size)
+/// Exact-view shadows do not retain L0 staging allocations.
+fn exact_l0_allocation_bytes(_shadow: &Shadow) -> u64 {
+    0
 }
 
-/// Remove idle exact-view resources when local VRAM or shared L0 pressure
-/// requires it. Descriptor/list references pin the shadow; only map-only
-/// entries whose GPU resource has no other COM references are eligible.
+/// Remove idle exact-view resources when local VRAM pressure requires it.
+/// Descriptor/list references pin the shadow; only map-only entries whose
+/// GPU resource has no other COM references are eligible.
 fn exact_let_go_idle(idle_ms: u64, local_release: u64, shared_pressure: bool) -> Vec<Arc<Shadow>> {
     const IDLE_FRAMES: u64 = 4;
     if local_release == u64::MAX && !shared_pressure {
@@ -6704,8 +6587,8 @@ fn exact_bytes_fit(live: u64, requested: u64, budget: u64) -> bool {
 /// colour-bake parameter blocks among them and gives each a copy of its
 /// own bytes, as here).
 ///
-/// The copy is brought up to date and written back like any other (a list
-/// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
+/// The mapped local resource is brought up to date and written back like
+/// any other shadow. Kept by
 /// (start, bytes) for as long as a list or a slot holds it; of the others,
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
@@ -6769,61 +6652,39 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         );
         return None;
     }
-    // Admit the shader-visible resource before allocating its CPU mirror.
-    // A failed mirror allocation rolls back the local-VRAM reservation.
-    let card_copy = card_copy_required(cards(), allocation_bytes, card_limits().0, card_all());
-    // An exact-range shadow is shader-visible. If it cannot be backed by a
-    // locally admitted card resource, refuse the view; never bind its CPU
-    // staging allocation directly as the shader resource.
-    if !card_copy {
+    // Exact views are persistent shader-visible allocations too. Keep
+    // them in local GPU_UPLOAD memory, never in a second non-local mirror.
+    let Some(host) = host() else {
+        return None;
+    };
+    if !host.mapped_card_memory() {
         return None;
     }
-    let Some((on_card, local_vram_reservation)) = card_for(allocation_bytes) else {
-        // Remember the miss so repeated descriptor construction for the same
-        // exact view does not keep retrying the same impossible allocation.
-        if let Some([budget, used, ..]) = host().and_then(|h| h.video_memory()) {
+    let Some(mut shadow) = mapped_local_shadow(
+        &host,
+        address,
+        len,
+        allocation_bytes,
+        false,
+        true,
+    ) else {
+        // Suppress duplicate attempts while local budget pressure remains.
+        if let Some([budget, used, ..]) = host.video_memory() {
             EXACT_REFUSED.lock().unwrap_or_else(|e| e.into_inner())
                 .insert((address, len), (budget, used, now.saturating_add(LATELY)));
         }
         return None;
     };
-    let Some(host) = host() else {
-        discard_card_allocation(allocation_bytes, local_vram_reservation);
-        return None;
-    };
-    let Some((staging, data)) = host.shared_buffer(allocation_bytes) else {
-        discard_card_allocation(allocation_bytes, local_vram_reservation);
-        return None;
-    };
-    crate::host::name(&staging, || format!("title view {address:#x}+{len:#x} CPU staging"));
-    crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x} on the card"));
-    let reserved_bytes = local_vram_reservation.as_ref().map_or(allocation_bytes, |r| r.bytes);
-    let (buffer, card) = (on_card, Some(Card {
-        staging,
-        before: Mutex::default(),
-        before_allocation_bytes: AtomicU64::new(0),
-        dirty: Mutex::default(),
-        sent: Mutex::default(),
-        touched: Default::default(),
-        size: allocation_bytes,
-        allocation_bytes: reserved_bytes,
-        local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
-        local_vram: true,
-    }));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    crate::host::name(&shadow.buffer, || {
+        format!("title view {address:#x}+{len:#x} GPU_UPLOAD local")
+    });
     shadow.exact_view_bytes = allocation_bytes;
-    shadow.card = card;
     EXACT_LIVE_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
     let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-    }
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)
+    Some(shadow)    Some(shadow)
 }
 
 /// Copies of single views' bytes made since the start.
