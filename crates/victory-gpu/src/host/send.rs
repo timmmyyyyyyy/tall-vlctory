@@ -30,9 +30,9 @@ pub(super) fn own() -> bool {
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
-/// Upload payloads do not need power-of-two capacity. Round to D3D12's
-/// 4 MiB working granularity instead of potentially doubling a large L0
-/// allocation for a payload just over a power-of-two boundary.
+/// Upload payloads do not need power-of-two capacity. Round to a 4 MiB
+/// reuse granularity instead of potentially doubling a large L0 allocation
+/// for a payload just over a power-of-two boundary.
 fn send_allocation_size(requested: u64) -> u64 {
     const MIN: u64 = 8 << 20;
     const GRANULARITY: u64 = 4 << 20;
