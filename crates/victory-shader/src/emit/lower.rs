@@ -8007,7 +8007,30 @@ impl<'a> Lower<'a> {
                     p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
                 })
         };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
+        // A compute table CBV's buffer loads are still CBV reads even though
+        // the DXIL lowering represents them with a raw-buffer operation.
+        // Do not redirect those loads to the renderer-port raw twin.
+        let compute_table_cbv = self.x.native.stage == HwStage::Cs
+            && src.leaves().iter().all(|leaf| {
+                let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                    return false;
+                };
+                self.scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| {
+                        p.root == RootType::Table
+                            && self.x.native.used.iter().any(|u| {
+                                u.user_data == p.user_data && u.kind == ResourceType::Cbv
+                            })
+                    })
+            });
+        if first == 0
+            || sampler
+            || compute_table_cbv
+            || !matches!(props.0 & 0xFF, RAW | CONSTANT)
+            || !src.leaves().iter().all(picked)
+        {
             return (index, false);
         }
         let c = self.cur;
