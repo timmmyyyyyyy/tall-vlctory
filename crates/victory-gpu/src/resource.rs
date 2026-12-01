@@ -2015,7 +2015,7 @@ fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
 
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`). The
-/// texture floor is a priority allowance below the shared 85% local-memory
+/// texture floor is a priority allowance below the adapter-specific local-memory
 /// admission ceiling; above the floor, the normal `room_percent` threshold applies.
 /// `VICTORY_TEXTURE_BUDGET_MB` adds a texture-class cap but cannot bypass
 /// the adapter's local-memory headroom.
