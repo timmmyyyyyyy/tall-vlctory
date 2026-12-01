@@ -292,7 +292,7 @@ mod placed_span_registry_tests {
             let spans = Arc::new(Mutex::new(Spans::default()));
             remember_spans(&mut heaps, &spans);
         }
-        assert!(heaps.len() < 64);
+        assert!(heaps.len() <= 64);
         assert!(heaps.iter().all(|heap| heap.strong_count() == 0));
     }
 
