@@ -34,6 +34,42 @@ pub(crate) const MIN_PREFIX: u64 = 32 << 10;
 /// Bytes of levels kept in memory at most (the rest is read from the folder
 /// when asked).
 const KEPT: u64 = 4 << 30;
+/// Bound the optional asynchronous disk-store worker's in-memory backlog.
+const JOB_QUEUE_CAPACITY: usize = 2;
+const JOB_BYTES_LIMIT: u64 = 256 << 20;
+static JOB_BYTES_PENDING: AtomicU64 = AtomicU64::new(0);
+static JOBS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Reserve space for a pending store job before making its private copy.
+/// Two times the tiled size covers the input copy and detiled result while the
+/// worker writes it; the permit is released after the disk write completes.
+fn reserve_job_bytes_with(pending: &AtomicU64, requested: u64, limit: u64) -> bool {
+    let mut current = pending.load(Relaxed);
+    loop {
+        let Some(next) = current.checked_add(requested) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match pending.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+            Ok(()) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn reserve_job_bytes(requested: u64) -> bool {
+    reserve_job_bytes_with(&JOB_BYTES_PENDING, requested, JOB_BYTES_LIMIT)
+}
+
+struct JobBudget(u64);
+
+impl Drop for JobBudget {
+    fn drop(&mut self) {
+        JOB_BYTES_PENDING.fetch_sub(self.0, Relaxed);
+    }
+}
 
 /// A texture's shape: width, height, format, levels.
 pub(crate) type Shape = [u32; 4];
@@ -58,7 +94,7 @@ struct Store {
     index: Mutex<HashMap<Key, Entry>>,
     kept: Mutex<HashMap<u128, Arc<Vec<u8>>>>,
     kept_bytes: AtomicU64,
-    jobs: Mutex<mpsc::Sender<Job>>,
+    jobs: Mutex<mpsc::SyncSender<Job>>,
     /// Contents given to it this run (digests of whole textures).
     seen: Mutex<std::collections::HashSet<u128>>,
 }
@@ -172,7 +208,7 @@ fn store() -> Option<&'static Store> {
                 keys = index.len(),
                 "texture store: larger levels kept from earlier runs (VICTORY_TEXTURE_STORE)"
             );
-            let (send, receive) = mpsc::channel::<Job>();
+            let (send, receive) = mpsc::sync_channel::<Job>(JOB_QUEUE_CAPACITY);
             let to = folder.clone();
             std::thread::Builder::new()
                 .name("texture store".into())
@@ -187,7 +223,7 @@ fn store() -> Option<&'static Store> {
                         let Some(store) = store() else {
                             continue;
                         };
-                        let Some((blob, bytes, keys)) = kept(store, job) else {
+                        let Some((blob, bytes, keys, _budget)) = kept(store, job) else {
                             continue;
                         };
                         let path = to.join(format!("{blob:032x}.lv"));
@@ -247,8 +283,27 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
         return;
     }
-    let job = Job { shape, layout: layout.clone(), tiled: tiled.to_vec(), parts, blob };
-    let _ = store.jobs.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+    // This store is optional background work. Never block the submission
+    // thread or let a slow disk accumulate full texture copies in system RAM.
+    let requested = (tiled.len() as u64).saturating_mul(2);
+    if !reserve_job_bytes(requested) {
+        JOBS_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
+    let job = Job {
+        shape,
+        layout: layout.clone(),
+        tiled: tiled.to_vec(),
+        parts,
+        blob,
+        _budget: JobBudget(requested),
+    };
+    match store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_job) | mpsc::TrySendError::Disconnected(_job)) => {
+            JOBS_SKIPPED.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// A texture to keep ([`keep`]).
@@ -258,12 +313,16 @@ struct Job {
     tiled: Vec<u8>,
     parts: Vec<(u64, u32, u32)>,
     blob: u128,
+    _budget: JobBudget,
 }
 
 /// [`keep`]'s work, on the store's thread: the levels detiled as the host
 /// lays them out, the keys, memory, and what goes to the folder.
-fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>)> {
-    let Job { shape, layout, tiled, parts, blob } = job;
+fn kept(
+    store: &Store,
+    job: Job,
+) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>, JobBudget)> {
+    let Job { shape, layout, tiled, parts, blob, _budget } = job;
     let keys = key_levels(&layout, shape[3]);
     let &(top, _) = keys.iter().max_by_key(|(k, _)| *k)?;
     let end = parts.get(top as usize)?.0 as usize;
@@ -295,7 +354,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
     }
     cache_blob(&store.kept, &store.kept_bytes, blob, bytes.clone(), KEPT);
     STATS[1].fetch_add(1, Relaxed);
-    Some((blob, bytes, entries))
+    Some((blob, bytes, entries, _budget))
 }
 
 /// The larger levels of a texture of `shape` first viewed from `level`,
@@ -330,10 +389,11 @@ pub(crate) fn line() -> Option<String> {
     Some(format!(
         "texture store (VICTORY_TEXTURE_STORE), since the start: {at_start} keys from earlier runs, {kept} textures kept \
          ({} MB written, {} MB held in memory), {asked} first views from a smaller level asked, {found} found ({read} read \
-         from the folder), {} host copies made whole from it",
+         from the folder), {} host copies made whole from it, {} background jobs skipped to cap RAM",
         written >> 20,
         store.kept_bytes.load(Relaxed) >> 20,
-        PREFILLED.load(Relaxed)
+        PREFILLED.load(Relaxed),
+        JOBS_SKIPPED.load(Relaxed)
     ))
 }
 
@@ -343,6 +403,18 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_job_admission_is_bounded_and_releases_pending_bytes() {
+        let pending = AtomicU64::new(0);
+        assert!(reserve_job_bytes_with(&pending, 80, 100));
+        assert!(reserve_job_bytes_with(&pending, 20, 100));
+        assert!(!reserve_job_bytes_with(&pending, 1, 100));
+        assert_eq!(pending.load(Relaxed), 100);
+        pending.fetch_sub(20, Relaxed);
+        assert!(reserve_job_bytes_with(&pending, 20, 100));
+        assert!(!reserve_job_bytes_with(&pending, u64::MAX, 100));
+    }
 
     #[test]
     fn cache_blob_counts_each_blob_once_and_never_exceeds_its_budget() {
