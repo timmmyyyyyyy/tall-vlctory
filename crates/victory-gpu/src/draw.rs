@@ -2393,7 +2393,9 @@ impl State {
         // the budget after their submissions finish. Release them before
         // refusing texture uploads, then sample admission again.
         if !room && memory.is_some() {
-            crate::host::trim_spare_chunks();
+            if crate::host::local_memory_pressured(memory) {
+                crate::host::trim_spare_chunks();
+            }
             // Empty texture-pool heaps are another idle local-VRAM cache.
             // Reclaim them using the post-trim sample before refusing uploads.
             memory = crate::host::host().and_then(|h| h.video_memory());
