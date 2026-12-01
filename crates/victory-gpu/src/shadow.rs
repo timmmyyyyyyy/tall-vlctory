@@ -6099,9 +6099,7 @@ fn exact_bytes_fit(live: u64, requested: u64, budget: u64) -> bool {
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
+    /// How many asks an idle copy stays for before it can be pruned.
     const LATELY: u64 = 512;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
