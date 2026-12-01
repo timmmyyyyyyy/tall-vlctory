@@ -260,11 +260,93 @@ struct Aside {
     fence: ID3D12Fence,
     event: windows::Win32::Foundation::HANDLE,
     value: u64,
+    /// Fence value currently registered on the auto-reset event. Retained
+    /// across timeouts so the same pending notification is not registered twice.
+    wait_value: Option<u64>,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
 // SAFETY: D3D12 objects are free-threaded, the event is waited on by one
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
+
+fn mapped_fence_reached(completed: u64, target: u64) -> bool {
+    // D3D12 reports UINT64_MAX when the device has been removed; it is not
+    // a completed fence value.
+    completed != u64::MAX && completed >= target
+}
+
+fn wait_mapped_fence(
+    device: &ID3D12Device,
+    aside: &mut Aside,
+    started: std::time::Instant,
+) -> windows::core::Result<()> {
+    let completed = unsafe { aside.fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        unsafe { device.GetDeviceRemovedReason()?; }
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(0x8000_4005u32 as i32),
+            "the device was removed while waiting for card-memory mapping",
+        ));
+    }
+    if mapped_fence_reached(completed, aside.value) {
+        aside.wait_value = None;
+        return Ok(());
+    }
+    if aside.wait_value != Some(aside.value) {
+        unsafe { aside.fence.SetEventOnCompletion(aside.value, aside.event)?; }
+        aside.wait_value = Some(aside.value);
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(
+                fence_value = aside.value,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "timed out waiting for the new card-memory mapping"
+            );
+            return Err(windows::core::Error::new(
+                windows::core::HRESULT(0x8007_05b4u32 as i32),
+                "timed out waiting for the card-memory mapping",
+            ));
+        }
+        let timeout = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+        let waited = unsafe { WaitForSingleObject(aside.event, timeout) };
+        let completed = unsafe { aside.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            unsafe { device.GetDeviceRemovedReason()?; }
+            return Err(windows::core::Error::new(
+                windows::core::HRESULT(0x8000_4005u32 as i32),
+                "the device was removed while waiting for card-memory mapping",
+            ));
+        }
+        if mapped_fence_reached(completed, aside.value) {
+            aside.wait_value = None;
+            return Ok(());
+        }
+        if waited.0 == 0 {
+            // The event can still be signaled by an earlier fence value.
+            // A wake is not proof that this value has completed.
+            continue;
+        }
+        if waited.0 == 258 {
+            tracing::warn!(
+                fence_value = aside.value,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "timed out waiting for the new card-memory mapping"
+            );
+            return Err(windows::core::Error::new(
+                windows::core::HRESULT(0x8007_05b4u32 as i32),
+                "timed out waiting for the card-memory mapping",
+            ));
+        }
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(0x8000_4005u32 as i32),
+            "failed waiting for the card-memory mapping event",
+        ));
+    }
+}
 
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
@@ -319,32 +401,26 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
                 value: 0,
+                wait_value: None,
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        // A previous timeout leaves its notification registered. Finish that
+        // submission before reusing the command list or issuing another probe.
+        wait_mapped_fence(device, a, started)?;
+        let next = a.value.checked_add(1).ok_or_else(|| {
+            windows::core::Error::new(
+                windows::core::HRESULT(0x8000_4005u32 as i32),
+                "card-memory mapping fence exhausted",
+            )
+        })?;
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            // A stalled copy queue must not pin the caller forever. The
-            // ASIDE lock and its resources remain live on timeout, so a later
-            // call can safely observe the same fence and wait again.
-            let waited = WaitForSingleObject(a.event, 250);
-            if waited.0 != 0 {
-                tracing::warn!(
-                    wait_result = waited.0,
-                    fence_value = a.value,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "timed out waiting for the new card-memory mapping"
-                );
-                return Err(windows::core::Error::new(
-                    windows::core::HRESULT(0x8007_05b4u32 as i32),
-                    "timed out waiting for the card-memory mapping",
-                ));
-            }
-        }
+        a.queue.Signal(&a.fence, next)?;
+        // Advance only after Signal succeeds. If it fails, a later successful
+        // signal on this same queue also covers this submission.
+        a.value = next;
+        wait_mapped_fence(device, a, started)?;
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -12714,5 +12790,18 @@ mod refresh_range_coalescing_tests {
         assert_eq!(refresh_gaps(&mut covered, 10, 20), [(10, 20)]);
         assert!(refresh_gaps(&mut covered, 5, 15).is_empty());
         assert_eq!(covered, BTreeMap::from([(0, 20)]));
+    }
+}
+
+#[cfg(test)]
+mod mapped_fence_tests {
+    use super::mapped_fence_reached;
+
+    #[test]
+    fn mapping_event_wake_requires_the_requested_fence_value() {
+        assert!(!mapped_fence_reached(4, 5));
+        assert!(mapped_fence_reached(5, 5));
+        assert!(mapped_fence_reached(6, 5));
+        assert!(!mapped_fence_reached(u64::MAX, 5));
     }
 }
