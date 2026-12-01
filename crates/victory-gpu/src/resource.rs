@@ -2967,7 +2967,7 @@ fn host_texture_as(
         Some(crate::shadow::reserve_local_allocation_with_headroom(
             host.video_memory(),
             info.SizeInBytes,
-            if fills(desc) { targets_room_kept() } else { 0 },
+            if fills(desc) { crate::shadow::protected_local_vram_headroom() } else { 0 },
         )?)
     };
     let mut texture: Option<ID3D12Resource> = None;
