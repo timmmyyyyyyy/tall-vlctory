@@ -616,7 +616,10 @@ pub(crate) fn shared_memory_pressured(
     let Some(limit) = host_visible_memory_limit(budget, total_physical, uma) else {
         return false;
     };
-    u128::from(used) * 100 >= limit * 85
+    // Match admission accounting while CREATE_NOT_RESIDENT allocations are
+    // being made and DXGI CurrentUsage has not caught up yet.
+    let pending = NON_LOCAL_PENDING.load(Ordering::Relaxed);
+    u128::from(used.saturating_add(pending)) * 100 >= limit * 85
 }
 
 /// The number of the newest submission begun, and of the newest of which all
