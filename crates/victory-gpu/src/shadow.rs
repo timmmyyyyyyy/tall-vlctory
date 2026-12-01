@@ -425,9 +425,9 @@ static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Live device-local bytes reserved by by-address shadows.
 static BY_ADDRESS_CARD_USED: AtomicU64 = AtomicU64::new(0);
 
-/// The by-address shadow is a GPU_UPLOAD resource in adapter-local memory.
-/// Keep the default arena working set bounded; users may tune it with
-/// VICTORY_MEMORY_CARD_MB.
+/// By-address shadows use a local DEFAULT/UAV resource plus separately
+/// admitted CPU-readable L0 writeback staging. Keep the default arena working
+/// set bounded; users may tune it with VICTORY_MEMORY_CARD_MB.
 fn by_address_local_budget_bytes(override_mb: Option<u64>) -> u64 {
     override_mb.unwrap_or(4096).saturating_mul(1 << 20)
 }
