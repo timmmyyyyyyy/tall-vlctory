@@ -434,7 +434,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             let reservation = crate::shadow::reserve_local_allocation_with_headroom(
                 host.video_memory(),
                 info.SizeInBytes,
-                crate::resource::targets_room_kept(),
+                crate::shadow::protected_local_vram_headroom(),
             )?;
             let (from, data) = host.upload_buffer(256)?;
             // SAFETY: the buffer's mapping; plain creation and recording,
