@@ -1116,11 +1116,28 @@ impl TextureQueue {
 
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
     fn all_due(&self, frame: u64) -> Due {
+        self.all_due_and_census(frame).0
+    }
+
+    /// Collect due slots and the frame census in one pass. Both values are
+    /// consumed together by the submission path; walking the entire queue
+    /// twice needlessly doubles its per-frame bookkeeping work.
+    fn all_due_and_census(&self, frame: u64) -> (Due, [u64; 5]) {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+        let mut census = [self.slots.len() as u64, 0, 0, 0, 0];
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                census[3] += 1;
+            } else if w.looks > 0 {
+                census[2] += 1;
+            }
+            if w.due <= frame {
+                due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                census[1] += 1;
+                census[4] = census[4].max(frame.saturating_sub(w.written));
+            }
         }
-        due
+        (due, census)
     }
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
@@ -1245,19 +1262,7 @@ impl TextureQueue {
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
-        }
-        c
+        self.all_due_and_census(frame).1
     }
 }
 
@@ -1948,7 +1953,11 @@ impl HostHeap {
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            if max == 0 {
+                (Due::default(), textures.census(frame))
+            } else {
+                textures.all_due_and_census(frame)
+            }
         };
         (TextureQueue::in_order(due, max), census)
     }
