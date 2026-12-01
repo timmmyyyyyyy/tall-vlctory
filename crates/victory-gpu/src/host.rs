@@ -11093,7 +11093,7 @@ fn host_ram_allocation_fits(
     requested <= physical_headroom && requested <= commit_headroom
 }
 
-const DISCRETE_L0_STAGING_LIMIT: u64 = 1 << 30;
+const DISCRETE_L0_STAGING_LIMIT: u64 = 2_560 << 20;
 
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
     if budget == 0 || total_physical == 0 {
@@ -13019,14 +13019,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 
     #[test]
-    fn discrete_non_local_memory_is_only_a_small_staging_budget() {
+    fn discrete_non_local_memory_has_a_bounded_2_5_gib_staging_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        // Even on a 64 GiB host, discrete L0 staging cannot grow with RAM.
-        assert!(super::host_visible_memory_fits(16 * GIB, 512 * MIB, 512 * MIB, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(16 * GIB, 512 * MIB, 512 * MIB + 1, 64 * GIB, false));
-        assert!(super::host_visible_memory_fits(16 * GIB, 0, GIB, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(16 * GIB, 0, GIB + 1, 64 * GIB, false));
+        // Even on a 64 GiB host, discrete L0 staging is capped independently of
+        // the much larger DXGI non-local budget.
+        let cap = 2_560 * MIB;
+        assert!(super::host_visible_memory_fits(16 * GIB, 1_536 * MIB, 1_024 * MIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(16 * GIB, 1_536 * MIB, 1_024 * MIB + 1, 64 * GIB, false));
+        assert!(super::host_visible_memory_fits(16 * GIB, 0, cap, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(16 * GIB, 0, cap + 1, 64 * GIB, false));
         // DXGI's process budget can impose a lower ceiling than our cap.
         assert!(super::host_visible_memory_fits(512 * MIB, 0, 460 * MIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(512 * MIB, 0, 461 * MIB, 64 * GIB, false));
@@ -13139,19 +13141,19 @@ mod shared_memory_pressure_tests {
     use super::shared_memory_pressured;
 
     #[test]
-    fn discrete_shared_pressure_uses_the_one_gib_l0_cap_not_dxgi_budget() {
+    fn discrete_shared_pressure_uses_the_2_5_gib_l0_cap_not_dxgi_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        // The 1 GiB discrete L0 cap is tighter than a 32 GiB DXGI
+        // The 2.5 GiB discrete L0 cap is tighter than a 32 GiB DXGI
         // non-local budget. Below 85% of that cap there is no pressure.
         assert!(!shared_memory_pressured(
-            Some([16 * GIB, 15 * GIB, 32 * GIB, 800 * MIB]),
+            Some([16 * GIB, 15 * GIB, 32 * GIB, 2_175 * MIB]),
             64 * GIB,
             false,
         ));
-        // The pressure watermark is 85% of the effective 1 GiB cap.
+        // The pressure watermark is 85% of the effective 2.5 GiB cap.
         assert!(shared_memory_pressured(
-            Some([16 * GIB, 2 * GIB, 32 * GIB, 871 * MIB]),
+            Some([16 * GIB, 2 * GIB, 32 * GIB, 2_176 * MIB]),
             64 * GIB,
             false,
         ));
