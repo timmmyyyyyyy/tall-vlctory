@@ -619,26 +619,32 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Largest 64 KiB-aligned copy whose piece indices and byte offsets fit
+/// CARD_COMPARE's 32-bit arithmetic, including the extra piece when the
+/// title allocation starts at the end of a 64 KiB page.
+const CARD_COMPARE_MAX_BYTES: u64 = 0xFFFE_0000;
+
+fn card_compare_size_supported(size: u64) -> bool {
+    size <= CARD_COMPARE_MAX_BYTES
+}
+
 /// Whether a shader-visible title-buffer copy must be device-local.
-/// When this is true, falling back to the CPU-visible L0 staging resource
-/// would put the GPU's working set over the bus and defeat the card-copy path.
+/// Unsupported compare sizes are still required to be local: their caller
+/// will refuse the allocation rather than silently exposing L0 to shaders.
 fn card_copy_required(cards_enabled: bool, size: u64, least: u64, all: bool) -> bool {
-    // `card_for` cannot create a device-local copy at or above 1 GiB.
-    // Such buffers must retain the L0 fallback even when they exceed the
-    // ordinary size threshold or VICTORY_CARD_ALL is enabled.
-    cards_enabled && size < (1 << 30) && (size >= least || all)
+    cards_enabled && (size >= least || all)
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
-/// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
+/// [`card_limits`] and the safe 32-bit compare range, and the host has
+/// what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<(ID3D12Resource, Option<LocalVramReservation>)> {
     let there = card_room_for(size);
     if let Some((buffer, reservation)) = there {
         return Some((buffer, Some(reservation)));
     }
-    if !card_all() || size >= 1 << 30 {
+    if !card_compare_size_supported(size) {
         return None;
     }
     // Do not turn an optional card copy into shader-visible L0 memory when
@@ -677,7 +683,7 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if size < least || !card_compare_size_supported(size) {
         return None;
     }
     let host = host()?;
@@ -6291,7 +6297,7 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod exact_shadow_admission_tests {
-    use super::{card_copy_required, exact_bytes_fit};
+    use super::{card_compare_size_supported, card_copy_required, exact_bytes_fit};
 
     #[test]
     fn exact_shadows_obey_live_byte_budget() {
@@ -6301,14 +6307,29 @@ mod exact_shadow_admission_tests {
     }
 
     #[test]
+    fn card_compare_supports_the_largest_safe_32_bit_buffer() {
+        const PIECE: u64 = 64 << 10;
+        assert_eq!(CARD_COMPARE_MAX_BYTES, 0xFFFE_0000);
+        assert!(card_compare_size_supported(CARD_COMPARE_MAX_BYTES));
+        assert!(!card_compare_size_supported(CARD_COMPARE_MAX_BYTES + PIECE));
+        assert!(!card_compare_size_supported(1 << 32));
+        // A maximally skewed title address consumes one extra 64 KiB piece.
+        let span = super::card_span_of((PIECE - 1) as usize, 0, CARD_COMPARE_MAX_BYTES as usize);
+        assert_eq!(span.pieces, u32::MAX / PIECE as u32);
+        assert!(span.first + span.pieces - 1 < u16::MAX as u32);
+        let last_piece = span.first + span.pieces - 1;
+        assert_eq!((last_piece + 1) * PIECE as u32, 0xFFFF_0000);
+    }
+
+    #[test]
     fn eligible_title_shadows_require_device_local_memory() {
         assert!(card_copy_required(true, 64, 0, false));
         assert!(!card_copy_required(false, 64, 0, false));
         assert!(!card_copy_required(true, 63, 64, false));
         assert!(card_copy_required(true, 1, 64, true));
-        assert!(!card_copy_required(true, 1 << 30, 64, false));
-        assert!(!card_copy_required(true, 1 << 30, 64, true));
-        assert!(!card_copy_required(true, (1 << 30) + 1, 64, false));
+        assert!(card_copy_required(true, 1 << 30, 64, false));
+        assert!(card_copy_required(true, 1 << 30, 64, true));
+        assert!(card_copy_required(true, (1 << 30) + 1, 64, false));
     }
 }
 
