@@ -2394,7 +2394,10 @@ pub(crate) fn trim_spare_chunks() {
     let batches = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
     drop(batches);
     crate::list::trim_idle();
+    // The send cache has separate local-VRAM and L0 variants; exactly one
+    // applies for the configured backing mode.
     send::trim_local_spare();
+    send::trim_shared_spare();
     upq::trim_spare();
 }
 
