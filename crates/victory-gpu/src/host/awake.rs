@@ -109,7 +109,7 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
     let reservation = crate::shadow::reserve_local_allocation_with_headroom(
         host.video_memory(),
         allocation_bytes,
-        crate::resource::targets_room_kept(),
+        crate::shadow::protected_local_vram_headroom(),
     )?;
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (device, ended) = (device.clone(), stop.clone());
