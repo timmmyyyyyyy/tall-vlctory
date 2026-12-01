@@ -978,10 +978,10 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// Other adapters retain the conservative 85% admission watermark.
 pub(crate) fn local_vram_admission_percent() -> u64 {
     const GIB: u64 = 1 << 30;
-    if host().is_some_and(|h| h.dedicated_vram >= 15 * GIB && h.dedicated_vram < 17 * GIB) {
+    if host().is_some_and(|h| (15 * GIB..17 * GIB).contains(&h.dedicated_vram)) {
         100
     } else {
-        85
+        crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT
     }
 }
 
@@ -10508,17 +10508,16 @@ impl Host {
             dedicated_vram,
         );
         static LOGGED_16_GIB_BUDGET: AtomicBool = AtomicBool::new(false);
-        if let (Some(memory), Some(dxgi)) = (memory, own) {
-            if memory[0] != dxgi.Budget
-                && !LOGGED_16_GIB_BUDGET.swap(true, Ordering::Relaxed)
-            {
-                tracing::info!(
-                    dxgi_budget_mb = dxgi.Budget >> 20,
-                    admission_budget_mb = memory[0] >> 20,
-                    dedicated_vram_mb = dedicated_vram >> 20,
-                    "using the 15.5 GiB local-VRAM admission budget for a 16 GiB card"
-                );
-            }
+        if let (Some(memory), Some(dxgi)) = (memory, own)
+            && memory[0] != dxgi.Budget
+            && !LOGGED_16_GIB_BUDGET.swap(true, Ordering::Relaxed)
+        {
+            tracing::info!(
+                dxgi_budget_mb = dxgi.Budget >> 20,
+                admission_budget_mb = memory[0] >> 20,
+                dedicated_vram_mb = dedicated_vram >> 20,
+                "using the 15.5 GiB local-VRAM admission budget for a 16 GiB card"
+            );
         }
         memory
     }
