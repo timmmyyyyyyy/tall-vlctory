@@ -426,7 +426,7 @@ static BY_ADDRESS_CARD_USED: AtomicU64 = AtomicU64::new(0);
 /// working set bounded; users who have measured sufficient non-local
 /// headroom can raise it explicitly with VICTORY_MEMORY_CARD_MB.
 fn by_address_card_budget_bytes(override_mb: Option<u64>) -> u64 {
-    override_mb.unwrap_or(512).saturating_mul(1 << 20)
+    override_mb.unwrap_or(4096).saturating_mul(1 << 20)
 }
 
 #[cfg(test)]
@@ -435,7 +435,7 @@ mod by_address_budget_limit_tests {
 
     #[test]
     fn by_address_mirror_budget_defaults_to_half_gib_and_override_is_saturating() {
-        assert_eq!(by_address_card_budget_bytes(None), 512 << 20);
+        assert_eq!(by_address_card_budget_bytes(None), 4096 << 20);
         assert_eq!(by_address_card_budget_bytes(Some(0)), 0);
         assert_eq!(by_address_card_budget_bytes(Some(1024)), 1024 << 20);
         assert_eq!(by_address_card_budget_bytes(Some(u64::MAX)), u64::MAX);
