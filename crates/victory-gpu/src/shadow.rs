@@ -6100,15 +6100,13 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let allocation_bytes = len.next_multiple_of(256);
     let budget = exact_budget_bytes();
-    if map.len() >= MANY
-        || !exact_bytes_fit(EXACT_LIVE_BYTES.load(Ordering::Relaxed), allocation_bytes, budget)
-    {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
+    // Prune idle exact-view copies on every cache miss, not only after
+    // the map reaches MANY entries or the byte budget is already exhausted.
+    // Otherwise a small, continuously reused set of ring-buffer addresses
+    // can keep stale device-local allocations alive indefinitely.
+    map.retain(|_, (shadow, used)| {
+        Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+    });
     let live = EXACT_LIVE_BYTES.load(Ordering::Relaxed);
     if !exact_bytes_fit(live, allocation_bytes, budget) {
         tracing::warn!(
