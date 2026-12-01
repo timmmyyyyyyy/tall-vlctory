@@ -755,60 +755,70 @@ fn full_card_pass() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
 }
 
-/// Shared per-frame staging budget for concurrent heap-texture passes.
-///
-/// Frame transitions and byte charges must be serialized together. Separate
-/// FRAME.swap/SPENT.store atomics allowed a late pass from the previous frame
-/// to reset the next frame's budget after it had already started.
-#[derive(Default)]
-struct TextureStageBudget {
-    frame: Option<u64>,
-    spent: u64,
+/// A frame-scoped byte or time budget shared by concurrent recording threads.
+/// Only frame transitions take the mutex; per-slot checks and charges stay atomic.
+struct FrameBudget {
+    frame: std::sync::atomic::AtomicU64,
+    spent: AtomicU64,
+    reset: std::sync::Mutex<()>,
 }
 
-impl TextureStageBudget {
-    fn advance(&mut self, frame: u64) {
-        if self.frame.is_none_or(|current| frame > current) {
-            self.frame = Some(frame);
-            self.spent = 0;
+impl FrameBudget {
+    const fn new() -> Self {
+        Self {
+            frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            spent: AtomicU64::new(0),
+            reset: std::sync::Mutex::new(()),
         }
     }
 
-    fn spent(&mut self, frame: u64) -> u64 {
-        self.advance(frame);
-        self.spent
+    fn advance(&self, frame: u64) {
+        let current = self.frame.load(Ordering::Acquire);
+        if current != u64::MAX && frame <= current {
+            return;
+        }
+        let _reset = self.reset.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.frame.load(Ordering::Relaxed);
+        if current == u64::MAX || frame > current {
+            self.spent.store(0, Ordering::Relaxed);
+            self.frame.store(frame, Ordering::Release);
+        }
     }
 
-    fn charge(&mut self, frame: u64, bytes: u64) {
+    fn spent(&self, frame: u64) -> u64 {
         self.advance(frame);
-        self.spent = self.spent.saturating_add(bytes);
+        self.spent.load(Ordering::Relaxed)
+    }
+
+    fn charge(&self, frame: u64, bytes: u64) {
+        self.advance(frame);
+        self.spent.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
-static TEXTURE_STAGE_BUDGET: std::sync::Mutex<TextureStageBudget> =
-    std::sync::Mutex::new(TextureStageBudget { frame: None, spent: 0 });
+static TEXTURE_STAGE_BUDGET: FrameBudget = FrameBudget::new();
 
 fn texture_stage_spent(frame: u64) -> u64 {
-    TEXTURE_STAGE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).spent(frame)
+    TEXTURE_STAGE_BUDGET.spent(frame)
 }
 
 fn texture_stage_charge(frame: u64, bytes: u64) {
-    TEXTURE_STAGE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).charge(frame, bytes);
+    TEXTURE_STAGE_BUDGET.charge(frame, bytes);
 }
 
 #[cfg(test)]
-mod texture_stage_budget_tests {
-    use super::TextureStageBudget;
+mod frame_budget_tests {
+    use super::FrameBudget;
 
     #[test]
-    fn late_previous_frame_pass_cannot_reset_current_budget() {
-        let mut budget = TextureStageBudget::default();
+    fn late_previous_frame_cannot_reset_current_budget() {
+        let budget = FrameBudget::new();
         budget.charge(10, 100);
         assert_eq!(budget.spent(10), 100);
         assert_eq!(budget.spent(11), 0);
         budget.charge(11, 200);
-        // A pass that began in frame 10 but finishes late is conservatively
-        // charged to the current budget; it must not clear frame 11's bytes.
+        // A late charge from frame 10 is conservative: it may count against
+        // frame 11, but it must never clear frame 11's accumulated bytes.
         budget.charge(10, 50);
         assert_eq!(budget.spent(11), 250);
         assert_eq!(budget.spent(12), 0);
