@@ -1258,13 +1258,12 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-/// Keep a live WDDM margin even on 16 GiB adapters. The physical
-/// adapter ceiling leaves 512 MiB below dedicated capacity, but DXGI's
-/// per-process Budget can fall substantially below that ceiling while a
-/// title loads. Treating that dynamic budget as 100% allocatable allowed
-/// our reservations to consume the entire process budget, leaving no room
-/// for untracked driver/runtime allocations and causing local usage to run
-/// past the reported budget. Keep 5% of the live DXGI budget uncommitted.
+/// Use the full live DXGI budget on 15-17 GiB adapters. The physical
+/// adapter ceiling already leaves 512 MiB below dedicated capacity for
+/// Windows, the display, and driver allocations; applying another percentage
+/// reduction here double-counted safety margin and unnecessarily reduced the
+/// application's usable local-memory budget. DXGI's live Budget remains the
+/// hard ceiling and is never overridden.
 fn local_vram_admission_percent_for(dedicated_vram: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
@@ -1285,7 +1284,7 @@ mod local_vram_admission_tests {
     use super::local_vram_admission_percent_for;
 
     #[test]
-    fn sixteen_gib_adapters_preserve_live_wddm_budget_headroom() {
+    fn sixteen_gib_adapters_use_full_live_budget_with_physical_driver_reserve() {
         const GIB: u64 = 1 << 30;
         assert_eq!(local_vram_admission_percent_for(16 * GIB), 100);
         assert_eq!(local_vram_admission_percent_for(15 * GIB), 100);
