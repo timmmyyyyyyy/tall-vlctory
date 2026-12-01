@@ -785,28 +785,6 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The subset of window card-side bytes backed by adapter-local memory.
 static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Loose windows are shader-visible title memory and must never fall back
-/// to a system-memory mapping. If neither device-local path can provide one,
-/// refuse the window rather than silently binding shaders to L0.
-fn window_card_required() -> bool {
-    true
-}
-
-/// Roll back a local window allocation when its CPU staging side cannot be
-/// created. The reservation drop releases the shared local-VRAM ledger.
-fn discard_window_card_allocation(size: u64, reservation: Option<LocalVramReservation>) {
-    let allocation_bytes = reservation.as_ref().map_or(size, |r| r.bytes);
-    WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
-    LOCAL_WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-    drop(reservation);
-}
-
-/// A buffer in the card's memory for a window of `size` bytes, if it is to
-/// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReservation)>, ()> {
-    window_room_for(size)
-}
-
 /// The most bytes of windows outside buffers that lie in the card's memory
 /// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; one
 /// 30% of the adapter budget, clamped to 512 MiB–4 GiB by default, 0
@@ -899,69 +877,6 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         release_local_vram(allocation_bytes);
     }
     made.map(|(buffer, data)| (buffer, data, LocalVramReservation { bytes: allocation_bytes }))
-}
-
-/// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReservation)>, ()> {
-    let most = window_card_most();
-    if most == 0 || !cards() {
-        return Ok(None);
-    }
-    let Some(host) = host() else { return Ok(None) };
-    if !host.card_ready() {
-        return Ok(None);
-    }
-    let Some(allocation_bytes) = host.uav_allocation_size(size) else {
-        tracing::warn!(
-            size,
-            "D3D12 returned an invalid allocation size for a loose-window DEFAULT-heap buffer"
-        );
-        return Err(());
-    };
-    // A window outside the configured local-copy cap is not copied to L1.
-    // The caller may use the L0 path only when the explicit policy opt-out
-    // permits it; the default policy refuses the window instead.
-    let card_live = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
-    let mapped_live = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
-    let total_most = window_local_most();
-    if !window_card_cap_allows(card_live, allocation_bytes, most)
-        || !window_local_cap_allows(card_live, mapped_live, allocation_bytes, total_most)
-    {
-        return Ok(None);
-    }
-    let memory = host.video_memory();
-    if !reserve_local_vram(memory, allocation_bytes, 97, true) {
-        tracing::warn!(
-            requested_bytes = allocation_bytes,
-            logical_bytes = size,
-            local_budget_bytes = memory.map(|m| m[0]),
-            local_usage_bytes = memory.map(|m| m[1]),
-            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 97 / 100),
-            card_live_bytes = card_live,
-            mapped_live_bytes = mapped_live,
-            per_path_cap_bytes = most,
-            aggregate_cap_bytes = total_most,
-            "loose-window DEFAULT-heap allocation rejected by local-VRAM admission"
-        );
-        return Err(());
-    }
-    let live = WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
-    let mapped_live = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
-    if !window_card_cap_allows(live, allocation_bytes, most)
-        || !window_local_cap_allows(live, mapped_live, allocation_bytes, total_most)
-    {
-        WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
-        release_local_vram(allocation_bytes);
-        return Ok(None);
-    }
-    LOCAL_WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    let Some(buffer) = host.uav_buffer(size) else {
-        LOCAL_WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-        WINDOW_CARD_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
-        release_local_vram(allocation_bytes);
-        return Err(());
-    };
-    Ok(Some((buffer, LocalVramReservation { bytes: allocation_bytes })))
 }
 
 fn window_card_cap_allows(live: u64, requested: u64, cap: u64) -> bool {
@@ -6306,8 +6221,7 @@ mod exact_shadow_admission_tests {
 #[cfg(test)]
 mod window_card_admission_tests {
     use super::{
-        default_window_card_budget_bytes, window_card_cap_allows, window_card_required,
-        window_local_cap_allows,
+        default_window_card_budget_bytes, window_card_cap_allows, window_local_cap_allows,
     };
 
     #[test]
@@ -6322,13 +6236,6 @@ mod window_card_admission_tests {
         assert!(window_local_cap_allows(2, 2, 4, 8));
         assert!(!window_local_cap_allows(4, 4, 1, 8));
         assert!(!window_local_cap_allows(u64::MAX, 1, 0, u64::MAX));
-    }
-
-    #[test]
-    fn local_windows_are_required_by_default_when_local_copies_are_enabled() {
-        assert!(window_card_required(true, 512 << 20));
-        assert!(!window_card_required(false, 512 << 20));
-        assert!(!window_card_required(true, 0));
     }
 
     #[test]
