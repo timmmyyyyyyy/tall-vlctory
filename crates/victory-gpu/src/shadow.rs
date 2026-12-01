@@ -786,10 +786,12 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a loose window must have a device-local shader-visible resource.
-/// The mapped and copied paths share a local budget; L0 fallback is permitted
-/// only when both `VICTORY_CARD_WINDOWS_MB` and `VICTORY_WINDOWS_BAR_MB` are 0.
-fn window_card_required(cards_enabled: bool, most: u64) -> bool {
-    cards_enabled && most != 0
+/// A configured local-window budget is an explicit L1-only policy, regardless
+/// of whether the optional DEFAULT-heap copy feature is enabled. If neither
+/// local path can provide the resource, refuse it rather than binding shaders
+/// to title memory in L0.
+fn window_card_required(_cards_enabled: bool, most: u64) -> bool {
+    most != 0
 }
 
 /// Roll back a local window allocation when its CPU staging side cannot be
