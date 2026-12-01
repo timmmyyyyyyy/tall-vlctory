@@ -403,6 +403,12 @@ pub(crate) struct LocalVramReservation {
     bytes: u64,
 }
 
+impl LocalVramReservation {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 impl Drop for LocalVramReservation {
     fn drop(&mut self) {
         release_local_vram(self.bytes);
