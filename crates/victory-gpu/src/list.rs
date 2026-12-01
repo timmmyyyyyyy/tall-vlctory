@@ -434,7 +434,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
-            continue;
+            crate::host::fail(format_args!(
+                "submitted title command list has no host-side recording; refusing to omit its GPU commands"
+            ));
         };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
@@ -509,7 +511,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
             let Some(host) = (*list).host.replace(fresh) else {
-                continue;
+                crate::host::fail(format_args!(
+                    "submitted title command list has no host-side recording; refusing to omit its GPU commands"
+                ));
             };
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
