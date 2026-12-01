@@ -2394,8 +2394,12 @@ impl State {
         // the local budget is exhausted, then sample admission again.
         if !room && memory.is_some() {
             crate::host::trim_spare_chunks();
-            // The first sample predates releasing the cached allocations.
-            // Re-query DXGI so the retry sees the newly freed local segment.
+            // Empty texture-pool heaps are another idle local-VRAM cache.
+            // Reclaim them using the post-trim sample before refusing uploads.
+            memory = crate::host::host().and_then(|h| h.video_memory());
+            crate::pool::room(memory);
+            // The pool may have released more heaps; retry with a fresh DXGI
+            // sample so admission sees every reservation that was dropped.
             memory = crate::host::host().and_then(|h| h.video_memory());
             room = crate::resource::room(memory);
         }
