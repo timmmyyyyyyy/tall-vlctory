@@ -6478,8 +6478,9 @@ mod window_tests {
             eligible_local,
             retained_local.saturating_sub(requested_release),
         );
-        // Pinned windows already exceed the target after the requested
-        // release, so every eligible window must be evicted.        assert_eq!(keep, 0);
+        // The 80 MiB pinned set alone exceeds the 56 MiB target,
+        // so every eligible window must be evicted.
+        assert_eq!(keep, 0);
         let entries = vec![
             (1, 16u64 << 20, 1),
             (2, 16u64 << 20, 2),
