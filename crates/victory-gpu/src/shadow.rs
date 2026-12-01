@@ -3234,8 +3234,8 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
-/// The byte ceiling for loose L0 title-window copies. The default is at
-/// most a quarter of physical RAM and never more than 8 GiB; an explicit
+/// The byte ceiling for loose L0 title-window copies. The default is
+/// one thirty-second of physical RAM, clamped to 256–512 MiB; an explicit
 /// positive MiB value overrides it.
 fn default_window_budget_bytes(total_physical: Option<u64>) -> u64 {
     const MIN: u64 = 256 << 20;
