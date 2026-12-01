@@ -755,6 +755,66 @@ fn full_card_pass() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
 }
 
+/// Shared per-frame staging budget for concurrent heap-texture passes.
+///
+/// Frame transitions and byte charges must be serialized together. Separate
+/// FRAME.swap/SPENT.store atomics allowed a late pass from the previous frame
+/// to reset the next frame's budget after it had already started.
+#[derive(Default)]
+struct TextureStageBudget {
+    frame: Option<u64>,
+    spent: u64,
+}
+
+impl TextureStageBudget {
+    fn advance(&mut self, frame: u64) {
+        if self.frame.is_none_or(|current| frame > current) {
+            self.frame = Some(frame);
+            self.spent = 0;
+        }
+    }
+
+    fn spent(&mut self, frame: u64) -> u64 {
+        self.advance(frame);
+        self.spent
+    }
+
+    fn charge(&mut self, frame: u64, bytes: u64) {
+        self.advance(frame);
+        self.spent = self.spent.saturating_add(bytes);
+    }
+}
+
+static TEXTURE_STAGE_BUDGET: std::sync::Mutex<TextureStageBudget> =
+    std::sync::Mutex::new(TextureStageBudget { frame: None, spent: 0 });
+
+fn texture_stage_spent(frame: u64) -> u64 {
+    TEXTURE_STAGE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).spent(frame)
+}
+
+fn texture_stage_charge(frame: u64, bytes: u64) {
+    TEXTURE_STAGE_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).charge(frame, bytes);
+}
+
+#[cfg(test)]
+mod texture_stage_budget_tests {
+    use super::TextureStageBudget;
+
+    #[test]
+    fn late_previous_frame_pass_cannot_reset_current_budget() {
+        let mut budget = TextureStageBudget::default();
+        budget.charge(10, 100);
+        assert_eq!(budget.spent(10), 100);
+        assert_eq!(budget.spent(11), 0);
+        budget.charge(11, 200);
+        // A pass that began in frame 10 but finishes late is conservatively
+        // charged to the current budget; it must not clear frame 11's bytes.
+        budget.charge(10, 50);
+        assert_eq!(budget.spent(11), 250);
+        assert_eq!(budget.spent(12), 0);
+    }
+}
+
 /// Whether a due texture upload may proceed while the VRAM budget is full:
 /// mandatory one-shot bakes cannot be retried, and an existing host texture
 /// needs no new allocation. Other uploads may only use existing pool holes.
@@ -2309,12 +2369,7 @@ impl State {
                 if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
             }
         };
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) != frame {
-            SPENT.store(0, Ordering::Relaxed);
-        }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -2418,7 +2473,7 @@ impl State {
         // (Not `most`: that is the longest wait between looks, used below.)
         let (span, bytes_at_most) = match PASS_BUDGET.get() {
             Some((ms, bytes, _)) => {
-                (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
+                (std::time::Duration::from_millis(ms), texture_stage_spent(frame).saturating_add(bytes))
             }
             None => (span, per_frame),
         };
@@ -2441,7 +2496,7 @@ impl State {
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            if texture_stage_spent(frame) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
             }
@@ -2784,7 +2839,7 @@ impl State {
                 None
             };
             crate::texture::unstage(resource);
-            SPENT.fetch_add(bytes, Ordering::Relaxed);
+            texture_stage_charge(frame, bytes);
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
