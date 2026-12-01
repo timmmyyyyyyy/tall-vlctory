@@ -275,7 +275,7 @@ fn load_index(folder: &Path) -> HashMap<Key, Entry> {
     let mut index = HashMap::new();
     // Stream the append-only index: never allocate a String proportional to
     // the entire history of a texture-store folder.
-    for line in std::io::BufReader::new(file).lines().filter_map(Result::ok) {
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
         let Some((key, entry)) = parse_line(&line) else {
             continue;
         };
