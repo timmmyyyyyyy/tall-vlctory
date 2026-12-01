@@ -29,6 +29,8 @@ struct Arena {
     /// Per block, the first block's index plus one for its owning allocation;
     /// zero means free. Adjacent allocations must remain distinguishable.
     owners: Vec<usize>,
+    /// Exact requested byte length at each allocation's first block.
+    lengths: Vec<usize>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -82,6 +84,20 @@ fn allocation_span(owners: &[usize], index: usize) -> Option<(usize, usize)> {
     }
     let blocks = owners[first..].iter().take_while(|&&other| other == owner).count();
     (blocks > 0).then_some((first, blocks))
+}
+
+/// Exact byte span of the allocation containing this byte within a block.
+/// The rounded final block is not readable allocation data.
+fn allocation_bytes(
+    owners: &[usize],
+    lengths: &[usize],
+    index: usize,
+    offset: usize,
+) -> Option<(usize, usize)> {
+    let (first, _) = allocation_span(owners, index)?;
+    let len = *lengths.get(first)?;
+    let within = (index - first).checked_mul(BLOCK)?.checked_add(offset)?;
+    (len > within).then_some((first, len))
 }
 
 /// A committed, write-watched title-address range that is released unless
@@ -187,12 +203,13 @@ impl Upload {
                 let at = reserve(bytes)?;
                 crate::shadow::register(at, at as u64, bytes as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, owners: vec![0; blocks] });
+                arenas.push(Arena { at, owners: vec![0; blocks], lengths: vec![0; blocks] });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
         arena.owners[first..first + n].fill(first + 1);
+        arena.lengths[first] = len;
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -216,19 +233,21 @@ impl Drop for Upload {
             let end = first + len.max(1).div_ceil(BLOCK);
             if arena.owners.get(first) == Some(&(first + 1)) {
                 arena.owners[first..end].fill(0);
+                arena.lengths[first] = 0;
             }
         }
     }
 }
 
-/// The block handed out that holds `address`: its start and bytes (whole
-/// [`BLOCK`]s).
+/// The allocation handed out that contains `address`: its start and exact
+/// requested byte length (not the padding in its last [`BLOCK`]).
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     let arena = arenas.iter().find(|a| (a.at..a.at + a.owners.len() * BLOCK).contains(&address))?;
     let index = (address - arena.at) / BLOCK;
-    let (first, n) = allocation_span(&arena.owners, index)?;
-    Some((arena.at + first * BLOCK, n * BLOCK))
+    let offset = (address - arena.at) % BLOCK;
+    let (first, len) = allocation_bytes(&arena.owners, &arena.lengths, index, offset)?;
+    Some((arena.at + first * BLOCK, len))
 }
 
 #[cfg(test)]
@@ -245,8 +264,8 @@ mod tests {
     #[test]
     fn retained_upload_arena_bytes_are_summed_without_overflow() {
         let arenas = [
-            Arena { at: 0, owners: vec![0; 4] },
-            Arena { at: 4 * BLOCK, owners: vec![0; 8] },
+            Arena { at: 0, owners: vec![0; 4], lengths: vec![0; 4] },
+            Arena { at: 4 * BLOCK, owners: vec![0; 8], lengths: vec![0; 8] },
         ];
         assert_eq!(retained_arena_bytes(&arenas), Some(12 * BLOCK));
     }
@@ -327,6 +346,18 @@ mod tests {
         assert_eq!(allocation_span(&owners, 3), Some((2, 2)));
         assert_eq!(allocation_span(&owners, 4), Some((4, 1)));
         assert_eq!(allocation_span(&owners, 5), None);
+    }
+
+    #[test]
+    fn upload_block_lookup_excludes_padding_and_neighbour_allocations() {
+        let owners = [1, 1, 3, 3, 0];
+        let lengths = [100, 0, BLOCK + 1, 0, 0];
+        assert_eq!(allocation_bytes(&owners, &lengths, 0, 99), Some((0, 100)));
+        assert_eq!(allocation_bytes(&owners, &lengths, 0, 100), None);
+        assert_eq!(allocation_bytes(&owners, &lengths, 1, 0), Some((0, 100)));
+        assert_eq!(allocation_bytes(&owners, &lengths, 2, 0), Some((2, BLOCK + 1)));
+        assert_eq!(allocation_bytes(&owners, &lengths, 3, 1), None);
+        assert_eq!(allocation_bytes(&owners, &lengths, 4, 0), None);
     }
 
     #[test]
