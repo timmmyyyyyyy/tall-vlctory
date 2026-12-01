@@ -57,6 +57,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Physical dedicated local memory, cached from the adapter description.
+    dedicated_vram: u64,
     /// Shader-visible heaps of one slot, bound where a list sets no view or
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -1095,6 +1097,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let dedicated_vram = adapter.as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .map_or(0, |desc| desc.DedicatedVideoMemory);
         if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
@@ -1133,6 +1138,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            dedicated_vram,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
         })
@@ -10436,9 +10442,7 @@ impl Host {
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
-        let dedicated_vram = self.adapter.as_ref()
-            .and_then(|adapter| adapter.GetDesc1().ok())
-            .map_or(0, |desc| desc.DedicatedVideoMemory);
+        let dedicated_vram = self.dedicated_vram;
         let memory = video_memory_from_segments(
             own.map(|m| (m.Budget, m.CurrentUsage)),
             shared.map(|m| (m.Budget, m.CurrentUsage)),
