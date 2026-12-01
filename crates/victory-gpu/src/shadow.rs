@@ -384,7 +384,7 @@ pub(crate) fn reserve_tile_heap(
     memory: Option<[u64; 4]>,
     bytes: u64,
 ) -> Option<LocalVramReservation> {
-    reserve_local_allocation_with_headroom(memory, bytes, crate::resource::targets_room_kept())
+    reserve_local_allocation_with_headroom(memory, bytes, protected_local_vram_headroom())
 }
 
 /// Account for device-local allocations admitted by this layer that may not
@@ -651,6 +651,13 @@ pub(crate) fn card_room_kept() -> u64 {
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+}
+
+/// Local-VRAM space protected for the remaining title-buffer copies and
+/// render targets. Other local allocation classes must not spend either
+/// queue's outstanding allowance.
+pub(crate) fn protected_local_vram_headroom() -> u64 {
+    card_room_kept().saturating_add(crate::resource::targets_room_kept())
 }
 
 /// The copies in the card's memory.
@@ -1000,7 +1007,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     // targets. Preserve the target queue's outstanding allowance just as
     // title-buffer card copies do; the per-window working-set cap alone is
     // not a reservation for those targets.
-    let target_headroom = crate::resource::targets_room_kept();
+    let target_headroom = protected_local_vram_headroom();
     if !reserve_local_vram_with_headroom(memory, allocation_bytes, admission_percent, true, target_headroom) {
         window_admission_rejected(allocation_bytes);
         return None;
@@ -3537,7 +3544,11 @@ pub(crate) fn let_go_idle() {
     let (local_idle_ms, local_release) = crate::host::host()
         .and_then(|host| host.video_memory())
         .map(|[local_budget, local_used, ..]| {
-            crate::host::vram_keep(local_budget, local_vram_usage(local_used))
+            let used = local_vram_usage(local_used);
+            let used = used
+                .saturating_add(card_room_kept())
+                .saturating_add(crate::resource::targets_room_kept());
+            crate::host::vram_keep(local_budget, used)
         })
         .unwrap_or((u64::MAX, u64::MAX));
     idle_ms = idle_ms.min(local_idle_ms);
@@ -5098,7 +5109,7 @@ impl Shadow {
             allocation_bytes,
             crate::host::local_vram_admission_percent(),
             false,
-            crate::resource::targets_room_kept(),
+            protected_local_vram_headroom(),
         ) {
             return false;
         }
@@ -6218,7 +6229,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         allocation_bytes,
         crate::host::local_vram_admission_percent(),
         true,
-        crate::resource::targets_room_kept(),
+        protected_local_vram_headroom(),
     ) {
         return None;
     }
