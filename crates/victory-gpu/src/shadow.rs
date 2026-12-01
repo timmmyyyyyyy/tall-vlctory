@@ -6013,12 +6013,29 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // an L0 shader-visible resource. When VICTORY_WINDOWS_OWN is enabled, a
     // failed requested local allocation is fatal for this window: do not
     // silently turn it into a PCIe-backed L0 resource.
-    let card_allocation = window_card_for(len);
+    let mut card_allocation = window_card_for(len);
     if window_card_required(windows_own(), cards(), window_card_most()) && card_allocation.is_none() {
         tracing::warn!(
             start = format_args!("{start:#x}"),
             len,
             "refusing loose-window L0 shader-visible fallback because device-local allocation was required"
+        );
+        return None;
+    }
+    // Every copied window has a CPU-visible staging side, including those
+    // whose shader-visible side is in local VRAM. Keep that L0 mirror under
+    // the same aggregate budget, and roll back the local side on refusal.
+    let budget = window_budget();
+    let retained = window_l0_bytes(&map);
+    if !window_l0_admits(retained, len, budget) {
+        if let Some((_, reservation)) = card_allocation.take() {
+            discard_window_card_allocation(len, reservation);
+        }
+        tracing::warn!(
+            requested_mib = len >> 20,
+            retained_mib = retained >> 20,
+            budget_mib = budget >> 20,
+            "loose title-window CPU staging budget exhausted"
         );
         return None;
     }
@@ -6046,17 +6063,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             (on_card, data, Some(card))
         }
         None => {
-            let budget = window_budget();
-            let retained = window_l0_bytes(&map);
-            if !window_l0_admits(retained, len, budget) {
-                tracing::warn!(
-                    requested_mib = len >> 20,
-                    retained_mib = retained >> 20,
-                    budget_mib = budget >> 20,
-                    "loose title-window L0 budget exhausted"
-                );
-                return None;
-            }
             let (buffer, data) = host()?.shared_buffer(len)?;
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
             (buffer, data, None)
