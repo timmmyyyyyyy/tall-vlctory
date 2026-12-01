@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -734,9 +734,14 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Set by the DXGI budget notification worker. The submission thread consumes
+/// it and runs the normal, synchronized reclamation pass without the 1 s delay.
+static VIDEO_MEMORY_BUDGET_CHANGED: AtomicBool = AtomicBool::new(false);
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
+/// host copies of textures the title fills). A DXGI budget notification can
+/// make the next pass run immediately rather than waiting for the timer.
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
@@ -748,7 +753,8 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let budget_changed = VIDEO_MEMORY_BUDGET_CHANGED.swap(false, Ordering::AcqRel);
+    if (!budget_changed && now < last + 1000)
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -1569,6 +1575,9 @@ fn create() -> windows::core::Result<Host> {
         };
         if let Some(rollback) = reservation_rollback.as_mut() {
             rollback.commit();
+        }
+        if let Some(adapter) = host.adapter.as_ref() {
+            register_video_memory_budget_watch(adapter);
         }
         Ok(host)
     }
@@ -11309,6 +11318,110 @@ fn video_memory_from_segments(
         shared_budget,
         shared_used,
     ])
+}
+
+/// Keep an event-driven watch alongside QueryVideoMemoryInfo polling. Windows
+/// changes a process's residency budget independently of the adapter's physical
+/// capacity; the event lets the normal reclamation path react on the next
+/// submission instead of waiting for its one-second sweep interval.
+fn register_video_memory_budget_watch(adapter: &IDXGIAdapter3) {
+    // SAFETY: creates an unnamed auto-reset event owned by this process.
+    let event = match unsafe { CreateEventW(None, false, false, None) } {
+        Ok(event) => event,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not create the DXGI budget-change event");
+            return;
+        }
+    };
+    // SAFETY: the adapter is live and the event is a valid synchronization handle.
+    let cookie = match unsafe { adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event) } {
+        Ok(cookie) => cookie,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not register the DXGI budget-change notification");
+            // SAFETY: event creation above succeeded and registration failed.
+            let _ = unsafe { CloseHandle(event) };
+            return;
+        }
+    };
+
+    let worker_adapter = adapter.clone();
+    let worker = std::thread::Builder::new()
+        .name("victory-dxgi-budget".into())
+        .spawn(move || {
+            loop {
+                // SAFETY: the event remains open for the lifetime of this worker.
+                let waited = unsafe { WaitForSingleObject(event, INFINITE) };
+                if waited.0 != 0 {
+                    tracing::warn!(wait_result = waited.0, "DXGI budget-change event wait failed");
+                    break;
+                }
+
+                let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                // SAFETY: both structures are writable and the adapter is held alive.
+                let local_ok = unsafe {
+                    worker_adapter.QueryVideoMemoryInfo(
+                        0,
+                        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                        &mut local,
+                    )
+                }
+                .is_ok();
+                // SAFETY: as above, for the non-local segment.
+                let non_local_ok = unsafe {
+                    worker_adapter.QueryVideoMemoryInfo(
+                        0,
+                        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                        &mut non_local,
+                    )
+                }
+                .is_ok();
+                // The foreground process receives higher residency-budget priority.
+                // Record the actual foreground owner rather than assuming that a
+                // visible window belonging to this process is necessarily active.
+                // SAFETY: querying the current foreground window is read-only.
+                let foreground = unsafe { GetForegroundWindow() };
+                let mut foreground_pid = 0;
+                if !foreground.0.is_null() {
+                    // SAFETY: the system supplied a live HWND and the PID slot is writable.
+                    unsafe { GetWindowThreadProcessId(foreground, Some(&mut foreground_pid)) };
+                }
+                let process_id = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+                tracing::info!(
+                    foreground = foreground_pid == process_id,
+                    foreground_pid,
+                    process_id,
+                    foreground_hwnd = foreground.0 as usize,
+                    local_query_ok = local_ok,
+                    local_budget_mib = if local_ok { local.Budget >> 20 } else { 0 },
+                    local_usage_mib = if local_ok { local.CurrentUsage >> 20 } else { 0 },
+                    local_available_for_reservation_mib = if local_ok { local.AvailableForReservation >> 20 } else { 0 },
+                    local_reservation_mib = if local_ok { local.CurrentReservation >> 20 } else { 0 },
+                    non_local_query_ok = non_local_ok,
+                    non_local_budget_mib = if non_local_ok { non_local.Budget >> 20 } else { 0 },
+                    non_local_usage_mib = if non_local_ok { non_local.CurrentUsage >> 20 } else { 0 },
+                    "Windows signaled a DXGI video-memory budget change"
+                );
+                VIDEO_MEMORY_BUDGET_CHANGED.store(true, Ordering::Release);
+            }
+
+            // SAFETY: unregister the exact cookie and close the event created above.
+            unsafe {
+                worker_adapter.UnregisterVideoMemoryBudgetChangeNotification(cookie);
+                let _ = CloseHandle(event);
+            }
+        });
+
+    if let Err(error) = worker {
+        // SAFETY: the worker did not start, so this thread still owns cleanup.
+        unsafe {
+            adapter.UnregisterVideoMemoryBudgetChangeNotification(cookie);
+            let _ = CloseHandle(event);
+        }
+        tracing::warn!(error = %error, "could not start the DXGI budget-change watcher");
+    } else {
+        tracing::info!("registered for DXGI local/non-local video-memory budget changes");
+    }
 }
 
 impl Host {
