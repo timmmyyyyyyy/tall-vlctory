@@ -5992,19 +5992,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // Directly opened title memory has no local-VRAM admission guarantee.
-    // Preserve those opt-in paths only when the window policy permits an
-    // L0-visible backing; a required local window must use a DEFAULT/GPU_UPLOAD
-    // allocation instead.
     let require_local_window = window_card_required(windows_own(), cards(), window_card_most());
-    if !require_local_window
-        && let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true))
-    {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data, reservation)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -6036,6 +6024,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return None;
         }
     };
+    // Only after both local-memory paths have been considered may an
+    // optional window use a direct title-memory mapping. Those mappings do
+    // not pass through local-VRAM admission and can leave shader reads on L0.
+    if card_allocation.is_none()
+        && !require_local_window
+        && let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true))
+    {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     if require_local_window && card_allocation.is_none() {
         tracing::warn!(
             start = format_args!("{start:#x}"),
