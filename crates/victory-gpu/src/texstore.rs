@@ -110,7 +110,7 @@ struct Store {
     kept: Mutex<HashMap<u128, Arc<Vec<u8>>>>,
     kept_bytes: AtomicU64,
     jobs: Mutex<mpsc::SyncSender<Job>>,
-    /// Contents given to it this run (digests of whole textures).
+    /// Shape-specific blob identities already queued or attempted this run.
     seen: Mutex<std::collections::HashSet<(u128, Shape)>>,
 }
 
