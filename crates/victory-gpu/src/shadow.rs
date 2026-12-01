@@ -5617,9 +5617,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. A buffer eligible for a card copy skips this so its CPU
         // staging side stays separate from the device-local working copy.
         let card_copy = card_copy_required(cards(), size, card_limits().0, card_all());
-        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        // A direct mapping of title memory has no local-VRAM admission
+        // guarantee. Do not let either in-place path bypass the required
+        // device-local copy for buffers selected by the card policy.
+        if !card_copy && let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -5986,9 +5987,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    // Directly opened title memory has no local-VRAM admission guarantee.
+    // Preserve those opt-in paths only when the window policy permits an
+    // L0-visible backing; a required local window must use a DEFAULT/GPU_UPLOAD
+    // allocation instead.
+    let require_local_window = window_card_required(windows_own(), cards(), window_card_most());
+    if !require_local_window
+        && let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true))
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -6014,7 +6020,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // failed requested local allocation is fatal for this window: do not
     // silently turn it into a PCIe-backed L0 resource.
     let mut card_allocation = window_card_for(len);
-    if window_card_required(windows_own(), cards(), window_card_most()) && card_allocation.is_none() {
+    if require_local_window && card_allocation.is_none() {
         tracing::warn!(
             start = format_args!("{start:#x}"),
             len,
