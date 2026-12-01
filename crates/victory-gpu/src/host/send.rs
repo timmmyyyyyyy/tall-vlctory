@@ -193,6 +193,20 @@ pub(super) fn give_back(memory: Memory) {
     }
 }
 
+pub(super) fn trim_spare() {
+    // The default send memory is L0 and does not consume local VRAM. Keep it
+    // unless host RAM is pressured; BAR-backed send memory is local and is
+    // released whenever the local-VRAM spare caches are trimmed.
+    if !on_card() && !crate::residency::pressured() && !crate::residency::limited_host_ram() {
+        return;
+    }
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *spare)
+    };
+    drop(freed);
+}
+
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
 /// microseconds of taking them out of the CPU sides.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
