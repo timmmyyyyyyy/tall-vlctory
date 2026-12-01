@@ -11293,7 +11293,35 @@ impl Host {
             return;
         };
 
-        // Sampling is used by allocation callers, sometimes concurrently.
+        // Multiple allocation callers sample video memory concurrently.
+        // Serialize updates and re-query after taking the lock: a stale
+        // AvailableForReservation/CurrentReservation pair must never cause
+        // this process to lower a reservation another caller just raised.
+        static RESERVATION_UPDATE: Mutex<()> = Mutex::new(());
+        let _update = RESERVATION_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(adapter) = self.adapter.as_ref() else {
+            return;
+        };
+        let mut fresh = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: the adapter is live and `fresh` is writable for the call.
+        if let Err(error) = unsafe {
+            adapter.QueryVideoMemoryInfo(
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                &mut fresh,
+            )
+        } {
+            tracing::warn!(error = %error, "could not refresh DXGI local reservation capacity");
+            return;
+        }
+        let Some(request) = local_reservation_growth_request(
+            target,
+            fresh.AvailableForReservation,
+            fresh.CurrentReservation,
+        ) else {
+            return;
+        };
+
         // Retry failed/partial attempts at most once every five seconds.
         static LAST_ATTEMPT_MS: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
@@ -11306,9 +11334,6 @@ impl Host {
         {
             return;
         }
-        let Some(adapter) = self.adapter.as_ref() else {
-            return;
-        };
         // SAFETY: the adapter interface is live; node zero and the local
         // segment are valid for this single-node host device.
         let set = unsafe {
@@ -11336,9 +11361,9 @@ impl Host {
                             tracing::warn!(
                                 target_mb = target >> 20,
                                 requested_mb = request >> 20,
-                                budget_mb = info.Budget >> 20,
-                                current_usage_mb = info.CurrentUsage >> 20,
-                                available_mb = info.AvailableForReservation >> 20,
+                                budget_mb = fresh.Budget >> 20,
+                                current_usage_mb = fresh.CurrentUsage >> 20,
+                                available_mb = fresh.AvailableForReservation >> 20,
                                 current_reservation_mb = after.CurrentReservation >> 20,
                                 "DXGI increased the local reservation, but available capacity remains below the adapter-safe target"
                             );
