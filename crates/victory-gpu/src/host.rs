@@ -973,6 +973,18 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Local allocations on 16 GiB adapters may use the full effective budget:
+/// `local_vram_budget` already leaves 512 MiB for the driver and display.
+/// Other adapters retain the conservative 85% admission watermark.
+pub(crate) fn local_vram_admission_percent() -> u64 {
+    const GIB: u64 = 1 << 30;
+    if host().is_some_and(|h| h.dedicated_vram >= 15 * GIB && h.dedicated_vram < 17 * GIB) {
+        100
+    } else {
+        85
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
