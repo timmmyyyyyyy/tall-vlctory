@@ -274,6 +274,7 @@ pub(super) unsafe fn send(
         // Poll the already-signalled fence on the CPU instead. This path is
         // exceptional (the normal path is the GPU-side queue Wait).
         tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waiting for its fence on the CPU");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             // SAFETY: this is the fence created and signalled by our copy queue.
             let completed = unsafe { q.fence.GetCompletedValue() };
@@ -288,6 +289,15 @@ pub(super) unsafe fn send(
             }
             if completed >= q.sent {
                 break;
+            }
+            if std::time::Instant::now() >= deadline {
+                // A failed GPU-side wait must not turn into an unbounded CPU
+                // wait if the copy queue is stalled. The slot may still be
+                // in flight, so retain it rather than making it reusable.
+                tracing::error!(fence_value = q.sent, "timed out waiting for the up queue fence; retaining its slot");
+                std::mem::forget(slot);
+                STATS[3].fetch_add(1, Relaxed);
+                return None;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
