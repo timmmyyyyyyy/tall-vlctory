@@ -1803,9 +1803,9 @@ fn snapshots_kept() -> usize {
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
-fn cache_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, pressured: bool) {
+fn cache_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, pressured: bool) -> Vec<Vec<u8>> {
     if pressured {
-        return;
+        return vec![v];
     }
     const KEPT: usize = 512 << 20;
     pool.push(v);
@@ -1819,8 +1819,7 @@ fn cache_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, pressured: bool) {
         kept += 1;
     }
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(gone);
+    pool.split_off(kept)
 }
 
 /// A completed snapshot is no longer in use. Do not repopulate the cache
@@ -1831,7 +1830,9 @@ fn give_back(v: Vec<u8>) {
         return;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    cache_snapshot(&mut pool, v, crate::host::host_ram_pressured());
+    let gone = cache_snapshot(&mut pool, v, crate::host::host_ram_pressured());
+    drop(pool);
+    drop(gone);
 }
 
 /// Release idle CPU snapshot buffers when host RAM or commit is pressured.
@@ -7122,8 +7123,10 @@ mod snapshot_pool_pressure_tests {
     #[test]
     fn completed_snapshots_are_not_cached_during_host_pressure() {
         let mut pool = vec![vec![0u8; 128]];
-        cache_snapshot(&mut pool, vec![0u8; 256], true);
+        let released = cache_snapshot(&mut pool, vec![0u8; 256], true);
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].capacity(), 128);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].capacity(), 256);
     }
 }
