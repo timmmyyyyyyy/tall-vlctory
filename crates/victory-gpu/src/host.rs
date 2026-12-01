@@ -10226,25 +10226,6 @@ impl Host {
         })
     }
 
-    /// Both of the system's memory groups for this process, in bytes: for
-    /// the card's own memory and then for the PC's memory shared with the
-    /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
-    fn video_memory_segments(&self) -> [Option<[u64; 4]>; 2] {
-        self.query_video_memory_groups().map(|group| {
-            group.map(|m| [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation])
-        })
-    }
-
-    /// Both of the system's memory groups for this process, in bytes: for
-    /// the card's own memory and then for the PC's memory shared with the
-    /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
-    pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
-        let [own, shared] = self.video_memory_segments();
-        Some([own?, shared?])
-    }
-
     /// Logs each available segment independently, with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
         let [own, shared] = self.video_memory_segments();
