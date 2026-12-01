@@ -43,21 +43,6 @@ fn send_allocation_size(requested: u64) -> u64 {
         .unwrap_or(requested)
 }
 
-#[cfg(test)]
-mod allocation_size_tests {
-    use super::send_allocation_size;
-
-    #[test]
-    fn send_upload_capacity_uses_four_mib_steps_not_power_of_two_doubling() {
-        assert_eq!(send_allocation_size(1), 8 << 20);
-        assert_eq!(send_allocation_size(8 << 20), 8 << 20);
-        assert_eq!(send_allocation_size((8 << 20) + 1), 12 << 20);
-        assert_eq!(send_allocation_size((15 << 20) + 1), 16 << 20);
-        assert_eq!(send_allocation_size((16 << 20) + 1), 20 << 20);
-        assert_eq!(send_allocation_size(u64::MAX), u64::MAX);
-    }
-}
-
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
     len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
@@ -424,5 +409,21 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+
+#[cfg(test)]
+mod allocation_size_tests {
+    use super::send_allocation_size;
+
+    #[test]
+    fn send_upload_capacity_uses_four_mib_steps_not_power_of_two_doubling() {
+        assert_eq!(send_allocation_size(1), 8 << 20);
+        assert_eq!(send_allocation_size(8 << 20), 8 << 20);
+        assert_eq!(send_allocation_size((8 << 20) + 1), 12 << 20);
+        assert_eq!(send_allocation_size((15 << 20) + 1), 16 << 20);
+        assert_eq!(send_allocation_size((16 << 20) + 1), 20 << 20);
+        assert_eq!(send_allocation_size(u64::MAX), u64::MAX);
     }
 }
