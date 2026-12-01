@@ -11690,6 +11690,16 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        // GPU_UPLOAD is the CPU-visible L1 upload path on discrete adapters.
+        // Read-only resources must begin in GENERIC_READ, just like upload
+        // resources; loose windows are vertex/index/indirect/SRV inputs and
+        // never need a COMMON-to-read transition. Keep the UAV state for the
+        // separate writable form.
+        let initial_state = if written {
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        };
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
@@ -11697,7 +11707,7 @@ impl Host {
                     &heap,
                     not_resident(),
                     &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
+                    initial_state,
                     None,
                     &mut buffer,
                 )
