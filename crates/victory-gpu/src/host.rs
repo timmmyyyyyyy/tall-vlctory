@@ -11102,7 +11102,10 @@ fn host_ram_allocation_fits(
     requested <= physical_headroom && requested <= commit_headroom
 }
 
-const DISCRETE_L0_STAGING_LIMIT: u64 = 2_560 << 20;
+// TEMPORARY DIAGNOSTIC: allow up to 15 GiB of discrete L0 staging to
+// distinguish a too-small admission cap from unnecessary allocations/leaks.
+// Remove after the readback/OOM investigation.
+const DISCRETE_L0_STAGING_LIMIT: u64 = 15 * 1024 * 1024 * 1024;
 
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
     if budget == 0 || total_physical == 0 {
@@ -13033,7 +13036,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         const MIB: u64 = 1 << 20;
         // Even on a 64 GiB host, discrete L0 staging is capped independently of
         // the much larger DXGI non-local budget.
-        let cap = 2_560 * MIB;
+        let cap = 15 * GIB;
         assert!(super::host_visible_memory_fits(16 * GIB, 1_536 * MIB, 1_024 * MIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, 1_536 * MIB, 1_024 * MIB + 1, 64 * GIB, false));
         assert!(super::host_visible_memory_fits(16 * GIB, 0, cap, 64 * GIB, false));
@@ -13150,31 +13153,31 @@ mod shared_memory_pressure_tests {
     use super::shared_memory_pressured;
 
     #[test]
-    fn discrete_shared_pressure_uses_the_2_5_gib_l0_cap_not_dxgi_budget() {
+    fn discrete_shared_pressure_uses_the_temporary_15_gib_l0_cap_not_dxgi_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        // The 2.5 GiB discrete L0 cap is tighter than a 32 GiB DXGI
+        // The temporary 15 GiB discrete L0 cap is tighter than a 32 GiB DXGI
         // non-local budget. Below 85% of that cap there is no pressure.
         assert!(!shared_memory_pressured(
-            Some([16 * GIB, 15 * GIB, 32 * GIB, 2_175 * MIB]),
+            Some([16 * GIB, 15 * GIB, 32 * GIB, 13_055 * MIB]),
             64 * GIB,
             false,
         ));
-        // The pressure watermark is 85% of the effective 2.5 GiB cap.
+        // The pressure watermark is 85% of the effective 15 GiB cap.
         assert!(shared_memory_pressured(
-            Some([16 * GIB, 2 * GIB, 32 * GIB, 2_176 * MIB]),
+            Some([16 * GIB, 2 * GIB, 32 * GIB, 13_056 * MIB]),
             64 * GIB,
             false,
         ));
-        // A high DXGI allowance cannot make 6 GiB of L0 staging admissible.
+        // The cap still rejects allocations above 15 GiB even with a high DXGI allowance.
         assert!(shared_memory_pressured(
-            Some([16 * GIB, 2 * GIB, 32 * GIB, 6 * GIB]),
+            Some([16 * GIB, 2 * GIB, 32 * GIB, 16 * GIB]),
             64 * GIB,
             false,
         ));
         // A smaller DXGI non-local budget is still authoritative.
         assert!(shared_memory_pressured(
-            Some([16 * GIB, 2 * GIB, 8 * GIB, 7 * GIB]),
+            Some([16 * GIB, 2 * GIB, 8 * GIB, 8 * GIB]),
             64 * GIB,
             false,
         ));
