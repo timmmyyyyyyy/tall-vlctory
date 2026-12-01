@@ -3612,6 +3612,13 @@ pub(crate) fn let_go_idle() {
                 "released unused shader cache entries under host RAM pressure"
             );
         }
+        let stored_textures = crate::texstore::trim_unused_cache();
+        if stored_textures != 0 {
+            tracing::info!(
+                released_mib = stored_textures >> 20,
+                "released unused in-memory texture-store blobs under host RAM pressure"
+            );
+        }
     }
     if shared_pressure {
         // Loose title-memory windows own full-size L0 staging copies. When

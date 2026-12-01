@@ -92,6 +92,36 @@ fn cache_blob(
     entries.insert(blob, bytes);
 }
 
+/// Remove cached blobs that are no longer referenced by any texture
+/// copy. Callers hold the cache lock, so a concurrent lookup cannot acquire a
+/// new Arc while an entry is being selected for eviction.
+fn trim_unreferenced_blobs(kept: &mut HashMap<u128, Arc<Vec<u8>>>) -> u64 {
+    let mut released = 0u64;
+    kept.retain(|_, bytes| {
+        if Arc::strong_count(bytes) > 1 {
+            return true;
+        }
+        released = released.saturating_add(bytes.len() as u64);
+        false
+    });
+    released
+}
+
+/// Release idle in-memory texture-store blobs under host RAM/commit pressure.
+/// Blobs already being used to prefill a live texture remain referenced and
+/// are not removed. Disk copies and the compact index are unaffected.
+pub(crate) fn trim_unused_cache() -> u64 {
+    let Some(store) = store() else {
+        return 0;
+    };
+    let mut kept = store.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let released = trim_unreferenced_blobs(&mut kept);
+    if released != 0 {
+        store.kept_bytes.fetch_sub(released, Relaxed);
+    }
+    released
+}
+
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
         "{} {} {} {} {} {:032x} {:032x} {}",
@@ -326,6 +356,23 @@ mod tests {
         cache_blob(&kept, &bytes, 3, Arc::new(vec![0; 4]), 10);
         assert_eq!(bytes.load(Relaxed), 7);
         assert!(!kept.lock().unwrap().contains_key(&3));
+    }
+
+    #[test]
+    fn pressure_trim_releases_only_blobs_not_held_by_texture_copies() {
+        let mut kept = HashMap::new();
+        let unused = Arc::new(vec![1u8; 128]);
+        let live = Arc::new(vec![2u8; 256]);
+        let live_texture_reference = live.clone();
+        kept.insert(1, unused);
+        kept.insert(2, live);
+
+        assert_eq!(trim_unreferenced_blobs(&mut kept), 128);
+        assert!(!kept.contains_key(&1));
+        assert!(kept.contains_key(&2));
+        assert_eq!(Arc::strong_count(kept.get(&2).unwrap()), 2);
+        assert_eq!(Arc::strong_count(&live_texture_reference), 2);
+        assert_eq!(trim_unreferenced_blobs(&mut kept), 0);
     }
 
     #[test]
