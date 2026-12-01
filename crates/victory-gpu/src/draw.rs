@@ -2718,6 +2718,21 @@ impl State {
                 }
                 continue;
             }
+            // A title-filled texture whose host allocation failed for a
+            // transient reason must remain queued. Otherwise this pass marks
+            // the slot complete while it has no texture, and the title never
+            // rewrites the descriptor to trigger another attempt.
+            if texture.is_none()
+                && crate::resource::title_fills(resource)
+                && crate::resource::host_waits(resource)
+            {
+                if !room {
+                    host.texture_slot_held(index, write, frame + most);
+                } else {
+                    host.texture_slot_later(index, write, frame, most);
+                }
+                continue;
+            }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
                 at_once();

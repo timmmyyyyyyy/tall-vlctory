@@ -1809,7 +1809,9 @@ pub(crate) fn title_fills(this: This) -> bool {
 /// (`crate::descriptor::make_waiting`).
 #[cfg(windows)]
 pub(crate) fn host_waits(this: This) -> bool {
-    if this.is_null() || !lazy() {
+    // A missing copy can also follow a failed eager allocation; report its
+    // actual retryable state rather than hiding it when lazy mode is off.
+    if this.is_null() {
         return false;
     }
     let r = resource(this);
@@ -1854,6 +1856,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.sample_count <= 1;
         // The tiled allocator has its own heap-growth path; keep it out
         // of existing-only admission until it supports the same restriction.
+        let mut retryable_texture_failure = false;
         if shape_fits
             && r.host.placed.load(Relaxed)
             && crate::tiles::wanted()
@@ -1869,7 +1872,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                host_texture_as(&r.desc, r.host.state, clear, true, &mut retryable_texture_failure)
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1902,12 +1909,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(&r.desc.from_level(base), r.host.state, clear, &mut retryable_texture_failure),
         };
         let Some((texture, reservation)) = texture else {
             // A miss while restricted to existing pool holes is temporary:
             // another texture may release a piece before the next pass.
-            if !crate::pool::existing_only_miss() {
+            // Budget and residency failures may recover. Permanently
+            // refusing the resource here leaves its descriptor without a host
+            // copy after the card has room again.
+            if !host_texture_failure_is_retryable(
+                crate::pool::existing_only_miss(),
+                retryable_texture_failure,
+            ) {
                 r.host.refused.store(true, Relaxed);
             }
             return None;
@@ -2884,8 +2897,52 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
+    retryable_failure: &mut bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::shadow::LocalVramReservation>)> {
-    host_texture_as(desc, state, clear, false)
+    host_texture_as(desc, state, clear, false, retryable_failure)
+}
+
+/// D3D12 reports resource-allocation exhaustion as E_OUTOFMEMORY. Unlike
+/// invalid descriptions, this can recover when other resources are released.
+#[cfg(windows)]
+fn host_texture_error_is_retryable(code: i32) -> bool {
+    code == E_OUTOFMEMORY
+}
+
+/// A host texture failure is retryable when its backing pool, VRAM
+/// admission, or residency can recover. Existing-only misses are temporary.
+#[cfg(windows)]
+fn host_texture_failure_is_retryable(existing_only_miss: bool, retryable_failure: bool) -> bool {
+    existing_only_miss || retryable_failure
+}
+
+#[cfg(all(test, windows))]
+mod host_texture_failure_tests {
+    use super::{
+        host_texture_error_is_retryable, host_texture_failure_is_retryable,
+    };
+    use crate::object::{E_INVALIDARG, E_OUTOFMEMORY};
+
+    #[test]
+    fn existing_pool_miss_is_retryable() {
+        assert!(host_texture_failure_is_retryable(true, false));
+    }
+
+    #[test]
+    fn local_budget_and_residency_failures_are_retryable() {
+        assert!(host_texture_failure_is_retryable(false, true));
+    }
+
+    #[test]
+    fn out_of_memory_is_retryable_but_invalid_arguments_are_not() {
+        assert!(host_texture_error_is_retryable(E_OUTOFMEMORY));
+        assert!(!host_texture_error_is_retryable(E_INVALIDARG));
+    }
+
+    #[test]
+    fn non_transient_non_pool_failure_is_permanent() {
+        assert!(!host_texture_failure_is_retryable(false, false));
+    }
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -2896,13 +2953,18 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
+    retryable_failure: &mut bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::shadow::LocalVramReservation>)> {
+    *retryable_failure = false;
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
         return None;
     }
-    let host = crate::host::host()?;
+    let Some(host) = crate::host::host() else {
+        *retryable_failure = true;
+        return None;
+    };
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -2975,6 +3037,7 @@ fn host_texture_as(
     // creation. The ordinary pool is the only allocator supported in this mode.
     if !reserved && crate::pool::existing_only() {
         crate::pool::mark_existing_only_miss();
+        *retryable_failure = true;
         return None;
     }
     // Pooled textures use the reservation already held by their backing
@@ -2987,11 +3050,15 @@ fn host_texture_as(
         if info.SizeInBytes == u64::MAX {
             return None;
         }
-        Some(crate::shadow::reserve_local_allocation_with_headroom(
+        let Some(reservation) = crate::shadow::reserve_local_allocation_with_headroom(
             host.video_memory(),
             info.SizeInBytes,
             if fills(desc) { crate::shadow::protected_local_vram_headroom() } else { 0 },
-        )?)
+        ) else {
+            *retryable_failure = true;
+            return None;
+        };
+        Some(reservation)
     };
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -3027,6 +3094,9 @@ fn host_texture_as(
         }
     };
     if let Err(e) = &made {
+        // Only E_OUTOFMEMORY is treated as a transient creation failure here;
+        // unsupported descriptions stay refused instead of being retried forever.
+        *retryable_failure = host_texture_error_is_retryable(e.code().0);
         crate::residency::allocation_error(e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
@@ -3035,6 +3105,7 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
+        *retryable_failure = true;
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
