@@ -1137,6 +1137,10 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// Admission is held for the allocation's full lifetime, not merely
+    /// until the allocator call returns.
+    #[cfg(windows)]
+    _admission: HostMemoryAdmission,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1217,6 +1221,8 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            #[cfg(windows)]
+            _admission,
         })
     }
 
@@ -1250,6 +1256,8 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            #[cfg(windows)]
+            _admission,
         })
     }
 }
