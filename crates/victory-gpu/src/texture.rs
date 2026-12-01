@@ -968,6 +968,17 @@ impl PreludeUpload {
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        // A failed texture-store prefill is retained on the host copy. Retry
+        // it after a short backoff even when the title's staging bytes did
+        // not change; otherwise claim_upload would suppress every later try.
+        let prefill_pending = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if prefill_pending {
+            let since = self.staging.waiting.load(Relaxed);
+            if since != 0 && crate::host::long_ago(since, 1000, 2) {
+                self.staging.waiting.store(0, Relaxed);
+                self.staging.dirty.store(true, Relaxed);
+            }
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
@@ -1022,6 +1033,8 @@ impl PreludeUpload {
                     if pending.is_none() {
                         *pending = Some((levels, bytes));
                     }
+                    self.staging.waiting.store(crate::host::moment().max(1), Relaxed);
+                    crate::descriptor::host::levels_waiting(self.staging.memory as u64);
                 }
                 PrefillResult::Invalid => {}
             }
