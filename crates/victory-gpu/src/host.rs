@@ -3157,6 +3157,11 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Rust-side owners behind COM objects retained by the list. A descriptor
+    /// heap interface alone does not retain the resource references stored in
+    /// its host-side slot table.
+    kept_owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    kept_owner_ids: std::collections::HashSet<usize>,
     /// Reservations for replaced device-local buffers. Their resources are
     /// held in `kept` until reset, so their budget must be held just as long.
     local_reservations: Vec<crate::shadow::LocalVramReservation>,
@@ -8000,6 +8005,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.kept_owners.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -8496,6 +8502,17 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    /// Keeps a Rust-side owner until this recording is reset. This retains
+    /// bookkeeping and resource references owned by a wrapper, not just its
+    /// underlying COM interface.
+    pub(crate) fn keep_owner<T: std::any::Any + Send + Sync>(&self, owner: std::sync::Arc<T>) {
+        let at = std::sync::Arc::as_ptr(&owner) as usize;
+        let mut deferred = self.deferred();
+        if deferred.kept_owner_ids.insert(at) {
+            deferred.kept_owners.push(owner);
         }
     }
 
