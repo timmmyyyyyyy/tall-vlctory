@@ -45,6 +45,18 @@ pub(crate) fn allocation_error(error: &windows::core::Error) {
     }
 }
 
+thread_local! {
+    static STAGING_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn note_staging_deferred() {
+    STAGING_DEFERRED.set(true);
+}
+
+pub(crate) fn take_staging_deferred() -> bool {
+    STAGING_DEFERRED.replace(false)
+}
+
 pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
