@@ -3793,6 +3793,37 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
+
+/// A list's retained reference to a title resource. Command-list state stores
+/// resource pointers for replay (not just host ID3D12Resource interfaces), so
+/// it must keep the owning COM object alive until the list resets.
+#[cfg(windows)]
+pub(crate) struct RetainedResource(usize);
+
+// SAFETY: the resource is a COM object with an atomic reference count; this
+// wrapper only holds and releases that reference and never accesses its data.
+#[cfg(windows)]
+unsafe impl Send for RetainedResource {}
+#[cfg(windows)]
+unsafe impl Sync for RetainedResource {}
+
+#[cfg(windows)]
+impl RetainedResource {
+    pub(crate) fn new(resource: This) -> Option<Self> {
+        if resource.is_null() {
+            return None;
+        }
+        object::add_ref(resource);
+        Some(Self(resource as usize))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RetainedResource {
+    fn drop(&mut self) {
+        object::release_boxed::<Resource>(self.0 as This);
+    }
+}
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
