@@ -3554,7 +3554,8 @@ pub(crate) fn let_go_idle() {
         .map(|host| (host.video_memory(), host.unified_memory()))
         .unwrap_or((None, false));
     let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
-    let shared_pressure = crate::host::shared_memory_pressured(video_memory, total_physical, uma);
+    let shared_pressure = crate::host::shared_memory_pressured(video_memory, total_physical, uma)
+        || crate::host::host_ram_pressured();
     if shared_pressure {
         // Loose title-memory windows own full-size L0 staging copies. When
         // the effective shared-memory cap is pressured, retain no idle L0
