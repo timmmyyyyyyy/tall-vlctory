@@ -5798,6 +5798,67 @@ fn card_room_restore(entry: &mut Entry) {
 }
 
 #[cfg(test)]
+mod card_room_refusal_tests {
+    use super::{CARD_REFUSED, Entry, card_room_refuse, card_room_restore};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    #[test]
+    fn refusal_releases_reserved_room_once_and_success_restores_it() {
+        const BYTES: u64 = 64 << 10;
+        let before_count = CARD_REFUSED[0].load(Relaxed);
+        let before_bytes = CARD_REFUSED[1].load(Relaxed);
+        let mut entry = Entry {
+            end: BYTES,
+            shadow: None,
+            shader_writable: true,
+            local_mapping_unavailable: false,
+            retry: None,
+            card_room_refused_bytes: 0,
+        };
+
+        card_room_refuse(&mut entry, BYTES);
+        assert_eq!(entry.card_room_refused_bytes, BYTES);
+        assert_eq!(CARD_REFUSED[0].load(Relaxed), before_count + 1);
+        assert_eq!(CARD_REFUSED[1].load(Relaxed), before_bytes + BYTES);
+
+        // Repeated failed lookups of the same entry must not release the
+        // same reserved bytes more than once.
+        card_room_refuse(&mut entry, BYTES * 2);
+        assert_eq!(CARD_REFUSED[0].load(Relaxed), before_count + 1);
+        assert_eq!(CARD_REFUSED[1].load(Relaxed), before_bytes + BYTES);
+
+        card_room_restore(&mut entry);
+        assert_eq!(entry.card_room_refused_bytes, 0);
+        assert_eq!(CARD_REFUSED[0].load(Relaxed), before_count);
+        assert_eq!(CARD_REFUSED[1].load(Relaxed), before_bytes);
+
+        // A second restore is harmless.
+        card_room_restore(&mut entry);
+        assert_eq!(CARD_REFUSED[0].load(Relaxed), before_count);
+        assert_eq!(CARD_REFUSED[1].load(Relaxed), before_bytes);
+    }
+
+    #[test]
+    fn read_only_buffers_do_not_release_writable_copy_room() {
+        let before_count = CARD_REFUSED[0].load(Relaxed);
+        let before_bytes = CARD_REFUSED[1].load(Relaxed);
+        let mut entry = Entry {
+            end: 4096,
+            shadow: None,
+            shader_writable: false,
+            local_mapping_unavailable: false,
+            retry: None,
+            card_room_refused_bytes: 0,
+        };
+
+        card_room_refuse(&mut entry, 4096);
+        assert_eq!(entry.card_room_refused_bytes, 0);
+        assert_eq!(CARD_REFUSED[0].load(Relaxed), before_count);
+        assert_eq!(CARD_REFUSED[1].load(Relaxed), before_bytes);
+    }
+}
+
+#[cfg(test)]
 mod buffer_retry_tests {
     use super::{BufferRetry, buffer_retry_ready};
 
