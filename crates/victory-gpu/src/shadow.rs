@@ -260,6 +260,12 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The subset of card buffer bytes backed by the adapter-local segment.
 static LOCAL_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Hard ceiling for new adapter-local allocations. The cleanup policy starts
+/// reclaiming idle resources at 85%; allowing new allocations up to 97% while
+/// the same segment is already in its pressure band lets the layer race WDDM
+/// into over-budget residency and non-local migration.
+const LOCAL_VRAM_ADMISSION_PERCENT: u64 = 85;
+
 /// Device-local bytes admitted by this layer, before DXGI's process-usage sample catches up.
 /// Other processes affect the OS-provided budget; CurrentUsage is this process's
 /// usage, so a budget reduction must be applied even while our reservations are pending.
@@ -356,7 +362,7 @@ pub(crate) fn reserve_local_allocation(
     memory: Option<[u64; 4]>,
     bytes: u64,
 ) -> Option<LocalVramReservation> {
-    if !reserve_local_vram(memory, bytes, 97, true) {
+    if !reserve_local_vram(memory, bytes, LOCAL_VRAM_ADMISSION_PERCENT, true) {
         return None;
     }
     Some(LocalVramReservation { bytes })
@@ -441,6 +447,24 @@ mod by_address_card_budget_tests {
         let used = AtomicU64::new(u64::MAX - 4);
         assert!(!reserve_by_address_card(&used, 8, u64::MAX));
         assert_eq!(used.load(Ordering::Relaxed), u64::MAX - 4);
+    }
+
+    #[test]
+    fn local_allocations_stop_at_the_vram_pressure_watermark() {
+        let mut ledger = LocalVramLedger::default();
+        assert!(ledger.reserve(
+            Some([100, 84, 0, 0]),
+            1,
+            LOCAL_VRAM_ADMISSION_PERCENT,
+            true,
+        ));
+        // Strict admission refuses another local resource at the watermark.
+        assert!(!ledger.reserve(
+            Some([100, 85, 0, 0]),
+            1,
+            LOCAL_VRAM_ADMISSION_PERCENT,
+            true,
+        ));
     }
 
     #[test]
@@ -575,7 +599,7 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 /// turned down is not asked for again (`lookup` asks once), while its room
 /// went on being kept (616 MB to the end of the run). So now: the texture
 /// queue also keeps room for the targets (`resource::targets_room_kept`),
-/// a copy is made up to 97 hundredths of the budget (its room was kept),
+/// a copy is admitted only below the local-VRAM safety watermark (its room was kept),
 /// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
 fn card_room_kept_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -721,7 +745,7 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, LocalVramReservation)> {
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    let hundredths = if card_room_kept_on() { LOCAL_VRAM_ADMISSION_PERCENT } else { 80 };
     let memory = host.video_memory();
     let [budget, used, ..] = memory?;
     let allocation_bytes = host.uav_allocation_size(size)?;
@@ -874,10 +898,10 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     }
     let memory = host.video_memory();
     // GPU_UPLOAD is adapter-local memory on the supported discrete-GPU path.
-    // Keep a 5% margin for budget changes. If GPU_UPLOAD resources push
-    // the local segment over budget, WDDM may migrate them to system memory
+    // Stop at the same 85% watermark used by the VRAM cleanup policy. If
+    // GPU_UPLOAD resources push the local segment over budget, WDDM may migrate them to system memory
     // and turn every GPU access into a high-latency transfer.
-    const LOCAL_ADMISSION_PERCENT: u64 = 95;
+    const LOCAL_ADMISSION_PERCENT: u64 = LOCAL_VRAM_ADMISSION_PERCENT;
     if !reserve_local_vram(memory, allocation_bytes, LOCAL_ADMISSION_PERCENT, true) {
         tracing::debug!(
             requested_bytes = allocation_bytes,
@@ -889,7 +913,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
             mapped_live_bytes = mapped_live,
             per_path_cap_bytes = most,
             aggregate_cap_bytes = total_most,
-            "loose-window GPU_UPLOAD allocation rejected by 95% local-VRAM admission"
+            "loose-window GPU_UPLOAD allocation rejected by 85% local-VRAM admission"
         );
         return None;
     }
@@ -4959,7 +4983,7 @@ impl Shadow {
         let Some(allocation_bytes) = host.uav_allocation_size(bytes) else {
             return false;
         };
-        if !reserve_local_vram(host.video_memory(), allocation_bytes, 97, false) {
+        if !reserve_local_vram(host.video_memory(), allocation_bytes, LOCAL_VRAM_ADMISSION_PERCENT, false) {
             return false;
         }
         *before = make(card.size);
@@ -6036,7 +6060,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let allocation_bytes = host.uav_allocation_size(len)?;
-    if !reserve_local_vram(host.video_memory(), allocation_bytes, 97, true) {
+    if !reserve_local_vram(host.video_memory(), allocation_bytes, LOCAL_VRAM_ADMISSION_PERCENT, true) {
         return None;
     }
     if !reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
