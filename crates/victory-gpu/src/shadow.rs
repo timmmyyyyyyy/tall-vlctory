@@ -5910,7 +5910,7 @@ pub(crate) fn register_with_access(
     len: u64,
     shader_writable: bool,
 ) {
-    buffers().insert(
+    let replaced = buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
@@ -5921,6 +5921,9 @@ pub(crate) fn register_with_access(
             card_room_refused_bytes: 0,
         },
     );
+    if let Some(mut replaced) = replaced {
+        card_room_restore(&mut replaced);
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
