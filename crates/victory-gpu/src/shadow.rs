@@ -1822,6 +1822,25 @@ fn give_back(v: Vec<u8>) {
     drop(gone);
 }
 
+/// Release idle CPU snapshot buffers when host RAM or commit is pressured.
+/// These buffers are already returned by completed submissions, so none is
+/// in use by a command list. The normal 512 MiB reuse cache is kept while
+/// memory is calm.
+fn take_snapshot_pool_on_pressure(pool: &mut Vec<Vec<u8>>, pressured: bool) -> Vec<Vec<u8>> {
+    if pressured { std::mem::take(pool) } else { Vec::new() }
+}
+
+fn trim_snapshot_pool() -> u64 {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let freed = take_snapshot_pool_on_pressure(&mut pool, crate::host::host_ram_pressured());
+    let bytes = freed.iter().fold(0u64, |total, buffer| {
+        total.saturating_add(buffer.capacity() as u64)
+    });
+    drop(pool);
+    drop(freed);
+    bytes
+}
+
 const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
@@ -3559,8 +3578,18 @@ pub(crate) fn let_go_idle() {
         .map(|host| (host.video_memory(), host.unified_memory()))
         .unwrap_or((None, false));
     let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+    let host_ram_pressure = crate::host::host_ram_pressured();
     let shared_pressure = crate::host::shared_memory_pressured(video_memory, total_physical, uma)
-        || crate::host::host_ram_pressured();
+        || host_ram_pressure;
+    if host_ram_pressure {
+        let released = trim_snapshot_pool();
+        if released != 0 {
+            tracing::info!(
+                released_mib = released >> 20,
+                "released idle CPU snapshot buffers under host RAM pressure"
+            );
+        }
+    }
     if shared_pressure {
         // Loose title-memory windows own full-size L0 staging copies. When
         // the effective shared-memory cap is pressured, retain no idle L0
@@ -7054,4 +7083,27 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+
+#[cfg(test)]
+mod snapshot_pool_pressure_tests {
+    use super::take_snapshot_pool_on_pressure;
+
+    #[test]
+    fn snapshot_buffers_stay_cached_without_host_pressure() {
+        let mut pool = vec![vec![0u8; 128], vec![0u8; 256]];
+        let released = take_snapshot_pool_on_pressure(&mut pool, false);
+        assert!(released.is_empty());
+        assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn host_pressure_releases_all_idle_snapshot_buffers() {
+        let mut pool = vec![vec![0u8; 128], vec![0u8; 256]];
+        let released = take_snapshot_pool_on_pressure(&mut pool, true);
+        assert!(pool.is_empty());
+        assert_eq!(released.len(), 2);
+        assert_eq!(released.iter().map(Vec::capacity).sum::<usize>(), 384);
+    }
 }
