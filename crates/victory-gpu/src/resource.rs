@@ -2042,7 +2042,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 
 #[cfg(test)]
 mod texture_room_admission_tests {
-    use super::{texture_room_admitted, TextureRoomAdmission};
+    use super::{texture_room_admitted, texture_sweep_effective_usage, TextureRoomAdmission};
 
     fn room(budget: u64, used: u64, filled: u64, limit: Option<u64>, floor: u64, percent: u64) -> TextureRoomAdmission {
         TextureRoomAdmission {
