@@ -734,9 +734,10 @@ const CARD_COMPARE_MAX_BYTES: u64 = 0xFFFE_0000;
 fn card_compare_size_supported(size: u64) -> bool {
     size <= CARD_COMPARE_MAX_BYTES
 }
-/// Creates a persistent title-memory shadow directly in adapter-local GPU_UPLOAD.
-/// The mapped resource is both the CPU mapping and shader resource; no separate
-/// L0 mirror is allocated. The local reservation lives with the shadow.
+/// Creates a persistent shader-visible title-memory shadow in local VRAM.
+/// CPU-read-only shadows may be directly mapped GPU_UPLOAD resources. Shadows
+/// writable by shaders use a DEFAULT heap plus an admitted CPU-readable L0
+/// staging resource, because their snapshot/copy-back path reads the CPU side.
 fn mapped_local_shadow(
     host: &crate::host::Host,
     start: u64,
@@ -755,15 +756,29 @@ fn mapped_local_shadow(
             return None;
         }
         let (buffer, reservation) = host.uav_buffer_reserved(allocation_width)?;
-        let (staging, data) = host.shared_buffer(allocation_width)?;
+        let allocation_bytes = reservation.bytes;
+        if !window {
+            let limit = card_limits().1;
+            let previous = CARD_BYTES[0].fetch_add(allocation_bytes, Ordering::Relaxed);
+            if previous.saturating_add(allocation_bytes) > limit {
+                CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
+                drop(reservation);
+                return None;
+            }
+        }
+        let Some((staging, data)) = host.shared_buffer(allocation_width) else {
+            if !window {
+                CARD_BYTES[0].fetch_sub(allocation_bytes, Ordering::Relaxed);
+            }
+            drop(reservation);
+            return None;
+        };
         // SAFETY: the DEFAULT resource is live; the staging buffer is mapped.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let allocation_bytes = reservation.bytes;
         if window {
             WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
             LOCAL_WINDOW_CARD_BYTES.fetch_add(allocation_width, Ordering::Relaxed);
         } else {
-            CARD_BYTES[0].fetch_add(allocation_bytes, Ordering::Relaxed);
             LOCAL_CARD_BYTES.fetch_add(allocation_width, Ordering::Relaxed);
         }
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
@@ -809,50 +824,9 @@ fn note_carded(shadow: &Arc<Shadow>) {
     }
 }
 
-/// Whether a shader-visible title-buffer copy must be device-local.
-/// Unsupported compare sizes are still required to be local: their caller
-/// will refuse the allocation rather than silently exposing L0 to shaders.
-#[cfg(test)]
-fn card_copy_required(cards_enabled: bool, size: u64, least: u64, all: bool) -> bool {
-    cards_enabled && (size >= least || all)
-}
-
-/// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: [`cards`] is on, the size is within
-/// [`card_limits`] and the safe 32-bit compare range, and the host has
-/// what it takes (`Host::card_ready`).
-/// Roll back a card-side allocation that could not be paired with its CPU
-/// staging resource. The reservation's drop releases the shared local-VRAM
-/// ledger; these counters are the card-copy layer's separate accounting.
-/// Whether every title buffer's copy has two sides, however small
-/// (`VICTORY_CARD_ALL=1`; off by default).
-///
-/// A copy with one side, in the PC's memory, is what the card reads while
-/// our refreshes write it: a submission that is prepared changes it under
-/// the ones in the air ahead of it. The title's CPU does not write what they
-/// still read, but its own buffer copies are done by us at preparing
-/// (`crate::host::send` has the order of those right for copies with two
-/// sides), and so are the bytes put in beside shaders' writes.
-/// [`card_for`] in the card's own memory.
-/// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 30% of the adapter budget,
-/// clamped to 512 MiB–4 GiB by default; 0 disables local copies).
-///
-/// Windows are two thirds of the PC memory the card shares (run 104: 861
-/// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
-/// or constants from the title's own allocator reads them over the bus.
-/// Shaders write none of them (run 91: "0.0 MB compared in 0 ranges of
-/// windows"), so a window on the card needs only what a card copy has
-/// already: the CPU's side takes title memory as before, and what changed
-/// in it goes up before each submission. No hashes, no compare, no fetch,
-/// unless a shader does declare a write to it one day.
-///
-/// A window goes to the card while there is room under this number and
-/// while a fifth of the card's budget is free, as title buffers do
-/// (`card_for`): textures keep their room, and once they have filled the
-/// card later windows stay where they are. The CPU's side stays in the PC's
-/// memory, so the memory shared with the card does not shrink by this
-/// alone; what moves is what shaders read.
+/// Default byte cap for loose title-memory windows placed in local VRAM:
+/// 30% of the current local budget, clamped to 512 MiB–4 GiB by default.
+/// `VICTORY_CARD_WINDOWS_MB` can override the cap.
 fn default_window_card_budget_bytes(local_vram_budget: Option<u64>) -> u64 {
     const MIB: u64 = 1 << 20;
     const MIN: u64 = 512 * MIB;
@@ -6121,7 +6095,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             return None;
         };
         crate::host::name(&shadow.buffer, || {
-            format!("title buffer {:#x}+{len:#x} GPU_UPLOAD local", key.0)
+            format!(
+                "title buffer {:#x}+{len:#x} {}",
+                key.0,
+                if entry.shader_writable {
+                    "local DEFAULT with L0 writeback staging"
+                } else {
+                    "local GPU_UPLOAD"
+                }
+            )
         });
         let shadow = Arc::new(shadow);
         note_carded(&shadow);
@@ -6286,13 +6268,13 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// shadow is refused rather than binding an L0 staging resource as the GPU
 /// working copy.
 ///
-/// The mapped local resource is the CPU shadow and shader resource itself.
-/// Refreshes write it directly; there is no full-size non-local mirror.
+/// The shader-visible resource is always adapter-local. Read-only shadows
+/// may be directly mapped; GPU-writable shadows keep a CPU-readable L0 staging
+/// side for safe snapshots and shader-writeback.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
-    // The cap applies to the local DEFAULT resource; its CPU staging side is
-    // L0 and is admitted separately by Host::shared_buffer.
-    // No full-size L0 staging mirror is created.
+    // The local DEFAULT resource is bounded by VICTORY_MEMORY_CARD_MB;
+    // its CPU-readable L0 staging side is admitted separately.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
@@ -6307,7 +6289,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     };
     crate::host::name(&shadow.buffer, || {
-        format!("title memory {start:#x}+{len:#x} by address GPU_UPLOAD local")
+        format!("title memory {start:#x}+{len:#x} local DEFAULT with L0 writeback staging")
     });
     BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
     shadow.by_address_card = true;
@@ -6542,8 +6524,8 @@ fn exact_bytes_fit(live: u64, requested: u64, budget: u64) -> bool {
 /// colour-bake parameter blocks among them and gives each a copy of its
 /// own bytes, as here).
 ///
-/// The mapped local resource is brought up to date and written back like
-/// any other shadow. Kept by
+/// The local shader resource is brought up to date and written back like
+/// any other shadow. Writable exact views use CPU-readable staging. Kept by
 /// (start, bytes) for as long as a list or a slot holds it; of the others,
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
