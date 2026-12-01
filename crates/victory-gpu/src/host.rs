@@ -2047,14 +2047,11 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Whether a list's indirect-work budget lives in the card's own memory
-/// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
-/// before). The clamp charges it with atomics, at least two in a row for
-/// every clamp; in mapped memory on a card of its own each of them
-/// crosses the bus.
+/// The indirect-work budget must live in adapter-local memory. Every
+/// clamp charges it with GPU atomics; exposing an L0/system-memory budget
+/// makes each of those operations cross the bus.
 fn card_budget() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
+    true
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -7579,14 +7576,16 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
+        let (_readback, data) = self
             .budget
             .get_or_init(|| {
                 let (b, d) = host()?.shared_buffer(256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref().map(|(buffer, _)| buffer);
+        // The mapped L0 buffer above is CPU-only notes/readback storage.
+        // Never bind it as the shader-visible atomic budget.
+        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref().map(|(buffer, _)| buffer)?;
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -7615,8 +7614,8 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        // SAFETY: a live device-local UAV buffer.
+        Some(unsafe { card.GetGPUVirtualAddress() })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
