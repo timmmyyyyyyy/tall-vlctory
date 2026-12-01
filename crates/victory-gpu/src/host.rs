@@ -627,10 +627,10 @@ pub(crate) fn local_memory_pressured(memory: Option<[u64; 4]>) -> bool {
     )
 }
 
-/// Whether the process is close to exhausting its DXGI non-local/shared
-/// segment. This is independent of physical-RAM pressure: L0 upload heaps
-/// consume the shared GPU-memory budget even when Windows reports abundant
-/// free system RAM.
+/// Whether the process is close to exhausting the DXGI segment charged for
+/// host-visible allocations (non-local on discrete adapters, local on UMA).
+/// This is independent of physical-RAM pressure: L0 upload heaps consume
+/// that GPU-memory budget even when Windows reports abundant free system RAM.
 pub(crate) fn shared_memory_pressured(
     memory: Option<[u64; 4]>,
     total_physical: u64,
