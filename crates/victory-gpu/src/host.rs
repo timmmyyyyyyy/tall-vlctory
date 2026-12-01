@@ -10789,11 +10789,15 @@ impl Host {
         let projected_used = used.saturating_add(pending);
         let host = crate::resource::HostMemoryAdmission::new(size)?;
         if !host_visible_memory_fits(budget, projected_used, size, total_physical, uma) {
+            let host_limit = total_physical / if uma { 2 } else { 8 };
+            let effective_limit = host_visible_memory_limit(budget, total_physical, uma).unwrap_or(0);
             tracing::warn!(
                 requested_mib = size >> 20,
                 budget_mib = budget >> 20,
                 used_mib = used >> 20,
                 pending_mib = pending >> 20,
+                host_limit_mib = host_limit >> 20,
+                effective_limit_mib = effective_limit >> 20,
                 "no L0 buffer: host-visible memory budget headroom exhausted"
             );
             return None;
