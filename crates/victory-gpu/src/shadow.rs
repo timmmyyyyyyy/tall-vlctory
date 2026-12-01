@@ -941,7 +941,7 @@ fn window_admission_log(now: u64) {
             rejected,
             suppressed,
             backoff_ms = WINDOW_ADMISSION_BACKOFF_MS,
-            "loose-window GPU_UPLOAD admission backoff (counts for the last second)"
+            "loose-window GPU_UPLOAD allocation backoff (counts for the last second)"
         );
     }
 }
@@ -967,6 +967,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     }
     let host = host()?;
     let Some(allocation_bytes) = host.mapped_card_allocation_size(size, false) else {
+        window_admission_rejected(size);
         tracing::warn!(logical_bytes = size, "D3D12 returned an invalid GPU_UPLOAD allocation size for a loose window");
         return None;
     };
@@ -979,7 +980,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     if !window_card_cap_allows(mapped_live, allocation_bytes, most)
         || !window_local_cap_allows(card_live, mapped_live, allocation_bytes, total_most)
     {
-        tracing::warn!(logical_bytes = size, allocation_bytes, mapped_live_bytes = mapped_live, working_set_cap_bytes = most, "loose-window GPU_UPLOAD working-set cap exhausted");
+        window_admission_rejected(allocation_bytes);
         return None;
     }
     let memory = host.video_memory();
@@ -1005,15 +1006,16 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     {
         WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
+        window_admission_rejected(allocation_bytes);
         return None;
     }
     // Loose windows are CPU-written and shader-read-only; do not request
     // unordered-access capability on the GPU_UPLOAD resource.
     let made = host.mapped_card_buffer(size, false);
     if made.is_none() {
-        tracing::warn!(logical_bytes = size, allocation_bytes, "D3D12 GPU_UPLOAD resource creation or mapping failed for a loose window");
         WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
+        window_admission_rejected(allocation_bytes);
     }
     made.map(|(buffer, data)| (buffer, data, LocalVramReservation { bytes: allocation_bytes }))
 }
