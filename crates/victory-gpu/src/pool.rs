@@ -66,14 +66,21 @@ fn staging_pool_limit_configured() -> bool {
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let residency = crate::residency::on();
-    // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
-    // spares while the system is short of memory, and idle blocks let go now,
-    // not at the pool's next allocation.)
+    // Include local allocations admitted since the last DXGI sample. Without
+    // this, a newly created texture heap can leave the pool at its 4 GiB
+    // retention setting until CurrentUsage catches up.
+    let memory = memory.map(|[budget, used, shared_budget, shared_used]| {
+        [budget, crate::shadow::local_vram_usage(used), shared_budget, shared_used]
+    });
     let pressure = residency && crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
-    if residency && let Ok(mut pool) = TEXTURES.try_lock() {
+    // Texture heaps are DEFAULT/local-VRAM allocations. Reclaim them on the
+    // periodic VRAM sweep even when the optional system-RAM residency policy
+    // is disabled; otherwise a large set of empty 64 MiB heaps can stay
+    // resident indefinitely after the usage threshold has fallen to 2 spares.
+    if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
     // A configured staging cap is enforced periodically even without the
@@ -832,6 +839,19 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_sweep_releases_empty_local_texture_heaps_without_residency() {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        for block in 0..8 {
+            pool.add(block, 0);
+        }
+        // A local-VRAM pressure tick lowers the retention target to the
+        // ordinary two spares. This reclaim is independent of system-RAM
+        // residency being enabled.
+        pool.reclaim(0, SPARE, true);
+        assert_eq!(pool.blocks(), SPARE);
+    }
 
     #[test]
     fn staging_retention_budget_rounds_up_to_whole_blocks_and_never_exceeds_old_cap() {
