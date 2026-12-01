@@ -861,6 +861,8 @@ fn room(queued: u64) {
 
 /// What a submission of `lists` is in the line.
 fn jobs_of(queue: usize, kind: u32, lists: &[This]) -> Vec<Job> {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = kind;
     // In one piece up to the first list that waits for a memory value, as
     // `super::submit_cut` runs them; the rest part by part.
     let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
