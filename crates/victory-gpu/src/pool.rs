@@ -32,8 +32,9 @@ const BLOCK: u64 = 64 << 20;
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
-/// Empty staging blocks are system-memory allocations visible in DXGI's
-/// non-local segment. Do not retain any by default: once their pieces have
+/// Empty staging blocks are CPU-visible allocations charged to the host-visible
+/// segment (non-local on discrete adapters, local on UMA). Do not retain any
+/// by default: once their pieces have
 /// rested, release the blocks instead of keeping up to 512 MiB of shared
 /// memory resident. Users may opt into a bounded cache with
 /// `VICTORY_STAGE_POOL_MB`.
@@ -119,9 +120,9 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     }
 }
 
-/// Staging blocks live in the non-local segment. Their retention must follow
-/// that segment's budget, not the adapter-local VRAM watermark used for
-/// texture heaps. Missing/zero shared-budget telemetry is treated
+/// Staging blocks live in the host-visible segment (non-local on discrete
+/// adapters, local on UMA). Their retention must follow that segment's budget,
+/// not blindly reuse the adapter-local VRAM watermark. Missing telemetry is
 /// conservatively: do not keep idle system-memory staging blocks.
 fn staging_retention_limit(memory: Option<[u64; 4]>, local_limit: usize, critical: bool) -> usize {
     if critical {
