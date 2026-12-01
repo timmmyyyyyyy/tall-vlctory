@@ -220,9 +220,9 @@ fn resolve_card_limits(
 ) -> (u64, u64) {
     const MIB: u64 = 1 << 20;
     let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
-    // Shadow buffers are rounded to 64 KiB, so every ordinary title buffer
-    // is eligible for a local copy unless explicitly tuned up.
-    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(64 << 10);
+    // Ordinary title buffers are rounded to 64 KiB and exact views to at
+    // least 256 bytes. Both are eligible for a local copy by default.
+    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(256);
     let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
     (min_bytes, max_bytes)
 }
@@ -231,7 +231,7 @@ fn resolve_card_limits(
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults make every 64 KiB-aligned title buffer eligible, with an
+/// Defaults make every title buffer and exact view eligible, with an
 /// aggregate copy cap scaled to the adapter's local VRAM budget (512 MiB on
 /// `<= 12 GiB`, 2048 MiB on 16 GB cards, up to 8192 MiB on larger cards).
 /// Explicit environment variables can raise or lower the eligibility threshold.
@@ -6085,14 +6085,39 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         );
         return None;
     }
-    let (buffer, data) = host()?.shared_buffer(allocation_bytes)?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    // Keep the CPU-visible L0 side for title-memory refreshes. When the
+    // adapter has room, shaders use a separate DEFAULT-heap resource; if
+    // admission or allocation fails, the L0 resource remains the fallback.
+    let (staging, data) = host()?.shared_buffer(allocation_bytes)?;
+    crate::host::name(&staging, || format!("title view {address:#x}+{len:#x} staging"));
+    let (buffer, card) = match card_for(allocation_bytes) {
+        Some((on_card, local_vram_reservation)) => {
+            crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x} on the card"));
+            let allocation_bytes = local_vram_reservation.as_ref().map_or(allocation_bytes, |r| r.bytes);
+            (on_card, Some(Card {
+                staging,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                size: allocation_bytes,
+                allocation_bytes,
+                local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
+                local_vram: true,
+            }))
+        }
+        None => (staging, None),
+    };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, address, len);
     shadow.exact_view_bytes = allocation_bytes;
+    shadow.card = card;
     EXACT_LIVE_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
     let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    }
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
