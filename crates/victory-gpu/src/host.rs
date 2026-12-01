@@ -10233,7 +10233,7 @@ impl Host {
             let probe = if slot.is_some() || composed {
                 None
             } else {
-                crate::capture::probe(&self.device, list, texture)
+                crate::capture::probe(list, texture)
             };
             #[cfg(feature = "diagnostics")]
             let watched = if composed {
