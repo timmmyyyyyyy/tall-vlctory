@@ -9587,9 +9587,8 @@ impl Host {
         &self.queue
     }
 
-    /// A buffer in the upload heap, mapped for writing.
-    /// A buffer of `size` bytes the card writes and we read (a read back),
-    /// in the state copies into it need.
+    /// A buffer in the readback heap for GPU-to-CPU copies, in the state
+    /// required by the copy commands that write it.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let size = size.max(1);
         let admission_size = self.host_visible_allocation_size(size)?;
@@ -9632,9 +9631,9 @@ impl Host {
         }
     }
 
-    /// The D3D12 allocation size for an upload/L0 buffer. Small committed
-    /// buffers still consume a heap-aligned allocation (commonly 64 KiB);
-    /// admission must reserve that size, not only the logical byte width.
+    /// The D3D12 allocation size for a CPU-visible upload, readback, or L0
+    /// buffer. Small committed buffers still consume a heap-aligned allocation
+    /// (commonly 64 KiB); admission must reserve that size, not only the width.
     fn host_visible_allocation_size(&self, size: u64) -> Option<u64> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -9648,7 +9647,7 @@ impl Host {
             ..Default::default()
         };
         // SAFETY: a plain allocation-size query for the upload and custom-L0
-        // buffer descriptions used below.
+        // buffer descriptions used by the upload, readback, and shared paths.
         let info = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) };
         (info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
     }
