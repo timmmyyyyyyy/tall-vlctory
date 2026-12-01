@@ -100,7 +100,7 @@ struct Store {
     kept_bytes: AtomicU64,
     jobs: Mutex<mpsc::SyncSender<Job>>,
     /// Contents given to it this run (digests of whole textures).
-    seen: Mutex<std::collections::HashSet<u128>>,
+    seen: Mutex<std::collections::HashSet<(u128, Shape)>>,
 }
 
 /// Since the start: entries found at startup, textures kept, keys asked,
@@ -284,7 +284,7 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
         return;
     };
     let blob = crate::texture::digest(tiled).0;
-    if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(blob) {
+    if !store.seen.lock().unwrap_or_else(|e| e.into_inner()).insert((blob, shape)) {
         return;
     }
     // The worker holds both a private copy of the tiled input and the
@@ -421,6 +421,15 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_blob_bytes_are_kept_for_each_texture_shape() {
+        let mut seen = std::collections::HashSet::new();
+        let blob = 0x1234u128;
+        assert!(seen.insert((blob, [64, 64, 1, 7])));
+        assert!(!seen.insert((blob, [64, 64, 1, 7])));
+        assert!(seen.insert((blob, [32, 128, 1, 7])));
+    }
 
     #[test]
     fn store_job_budget_covers_tiled_input_and_aligned_detiled_prefix() {
