@@ -140,6 +140,7 @@ struct Pass {
     lux: (ID3D12RootSignature, ID3D12PipelineState),
     ring: ID3D12Resource,
     data: usize,
+    _ring_local_reservation: crate::shadow::LocalVramReservation,
 }
 // SAFETY: D3D12 objects are free-threaded; the mapping lives as the buffer.
 unsafe impl Send for Pass {}
@@ -173,10 +174,22 @@ fn pass() -> Option<&'static Pass> {
         let made = || -> windows::core::Result<Pass> {
             let exposure = pipeline(&host.device, "EXPOSURE", RS_EXPOSURE, s!("exposure"))?;
             let lux = pipeline(&host.device, "LUX", RS_LUX, s!("lux"))?;
-            let (ring, data) = host.shared_buffer(RECORD * RING * 4).ok_or_else(windows::core::Error::empty)?;
+            // The shader writes every frame's probe record. Keep that UAV
+            // in adapter-local GPU_UPLOAD memory (CPU mapped through BAR),
+            // not a shared_buffer L0 allocation that makes shader stores
+            // land in system RAM.
+            let (ring, data, ring_local_reservation) = host
+                .mapped_card_buffer_reserved(RECORD * RING * 4, true)
+                .ok_or_else(windows::core::Error::empty)?;
             // SAFETY: the mapping holds the whole buffer.
             unsafe { std::ptr::write_bytes(data, 0, (RECORD * RING * 4) as usize) };
-            Ok(Pass { exposure, lux, ring, data: data as usize })
+            Ok(Pass {
+                exposure,
+                lux,
+                ring,
+                data: data as usize,
+                _ring_local_reservation: ring_local_reservation,
+            })
         };
         made().inspect_err(|e| tracing::warn!(error = %e, "no light probe")).ok()
     })
