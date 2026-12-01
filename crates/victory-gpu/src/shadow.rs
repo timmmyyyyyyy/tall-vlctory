@@ -806,8 +806,9 @@ fn mapped_local_shadow(
     }
 
     // Read-only title shadows never need the CPU to read from the GPU
-    // resource. GPU_UPLOAD keeps their shader-visible backing in VRAM and
-    // lets the CPU refresh it without a persistent L0 mirror.
+    // resource. GPU_UPLOAD requests CPU-mappable adapter-local backing on a
+    // discrete GPU, avoiding a persistent L0 mirror. The local reservation
+    // limits this process's admission but cannot pin WDDM residency.
     let (buffer, data, reservation) = host.mapped_card_buffer_reserved(allocation_width, false)?;
     // SAFETY: buffer is a live mapped GPU_UPLOAD resource.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
