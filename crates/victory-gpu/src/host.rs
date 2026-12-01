@@ -10399,13 +10399,34 @@ impl Drop for NonLocalAdmission {
     }
 }
 
+/// Admission budget used for 16 GiB discrete cards. DXGI's per-process
+/// budget can fall sharply during a title's world load even though the card
+/// still has 16 GiB of physical local memory. Keep 512 MiB for the driver
+/// and display, and cap the compatibility layer's budget at 15.5 GiB.
+fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    const RESERVE: u64 = 512 << 20;
+    const TARGET: u64 = 15 * GIB + (512 << 20);
+    if (dedicated_vram >= 15 * GIB && dedicated_vram < 17 * GIB {
+        dedicated_vram.saturating_sub(RESERVE).min(TARGET)
+    } else {
+        dxgi_budget
+    }
+}
+
 fn video_memory_from_segments(
     own: Option<(u64, u64)>,
     shared: Option<(u64, u64)>,
+    dedicated_vram: u64,
 ) -> Option<[u64; 4]> {
-    let (local_budget, local_used) = own?;
+    let (dxgi_budget, local_used) = own?;
     let (shared_budget, shared_used) = shared.unwrap_or_default();
-    Some([local_budget, local_used, shared_budget, shared_used])
+    Some([
+        local_vram_budget(dxgi_budget, dedicated_vram),
+        local_used,
+        shared_budget,
+        shared_used,
+    ])
 }
 
 impl Host {
@@ -10415,10 +10436,28 @@ impl Host {
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
-        video_memory_from_segments(
+        let dedicated_vram = self.adapter.as_ref()
+            .and_then(|adapter| adapter.GetDesc1().ok())
+            .map_or(0, |desc| desc.DedicatedVideoMemory);
+        let memory = video_memory_from_segments(
             own.map(|m| (m.Budget, m.CurrentUsage)),
             shared.map(|m| (m.Budget, m.CurrentUsage)),
-        )
+            dedicated_vram,
+        );
+        static LOGGED_16_GIB_BUDGET: AtomicBool = AtomicBool::new(false);
+        if let (Some(memory), Some(dxgi)) = (memory, own) {
+            if memory[0] != dxgi.Budget
+                && !LOGGED_16_GIB_BUDGET.swap(true, Ordering::Relaxed)
+            {
+                tracing::info!(
+                    dxgi_budget_mb = dxgi.Budget >> 20,
+                    admission_budget_mb = memory[0] >> 20,
+                    dedicated_vram_mb = dedicated_vram >> 20,
+                    "using the 15.5 GiB local-VRAM admission budget for a 16 GiB card"
+                );
+            }
+        }
+        memory
     }
 
     /// Sample the local and non-local segments independently for the panel.
@@ -11774,6 +11813,32 @@ mod refresh_tests {
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
+    }
+}
+
+#[cfg(test)]
+mod local_vram_budget_tests {
+    use super::local_vram_budget;
+
+    #[test]
+    fn sixteen_gib_card_gets_a_15_point_5_gib_admission_budget() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 15 * GIB + (512 << 20));
+        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 15 * GIB + (512 << 20));
+    }
+
+    #[test]
+    fn sixteen_gib_card_budget_leaves_driver_and_display_reserve() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(local_vram_budget(10 * GIB, 15 * GIB), 14 * GIB + (512 << 20));
+        assert_eq!(local_vram_budget(10 * GIB, 16 * GIB + (256 << 20)), 15 * GIB + (512 << 20));
+    }
+
+    #[test]
+    fn other_adapter_sizes_keep_the_live_dxgi_budget() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(local_vram_budget(9 * GIB, 8 * GIB), 9 * GIB);
+        assert_eq!(local_vram_budget(9 * GIB, 24 * GIB), 9 * GIB);
     }
 }
 
