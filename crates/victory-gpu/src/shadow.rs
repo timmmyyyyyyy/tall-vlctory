@@ -287,6 +287,7 @@ impl LocalVramLedger {
         }
     }
 
+    #[cfg(test)]
     fn reserve(&mut self, memory: Option<[u64; 4]>, size: u64, percent: u64, strict: bool) -> bool {
         self.reserve_with_headroom(memory, size, percent, strict, 0)
     }
