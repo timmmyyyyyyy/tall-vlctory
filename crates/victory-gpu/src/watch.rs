@@ -254,7 +254,7 @@ impl Notes {
 
 #[cfg(test)]
 mod note_retention_tests {
-    use super::{Notes, SHARD_SHIFT, WHOLE};
+    use super::{Ahead, Journal, Notes, SHARD_SHIFT, WHOLE};
 
     #[test]
     fn unmapping_forgets_page_and_partial_write_notes_across_shards() {
@@ -284,6 +284,40 @@ mod note_retention_tests {
         assert_eq!(notes.forget(10, 10), 0);
         assert_eq!(notes.forget(11, 10), 0);
         assert_eq!(notes.range(10, 11).len(), 1);
+    }
+
+    #[test]
+    fn forgetting_an_overlapping_range_invalidates_the_ahead_cache() {
+        let mut journal = Journal {
+            notes: Notes::new(),
+            ahead: Ahead::new(),
+            ahead_asked: 17,
+            kept: true,
+        };
+        journal.notes.note(5, WHOLE, 16);
+        journal.ahead.set(vec![(2, 12), (20, 24)]);
+
+        assert!(journal.ahead.holds(5, 6));
+        assert_eq!(journal.forget_range(5, 6), 1);
+        assert!(!journal.ahead.holds(5, 6));
+        assert!(journal.ahead.ranges.is_empty());
+        assert!(!journal.kept);
+        assert!(journal.notes.range(5, 6).is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_nonoverlapping_range_preserves_ahead_cache() {
+        let mut journal = Journal {
+            notes: Notes::new(),
+            ahead: Ahead::new(),
+            ahead_asked: 19,
+            kept: true,
+        };
+        journal.ahead.set(vec![(2, 12), (20, 24)]);
+
+        assert_eq!(journal.forget_range(14, 18), 0);
+        assert!(journal.ahead.holds(5, 6));
+        assert!(journal.kept);
     }
 }
 
@@ -400,6 +434,21 @@ struct Journal {
     kept: bool,
 }
 
+impl Journal {
+    /// Forget notes for a released range. An ahead asking may have covered
+    /// more pages than the range itself; if so, discard that submission cache
+    /// so later readers ask again instead of treating remapped pages as
+    /// unchanged.
+    fn forget_range(&mut self, first: usize, last: usize) -> usize {
+        let removed = self.notes.forget(first, last);
+        if self.ahead.overlaps(first, last) {
+            self.ahead.clear();
+            self.kept = false;
+        }
+        removed
+    }
+}
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -441,6 +490,17 @@ impl Ahead {
     fn clear(&mut self) {
         self.ranges.clear();
         self.most.clear();
+    }
+
+    /// Whether any cached range intersects pages [first, last).
+    fn overlaps(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return false;
+        }
+        // The first n ranges start before last; their prefix maximum tells
+        // whether any of them reaches into the changed range.
+        let n = self.ranges.partition_point(|range| range.0 < last);
+        n != 0 && self.most[n - 1] > first
     }
 
     fn take(&mut self) -> Vec<(usize, usize)> {
@@ -3690,7 +3750,11 @@ fn forget_writes(at: usize, len: usize) {
     let first = at / PAGE;
     let last = at.saturating_add(len).div_ceil(PAGE);
     if first < last {
-        journal_mut().notes.forget(first, last);
+        // Match the lock order used by writes(): range first, journal second.
+        // This waits out an in-flight kernel asking before invalidating either
+        // its notes or a submission's cached ahead answer.
+        let _range = Asking::hold(first, last);
+        journal_mut().forget_range(first, last);
     }
 }
 
