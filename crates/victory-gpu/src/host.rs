@@ -642,7 +642,9 @@ pub(crate) fn shared_memory_pressured(
     // On a discrete adapter L0 is charged to the non-local segment; on UMA
     // it is charged to the local segment, matching host_visible_memory_segment.
     let (budget, used) = if uma {
-        (local_budget, local_used)
+        // UMA local usage includes CPU-visible GPU_UPLOAD allocations tracked
+        // by the local ledger, even before DXGI CurrentUsage catches up.
+        (local_budget, crate::shadow::local_vram_usage(local_used))
     } else {
         (non_local_budget, non_local_used)
     };
