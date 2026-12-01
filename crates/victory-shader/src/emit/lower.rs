@@ -6806,11 +6806,11 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(other));
             // (Renderer port 5: the twin of a constant buffer's slot is a
             // raw view of its bytes, read as one.)
-            let as_raw = super::shader::constants_raw() && super::shader::raw_views() != 0;
-            let h = if as_raw {
-                self.handle(site, src, false, (11, 0))?
-            } else {
-                self.handle(site, src, false, (13, 0x1_0000))?
+            let raw_handle = self.constants_raw(site, src)?;
+            let as_raw = raw_handle.is_some();
+            let h = match raw_handle {
+                Some(handle) => handle,
+                None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
             let mut both = Vec::new();
             let dwords = if as_raw { self.raw_dwords(h, addr, raw.len() as u32) } else { Vec::new() };
