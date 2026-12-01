@@ -72,7 +72,7 @@ impl Pending {
         let mut identity = blake3::Hasher::new();
         for shader in &shaders {
             identity.update(shader.stage.as_bytes());
-            identity.update(blake3::hash(&shader.container).as_bytes());
+            identity.update(&shader.content_hash);
         }
         identity.update(description.as_bytes());
         let identity = *identity.finalize().as_bytes();
@@ -130,8 +130,6 @@ impl Pending {
     }
 }
 
-/// Pipelines not made for being on the list of those the driver's compiler
-/// crashes on.
 /// Equivalent live title pipeline objects share one translation/PSO build.
 /// Weak entries avoid turning the cache into a process-lifetime owner of every
 /// pipeline the title ever created; expired keys are pruned periodically.
@@ -155,6 +153,8 @@ pub(crate) fn shared(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsSta
     pending
 }
 
+/// Pipelines not made for being on the list of those the driver's compiler
+/// crashes on.
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 
 /// The keys of the pipelines the driver's compiler crashed or hung on
@@ -918,6 +918,7 @@ mod shared_pending_tests {
         Arc::new(Shader {
             stage: "vertex",
             hash,
+            content_hash: *blake3::hash(&container).as_bytes(),
             container,
             ambient: None,
             probe: None,
