@@ -147,15 +147,20 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most 256 MiB of BAR-backed local memory is retained; the L0 cache
-/// keeps up to 768 MiB normally and zero while the effective shared-memory
-/// admission budget is pressured.
+/// At most 256 MiB of BAR-backed local memory is retained and 768 MiB
+/// of L0 memory; either cache retains nothing while its backing segment is
+/// pressured (UMA uses the shared/host-visible limit for both).
 fn kept() -> u64 {
     let (video_memory, uma) = crate::host::host()
         .map(|host| (host.video_memory(), host.unified_memory()))
         .unwrap_or((None, false));
-    let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
-    if crate::host::shared_memory_pressured(video_memory, total_physical, uma) && (!on_card() || uma) {
+    let pressured = if on_card() && !uma {
+        crate::host::local_memory_pressured(video_memory)
+    } else {
+        let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+        crate::host::shared_memory_pressured(video_memory, total_physical, uma)
+    };
+    if pressured {
         0
     } else if on_card() {
         256 << 20
