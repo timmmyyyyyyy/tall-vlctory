@@ -1259,7 +1259,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 /// Keep a live WDDM margin even on 16 GiB adapters. The physical
-/// adapter ceiling leaves 256 MiB below dedicated capacity, but DXGI's
+/// adapter ceiling leaves 512 MiB below dedicated capacity, but DXGI's
 /// per-process Budget can fall substantially below that ceiling while a
 /// title loads. Treating that dynamic budget as 100% allocatable allowed
 /// our reservations to consume the entire process budget, leaving no room
@@ -1367,7 +1367,7 @@ fn create() -> windows::core::Result<Host> {
             && let Some(adapter) = adapter.as_ref()
         {
             // The physical target is bounded by the adapter's actual
-            // dedicated capacity (minus 256 MiB, capped at 15.75 GiB). DXGI
+            // dedicated capacity (minus 512 MiB, capped at 15.5 GiB). DXGI
             // supplies a separate per-process AvailableForReservation value;
             // it is not derived from Budget - CurrentUsage. Request only the
             // lower of the physical target and that OS-provided limit.
@@ -11233,12 +11233,12 @@ impl Drop for NonLocalAdmission {
 }
 
 /// Physical local-VRAM target shared by admission and the DXGI reservation.
-/// The supported 15-17 GiB adapter band is capped at 15.75 GiB and keeps
-/// 256 MiB below the reported dedicated capacity.
+/// The supported 15-17 GiB adapter band is capped at 15.5 GiB and keeps
+/// 512 MiB below the reported dedicated capacity.
 fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
-    const DRIVER_RESERVE: u64 = 256 << 20;
-    const TARGET: u64 = 15 * GIB + (768 << 20);
+    const DRIVER_RESERVE: u64 = 512 << 20;
+    const TARGET: u64 = 15 * GIB + (512 << 20);
     (15 * GIB..17 * GIB)
         .contains(&dedicated_vram)
         .then(|| dedicated_vram.saturating_sub(DRIVER_RESERVE).min(TARGET))
@@ -12899,16 +12899,16 @@ mod local_vram_budget_tests {
     #[test]
     fn sixteen_gib_card_never_admits_above_the_live_dxgi_budget() {
         const GIB: u64 = 1 << 30;
-        let physical_ceiling = 15 * GIB + (768 << 20);
+        let physical_ceiling = 15 * GIB + (512 << 20);
         assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 11 * GIB);
         assert_eq!(local_vram_budget(12_443 * (1 << 20), 16 * GIB), 12_443 * (1 << 20));
         assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 15 * GIB);
         assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), physical_ceiling);
         // The physical cap still accounts for adapters reporting slightly
-        // below marketed capacity (15,935 MiB after the reserve).
+        // below marketed capacity (15,679 MiB after the reserve).
         assert_eq!(
             local_vram_budget(16 * GIB, 16_191 * (1 << 20)),
-            15_935 * (1 << 20)
+            15_679 * (1 << 20)
         );
     }
 
@@ -12918,7 +12918,7 @@ mod local_vram_budget_tests {
         assert_eq!(local_vram_budget(10 * GIB, 15 * GIB), 10 * GIB);
         assert_eq!(
             local_vram_budget(16 * GIB, 16 * GIB + (256 << 20)),
-            15 * GIB + (768 << 20)
+            15 * GIB + (512 << 20)
         );
     }
 
@@ -12927,9 +12927,9 @@ mod local_vram_budget_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        assert_eq!(super::local_vram_physical_ceiling(16 * GIB), Some(15 * GIB + 768 * MIB));
-        assert_eq!(super::local_vram_physical_ceiling(15 * GIB + 256 * MIB), Some(15 * GIB));
-        assert_eq!(super::local_vram_physical_ceiling(16 * GIB + 512 * MIB), Some(15 * GIB + 768 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(16 * GIB), Some(15 * GIB + 512 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(15 * GIB + 256 * MIB), Some(14 * GIB + 768 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(16 * GIB + 512 * MIB), Some(15 * GIB + 512 * MIB));
         assert_eq!(super::local_vram_physical_ceiling(14 * GIB), None);
         assert_eq!(super::local_vram_physical_ceiling(17 * GIB), None);
 
