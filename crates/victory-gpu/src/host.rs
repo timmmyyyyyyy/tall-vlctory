@@ -586,15 +586,17 @@ fn sweep() {
     let (video_memory, uma) = host()
         .map(|h| (h.video_memory(), h.unified_memory()))
         .unwrap_or((None, false));
-    let total_physical = ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+    let ram = ram_sample();
+    let total_physical = ram.map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+    let ram_pressure = refresh_host_ram_pressure(ram);
     let shared_pressure = shared_memory_pressured(video_memory, total_physical, uma);
-    if crate::residency::pressured() || shared_pressure {
+    if crate::residency::pressured() || shared_pressure || ram_pressure {
         // This cache is L0 when BAR-backed sending is off. Shared-segment or
         // host-RAM pressure should release it without evicting local scratch.
         trim_shared_spare(uma);
     }
     if local_memory_pressured(video_memory)
-        || (uma && (shared_pressure || crate::residency::pressured()))
+        || (uma && (shared_pressure || ram_pressure || crate::residency::pressured()))
     {
         // UMA local heaps and L0 uploads share physical system memory, so a
         // host-visible cap hit must also release idle local-segment caches.
@@ -10576,6 +10578,49 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 const HOST_VISIBLE_BUDGET_PERCENT: u64 = 90;
+
+const HOST_RAM_GIB: u64 = 1 << 30;
+static HOST_RAM_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+fn next_host_ram_pressure(was: bool, available_physical: u64, available_commit: u64) -> bool {
+    if was {
+        available_physical < 5 * HOST_RAM_GIB || available_commit < 6 * HOST_RAM_GIB
+    } else {
+        available_physical <= 3 * HOST_RAM_GIB || available_commit <= 4 * HOST_RAM_GIB
+    }
+}
+
+/// Refresh host-RAM pressure independently of VICTORY_RESIDENCY. L0 upload
+/// and readback caches consume system RAM even when the optional residency
+/// feature is disabled.
+fn refresh_host_ram_pressure(sample: Option<(u64, u64, u64, u64, u64, u64)>) -> bool {
+    let was = HOST_RAM_PRESSURED.load(Ordering::Relaxed);
+    let pressured = match sample {
+        Some((_, _, physical, commit, _, _)) => next_host_ram_pressure(was, physical, commit),
+        None => true,
+    };
+    HOST_RAM_PRESSURED.store(pressured, Ordering::Relaxed);
+    pressured
+}
+
+pub(crate) fn host_ram_pressured() -> bool {
+    HOST_RAM_PRESSURED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod host_ram_pressure_tests {
+    use super::next_host_ram_pressure;
+
+    #[test]
+    fn host_ram_pressure_uses_entry_and_recovery_hysteresis() {
+        const GIB: u64 = 1 << 30;
+        assert!(next_host_ram_pressure(false, 3 * GIB, 8 * GIB));
+        assert!(!next_host_ram_pressure(false, 4 * GIB, 8 * GIB));
+        assert!(next_host_ram_pressure(true, 4 * GIB, 8 * GIB));
+        assert!(!next_host_ram_pressure(true, 5 * GIB, 6 * GIB));
+        assert!(next_host_ram_pressure(false, 8 * GIB, 4 * GIB));
+    }
+}
 
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
     if budget == 0 || total_physical == 0 {
