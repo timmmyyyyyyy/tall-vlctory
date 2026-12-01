@@ -835,6 +835,13 @@ impl Panel {
 
         let private = process_private_bytes();
         let [local, shared] = host.sample_video_memory();
+        // DXGI CurrentUsage can lag committed-resource and heap creation.
+        // Use the same pending-allocation ledger as admission/eviction so F3
+        // does not temporarily under-report live local allocations.
+        let local = local.map(|mut info| {
+            info.CurrentUsage = crate::shadow::local_vram_usage(info.CurrentUsage);
+            info
+        });
         let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
         let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
         let rt_bytes = all_tex.saturating_sub(filled_tex);
