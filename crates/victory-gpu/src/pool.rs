@@ -30,7 +30,8 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// The same while the card has room ([`room`]): 4 GiB of them on adapters
+/// with more local memory.
 const SPARE_KEPT: usize = 64;
 /// Empty staging blocks are GPU_UPLOAD allocations charged to the local
 /// segment on discrete adapters (and the unified local segment on UMA).
@@ -80,8 +81,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         [budget, used, shared_budget, shared_used]
     });
     let pressure = residency && crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
+    let kept = kept_spares_for(
+        crate::host::local_vram_admission_percent() == 100,
+        ahead(),
+    );
+    let limit = spares_with_keep(memory, crate::host::keep_freed() && !pressure, kept);
+    let previous = SPARES.swap(limit, Ordering::Relaxed);
+    if previous != limit {
+        tracing::info!(
+            previous_spare_blocks = previous,
+            spare_blocks = limit,
+            spare_limit_mib = limit as u64 * (BLOCK >> 20),
+            "texture pool empty-block retention limit changed"
+        );
+    }
     let tick = now();
     // Texture heaps are DEFAULT/local-VRAM allocations. Reclaim them on the
     // periodic VRAM sweep even when the optional system-RAM residency policy
@@ -110,10 +123,28 @@ fn local_pressure_usage(used: u64, card_reserved: u64, target_reserved: u64) -> 
     used.saturating_add(card_reserved).saturating_add(target_reserved)
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares_with_keep(memory: Option<[u64; 4]>, keep: bool, kept: usize) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => kept,
         _ => SPARE,
+    }
+}
+
+fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    spares_with_keep(memory, keep, SPARE_KEPT)
+}
+
+/// On 16 GiB-class adapters, keep only the empty-block runway used by
+/// Ripe (12 blocks by default) instead of retaining up to 64 empty
+/// 64 MiB heaps (4 GiB). Entirely empty DEFAULT heaps still consume local
+/// VRAM and count against DXGI CurrentUsage even though no texture uses them.
+/// This changes only empty-block caching; live and partially occupied heaps
+/// are never moved or released by this cap.
+fn kept_spares_for(full_budget_adapter: bool, ahead_blocks: usize) -> usize {
+    if full_budget_adapter {
+        ahead_blocks.max(SPARE).min(SPARE_KEPT)
+    } else {
+        SPARE_KEPT
     }
 }
 
@@ -1051,6 +1082,16 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn sixteen_gib_adapters_keep_only_the_ripe_texture_heap_runway() {
+        assert_eq!(kept_spares_for(true, 12), 12);
+        assert_eq!(kept_spares_for(true, 0), SPARE);
+        assert_eq!(kept_spares_for(true, 80), SPARE_KEPT);
+        assert_eq!(kept_spares_for(false, 12), SPARE_KEPT);
+        assert_eq!(spares_with_keep(Some([100, 84, 0, 0]), true, 12), 12);
+        assert_eq!(spares_with_keep(Some([100, 85, 0, 0]), true, 12), SPARE);
     }
 
     #[test]
