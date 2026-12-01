@@ -6713,7 +6713,12 @@ impl HostList {
         }
         self.stamps
             .get_or_init(|| {
-                let device = &host()?.device;
+                let host = host()?;
+                // The diagnostics readback is non-local L0 memory too. Keep
+                // it inside the same host-visible budget as ordinary
+                // readback allocations instead of bypassing admission.
+                let _admission = host.admit_non_local(u64::from(STAMPS) * 8)?;
+                let device = &host.device;
                 let mut heap: Option<ID3D12QueryHeap> = None;
                 let mut back: Option<ID3D12Resource> = None;
                 let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
