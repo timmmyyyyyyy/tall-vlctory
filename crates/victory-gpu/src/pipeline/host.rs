@@ -17,6 +17,29 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The terminal reason this worker's last host pipeline build was refused.
+    static LAST_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "diagnostics")]
+#[allow(dead_code)]
+pub(crate) fn clear_failure() {
+    LAST_FAILURE.with(|failure| *failure.borrow_mut() = None);
+}
+
+#[cfg(feature = "diagnostics")]
+#[allow(dead_code)]
+pub(crate) fn take_failure() -> Option<String> {
+    LAST_FAILURE.with(|failure| failure.borrow_mut().take())
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_failure(reason: impl Into<String>) {
+    LAST_FAILURE.with(|failure| *failure.borrow_mut() = Some(reason.into()));
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -402,6 +425,8 @@ pub(crate) struct HostPipeline {
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+    #[cfg(feature = "diagnostics")]
+    note_failure(reason);
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
