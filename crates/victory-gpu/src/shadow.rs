@@ -869,6 +869,62 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Per-allocation-size-class backoff after GPU_UPLOAD admission fails.
+/// Repeated 4 MiB windows otherwise retry the same impossible admission on
+/// every lookup, producing thousands of identical log entries per second.
+const WINDOW_ADMISSION_BACKOFF_MS: u64 = 250;
+static WINDOW_ADMISSION_BACKOFF_UNTIL: [AtomicU64; 32] =
+    [const { AtomicU64::new(0) }; 32];
+static WINDOW_ADMISSION_REJECTED: AtomicU64 = AtomicU64::new(0);
+static WINDOW_ADMISSION_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+static WINDOW_ADMISSION_LAST_LOG: AtomicU64 = AtomicU64::new(0);
+
+fn window_admission_class(bytes: u64) -> usize {
+    bytes.max(1).ilog2().min(31) as usize
+}
+
+fn window_admission_is_backed_off(bytes: u64) -> bool {
+    let class = window_admission_class(bytes);
+    let now = crate::host::coarse_ms();
+    if WINDOW_ADMISSION_BACKOFF_UNTIL[class].load(Ordering::Relaxed) > now {
+        WINDOW_ADMISSION_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        window_admission_log(now);
+        true
+    } else {
+        false
+    }
+}
+
+fn window_admission_rejected(bytes: u64) {
+    let now = crate::host::coarse_ms();
+    let class = window_admission_class(bytes);
+    WINDOW_ADMISSION_BACKOFF_UNTIL[class]
+        .store(now.saturating_add(WINDOW_ADMISSION_BACKOFF_MS), Ordering::Relaxed);
+    WINDOW_ADMISSION_REJECTED.fetch_add(1, Ordering::Relaxed);
+    window_admission_log(now);
+}
+
+fn window_admission_log(now: u64) {
+    let last = WINDOW_ADMISSION_LAST_LOG.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 1_000
+        || WINDOW_ADMISSION_LAST_LOG
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let rejected = WINDOW_ADMISSION_REJECTED.swap(0, Ordering::Relaxed);
+    let suppressed = WINDOW_ADMISSION_SUPPRESSED.swap(0, Ordering::Relaxed);
+    if rejected != 0 || suppressed != 0 {
+        tracing::info!(
+            rejected,
+            suppressed,
+            backoff_ms = WINDOW_ADMISSION_BACKOFF_MS,
+            "loose-window GPU_UPLOAD admission backoff (counts for the last second)"
+        );
+    }
+}
+
 /// GPU_UPLOAD windows have one independent working-set ceiling.
 fn window_local_most() -> u64 {
     window_card_most().max(window_mapped_most())
@@ -893,6 +949,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         tracing::warn!(logical_bytes = size, "D3D12 returned an invalid GPU_UPLOAD allocation size for a loose window");
         return None;
     };
+    if window_admission_is_backed_off(allocation_bytes) {
+        return None;
+    }
     let card_live = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
     let mapped_live = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     let total_most = window_local_most();
@@ -909,18 +968,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     // and turn every GPU access into a high-latency transfer.
     const LOCAL_ADMISSION_PERCENT: u64 = LOCAL_VRAM_ADMISSION_PERCENT;
     if !reserve_local_vram(memory, allocation_bytes, LOCAL_ADMISSION_PERCENT, true) {
-        tracing::debug!(
-            requested_bytes = allocation_bytes,
-            logical_bytes = size,
-            local_budget_bytes = memory.map(|m| m[0]),
-            local_usage_bytes = memory.map(|m| m[1]),
-            local_limit_bytes = memory.map(|m| u128::from(m[0]) * LOCAL_ADMISSION_PERCENT as u128 / 100),
-            card_live_bytes = card_live,
-            mapped_live_bytes = mapped_live,
-            per_path_cap_bytes = most,
-            aggregate_cap_bytes = total_most,
-            "loose-window GPU_UPLOAD allocation rejected by 85% local-VRAM admission"
-        );
+        window_admission_rejected(allocation_bytes);
         return None;
     }
     let mapped_live = WINDOW_MAPPED_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
