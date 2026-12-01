@@ -3161,6 +3161,11 @@ struct Deferred {
     /// Title resource COM references named by this recording, deduplicated
     /// independently from host-side Arc owners.
     kept_resources: std::collections::HashSet<usize>,
+    /// COM objects referenced by replayable State. These references keep raw
+    /// interface addresses valid but do not represent recorded GPU work.
+    kept_state_owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    kept_pipelines: std::collections::HashSet<usize>,
+    kept_descriptor_heaps: std::collections::HashSet<usize>,
     /// Reservations for replaced device-local buffers. Their resources are
     /// held in `kept` until reset, so their budget must be held just as long.
     local_reservations: Vec<crate::shadow::LocalVramReservation>,
@@ -8541,9 +8546,44 @@ impl HostList {
         let mut deferred = self.deferred();
         if deferred.kept_resources.insert(at) {
             if let Some(owner) = crate::resource::RetainedResource::new(resource) {
-                deferred.kept_owners.push(std::sync::Arc::new(owner));
+                deferred.kept_state_owners.push(std::sync::Arc::new(owner));
             } else {
                 deferred.kept_resources.remove(&at);
+            }
+        }
+    }
+
+    /// Keeps a title pipeline used by replayable draw state alive through
+    /// list reset. Pipeline::host contains the translated pending pipeline,
+    /// but State still dereferences the title interface on subsequent draws.
+    pub(crate) fn keep_pipeline(&self, pipeline: crate::object::This) {
+        let at = pipeline as usize;
+        if at == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if deferred.kept_pipelines.insert(at) {
+            if let Some(owner) = crate::pipeline::RetainedPipeline::new(pipeline) {
+                deferred.kept_state_owners.push(std::sync::Arc::new(owner));
+            } else {
+                deferred.kept_pipelines.remove(&at);
+            }
+        }
+    }
+
+    /// Keeps a title descriptor heap alive while replayable State may use
+    /// its raw pointer for table decoding or dynamic-slot release.
+    pub(crate) fn keep_descriptor_heap(&self, heap: crate::object::This) {
+        let at = heap as usize;
+        if at == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if deferred.kept_descriptor_heaps.insert(at) {
+            if let Some(owner) = crate::descriptor::RetainedHeap::new(heap) {
+                deferred.kept_state_owners.push(std::sync::Arc::new(owner));
+            } else {
+                deferred.kept_descriptor_heaps.remove(&at);
             }
         }
     }
