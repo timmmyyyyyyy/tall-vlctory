@@ -2475,13 +2475,13 @@ mod staging_retention_tests {
         // With 256 GiB of RAM, the 90% DXGI budget is the tighter
         // host-visible limit (14.4 GiB), so the 75% retention tier is
         // reachable before the 85%-of-effective-limit pressure watermark.
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(50), 256 * GIB, false, false, false), 10_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(75), 256 * GIB, false, false, false), 5_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(76), 256 * GIB, false, false, false), 5_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(80), 256 * GIB, false, true, false), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(87), 256 * GIB, false, false, false), 2_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(95), 256 * GIB, false, false, false), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), None, 256 * GIB, false, true, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(50), false, false, false), 10_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(75), false, false, false), 5_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(76), false, false, false), 5_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(80), false, true, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(87), false, false, false), 2_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(95), false, false, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), None, false, true, false), 1_000);
         // The effective 8 GiB host-visible cap triggers cleanup even when
         // the DXGI non-local segment itself is only 25% occupied.
         assert_eq!(super::staging_idle_ms(Some(64 * GIB), Some([16 * GIB, 8 * GIB, 32 * GIB, 7 * GIB]), false, true, false), 1_000);
