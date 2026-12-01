@@ -734,6 +734,11 @@ const CARD_COMPARE_MAX_BYTES: u64 = 0xFFFE_0000;
 fn card_compare_size_supported(size: u64) -> bool {
     size <= CARD_COMPARE_MAX_BYTES
 }
+
+#[cfg(test)]
+fn card_copy_required(cards_enabled: bool, size: u64, least: u64, all: bool) -> bool {
+    cards_enabled && (size >= least || all)
+}
 /// Creates a persistent shader-visible title-memory shadow in local VRAM.
 /// CPU-read-only shadows may be directly mapped GPU_UPLOAD resources. Shadows
 /// writable by shaders use a DEFAULT heap plus an admitted CPU-readable L0
