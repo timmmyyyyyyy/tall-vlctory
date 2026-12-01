@@ -10446,10 +10446,10 @@ impl Host {
         Some((serial, host))
     }
 
-    /// A buffer in system memory that the CPU maps (write-back, so reading
-    /// it is fast too) and shaders read and write: for host copies of title
-    /// memory that shaders write, which upload memory cannot be. Starts in
-    /// the common state (buffers move out of it implicitly).
+    /// CPU-visible L0 staging/readback storage. This is not a shader
+    /// resource: shader-written data belongs in a device-local UAV, and
+    /// results needed by the CPU are copied here after GPU completion.
+    /// Starts in the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
         let _admission = self.admit_non_local(size)?;
@@ -10472,7 +10472,7 @@ impl Host {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
