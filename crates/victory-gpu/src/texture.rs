@@ -2568,19 +2568,20 @@ mod staging_retention_tests {
     fn discrete_staging_retention_honors_the_one_gib_effective_l0_cap() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        // DXGI advertises 32 GiB, but the discrete adapter's effective
-        // host-visible cap is 1 GiB. The 85% pressure watermark therefore
-        // arrives while DXGI reports only about 2.5% non-local usage.
+        // The discrete adapter's host-visible limit is the lower of its
+        // 2.5 GiB L0 cap and 90% of the DXGI non-local budget. The caller
+        // supplies the pressure signal computed from that effective limit.
         let memory = |used| Some([16 * GIB, 8 * GIB, 32 * GIB, used]);
         assert_eq!(
-            staging_idle_ms(Some(64 * GIB), memory(800 * MIB), false, false, false),
+            staging_idle_ms(Some(64 * GIB), memory(2_175 * MIB), false, false, false),
             10_000,
         );
         assert_eq!(
-            staging_idle_ms(Some(64 * GIB), memory(871 * MIB), false, true, false),
+            staging_idle_ms(Some(64 * GIB), memory(2_176 * MIB), false, true, false),
             1_000,
         );
-        // High non-local usage must still force immediate cache trimming.
+        // DXGI pressure and the host-RAM pressure signal independently
+        // shorten the idle lifetime.
         assert_eq!(
             staging_idle_ms(Some(64 * GIB), memory(6 * GIB), false, true, false),
             1_000,
@@ -2590,9 +2591,9 @@ mod staging_retention_tests {
             1_000,
         );
         // Missing physical-RAM telemetry is not itself pressure when
-        // the DXGI segment is known and comfortably below its cap.
-        assert_eq!(staging_idle_ms(None, memory(800 * MIB), false, false, false), 10_000);
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(800 * MIB), false, false, true), 1_000);
+        // the DXGI segment is known and below the effective-cap watermark.
+        assert_eq!(staging_idle_ms(None, memory(2_175 * MIB), false, false, false), 10_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(2_175 * MIB), false, false, true), 1_000);
     }
 
     #[test]
