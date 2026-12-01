@@ -10862,7 +10862,7 @@ impl Host {
         let reservation = crate::shadow::reserve_local_allocation_with_headroom(
             self.video_memory(),
             allocation_bytes,
-            crate::resource::targets_room_kept(),
+            crate::shadow::protected_local_vram_headroom(),
         )?;
         let (buffer, data) = self.mapped_card_buffer(size, written)?;
         Some((buffer, data, reservation))
@@ -10878,7 +10878,7 @@ impl Host {
         let reservation = crate::shadow::reserve_local_allocation_with_headroom(
             self.video_memory(),
             allocation_bytes,
-            crate::resource::targets_room_kept(),
+            crate::shadow::protected_local_vram_headroom(),
         )?;
         let buffer = self.uav_buffer(size)?;
         Some((buffer, reservation))
