@@ -1234,6 +1234,94 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let dedicated_vram = adapter_desc.as_ref().map_or(0, |desc| desc.DedicatedVideoMemory);
+        if let Some(target_reservation) = local_vram_physical_ceiling(dedicated_vram as u64)
+            && let Some(adapter) = adapter.as_ref()
+        {
+            // DXGI exposes a per-process limit for reservations. Requesting
+            // the physical 15.5 GiB target unconditionally commonly fails:
+            // AvailableForReservation can be much smaller (for example when
+            // other GPU workloads already hold memory). Never request more
+            // than DXGI says this process may reserve.
+            let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let queried = adapter.QueryVideoMemoryInfo(
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                &mut before,
+            );
+            match queried {
+                Ok(()) => {
+                    let request = target_reservation.min(before.AvailableForReservation);
+                    if request == 0 {
+                        tracing::warn!(
+                            available_mb = before.AvailableForReservation >> 20,
+                            current_reservation_mb = before.CurrentReservation >> 20,
+                            target_mb = target_reservation >> 20,
+                            "DXGI reports no local video memory available for reservation"
+                        );
+                    } else {
+                        match adapter.SetVideoMemoryReservation(
+                            0,
+                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                            request,
+                        ) {
+                            Ok(()) => {
+                                let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                                let verified = adapter.QueryVideoMemoryInfo(
+                                    0,
+                                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                    &mut after,
+                                );
+                                if verified.is_ok() && after.CurrentReservation == request {
+                                    if request < target_reservation {
+                                        tracing::warn!(
+                                            target_mb = target_reservation >> 20,
+                                            requested_mb = request >> 20,
+                                            current_reservation_mb = after.CurrentReservation >> 20,
+                                            available_before_mb = before.AvailableForReservation >> 20,
+                                            "DXGI accepted a partial local video-memory reservation; available capacity is below the adapter-safe target"
+                                        );
+                                    } else {
+                                        tracing::info!(
+                                            target_mb = target_reservation >> 20,
+                                            requested_mb = request >> 20,
+                                            current_reservation_mb = after.CurrentReservation >> 20,
+                                            available_before_mb = before.AvailableForReservation >> 20,
+                                            "DXGI local video-memory reservation accepted and read-back verified"
+                                        );
+                                    }
+                                } else if verified.is_ok() {
+                                    tracing::warn!(
+                                        requested_mb = request >> 20,
+                                        current_reservation_mb = after.CurrentReservation >> 20,
+                                        "DXGI local reservation read-back did not match the requested amount"
+                                    );
+                                } else {
+                                    tracing::warn!(
+                                        requested_mb = request >> 20,
+                                        "DXGI accepted the local reservation but read-back verification failed"
+                                    );
+                                }
+                            }
+                            Err(error) => tracing::warn!(
+                                error = %error,
+                                requested_mb = request >> 20,
+                                available_mb = before.AvailableForReservation >> 20,
+                                "DXGI rejected the local video-memory reservation"
+                            ),
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "could not query DXGI local reservation capacity; no reservation requested"
+                ),
+            }
+        }
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1292,85 +1380,6 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
-        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
-        let dedicated_vram = adapter_desc.as_ref().map_or(0, |desc| desc.DedicatedVideoMemory);
-        if (15 * (1u64 << 30)..17 * (1u64 << 30)).contains(&(dedicated_vram as u64))
-            && let Some(adapter) = adapter.as_ref()
-        {
-            const TARGET_RESERVATION: u64 = 15 * (1u64 << 30) + (512 << 20);
-            // DXGI exposes a per-process limit for reservations. Requesting
-            // the physical 15.5 GiB target unconditionally commonly fails:
-            // AvailableForReservation can be much smaller (for example when
-            // other GPU workloads already hold memory). Never request more
-            // than DXGI says this process may reserve.
-            let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            let queried = adapter.QueryVideoMemoryInfo(
-                0,
-                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                &mut before,
-            );
-            match queried {
-                Ok(()) => {
-                    let request = TARGET_RESERVATION.min(before.AvailableForReservation);
-                    if request == 0 {
-                        tracing::warn!(
-                            available_mb = before.AvailableForReservation >> 20,
-                            current_reservation_mb = before.CurrentReservation >> 20,
-                            target_mb = TARGET_RESERVATION >> 20,
-                            "DXGI reports no local video memory available for reservation"
-                        );
-                    } else {
-                        match adapter.SetVideoMemoryReservation(
-                            0,
-                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                            request,
-                        ) {
-                            Ok(()) => {
-                                let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                                let verified = adapter.QueryVideoMemoryInfo(
-                                    0,
-                                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                                    &mut after,
-                                );
-                                if verified.is_ok() && after.CurrentReservation == request {
-                                    tracing::info!(
-                                        target_mb = TARGET_RESERVATION >> 20,
-                                        requested_mb = request >> 20,
-                                        current_reservation_mb = after.CurrentReservation >> 20,
-                                        available_before_mb = before.AvailableForReservation >> 20,
-                                        "DXGI local video-memory reservation accepted and read-back verified"
-                                    );
-                                } else if verified.is_ok() {
-                                    tracing::warn!(
-                                        requested_mb = request >> 20,
-                                        current_reservation_mb = after.CurrentReservation >> 20,
-                                        "DXGI local reservation read-back did not match the requested amount"
-                                    );
-                                } else {
-                                    tracing::warn!(
-                                        requested_mb = request >> 20,
-                                        "DXGI accepted the local reservation but read-back verification failed"
-                                    );
-                                }
-                            }
-                            Err(error) => tracing::warn!(
-                                error = %error,
-                                requested_mb = request >> 20,
-                                available_mb = before.AvailableForReservation >> 20,
-                                "DXGI rejected the local video-memory reservation"
-                            ),
-                        }
-                    }
-                }
-                Err(error) => tracing::warn!(
-                    error = %error,
-                    "could not query DXGI local reservation capacity; no reservation requested"
-                ),
-            }
-        }
         if let Some(desc) = adapter_desc {
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
@@ -10981,16 +10990,19 @@ impl Drop for NonLocalAdmission {
 /// 15.5 GiB physical ceiling, but that does not override a smaller WDDM
 /// process budget: admitting beyond DXGI's budget invites paging/migration
 /// into the non-local system-memory segment.
-fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
+/// Physical local-VRAM target shared by admission and the DXGI reservation.
+fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
-    const RESERVE: u64 = 512 << 20;
+    const DRIVER_RESERVE: u64 = 512 << 20;
     const TARGET: u64 = 15 * GIB + (512 << 20);
-    if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
-        let physical_ceiling = dedicated_vram.saturating_sub(RESERVE).min(TARGET);
-        dxgi_budget.min(physical_ceiling)
-    } else {
-        dxgi_budget
-    }
+    (15 * GIB..17 * GIB)
+        .contains(&dedicated_vram)
+        .then(|| dedicated_vram.saturating_sub(DRIVER_RESERVE).min(TARGET))
+}
+
+fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
+    local_vram_physical_ceiling(dedicated_vram)
+        .map_or(dxgi_budget, |physical_ceiling| dxgi_budget.min(physical_ceiling))
 }
 
 fn video_memory_from_segments(
@@ -12443,6 +12455,23 @@ mod local_vram_budget_tests {
             local_vram_budget(16 * GIB, 16 * GIB + (256 << 20)),
             15 * GIB + (512 << 20)
         );
+    }
+
+    #[test]
+    fn reservation_target_is_bounded_by_physical_vram_and_dxgi_availability() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        assert_eq!(super::local_vram_physical_ceiling(16 * GIB), Some(15 * GIB + 512 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(15 * GIB + 256 * MIB), Some(14 * GIB + 768 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(16 * GIB + 512 * MIB), Some(15 * GIB + 512 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(14 * GIB), None);
+        assert_eq!(super::local_vram_physical_ceiling(17 * GIB), None);
+
+        let target = super::local_vram_physical_ceiling(16 * GIB).unwrap();
+        assert_eq!(target.min(0), 0);
+        assert_eq!(target.min(7 * GIB), 7 * GIB);
+        assert_eq!(target.min(16 * GIB), target);
     }
 
     #[test]
