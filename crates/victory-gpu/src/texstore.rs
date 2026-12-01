@@ -55,7 +55,7 @@ fn reserve_job_bytes_with(pending: &AtomicU64, requested: u64, limit: u64) -> bo
             return false;
         }
         match pending.compare_exchange_weak(current, next, Relaxed, Relaxed) {
-            Ok(()) => return true,
+            Ok(_) => return true,
             Err(actual) => current = actual,
         }
     }
