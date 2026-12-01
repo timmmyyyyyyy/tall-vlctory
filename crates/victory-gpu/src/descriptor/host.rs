@@ -600,9 +600,27 @@ pub(crate) fn read_short(start: u64) {
 /// The placed texture at `start` was filled with all that was mapped.
 pub(crate) fn read_all(start: u64) {
     let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
-    if !short.1.is_empty() {
-        short.1.remove(&start);
-    }
+    short.0.remove(&start);
+    short.1.remove(&start);
+}
+
+/// No live resource or staging object can use this title-memory start.
+/// Both maps are keyed by the title address, not the Resource pointer passed
+/// to `descriptor::forget`.
+fn forget_texture_start_in(
+    waiting: &mut std::collections::BTreeMap<u64, u64>,
+    short: &mut (std::collections::BTreeSet<u64>, std::collections::BTreeMap<u64, u32>),
+    start: u64,
+) {
+    waiting.remove(&start);
+    short.0.remove(&start);
+    short.1.remove(&start);
+}
+
+pub(crate) fn forget_texture_start(start: u64) {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+    forget_texture_start_in(&mut waiting, &mut short, start);
 }
 
 /// Title memory by the placed texture views that describe it: per span of
@@ -6287,5 +6305,36 @@ mod port_cbv_metadata_tests {
         assert_eq!(words[index as usize], 0);
         let first_address_word = VIEW_ADDRESSES as usize / 4 + 2 * index as usize;
         assert_eq!(&words[first_address_word..first_address_word + 2], &[0, 0]);
+    }
+}
+
+
+#[cfg(test)]
+mod texture_retry_cleanup_tests {
+    use super::forget_texture_start_in;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn last_owner_release_removes_only_that_addresses_retry_state() {
+        let mut waiting = BTreeMap::from([(0x1000, 12), (0x2000, 18)]);
+        let mut short = (
+            BTreeSet::from([0x1000, 0x2000]),
+            BTreeMap::from([(0x1000, 8), (0x2000, 3)]),
+        );
+        forget_texture_start_in(&mut waiting, &mut short, 0x1000);
+        assert_eq!(waiting, BTreeMap::from([(0x2000, 18)]));
+        assert_eq!(short.0, BTreeSet::from([0x2000]));
+        assert_eq!(short.1, BTreeMap::from([(0x2000, 3)]));
+    }
+
+    #[test]
+    fn releasing_an_unknown_start_is_a_no_op() {
+        let mut waiting = BTreeMap::from([(0x1000, 12)]);
+        let mut short = (BTreeSet::from([0x1000]), BTreeMap::from([(0x1000, 8)]));
+        let before_waiting = waiting.clone();
+        let before_short = short.clone();
+        forget_texture_start_in(&mut waiting, &mut short, 0x2000);
+        assert_eq!(waiting, before_waiting);
+        assert_eq!(short, before_short);
     }
 }

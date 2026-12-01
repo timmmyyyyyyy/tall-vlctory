@@ -534,6 +534,7 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
+        crate::resource::release_texture_memory(self.memory as u64);
     }
 }
 
@@ -2035,6 +2036,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    crate::resource::retain_texture_memory(memory as u64);
     let s = Arc::new(Staging {
         buffer,
         base,

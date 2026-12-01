@@ -1686,6 +1686,59 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Title-memory starts still owned by a texture resource or its staging
+/// object. Partial-read and deferred-level retry state is keyed by this
+/// address, not by the Resource object's COM pointer.
+#[cfg(windows)]
+static TEXTURE_MEMORY_REFS: std::sync::Mutex<std::collections::HashMap<u64, usize>> =
+    std::sync::Mutex::new(std::collections::HashMap::new());
+
+#[cfg(windows)]
+fn texture_memory_ref_add(refs: &mut std::collections::HashMap<u64, usize>, address: u64) {
+    if address != 0 {
+        let count = refs.entry(address).or_default();
+        *count = count.saturating_add(1);
+    }
+}
+
+#[cfg(windows)]
+fn texture_memory_ref_remove(
+    refs: &mut std::collections::HashMap<u64, usize>,
+    address: u64,
+) -> bool {
+    let Some(count) = refs.get_mut(&address) else { return false };
+    if *count > 1 {
+        *count -= 1;
+        return false;
+    }
+    refs.remove(&address);
+    true
+}
+
+/// Retain retry bookkeeping while a title texture or in-flight staging copy
+/// can still use this title-memory start.
+#[cfg(windows)]
+pub(crate) fn retain_texture_memory(address: u64) {
+    texture_memory_ref_add(
+        &mut TEXTURE_MEMORY_REFS.lock().unwrap_or_else(|e| e.into_inner()),
+        address,
+    );
+}
+
+/// Release one owner of a title-memory start. When its last resource and
+/// staging owner are gone, its WAITING/SHORT retry entries are unreachable
+/// and can be dropped rather than accumulating for the process lifetime.
+#[cfg(windows)]
+pub(crate) fn release_texture_memory(address: u64) {
+    let last = texture_memory_ref_remove(
+        &mut TEXTURE_MEMORY_REFS.lock().unwrap_or_else(|e| e.into_inner()),
+        address,
+    );
+    if last {
+        crate::descriptor::host::forget_texture_start(address);
+    }
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -3265,6 +3318,7 @@ fn hand_out_resource(
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
+        retain_texture_memory(resource.data() as u64);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGETS_AT
@@ -3302,6 +3356,7 @@ impl Drop for Resource {
             crate::texback::released(address);
             crate::texlate::gone(address);
             textures().remove(&address);
+            release_texture_memory(self.data() as u64);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
@@ -5260,5 +5315,34 @@ mod placed_filler_tracking_tests {
         assert!(!placed.note_filler(&nonzero));
         assert!(!placed.note_filler(&nonzero));
         assert!(!placed.counted_twin);
+    }
+}
+
+
+#[cfg(all(windows, test))]
+mod texture_memory_ref_tests {
+    use super::{texture_memory_ref_add, texture_memory_ref_remove};
+    use std::collections::HashMap;
+
+    #[test]
+    fn retry_state_lives_until_the_last_resource_and_staging_owner_release() {
+        let mut refs = HashMap::new();
+        texture_memory_ref_add(&mut refs, 0x1000);
+        texture_memory_ref_add(&mut refs, 0x1000);
+        assert_eq!(refs.get(&0x1000), Some(&2));
+        assert!(!texture_memory_ref_remove(&mut refs, 0x1000));
+        assert_eq!(refs.get(&0x1000), Some(&1));
+        assert!(texture_memory_ref_remove(&mut refs, 0x1000));
+        assert!(!refs.contains_key(&0x1000));
+    }
+
+    #[test]
+    fn unrelated_addresses_and_zero_are_not_removed() {
+        let mut refs = HashMap::new();
+        texture_memory_ref_add(&mut refs, 0x2000);
+        texture_memory_ref_add(&mut refs, 0);
+        assert!(!texture_memory_ref_remove(&mut refs, 0x3000));
+        assert!(!texture_memory_ref_remove(&mut refs, 0));
+        assert_eq!(refs.get(&0x2000), Some(&1));
     }
 }
