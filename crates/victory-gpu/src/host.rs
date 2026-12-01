@@ -200,7 +200,9 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
     // the shared ledger this path sees artificially low pressure and keeps
     // idle local allocations for too long when VICTORY_TEXTURE_KEEP=0.
     let video_memory = video_memory.map(|[budget, used, shared_budget, shared_used]| {
-        [budget, crate::shadow::local_vram_usage(used), shared_budget, shared_used]
+        let used = crate::shadow::local_vram_usage(used)
+            .saturating_add(crate::shadow::protected_local_vram_headroom());
+        [budget, used, shared_budget, shared_used]
     });
     vram_idle_for(video_memory, keep)
 }
