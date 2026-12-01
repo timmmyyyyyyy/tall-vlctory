@@ -2171,7 +2171,7 @@ mod tests {
         assert_eq!(table.next_page, MAX_PAGE_NUMBER + FRAMES);
 
         let mut too_many = Pages {
-            next_page: MAX_PAGE_NUMBER - FRAMES,
+            next_page: MAX_PAGE_NUMBER,
             pages: HashMap::new(),
         };
         let before = too_many.next_page;
