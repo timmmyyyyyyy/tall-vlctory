@@ -434,7 +434,7 @@ mod by_address_budget_limit_tests {
     use super::by_address_card_budget_bytes;
 
     #[test]
-    fn by_address_mirror_budget_defaults_to_half_gib_and_override_is_saturating() {
+    fn by_address_mirror_budget_preserves_arena_capacity_and_override_is_saturating() {
         assert_eq!(by_address_card_budget_bytes(None), 4096 << 20);
         assert_eq!(by_address_card_budget_bytes(Some(0)), 0);
         assert_eq!(by_address_card_budget_bytes(Some(1024)), 1024 << 20);
