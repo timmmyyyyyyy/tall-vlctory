@@ -10299,12 +10299,33 @@ impl Host {
         Some((serial, host))
     }
 
-    /// A buffer in system memory that the CPU maps (write-back, so reading
-    /// it is fast too) and shaders read and write: for host copies of title
-    /// memory that shaders write, which upload memory cannot be. Starts in
-    /// the common state (buffers move out of it implicitly).
+    /// A CPU-mapped buffer that shaders may read and write. On a discrete
+    /// adapter, shader-visible resources must not silently fall back to L0:
+    /// use a CPU-mappable L1 GPU-upload heap when the adapter exposes one.
+    /// L0 write-back resources remain appropriate on UMA adapters.
+    ///
+    /// GPU-upload mappings are write-combined on discrete adapters, so CPU
+    /// reads are slower than reads from an L0 write-back mapping. Callers
+    /// should prefer CPU-side staging/readback resources for bulk CPU reads.
+    /// Starts in the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let size = size.max(1);
+        if !self.unified_memory() {
+            if !self.mapped_card_memory() {
+                tracing::warn!(
+                    size,
+                    "no shared buffer: refusing shader-visible L0 fallback on a discrete adapter without GPU-upload heap support"
+                );
+                return None;
+            }
+            // GPU-upload heaps are backed by the local segment on discrete
+            // adapters. Admit against the actual allocation size before
+            // creating one; do not substitute a system-memory L0 resource if
+            // the local budget or the allocation is unavailable.
+            let allocation_bytes = self.uav_allocation_size(size)?;
+            let _reservation = crate::shadow::reserve_local_allocation(self.video_memory(), allocation_bytes)?;
+            return self.mapped_card_buffer(size, true);
+        }
         let _admission = self.admit_non_local(size)?;
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
