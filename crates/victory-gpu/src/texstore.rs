@@ -41,8 +41,8 @@ static JOB_BYTES_PENDING: AtomicU64 = AtomicU64::new(0);
 static JOBS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Reserve space for a pending store job before making its private copy.
-/// Two times the tiled size covers the input copy and detiled result while the
-/// worker writes it; the permit is released after the disk write completes.
+/// The permit covers the private tiled input and the aligned detiled prefix
+/// while the worker writes it; it is released after the disk write completes.
 fn reserve_job_bytes_with(pending: &AtomicU64, requested: u64, limit: u64) -> bool {
     let mut current = pending.load(Relaxed);
     loop {
