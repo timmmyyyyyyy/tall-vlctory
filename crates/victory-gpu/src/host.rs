@@ -634,8 +634,15 @@ pub(crate) fn shared_memory_pressured(
     total_physical: u64,
     uma: bool,
 ) -> bool {
-    let Some([_, _, budget, used]) = memory else {
+    let Some([local_budget, local_used, non_local_budget, non_local_used]) = memory else {
         return true;
+    };
+    // On a discrete adapter L0 is charged to the non-local segment; on UMA
+    // it is charged to the local segment, matching host_visible_memory_segment.
+    let (budget, used) = if uma {
+        (local_budget, local_used)
+    } else {
+        (non_local_budget, non_local_used)
     };
     let Some(limit) = host_visible_memory_limit(budget, total_physical, uma) else {
         // Shared allocations are refused when this limit cannot be verified;
@@ -12394,7 +12401,7 @@ mod shared_memory_pressure_tests {
         assert!(shared_memory_pressured(Some([16 * GIB, 2 * GIB, 0, 0]), 64 * GIB, false));
         // UMA's larger shared pool follows its separate half-RAM limit.
         assert!(shared_memory_pressured(
-            Some([16 * GIB, 2 * GIB, 64 * GIB, 28 * GIB]),
+            Some([64 * GIB, 28 * GIB, 0, 0]),
             64 * GIB,
             true,
         ));
