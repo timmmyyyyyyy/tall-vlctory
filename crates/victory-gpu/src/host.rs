@@ -2559,7 +2559,9 @@ impl Drop for Counted {
 
 /// A locally admitted GPU_UPLOAD chunk for list scratch: the CPU writes
 /// its persistent mapping and the GPU reads it directly (for example as a
-/// root CBV). The reservation prevents WDDM from paging it out to system RAM.
+/// root CBV). The reservation is an admission-accounting guard, not a
+/// residency pin: WDDM may still migrate GPU_UPLOAD storage to system memory
+/// under external pressure even when this process stays within its local-budget ceiling.
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
