@@ -1231,13 +1231,11 @@ fn create() -> windows::core::Result<Host> {
             // other GPU workloads already hold memory). Never request more
             // than DXGI says this process may reserve.
             let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            let queried = unsafe {
-                adapter.QueryVideoMemoryInfo(
-                    0,
-                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                    &mut before,
-                )
-            };
+            let queried = adapter.QueryVideoMemoryInfo(
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                &mut before,
+            );
             match queried {
                 Ok(()) => {
                     let request = TARGET_RESERVATION.min(before.AvailableForReservation);
@@ -1249,22 +1247,18 @@ fn create() -> windows::core::Result<Host> {
                             "DXGI reports no local video memory available for reservation"
                         );
                     } else {
-                        match unsafe {
-                            adapter.SetVideoMemoryReservation(
-                                0,
-                                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                                request,
-                            )
-                        } {
+                        match adapter.SetVideoMemoryReservation(
+                            0,
+                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                            request,
+                        ) {
                             Ok(()) => {
                                 let mut after = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                                let verified = unsafe {
-                                    adapter.QueryVideoMemoryInfo(
-                                        0,
-                                        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                                        &mut after,
-                                    )
-                                };
+                                let verified = adapter.QueryVideoMemoryInfo(
+                                    0,
+                                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                    &mut after,
+                                );
                                 if verified.is_ok() {
                                     tracing::info!(
                                         target_mb = TARGET_RESERVATION >> 20,
