@@ -80,6 +80,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         [budget, used, shared_budget, shared_used]
     });
     let pressure = residency && crate::residency::pressured();
+    let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+    let uma = crate::host::host().is_some_and(|host| host.unified_memory());
+    let shared_pressure = crate::host::shared_memory_pressured(memory, total_physical, uma);
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
@@ -99,7 +102,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let staging_limit = staging_retention_limit(
             memory,
             limit,
-            (residency && crate::residency::critical_commit()) || pressure,
+            (residency && crate::residency::critical_commit()) || pressure || shared_pressure,
         );
         pool.reclaim(tick, staging_limit, true);
     }
