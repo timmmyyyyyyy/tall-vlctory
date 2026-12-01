@@ -20,7 +20,7 @@ use crate::host::host;
 #[cfg(feature = "diagnostics")]
 thread_local! {
     /// The terminal reason this worker's last host pipeline build was refused.
-    static LAST_FAILURE: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    static LAST_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(feature = "diagnostics")]
