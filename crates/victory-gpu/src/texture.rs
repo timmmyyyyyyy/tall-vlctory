@@ -544,7 +544,12 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// interval is eligible for release.
 const STAGING_IDLE_MAX_MS: u64 = 10_000;
 
-fn staging_idle_ms(avail_phys: Option<u64>, video_memory: Option<[u64; 4]>) -> u64 {
+fn staging_idle_ms(
+    avail_phys: Option<u64>,
+    video_memory: Option<[u64; 4]>,
+    total_physical: u64,
+    uma: bool,
+) -> u64 {
     let ram_limit = crate::host::ram_idle_ms(avail_phys).min(STAGING_IDLE_MAX_MS);
     // Texture staging buffers are CPU-visible upload data and count against
     // the non-local/shared segment. System RAM can be plentiful while DXGI's
@@ -569,6 +574,11 @@ fn staging_idle_ms(avail_phys: Option<u64>, video_memory: Option<[u64; 4]>) -> u
         // lifetime: the staging allocation's residency cannot be verified.
         _ => 2_000,
     };
+    let shared_limit = if crate::host::shared_memory_pressured(video_memory, total_physical, uma) {
+        shared_limit.min(1_000)
+    } else {
+        shared_limit
+    };
     ram_limit.min(shared_limit)
 }
 
@@ -589,8 +599,16 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let video_memory = crate::host::host().and_then(|host| host.video_memory());
-    let idle_ms = staging_idle_ms(crate::host::available_physical_ram(), video_memory);
+    let (video_memory, uma) = crate::host::host()
+        .map(|host| (host.video_memory(), host.unified_memory()))
+        .unwrap_or((None, false));
+    let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+    let idle_ms = staging_idle_ms(
+        crate::host::available_physical_ram(),
+        video_memory,
+        total_physical,
+        uma,
+    );
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
@@ -2442,11 +2460,14 @@ mod staging_retention_tests {
     fn texture_staging_idle_cache_follows_non_local_budget_pressure() {
         const GIB: u64 = 1 << 30;
         let memory = |percent: u64| Some([16 * GIB, 8 * GIB, 16 * GIB, 16 * GIB * percent / 100]);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(50)), 10_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(80)), 5_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(87)), 2_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(95)), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), None), 2_000);
-        assert_eq!(super::staging_idle_ms(None, memory(50)), 2_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(50), 64 * GIB, false), 10_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(80), 64 * GIB, false), 5_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(87), 64 * GIB, false), 2_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(95), 64 * GIB, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), None, 64 * GIB, false), 2_000);
+        // The effective 8 GiB host-visible cap triggers cleanup even when
+        // the DXGI non-local segment itself is only 25% occupied.
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), Some([16 * GIB, 8 * GIB, 32 * GIB, 7 * GIB]), 64 * GIB, false), 1_000);
+        assert_eq!(super::staging_idle_ms(None, memory(50), 64 * GIB, false), 2_000);
     }
 }
