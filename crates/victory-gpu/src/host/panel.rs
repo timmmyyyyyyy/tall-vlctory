@@ -470,7 +470,7 @@ struct Snapshot {
     // Byte counts. A failed query is distinct from a measured zero.
     vram_local: Option<(u64, u64)>, // process usage, OS budget
     vram_dedicated: Option<u64>,    // adapter capacity
-    vram_shared: Option<u64>,       // process non-local usage
+    vram_shared: Option<u64>,       // DXGI non-local segment usage (system RAM)
     vram_rt_gb: f64,
     vram_tex_gb: f64,
     vram_buf_gb: f64,
@@ -509,7 +509,7 @@ fn video_memory_lines(
             display_gib(local.map(|s| s.0)),
             display_gib(local.map(|s| s.1)),
         ),
-        format!("DED CAP {} | SHARED {} GiB", display_gib(dedicated), display_gib(shared)),
+        format!("DED CAP {} | NON-LOCAL {} GiB", display_gib(dedicated), display_gib(shared)),
     ]
 }
 
@@ -973,7 +973,7 @@ mod tests {
     #[test]
     fn video_memory_keeps_budget_capacity_and_usage_distinct() {
         let lines = video_memory_lines(Some((17 << 30, 12 << 30)), Some(16 << 30), Some(1 << 29));
-        assert_eq!(lines, ["LOCAL 17.0 | DXGI 12.0 GiB", "DED CAP 16.0 | SHARED 0.5 GiB"]);
+        assert_eq!(lines, ["LOCAL 17.0 | DXGI 12.0 GiB", "DED CAP 16.0 | NON-LOCAL 0.5 GiB"]);
         let dxgi = video_memory_lines(Some((8 << 30, 7 << 30)), Some(8 << 30), None);
         assert_eq!(dxgi[0], "LOCAL 8.0 | DXGI 7.0 GiB");
         let width = (BASE_W - 104 - 10) / 12;
@@ -998,11 +998,11 @@ mod tests {
     fn missing_video_memory_samples_stay_unknown() {
         assert_eq!(
             video_memory_lines(None, Some(0), Some(0)),
-            ["LOCAL N/A | DXGI N/A GiB", "DED CAP 0.0 | SHARED 0.0 GiB"],
+            ["LOCAL N/A | DXGI N/A GiB", "DED CAP 0.0 | NON-LOCAL 0.0 GiB"],
         );
         assert_eq!(
             video_memory_lines(Some((0, 1 << 30)), None, None),
-            ["LOCAL 0.0 | DXGI 1.0 GiB", "DED CAP N/A | SHARED N/A GiB"],
+            ["LOCAL 0.0 | DXGI 1.0 GiB", "DED CAP N/A | NON-LOCAL N/A GiB"],
         );
     }
 
