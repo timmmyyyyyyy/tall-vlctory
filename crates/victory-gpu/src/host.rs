@@ -2323,8 +2323,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Lets go of the scratch chunks kept idle, when the system is short of
-/// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
+/// Releases idle upload and local-VRAM caches when memory is pressured:
+/// list scratch chunks, batch buffers, idle-list indirect scratch, send memory,
+/// and copy-queue bounce buffers.
 pub(crate) fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
