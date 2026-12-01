@@ -6063,6 +6063,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let card = Card {
             staging,
             before: Mutex::default(),
+            before_allocation_bytes: AtomicU64::new(0),
             dirty: Mutex::default(),
             sent: Mutex::default(),
             touched: Default::default(),
@@ -6661,6 +6662,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let (buffer, card) = (on_card, Some(Card {
         staging,
         before: Mutex::default(),
+        before_allocation_bytes: AtomicU64::new(0),
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
