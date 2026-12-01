@@ -462,14 +462,14 @@ mod by_address_card_budget_tests {
     fn local_allocations_stop_at_the_vram_pressure_watermark() {
         let mut ledger = LocalVramLedger::default();
         assert!(ledger.reserve(
-            Some([100, 84, 0, 0]),
+            Some([100, 83, 0, 0]),
             1,
             LOCAL_VRAM_ADMISSION_PERCENT,
             true,
         ));
-        // Strict admission refuses another local resource at the watermark.
+        // Strict admission refuses a new local resource at the watermark.
         assert!(!ledger.reserve(
-            Some([100, 85, 0, 0]),
+            Some([100, 84, 0, 0]),
             1,
             LOCAL_VRAM_ADMISSION_PERCENT,
             true,
