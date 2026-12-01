@@ -305,10 +305,68 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
-fn mapped_fence_reached(completed: u64, target: u64) -> bool {
+fn fence_reached(completed: u64, target: u64) -> bool {
     // D3D12 reports UINT64_MAX when the device has been removed; it is not
     // a completed fence value.
     completed != u64::MAX && completed >= target
+}
+
+/// Wait for a D3D12 fence without treating an event-registration or
+/// event-wait failure as proof that the GPU has finished. Auto-reset events
+/// can wake for an earlier value, so every wake is checked against the target.
+fn wait_d3d12_fence(
+    device: &ID3D12Device,
+    fence: &ID3D12Fence,
+    target: u64,
+    event: HANDLE,
+    timeout: std::time::Duration,
+) -> windows::core::Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut registered = false;
+    let mut poll_only = false;
+    loop {
+        // SAFETY: a plain query on our live fence.
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            unsafe { device.GetDeviceRemovedReason()?; }
+            return Err(windows::core::Error::new(
+                windows::core::HRESULT(0x8000_4005u32 as i32),
+                "D3D12 fence reported device removal",
+            ));
+        }
+        if fence_reached(completed, target) {
+            return Ok(());
+        }
+        if !registered && !poll_only {
+            // SAFETY: the fence and event belong to this device/process.
+            match unsafe { fence.SetEventOnCompletion(target, event) } {
+                Ok(()) => registered = true,
+                Err(error) => {
+                    tracing::warn!(%error, target, "D3D12 fence event registration failed; falling back to CPU polling");
+                    poll_only = true;
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(windows::core::Error::new(
+                windows::core::HRESULT(0x8007_05b4u32 as i32),
+                "timed out waiting for D3D12 fence completion",
+            ));
+        }
+        if poll_only {
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+            continue;
+        }
+        let milliseconds = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+        // SAFETY: an event created by this process.
+        let waited = unsafe { WaitForSingleObject(event, milliseconds) };
+        if waited.0 == 0 || waited.0 == 258 {
+            continue;
+        }
+        tracing::warn!(wait_result = waited.0, target, "D3D12 fence event wait failed; falling back to CPU polling");
+        poll_only = true;
+    }
 }
 
 fn wait_mapped_fence(
@@ -324,7 +382,7 @@ fn wait_mapped_fence(
             "the device was removed while waiting for card-memory mapping",
         ));
     }
-    if mapped_fence_reached(completed, aside.value) {
+    if fence_reached(completed, aside.value) {
         aside.wait_value = None;
         return Ok(());
     }
@@ -357,7 +415,7 @@ fn wait_mapped_fence(
                 "the device was removed while waiting for card-memory mapping",
             ));
         }
-        if mapped_fence_reached(completed, aside.value) {
+        if fence_reached(completed, aside.value) {
             aside.wait_value = None;
             return Ok(());
         }
@@ -4175,13 +4233,10 @@ fn late_helper() {
         };
         // The card first, without the submission lock: the submitting
         // thread prepares and sends meanwhile.
-        // SAFETY: our fence and event.
-        unsafe {
-            if host.fence.SetEventOnCompletion(target, event).is_ok() {
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(Some(target));
-                WaitForSingleObject(event, INFINITE);
-            }
+        #[cfg(feature = "diagnostics")]
+        let _card = crate::timeline::card_wait(Some(target));
+        if let Err(error) = wait_d3d12_fence(&host.device, &host.fence, target, event, std::time::Duration::from_secs(30)) {
+            fail(format_args!("host GPU fence {target} could not be waited for: {error}"));
         }
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -5751,10 +5806,9 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    wait_d3d12_fence(&self.device, &fence, sent, event, std::time::Duration::from_secs(30))?;
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -5766,10 +5820,9 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                wait_d3d12_fence(&self.device, &fence, sent, event, std::time::Duration::from_secs(30))?;
                 Ok(after)
             })()
         };
@@ -6058,9 +6111,8 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_d3d12_fence(&self.device, &self.fence, *submitted, self.event, std::time::Duration::from_secs(30))?;
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6321,21 +6373,14 @@ impl Host {
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
-                // SAFETY: the fence and event are ours, under the
-                // submission lock; `submitted` is the last value signalled.
-                unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
+                working(false);
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                if let Err(error) = wait_d3d12_fence(&self.device, &self.fence, *submitted, self.event, std::time::Duration::from_secs(30)) {
+                    fail(format_args!("submissions sent ahead could not be waited for: {error}"));
                 }
+                stood(waiting);
+                working(true);
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -6809,23 +6854,19 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                if let Err(error) = self.queue.Signal(&self.fence, *submitted) {
+                    fail(format_args!("host submission fence could not be signalled: {error}"));
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                working(false);
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                if let Err(error) = wait_d3d12_fence(&self.device, &self.fence, *submitted, self.event, std::time::Duration::from_secs(30)) {
+                    fail(format_args!("host submission fence could not be waited for: {error}"));
                 }
+                stood(started);
+                working(true);
             }
             // With timing on each group is one of `runs` (and the compare
             // of copies in the card's memory, with the last): every
@@ -12975,13 +13016,13 @@ mod refresh_range_coalescing_tests {
 
 #[cfg(test)]
 mod mapped_fence_tests {
-    use super::mapped_fence_reached;
+    use super::fence_reached;
 
     #[test]
     fn mapping_event_wake_requires_the_requested_fence_value() {
-        assert!(!mapped_fence_reached(4, 5));
-        assert!(mapped_fence_reached(5, 5));
-        assert!(mapped_fence_reached(6, 5));
-        assert!(!mapped_fence_reached(u64::MAX, 5));
+        assert!(!fence_reached(4, 5));
+        assert!(fence_reached(5, 5));
+        assert!(fence_reached(6, 5));
+        assert!(!fence_reached(u64::MAX, 5));
     }
 }
