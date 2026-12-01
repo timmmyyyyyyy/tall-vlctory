@@ -498,13 +498,13 @@ mod tests {
 
     #[test]
     fn texture_store_shape_uses_mip_count_not_depth_for_key_levels() {
-        let shape = Shape { dimension: 3, width: 64, height: 64, depth: 6, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let shape = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 6, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
         assert_eq!(shape.mips, 7);
     }
 
     #[test]
     fn texture_store_shape_includes_layout_affecting_fields() {
-        let base = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let base = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
         let other_swizzle = Shape { layout: 0x106, ..base };
         let other_depth = Shape { depth: 2, ..base };
         let other_flags = Shape { flags: 1, ..base };
@@ -517,7 +517,7 @@ mod tests {
     fn identical_blob_bytes_are_kept_for_each_texture_shape() {
         let mut seen = std::collections::HashSet::new();
         let blob = 0x1234u128;
-        let first = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let first = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
         let same = first;
         let other = Shape { width: 32, height: 128, ..first };
         assert!(seen.insert((blob, first)));
@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn index_ignores_rows_whose_blob_file_is_missing() {
         let folder = tempfile::tempdir().unwrap();
-        let shape = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let shape = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
         let present = Key { shape, level: 2, digest: 0x11 };
         let missing = Key { shape, level: 3, digest: 0x22 };
         let present_entry = Entry { blob: 0x1234, levels: 2 };
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn index_lines_read_back() {
-        let key = Key { shape: Shape { dimension: 3, width: 1024, height: 512, depth: 1, mips: 11, format: 71, samples: 1, layout: 0x105, flags: 0 }, level: 3, digest: 0x0123_4567_89ab_cdef_0011_2233_4455_6677 };
+        let key = Key { shape: Shape { dimension: 3, alignment: 0, width: 1024, height: 512, depth: 1, mips: 11, format: 71, samples: 1, layout: 0x105, flags: 0 }, level: 3, digest: 0x0123_4567_89ab_cdef_0011_2233_4455_6677 };
         let entry = Entry { blob: 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100, levels: 3 };
         let (k, e) = parse_line(&line_of(&key, &entry)).expect("a line");
         assert_eq!(k, key);
