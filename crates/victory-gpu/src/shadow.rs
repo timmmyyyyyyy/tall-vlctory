@@ -763,7 +763,9 @@ fn default_window_card_budget_bytes(local_vram_budget: Option<u64>) -> u64 {
     const MIB: u64 = 1 << 20;
     const MIN: u64 = 512 * MIB;
     const MAX: u64 = 4096 * MIB;
-    local_vram_budget.map_or(MIN, |budget| (budget * 30 / 100).clamp(MIN, MAX))
+    local_vram_budget.map_or(MIN, |budget| {
+        ((u128::from(budget) * 30 / 100).min(u128::from(u64::MAX)) as u64).clamp(MIN, MAX)
+    })
 }
 
 fn window_card_most() -> u64 {
@@ -807,7 +809,7 @@ fn window_card_for(size: u64) -> Result<Option<(ID3D12Resource, LocalVramReserva
 
 /// The most bytes of windows outside buffers that lie in the card's memory
 /// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; one
-/// quarter of the adapter budget, clamped to 512 MiB–4 GiB by default, 0
+/// 30% of the adapter budget, clamped to 512 MiB–4 GiB by default, 0
 /// disables it): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU-side mirror,
 /// no copy to send and no list of changes, unlike [`window_card_most`].
 /// The CPU only writes them, as no shader is declared to write a window; if
@@ -6391,7 +6393,7 @@ mod window_card_admission_tests {
     fn default_local_window_cap_scales_with_adapter_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(default_window_card_budget_bytes(None), 512 << 20);
-        assert_eq!(default_window_card_budget_bytes(Some(8 * GIB)), 2_457_600_000);
+        assert_eq!(default_window_card_budget_bytes(Some(8 * GIB)), 2_576_980_377);
         assert_eq!(default_window_card_budget_bytes(Some(12 * GIB)), 3_865_470_566);
         assert_eq!(default_window_card_budget_bytes(Some(16 * GIB)), 4 * GIB);
         assert_eq!(default_window_card_budget_bytes(Some(32 * GIB)), 4 * GIB);
