@@ -10480,24 +10480,18 @@ impl Drop for NonLocalAdmission {
     }
 }
 
-/// Admission budget used for 16 GiB discrete cards. DXGI's per-process
-/// budget can fall sharply during a title's world load even though the card
-/// still has 16 GiB of physical local memory. Keep 512 MiB for the driver
-/// and display, and cap the compatibility layer's budget at 15.5 GiB.
+/// The local admission ceiling is bounded by BOTH the OS's live DXGI
+/// budget and the adapter's physical capacity. A 16 GiB card may have a
+/// 15.5 GiB physical ceiling, but that does not override a smaller WDDM
+/// process budget: admitting beyond DXGI's budget invites paging/migration
+/// into the non-local system-memory segment.
 fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     const RESERVE: u64 = 512 << 20;
     const TARGET: u64 = 15 * GIB + (512 << 20);
     if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
-        // Adapter descriptors report slightly less than the marketed 16 GiB
-        // capacity (for example, 15,679 MiB after subtracting the reserve).
-        // Do not subtract the reserve when the physical allocation is already
-        // large enough to sustain the requested 15.5 GiB compatibility budget.
-        if dedicated_vram >= TARGET {
-            TARGET
-        } else {
-            dedicated_vram.saturating_sub(RESERVE)
-        }
+        let physical_ceiling = dedicated_vram.saturating_sub(RESERVE).min(TARGET);
+        dxgi_budget.min(physical_ceiling)
     } else {
         dxgi_budget
     }
@@ -10540,7 +10534,7 @@ impl Host {
                 dxgi_budget_mb = dxgi.Budget >> 20,
                 admission_budget_mb = memory[0] >> 20,
                 dedicated_vram_mb = dedicated_vram >> 20,
-                "using the 15.5 GiB local-VRAM admission budget for a 16 GiB card"
+                "using the lower of the live DXGI budget and 16 GiB-card physical VRAM ceiling"
             );
         }
         memory
@@ -11907,21 +11901,29 @@ mod local_vram_budget_tests {
     use super::local_vram_budget;
 
     #[test]
-    fn sixteen_gib_card_gets_a_15_point_5_gib_admission_budget() {
+    fn sixteen_gib_card_never_admits_above_the_live_dxgi_budget() {
         const GIB: u64 = 1 << 30;
-        let target = 15 * GIB + (512 << 20);
-        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), target);
-        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), target);
-        // Regression: DXGI's adapter descriptor reports 16,191 MiB on this
-        // nominal 16 GiB card. Subtracting 512 MiB again underbudgets it.
-        assert_eq!(local_vram_budget(11 * GIB, 16_191 * (1 << 20)), target);
+        let physical_ceiling = 15 * GIB + (512 << 20);
+        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 11 * GIB);
+        assert_eq!(local_vram_budget(12_443 * (1 << 20), 16 * GIB), 12_443 * (1 << 20));
+        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 15 * GIB);
+        assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), physical_ceiling);
+        // The physical cap still accounts for adapters reporting slightly
+        // below marketed capacity (15,679 MiB after the reserve).
+        assert_eq!(
+            local_vram_budget(16 * GIB, 16_191 * (1 << 20)),
+            15_679 * (1 << 20)
+        );
     }
 
     #[test]
-    fn sixteen_gib_card_budget_leaves_driver_and_display_reserve() {
+    fn sixteen_gib_card_budget_is_the_lower_of_dxgi_and_physical_capacity() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(local_vram_budget(10 * GIB, 15 * GIB), 14 * GIB + (512 << 20));
-        assert_eq!(local_vram_budget(10 * GIB, 16 * GIB + (256 << 20)), 15 * GIB + (512 << 20));
+        assert_eq!(local_vram_budget(10 * GIB, 15 * GIB), 10 * GIB);
+        assert_eq!(
+            local_vram_budget(16 * GIB, 16 * GIB + (256 << 20)),
+            15 * GIB + (512 << 20)
+        );
     }
 
     #[test]
