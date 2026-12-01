@@ -105,6 +105,7 @@ impl ResourceDesc {
     pub(crate) fn shape(&self) -> crate::texstore::Shape {
         crate::texstore::Shape {
             dimension: self.dimension,
+            alignment: self.alignment,
             width: self.width as u32,
             height: self.height,
             depth: u32::from(self.depth_or_array_size),
