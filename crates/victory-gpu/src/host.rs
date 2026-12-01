@@ -201,6 +201,7 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
     // idle local allocations for too long when VICTORY_TEXTURE_KEEP=0.
     let video_memory = video_memory.map(|[budget, used, shared_budget, shared_used]| {
         let used = crate::shadow::local_vram_usage(used)
+            .saturating_add(crate::shadow::card_room_kept())
             .saturating_add(crate::shadow::protected_local_vram_headroom());
         [budget, used, shared_budget, shared_used]
     });
