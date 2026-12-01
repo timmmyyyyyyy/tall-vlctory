@@ -188,26 +188,25 @@ pub(crate) fn cards() -> bool {
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
-///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
-/// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
-/// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
-///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
-///   still leave headroom for textures and render targets.
+/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB`: `(0, 512)` MiB.
+/// - `> 12 GiB` and `< 20 GiB` (including 16 GB cards): `(0, 2048)` MiB.
+/// - `>= 20 GiB`: `(0, (budget_mb / 4).min(8192))` MiB.
+/// Every 64 KiB-aligned title buffer is eligible for a device-local copy by
+/// default; the aggregate cap and live DXGI budget still decide whether it
+/// fits. A refused copy keeps the existing L0 staging resource as fallback.
 fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     let Some(budget_bytes) = local_vram_budget else {
-        return (16, 512);
+        return (0, 512);
     };
     let budget_mb = budget_bytes >> 20;
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     if budget_mb <= TWELVE_GIB_MB {
-        (16, 512)
+        (0, 512)
     } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
+        (0, 2048)
     } else {
-        (1, (budget_mb / 4).min(8192))
+        (0, (budget_mb / 4).min(8192))
     }
 }
 
@@ -221,7 +220,9 @@ fn resolve_card_limits(
 ) -> (u64, u64) {
     const MIB: u64 = 1 << 20;
     let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
-    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(MIB);
+    // Shadow buffers are rounded to 64 KiB, so every ordinary title buffer
+    // is eligible for a local copy unless explicitly tuned up.
+    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(64 << 10);
     let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
     (min_bytes, max_bytes)
 }
@@ -230,9 +231,10 @@ fn resolve_card_limits(
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
-/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
-/// on `>= 20 GiB` budgets), and explicit env vars always override.
+/// Defaults make every 64 KiB-aligned title buffer eligible, with an
+/// aggregate copy cap scaled to the adapter's local VRAM budget (512 MiB on
+/// `<= 12 GiB`, 2048 MiB on 16 GB cards, up to 8192 MiB on larger cards).
+/// Explicit environment variables can raise or lower the eligibility threshold.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
