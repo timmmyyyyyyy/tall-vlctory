@@ -11037,6 +11037,9 @@ mod host_ram_allocation_tests {
         const GIB: u64 = 1 << 30;
         assert!(host_ram_allocation_fits(GIB, 8 * GIB, 9 * GIB));
         assert!(!host_ram_allocation_fits(6 * GIB, 8 * GIB, 9 * GIB));
+        // Pending resident-transition allocations must share the same
+        // physical/commit headroom with the next request.
+        assert!(!host_ram_allocation_fits(3 * GIB + 3 * GIB, 8 * GIB, 9 * GIB));
         assert!(!host_ram_allocation_fits(GIB, 8 * GIB, 4 * GIB));
         assert!(!host_ram_allocation_fits(1, 3 * HOST_RAM_GIB, 8 * GIB));
         assert!(!host_ram_allocation_fits(1, 8 * GIB, 4 * HOST_RAM_GIB));
@@ -11440,25 +11443,29 @@ impl Host {
         };
         let ram = crate::host::ram_sample()?;
         let (_, _, available_physical, available_commit, total_physical, _) = ram;
+        let pending = NON_LOCAL_PENDING.load(Ordering::Relaxed);
+        let projected_request = pending.saturating_add(size);
         if refresh_host_ram_pressure(Some(ram)) {
             tracing::warn!(
                 requested_mib = size >> 20,
+                pending_mib = pending >> 20,
                 available_physical_mib = available_physical >> 20,
                 available_commit_mib = available_commit >> 20,
                 "no L0 buffer: host RAM or commit pressure is active"
             );
             return None;
         }
-        if !host_ram_allocation_fits(size, available_physical, available_commit) {
+        if !host_ram_allocation_fits(projected_request, available_physical, available_commit) {
             tracing::warn!(
                 requested_mib = size >> 20,
+                pending_mib = pending >> 20,
+                projected_request_mib = projected_request >> 20,
                 available_physical_mib = available_physical >> 20,
                 available_commit_mib = available_commit >> 20,
-                "no L0 buffer: allocation would consume protected host RAM or commit headroom"
+                "no L0 buffer: pending and requested allocations would consume protected host RAM or commit headroom"
             );
             return None;
         }
-        let pending = NON_LOCAL_PENDING.load(Ordering::Relaxed);
         let local_accounted_used = if uma {
             crate::shadow::local_vram_usage(used)
         } else {
