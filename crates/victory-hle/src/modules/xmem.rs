@@ -2104,6 +2104,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         && kind & MEM_RELEASE != 0
         && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0
     {
+        forget_low_reservation(
+            &mut LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()),
+            address as usize,
+        );
         XMEM_FLAGS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
