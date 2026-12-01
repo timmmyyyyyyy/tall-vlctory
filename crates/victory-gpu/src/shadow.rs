@@ -1803,9 +1803,11 @@ fn snapshots_kept() -> usize {
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
-fn give_back(v: Vec<u8>) {
+fn cache_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, pressured: bool) {
+    if pressured {
+        return;
+    }
     const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
@@ -1818,8 +1820,18 @@ fn give_back(v: Vec<u8>) {
     }
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
-    drop(pool);
     drop(gone);
+}
+
+/// A completed snapshot is no longer in use. Do not repopulate the cache
+/// while the host-RAM pressure signal is active; otherwise each completed
+/// submission can refill the pool immediately after the idle-pool trim.
+fn give_back(v: Vec<u8>) {
+    if crate::host::host_ram_pressured() {
+        return;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    cache_snapshot(&mut pool, v, crate::host::host_ram_pressured());
 }
 
 /// Release idle CPU snapshot buffers when host RAM or commit is pressured.
@@ -7088,7 +7100,7 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod snapshot_pool_pressure_tests {
-    use super::take_snapshot_pool_on_pressure;
+    use super::{cache_snapshot, take_snapshot_pool_on_pressure};
 
     #[test]
     fn snapshot_buffers_stay_cached_without_host_pressure() {
@@ -7105,5 +7117,13 @@ mod snapshot_pool_pressure_tests {
         assert!(pool.is_empty());
         assert_eq!(released.len(), 2);
         assert_eq!(released.iter().map(Vec::capacity).sum::<usize>(), 384);
+    }
+
+    #[test]
+    fn completed_snapshots_are_not_cached_during_host_pressure() {
+        let mut pool = vec![vec![0u8; 128]];
+        cache_snapshot(&mut pool, vec![0u8; 256], true);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].capacity(), 128);
     }
 }
