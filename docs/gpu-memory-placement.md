@@ -29,10 +29,11 @@ readback resource paired with it.
 * If local admission or creation fails for a buffer/view that the card policy
   requires to be local, the lookup is refused. It does not silently bind the
   L0 mirror as the shader-visible resource.
-* Title buffers at or above 1 GiB remain on the existing L0 path: the card
-  compare implementation cannot safely represent those sizes in its current
-  32-bit range scheme. This is an explicit size limitation, not a failed
-  local-allocation fallback.
+* Shader-writable title buffers larger than the card-compare range limit
+  are refused by the local-shadow path: the compare implementation cannot
+  safely represent those sizes in its current 32-bit range scheme. They are
+  not silently rebound to an L0 shader-visible resource. Read-only title
+  buffers use the separately admitted GPU_UPLOAD path.
 * By-address title-memory shadows create their DEFAULT-heap shader-visible
   resource before their L0 CPU mirror. Failure of either side unwinds the
   reservation and does not leave an L0-only shader-visible shadow.
