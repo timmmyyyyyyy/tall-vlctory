@@ -195,6 +195,13 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
     static KEEP: OnceLock<bool> = OnceLock::new();
     let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_KEEP").is_none_or(|v| v != "0"));
+    // The non-keep/legacy sweep path also needs pending local allocations.
+    // DXGI CurrentUsage can lag CreateCommittedResource/CreateHeap; without
+    // the shared ledger this path sees artificially low pressure and keeps
+    // idle local allocations for too long when VICTORY_TEXTURE_KEEP=0.
+    let video_memory = video_memory.map(|[budget, used, shared_budget, shared_used]| {
+        [budget, crate::shadow::local_vram_usage(used), shared_budget, shared_used]
+    });
     vram_idle_for(video_memory, keep)
 }
 
@@ -210,11 +217,6 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     if budget == 0 {
         return NORMAL_MS;
     }
-    // The non-keep/legacy sweep path also needs pending local allocations.
-    // DXGI CurrentUsage can lag CreateCommittedResource/CreateHeap; without
-    // the shared ledger this path sees artificially low pressure and keeps
-    // idle local allocations for too long when VICTORY_TEXTURE_KEEP=0.
-    let used = crate::shadow::local_vram_usage(used);
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
     if used_pct >= 85 {
         HIGH_MS
