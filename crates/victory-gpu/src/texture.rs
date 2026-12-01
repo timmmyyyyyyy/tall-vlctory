@@ -628,10 +628,7 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let (video_memory, uma) = crate::host::host()
-        .map(|host| (host.video_memory(), host.unified_memory()))
-        .unwrap_or((None, false));
-    let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+    let video_memory = crate::host::host().and_then(|host| host.video_memory());
     let idle_ms = staging_idle_ms(
         crate::host::available_physical_ram(),
         video_memory,
