@@ -667,7 +667,7 @@ struct Buffers {
     format: DXGI_FORMAT,
     scale: u32,
     pitch: u32,
-    uploads: Vec<(ID3D12Resource, *mut u8)>,
+    uploads: Vec<(ID3D12Resource, *mut u8, Option<crate::shadow::LocalVramReservation>)>,
     card: ID3D12Resource,
     _card_local_reservation: crate::shadow::LocalVramReservation,
     /// The upload written last.
@@ -686,7 +686,20 @@ impl Buffers {
         let (width, height) = size(scale);
         let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
-        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+        // The panel's CPU-written copy sources use adapter-local GPU_UPLOAD
+        // memory when available. Do not fall back to L0 when the device
+        // supports GPU_UPLOAD but local admission is exhausted.
+        let uploads = (0..UPLOADS)
+            .map(|_| {
+                if host.mapped_card_memory() {
+                    let (buffer, data, reservation) = host.mapped_card_buffer_reserved(bytes, false)?;
+                    Some((buffer, data, Some(reservation)))
+                } else {
+                    let (buffer, data) = host.upload_buffer(bytes)?;
+                    Some((buffer, data, None))
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
         // The panel is a copy source on every draw. Keep its backing buffer
         // in DEFAULT/local memory and account its full allocation against the
         // same admission ledger as the title's other device-local resources.
