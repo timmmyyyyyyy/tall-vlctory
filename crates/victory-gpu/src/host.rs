@@ -583,14 +583,30 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let video_memory = host().and_then(|h| h.video_memory());
+    if crate::residency::pressured() || shared_memory_pressured(video_memory) {
+        // Shared-segment pressure must release idle L0 upload caches too;
+        // system-RAM pressure alone does not reveal WDDM's non-local budget.
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::room(video_memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+}
+
+/// Whether the process is close to exhausting its DXGI non-local/shared
+/// segment. This is independent of physical-RAM pressure: L0 upload heaps
+/// consume the shared GPU-memory budget even when Windows reports abundant
+/// free system RAM.
+fn shared_memory_pressured(memory: Option<[u64; 4]>) -> bool {
+    match memory {
+        Some([_, _, budget, used]) if budget != 0 => {
+            u128::from(used) * 100 >= u128::from(budget) * 85
+        }
+        _ => false,
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -12209,3 +12225,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(test)]
+mod shared_memory_pressure_tests {
+    use super::shared_memory_pressured;
+
+    #[test]
+    fn shared_segment_pressure_is_independent_of_local_vram() {
+        const GIB: u64 = 1 << 30;
+        assert!(!shared_memory_pressured(Some([16 * GIB, 15 * GIB, 32 * GIB, 20 * GIB])));
+        assert!(shared_memory_pressured(Some([16 * GIB, 2 * GIB, 32 * GIB, 28 * GIB])));
+        assert!(shared_memory_pressured(Some([16 * GIB, 2 * GIB, 8 * GIB, 7 * GIB])));
+        assert!(!shared_memory_pressured(None));
+        assert!(!shared_memory_pressured(Some([16 * GIB, 2 * GIB, 0, 0])));
+    }
+}
