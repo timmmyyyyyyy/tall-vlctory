@@ -222,6 +222,18 @@ mod tests {
     }
 
     #[test]
+    fn retained_queue_reference_keeps_a_fence_alive_after_com_release() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 11, 0, &FENCE_IIDS[0], &mut f), S_OK);
+
+        retain(f);
+        assert_eq!(release(f), 1);
+        assert_eq!(completed(f), 11);
+
+        release_retained(f);
+    }
+
+    #[test]
     fn fence1_interface_is_created_and_queried() {
         const FENCE1_IID: Iid = guid(
             0x433685fe,
