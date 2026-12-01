@@ -3157,12 +3157,29 @@ fn mapped_refresh_in_flight(runs: &[&HostList]) -> bool {
     use std::sync::Arc;
 
     let mut current = HashSet::new();
+    let mut title_copies = Vec::new();
+    let mut unknown_title_write = false;
     for list in runs {
         let deferred = list.deferred();
-        current.extend(deferred.copies.iter().filter_map(|step| match step {
-            Step::Refresh(shadow, ..) if shadow.mapped() => Some(Arc::as_ptr(shadow) as usize),
-            _ => None,
-        }));
+        for step in &deferred.copies {
+            match step {
+                Step::Copy(destination, _, bytes) => {
+                    title_copies.push((*destination, (*destination).saturating_add(*bytes)));
+                }
+                Step::Run(_) => unknown_title_write = true,
+                Step::Refresh(shadow, address, len) if shadow.mapped() => {
+                    let end = address.saturating_add(*len);
+                    let copied = title_copies.iter().any(|&(from, to)| from < end && to > *address);
+                    // A deferred refresh is also recorded when the bytes are
+                    // unchanged. Only wait if this refresh can actually write:
+                    // the title changed them, or an earlier CPU step will.
+                    if unknown_title_write || copied || !shadow.nothing_new(*address, *len) {
+                        current.insert(Arc::as_ptr(shadow) as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     if current.is_empty() {
         return false;
@@ -6033,10 +6050,9 @@ impl Host {
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
-        // GPU_UPLOAD resources are directly CPU-mapped in local VRAM. A
-        // refresh writes that same allocation, so wait only when an earlier
-        // flight retained a refresh of this exact shadow; unrelated flights
-        // remain overlapped.
+        // GPU_UPLOAD resources are directly CPU-mapped in local VRAM.
+        // Wait only when this submission will actually rewrite a shadow an
+        // earlier flight still reads; unchanged refresh records are harmless.
         if late && mapped_refresh_in_flight(runs) {
             self.settle(&mut submitted, WHY_READ);
         }
