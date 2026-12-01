@@ -254,8 +254,11 @@ impl Memory {
         // never bind an L0/system-memory allocation for this hot fault path.
         let faults_size = u64::from(MEMORY_FAULTS) * 4;
         let faults_allocation = host.mapped_card_allocation_size(faults_size, true)?;
-        let faults_local_reservation =
-            crate::shadow::reserve_local_allocation(host.video_memory(), faults_allocation)?;
+        let faults_local_reservation = crate::shadow::reserve_local_allocation_with_headroom(
+            host.video_memory(),
+            faults_allocation,
+            crate::resource::targets_room_kept(),
+        )?;
         let (faults, data) = host.mapped_card_buffer(faults_size, true)?;
         crate::host::name(&faults, || "title memory by address: faults (GPU_UPLOAD local)".into());
         // SAFETY: a fresh mapping of at least that many bytes.
