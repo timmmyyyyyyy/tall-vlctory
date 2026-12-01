@@ -32,15 +32,18 @@ const BLOCK: u64 = 64 << 20;
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
-/// The same of blocks of staging buffers, which are the PC's memory: run
-/// crash-1 held 5.2 GB of them.
-const STAGING_KEPT: usize = 8;
+/// Empty staging blocks are system-memory allocations visible in DXGI's
+/// non-local segment. Do not retain any by default: once their pieces have
+/// rested, release the blocks instead of keeping up to 512 MiB of shared
+/// memory resident. Users may opt into a bounded cache with
+/// `VICTORY_STAGE_POOL_MB`.
+const STAGING_KEPT: usize = 0;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Maximum empty staging blocks retained (`VICTORY_STAGE_POOL_MB`). The pool
 /// holds 64 MiB blocks; round a requested byte budget up to whole blocks.
-/// Unset preserves the previous eight-block ceiling.
+/// Unset retains no empty blocks; set a positive value to opt into caching.
 fn staging_spares_for_mb(mb: Option<u64>) -> usize {
     let default_mb = (STAGING_KEPT as u64) * (BLOCK >> 20);
     mb.unwrap_or(default_mb)
@@ -89,14 +92,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
-    // A configured staging cap is enforced periodically even without the
-    // optional residency policy. With no cap configured, preserve the prior
-    // allocation-triggered reclamation behavior.
-    if (residency || staging_pool_limit_configured()) && let Ok(mut pool) = STAGING.try_lock() {
+    // Staging blocks are system-memory allocations visible in DXGI's
+    // non-local segment, not harmless local-VRAM cache. Sweep them on every
+    // budget tick even when the optional residency policy is disabled.
+    // The default retention cap is zero; an explicit VICTORY_STAGE_POOL_MB
+    // opt-in is still bounded by STAGING_KEPT.
+    if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if residency && crate::residency::critical_commit() {
             0
         } else if pressure {
-            1
+            0
         } else {
             limit
         };
@@ -865,13 +870,13 @@ mod tests {
 
     #[test]
     fn staging_retention_budget_rounds_up_to_whole_blocks_and_never_exceeds_old_cap() {
-        assert_eq!(staging_spares_for_mb(None), STAGING_KEPT);
+        assert_eq!(staging_spares_for_mb(None), 0);
         assert_eq!(staging_spares_for_mb(Some(0)), 0);
-        assert_eq!(staging_spares_for_mb(Some(1)), 1);
-        assert_eq!(staging_spares_for_mb(Some(64)), 1);
-        assert_eq!(staging_spares_for_mb(Some(65)), 2);
-        assert_eq!(staging_spares_for_mb(Some(512)), STAGING_KEPT);
-        assert_eq!(staging_spares_for_mb(Some(4096)), STAGING_KEPT);
+        assert_eq!(staging_spares_for_mb(Some(1)), 0);
+        assert_eq!(staging_spares_for_mb(Some(64)), 0);
+        assert_eq!(staging_spares_for_mb(Some(65)), 0);
+        assert_eq!(staging_spares_for_mb(Some(512)), 0);
+        assert_eq!(staging_spares_for_mb(Some(4096)), 0);
     }
 
     #[test]
