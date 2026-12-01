@@ -3158,6 +3158,9 @@ struct Deferred {
     /// its host-side slot table.
     kept_owners: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     kept_owner_ids: std::collections::HashSet<usize>,
+    /// Title resource COM references named by this recording, deduplicated
+    /// independently from host-side Arc owners.
+    kept_resources: std::collections::HashSet<usize>,
     /// Reservations for replaced device-local buffers. Their resources are
     /// held in `kept` until reset, so their budget must be held just as long.
     local_reservations: Vec<crate::shadow::LocalVramReservation>,
@@ -8002,6 +8005,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.kept_owners.is_empty()
+                && deferred.kept_resources.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -8527,6 +8531,24 @@ impl HostList {
 
     /// Keeps a local-VRAM admission reservation until this list releases the
     /// GPU_UPLOAD resource it names.
+    /// Keeps the title's resource object alive until this recording resets.
+    /// State replay stores these pointers after the title's original call has
+    /// returned; retaining only the host resource is not sufficient.
+    pub(crate) fn keep_resource(&self, resource: crate::object::This) {
+        let at = resource as usize;
+        if at == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if deferred.kept_resources.insert(at) {
+            if let Some(owner) = crate::resource::RetainedResource::new(resource) {
+                deferred.kept_owners.push(std::sync::Arc::new(owner));
+            } else {
+                deferred.kept_resources.remove(&at);
+            }
+        }
+    }
+
     pub(crate) fn keep_local_reservation(&self, reservation: crate::shadow::LocalVramReservation) {
         self.deferred().local_reservations.push(reservation);
     }
