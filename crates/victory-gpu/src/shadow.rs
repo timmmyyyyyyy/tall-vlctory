@@ -3716,6 +3716,12 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether the copy is directly mapped in adapter-local GPU_UPLOAD memory.
+    /// CPU refreshes of this resource must not overlap an earlier flight's GPU reads.
+    pub(crate) fn mapped(&self) -> bool {
+        self.mapped
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
