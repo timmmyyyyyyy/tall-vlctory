@@ -5413,6 +5413,10 @@ mod land_tests {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    /// A required device-local copy was refused. Keep the failure attached
+    /// to this title allocation so every descriptor/draw lookup does not
+    /// repeat the same DXGI admission attempt and inflate CARD_REFUSED.
+    card_refused: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5492,6 +5496,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
         Entry {
             end: start + len,
             shadow: None,
+            card_refused: false,
         },
     );
 }
@@ -5630,6 +5635,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
+        if entry.card_refused {
+            return None;
+        }
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
@@ -5655,6 +5663,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // reservation rather than failing before attempting the VRAM path.
         let card_allocation = card_for(size);
         if card_copy && card_allocation.is_none() {
+            entry.card_refused = true;
             static REFUSED: AtomicU64 = AtomicU64::new(0);
             let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
