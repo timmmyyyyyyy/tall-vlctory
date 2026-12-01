@@ -2764,6 +2764,73 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// Add a range to a per-copy coverage map and return only the byte runs
+/// not already covered by an earlier refresh in the current title-write
+/// epoch. The map stores a disjoint union, so nested and partially overlapping
+/// vertex/index/root-view ranges do not add redundant refresh steps.
+fn refresh_gaps(
+    covered: &mut std::collections::BTreeMap<usize, usize>,
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    if start >= end {
+        return Vec::new();
+    }
+
+    let mut overlaps = Vec::new();
+    if let Some((&from, &to)) = covered.range(..=start).next_back()
+        && from < start
+        && to > start
+    {
+        overlaps.push((from, to));
+    }
+    overlaps.extend(covered.range(start..end).map(|(&from, &to)| (from, to)));
+
+    let mut gaps = Vec::new();
+    let mut next = start;
+    for (from, to) in overlaps {
+        if to <= next {
+            continue;
+        }
+        if from > next {
+            gaps.push((next, from.min(end)));
+        }
+        next = next.max(to);
+        if next >= end {
+            break;
+        }
+    }
+    if next < end {
+        gaps.push((next, end));
+    }
+
+    // Merge the new interval into the disjoint coverage map, including
+    // adjacent intervals. This only tracks which bytes have already been
+    // scheduled; the actual Step order remains unchanged.
+    let mut merged_start = start;
+    let mut merged_end = end;
+    if let Some((&from, &to)) = covered.range(..=start).next_back()
+        && to >= start
+    {
+        covered.remove(&from);
+        merged_start = from;
+        merged_end = merged_end.max(to);
+    }
+    loop {
+        let next = covered
+            .range(merged_start..=merged_end)
+            .next()
+            .map(|(&from, &to)| (from, to));
+        let Some((from, to)) = next else {
+            break;
+        };
+        covered.remove(&from);
+        merged_end = merged_end.max(to);
+    }
+    covered.insert(merged_start, merged_end);
+    gaps
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2783,9 +2850,14 @@ struct Deferred {
     local_reservations: Vec<crate::shadow::LocalVramReservation>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Buffer ranges refreshed since the last title copy (host copy,
-    /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Covered byte ranges refreshed since the last title write, by host copy.
+    /// Overlapping/subrange reads need no extra refresh step: the submission
+    /// planner already refreshes the union of a copy's requested span.
+    refreshed: std::collections::HashMap<
+        usize,
+        std::collections::BTreeMap<usize, usize>,
+        std::hash::BuildHasherDefault<AddressHash>,
+    >,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -7731,12 +7803,19 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = address.checked_add(len) else {
+            return;
+        };
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let gaps = refresh_gaps(deferred.refreshed.entry(key).or_default(), address, end);
+        for (from, to) in gaps {
             deferred
                 .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+                .push(Step::Refresh(shadow.clone(), from, to - from));
         }
     }
 
@@ -12512,5 +12591,56 @@ mod shared_memory_pressure_tests {
             64 * GIB,
             true,
         ));
+    }
+}
+
+
+#[cfg(test)]
+mod refresh_range_coalescing_tests {
+    use super::refresh_gaps;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn contained_refreshes_add_no_work() {
+        let mut covered = BTreeMap::new();
+        assert_eq!(refresh_gaps(&mut covered, 0, 100), [(0, 100)]);
+        assert!(refresh_gaps(&mut covered, 10, 90).is_empty());
+        assert!(refresh_gaps(&mut covered, 0, 100).is_empty());
+        assert_eq!(covered, BTreeMap::from([(0, 100)]));
+    }
+
+    #[test]
+    fn partial_overlaps_schedule_only_the_uncovered_tail() {
+        let mut covered = BTreeMap::new();
+        assert_eq!(refresh_gaps(&mut covered, 0, 100), [(0, 100)]);
+        assert_eq!(refresh_gaps(&mut covered, 25, 125), [(100, 125)]);
+        assert_eq!(covered, BTreeMap::from([(0, 125)]));
+    }
+
+    #[test]
+    fn a_range_bridging_two_covered_runs_only_schedules_the_gap() {
+        let mut covered = BTreeMap::new();
+        assert_eq!(refresh_gaps(&mut covered, 0, 10), [(0, 10)]);
+        assert_eq!(refresh_gaps(&mut covered, 20, 30), [(20, 30)]);
+        assert_eq!(refresh_gaps(&mut covered, 5, 25), [(10, 20)]);
+        assert_eq!(covered, BTreeMap::from([(0, 30)]));
+    }
+
+    #[test]
+    fn disjoint_ranges_remain_distinct_and_empty_ranges_are_ignored() {
+        let mut covered = BTreeMap::new();
+        assert!(refresh_gaps(&mut covered, 5, 5).is_empty());
+        assert_eq!(refresh_gaps(&mut covered, 0, 10), [(0, 10)]);
+        assert_eq!(refresh_gaps(&mut covered, 20, 30), [(20, 30)]);
+        assert_eq!(covered, BTreeMap::from([(0, 10), (20, 30)]));
+    }
+
+    #[test]
+    fn adjacent_ranges_merge_without_scheduling_duplicate_bytes() {
+        let mut covered = BTreeMap::new();
+        assert_eq!(refresh_gaps(&mut covered, 0, 10), [(0, 10)]);
+        assert_eq!(refresh_gaps(&mut covered, 10, 20), [(10, 20)]);
+        assert!(refresh_gaps(&mut covered, 5, 15).is_empty());
+        assert_eq!(covered, BTreeMap::from([(0, 20)]));
     }
 }
