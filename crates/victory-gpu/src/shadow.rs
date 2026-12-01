@@ -795,8 +795,8 @@ static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// slow. A captured frame improved from 29 to 26 ms of GPU list time and
 /// 36 to 32 ms overall; CPU fill time was unchanged.
 ///
-/// Windows go there while a fifth of the card's budget is free, as with
-/// [`window_room_for`], which this comes before.
+/// Loose shader windows use this path exclusively; no DEFAULT-heap staging
+/// or system-memory shader fallback is permitted.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
@@ -812,10 +812,7 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// The two window placement paths share one local working-set ceiling. The
-/// larger configured per-path cap is the aggregate ceiling; otherwise the
-/// default 25% cap would accidentally be available twice (once to GPU_UPLOAD
-/// windows and again to DEFAULT-heap copies).
+/// GPU_UPLOAD windows have one independent working-set ceiling.
 fn window_local_most() -> u64 {
     window_card_most().max(window_mapped_most())
 }
@@ -835,28 +832,36 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
         return None;
     }
     let host = host()?;
-    let allocation_bytes = host.mapped_card_allocation_size(size, false)?;
+    let Some(allocation_bytes) = host.mapped_card_allocation_size(size, false) else {
+        tracing::warn!(logical_bytes = size, "D3D12 returned an invalid GPU_UPLOAD allocation size for a loose window");
+        return None;
+    };
     let card_live = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
     let mapped_live = WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     let total_most = window_local_most();
     if !window_card_cap_allows(mapped_live, allocation_bytes, most)
         || !window_local_cap_allows(card_live, mapped_live, allocation_bytes, total_most)
     {
+        tracing::warn!(logical_bytes = size, allocation_bytes, mapped_live_bytes = mapped_live, working_set_cap_bytes = most, "loose-window GPU_UPLOAD working-set cap exhausted");
         return None;
     }
     let memory = host.video_memory();
-    if !reserve_local_vram(memory, allocation_bytes, 97, true) {
+    // DXGI's CurrentUsage already reflects real allocations. Keep a 1% safety
+    // margin for GPU_UPLOAD rather than the generic 3% margin: on a 12 GiB
+    // budget that generic threshold can reject allocations while >200 MiB
+    // remains available, even for a 4 MiB window.
+    if !reserve_local_vram(memory, allocation_bytes, 99, true) {
         tracing::debug!(
             requested_bytes = allocation_bytes,
             logical_bytes = size,
             local_budget_bytes = memory.map(|m| m[0]),
             local_usage_bytes = memory.map(|m| m[1]),
-            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 97 / 100),
+            local_limit_bytes = memory.map(|m| u128::from(m[0]) * 99 / 100),
             card_live_bytes = card_live,
             mapped_live_bytes = mapped_live,
             per_path_cap_bytes = most,
             aggregate_cap_bytes = total_most,
-            "loose-window GPU_UPLOAD allocation rejected by local-VRAM admission"
+            "loose-window GPU_UPLOAD allocation rejected by 99% local-VRAM admission"
         );
         return None;
     }
@@ -873,6 +878,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     // unordered-access capability on the GPU_UPLOAD resource.
     let made = host.mapped_card_buffer(size, false);
     if made.is_none() {
+        tracing::warn!(logical_bytes = size, allocation_bytes, "D3D12 GPU_UPLOAD resource creation or mapping failed for a loose window");
         WINDOW_MAPPED_BYTES.fetch_sub(allocation_bytes, Ordering::Relaxed);
         release_local_vram(allocation_bytes);
     }
