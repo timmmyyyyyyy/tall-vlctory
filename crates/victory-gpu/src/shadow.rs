@@ -5771,16 +5771,80 @@ mod land_tests {
     }
 }
 
+/// A temporary failure to admit a title buffer's device-local shadow.
+/// Retry after the adapter budget changes, 64 MiB is released, or the
+/// one-second backoff expires (DXGI usage can lag resource release).
+#[derive(Clone, Copy)]
+struct BufferRetry {
+    local_budget: u64,
+    local_used: u64,
+    retry_after_ms: u64,
+}
+
+const BUFFER_RETRY_MS: u64 = 1_000;
+const BUFFER_RETRY_RECOVERED_BYTES: u64 = 64 << 20;
+
+fn buffer_retry_snapshot() -> BufferRetry {
+    let memory = host().filter(|h| h.card_ready()).and_then(|h| h.video_memory());
+    let (local_budget, local_used) = memory.map_or((0, 0), |m| (m[0], m[1]));
+    BufferRetry {
+        local_budget,
+        local_used,
+        retry_after_ms: crate::host::now_ms().saturating_add(BUFFER_RETRY_MS),
+    }
+}
+
+fn buffer_retry_ready(retry: BufferRetry, memory: Option<[u64; 4]>, now_ms: u64) -> bool {
+    let recovered = memory.is_some_and(|m| {
+        (retry.local_budget != 0 && m[0] != retry.local_budget)
+            || (retry.local_used != 0
+                && m[1].saturating_add(BUFFER_RETRY_RECOVERED_BYTES) < retry.local_used)
+    });
+    recovered || now_ms >= retry.retry_after_ms
+}
+
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
     /// The title created this buffer with ALLOW_UNORDERED_ACCESS. Such a
     /// resource must use the separate writable-copy path, not GPU_UPLOAD.
     shader_writable: bool,
-    /// A required device-local copy was refused. Keep the failure attached
-    /// to this title allocation so every descriptor/draw lookup does not
-    /// repeat the same DXGI admission attempt and inflate CARD_REFUSED.
+    /// A size or compare-range refusal that cannot become valid during this
+    /// title allocation's lifetime.
     card_refused: bool,
+    /// Temporary local-admission or paired staging-allocation failure.
+    retry: Option<BufferRetry>,
+}
+
+#[cfg(test)]
+mod buffer_retry_tests {
+    use super::{BufferRetry, buffer_retry_ready};
+
+    fn refusal() -> BufferRetry {
+        BufferRetry {
+            local_budget: 16 << 30,
+            local_used: 12 << 30,
+            retry_after_ms: 2_000,
+        }
+    }
+
+    #[test]
+    fn unchanged_budget_and_usage_obey_backoff() {
+        assert!(!buffer_retry_ready(refusal(), Some([16 << 30, 12 << 30, 48 << 30, 4 << 30]), 1_999));
+        assert!(buffer_retry_ready(refusal(), Some([16 << 30, 12 << 30, 48 << 30, 4 << 30]), 2_000));
+    }
+
+    #[test]
+    fn budget_change_or_sixty_four_mib_release_retries_early() {
+        assert!(buffer_retry_ready(refusal(), Some([15 << 30, 12 << 30, 48 << 30, 4 << 30]), 1_000));
+        assert!(buffer_retry_ready(refusal(), Some([16 << 30, (12 << 30) - (64 << 20) - 1, 48 << 30, 4 << 30]), 1_000));
+    }
+
+    #[test]
+    fn unavailable_telemetry_uses_the_bounded_backoff() {
+        assert!(!buffer_retry_ready(refusal(), None, 1_999));
+        assert!(buffer_retry_ready(refusal(), None, 2_000));
+    }
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -5872,6 +5936,7 @@ pub(crate) fn register_with_access(
             shadow: None,
             shader_writable,
             card_refused: false,
+            retry: None,
         },
     );
 }
@@ -6033,6 +6098,13 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if entry.card_refused {
             return None;
         }
+        if let Some(retry) = entry.retry {
+            let memory = host().and_then(|h| h.video_memory());
+            if !buffer_retry_ready(retry, memory, crate::host::now_ms()) {
+                return None;
+            }
+            entry.retry = None;
+        }
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         let size = len.next_multiple_of(1 << 16);
@@ -6070,6 +6142,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // resource and its L0 resource is staging only. Do not fall through
         // to title-memory placement or shared_buffer as a shader resource.
         if !card_copy {
+            entry.card_refused = true;
             static L0_REFUSED: AtomicU64 = AtomicU64::new(0);
             let n = L0_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
@@ -6086,10 +6159,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Admit and create the shader-visible local resource first. Its
         // paired L0 allocation is CPU staging only, never bound to shaders.
         let Some((on_card, local_vram_reservation)) = card_for(size) else {
-            // Do not memoize a transient host/device-not-ready condition.
-            // Only a live, queryable adapter with the card path initialized
-            // can produce a stable admission refusal for this allocation.
-            entry.card_refused = host().is_some_and(|h| h.card_ready() && h.video_memory().is_some());
+            // Unsupported sizes and the configured per-buffer cap are
+            // permanent for this title allocation. Budget/usage admission,
+            // aggregate-cap and resource-creation failures are retried.
+            let (_, most) = card_limits();
+            if size > most || !card_compare_size_supported(size) {
+                entry.card_refused = true;
+            } else {
+                entry.retry = Some(buffer_retry_snapshot());
+            }
             static REFUSED: AtomicU64 = AtomicU64::new(0);
             let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 16 || n.is_power_of_two() {
@@ -6104,10 +6182,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         };
         let Some(host) = host() else {
             discard_card_allocation(size, local_vram_reservation);
+            entry.retry = Some(buffer_retry_snapshot());
             return None;
         };
         let Some((staging, data)) = host.shared_buffer(size) else {
             discard_card_allocation(size, local_vram_reservation);
+            entry.retry = Some(buffer_retry_snapshot());
             return None;
         };
         crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x} CPU staging", key.0));

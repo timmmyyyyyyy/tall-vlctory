@@ -1681,9 +1681,16 @@ fn mirror_later(for_draw: bool, is_buffer: bool, waiting_texture: bool) -> bool 
     waiting_texture || (!for_draw && is_buffer)
 }
 
+/// A descriptor made from a transiently missing buffer copy must not be
+/// remembered as complete; later heap passes/draws need to retry it.
+#[cfg(windows)]
+fn mirror_cache_key(key: u64, later: bool, retryable: bool) -> u64 {
+    if later || retryable { 0 } else { key }
+}
+
 #[cfg(all(test, windows))]
 mod mirror_later_tests {
-    use super::mirror_later;
+    use super::{mirror_cache_key, mirror_later};
 
     #[test]
     fn missing_texture_copy_waits_even_when_first_seen_by_a_draw() {
@@ -1700,6 +1707,14 @@ mod mirror_later_tests {
     fn available_texture_views_do_not_wait() {
         assert!(!mirror_later(true, false, false));
         assert!(!mirror_later(false, false, false));
+    }
+
+    #[test]
+    fn transient_buffer_make_failures_are_not_cached_as_complete() {
+        let key = (9_u64 << 32) | 27;
+        assert_eq!(mirror_cache_key(key, false, true), 0);
+        assert_eq!(mirror_cache_key(key, false, false), key);
+        assert_eq!(mirror_cache_key(key, true, false), 0);
     }
 }
 
@@ -2879,7 +2894,8 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let mut retryable = false;
+        let kept = make_twinned(view, self.at(index), self.twin(index), &mut retryable);
         if kept.is_none() {
             null_for(view, self.at(index));
         }
@@ -2916,7 +2932,8 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let mut retryable = false;
+                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), &mut retryable)?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3489,12 +3506,14 @@ impl HostHeap {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
             self.quick_is(index, 0);
-            self.made.set(index, if later { 0 } else { key });
+            let mut retryable = false;
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned(&view, self.at(index), self.twin(index), &mut retryable)
             };
+            let cache_key = mirror_cache_key(key, later, retryable);
+            self.made.set(index, cache_key);
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -3503,7 +3522,7 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
-            self.quick_is(index, if later { 0 } else { key });
+            self.quick_is(index, cache_key);
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -3989,15 +4008,27 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    retryable: &mut bool,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let Some(mut shadow) = crate::shadow::find(address, len) else {
+        *retryable = true;
+        return None;
+    };
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind)?;
+    let view_len = u64::from(own.NumElements) * unit;
+    let Some(home) = view_home(shadow.clone(), start, view_len, kind) else {
+        // Exact-range shadows are bounded and may be refused temporarily by
+        // their live-byte or local-VRAM budgets. Do not memoize an eligible miss.
+        if view_bytes() && view_len > 0 && view_len <= (64 << 20) && start.is_multiple_of(4) {
+            *retryable = true;
+        }
+        return None;
+    };
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4096,8 +4127,12 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    retryable: &mut bool,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
+    let Some(mut shadow) = crate::shadow::find(address, len) else {
+        *retryable = true;
+        return None;
+    };
     let unit = {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
@@ -4113,7 +4148,15 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind)?;
+    let view_len = u64::from(own.NumElements) * unit;
+    let Some(home) = view_home(shadow.clone(), start, view_len, kind) else {
+        // Exact-range shadows are bounded and may be refused temporarily by
+        // their live-byte or local-VRAM budgets. Do not memoize an eligible miss.
+        if view_bytes() && view_len > 0 && view_len <= (64 << 20) && start.is_multiple_of(4) {
+            *retryable = true;
+        }
+        return None;
+    };
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -4407,7 +4450,8 @@ fn constant_twinned(
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+    let mut retryable = false;
+    make_twinned(view, at, None, &mut retryable)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
@@ -4417,12 +4461,19 @@ fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    retryable: &mut bool,
 ) -> Option<Kept> {
-    let host = host()?;
+    let Some(host) = host() else {
+        *retryable = true;
+        return None;
+    };
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
-            let shadow = crate::shadow::find(address, u64::from(size))?;
+            let Some(shadow) = crate::shadow::find(address, u64::from(size)) else {
+                *retryable = true;
+                return None;
+            };
             let gpu = shadow.gpu(address);
             if crate::port_cbv::on() {
                 // Renderer port 5: shaders read constant buffers as raw bytes
@@ -4534,7 +4585,7 @@ fn make_twinned(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, retryable)
             } else {
                 None
             }
@@ -4544,7 +4595,7 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, retryable)
                     }
                     _ => None,
                 };
@@ -4648,9 +4699,9 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin, retryable)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin, retryable)
             }
         }
     }
