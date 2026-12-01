@@ -75,7 +75,7 @@ impl Drop for JobBudget {
     }
 }
 
-/// A texture's shape: width, height, format, levels.
+/// The complete resource descriptor fields that affect texture layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
     pub(crate) dimension: u32,
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn index_lines_read_back() {
-        let key = Key { shape: [3, 1024, 512, 1, 11, 71, 1, 0x105, 0], level: 3, digest: 0x0123_4567_89ab_cdef_0011_2233_4455_6677 };
+        let key = Key { shape: Shape { dimension: 3, width: 1024, height: 512, depth: 1, mips: 11, format: 71, samples: 1, layout: 0x105, flags: 0 }, level: 3, digest: 0x0123_4567_89ab_cdef_0011_2233_4455_6677 };
         let entry = Entry { blob: 0xffee_ddcc_bbaa_9988_7766_5544_3322_1100, levels: 3 };
         let (k, e) = parse_line(&line_of(&key, &entry)).expect("a line");
         assert_eq!(k, key);
