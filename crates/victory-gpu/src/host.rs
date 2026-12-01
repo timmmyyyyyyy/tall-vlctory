@@ -10228,17 +10228,17 @@ impl Host {
 
     /// Logs each available segment independently, with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
-        let [own, shared] = self.video_memory_segments();
+        let [own, shared] = self.sample_video_memory();
         for (name, group) in [("local", own), ("non-local", shared)] {
-            if let Some([budget, used, available, reserved]) = group {
+            if let Some(group) = group {
                 tracing::info!(
                     "video memory as the system counts it, {}: {} segment: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
                     when,
                     name,
-                    budget >> 20,
-                    used >> 20,
-                    available >> 20,
-                    reserved >> 20
+                    group.Budget >> 20,
+                    group.CurrentUsage >> 20,
+                    group.AvailableForReservation >> 20,
+                    group.CurrentReservation >> 20
                 );
             } else {
                 tracing::warn!("video memory as the system counts it, {}: {} segment query unavailable", when, name);
