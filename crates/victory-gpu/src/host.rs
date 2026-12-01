@@ -590,14 +590,16 @@ fn sweep() {
     let total_physical = ram.map(|(_, _, _, _, total, _)| total).unwrap_or(0);
     let ram_pressure = refresh_host_ram_pressure(ram);
     let shared_pressure = shared_memory_pressured(video_memory, total_physical, uma);
-    if crate::residency::pressured() || shared_pressure || ram_pressure {
+    let host_visible_pressure = crate::residency::pressured() || shared_pressure || ram_pressure;
+    let local_pressure = local_memory_pressured(video_memory) || (uma && host_visible_pressure);
+    HOST_VISIBLE_PRESSURED.store(host_visible_pressure, Ordering::Relaxed);
+    LOCAL_MEMORY_PRESSURED.store(local_pressure, Ordering::Relaxed);
+    if host_visible_pressure {
         // This cache is L0 when BAR-backed sending is off. Shared-segment or
-        // host-RAM pressure should release it without evicting local scratch.
+        // host-RAM pressure should release it without evicting discrete local scratch.
         trim_shared_spare(uma);
     }
-    if local_memory_pressured(video_memory)
-        || (uma && (shared_pressure || ram_pressure || crate::residency::pressured()))
-    {
+    if local_pressure {
         // UMA local heaps and L0 uploads share physical system memory, so a
         // host-visible cap hit must also release idle local-segment caches.
         trim_spare_chunks();
@@ -10583,6 +10585,16 @@ const HOST_VISIBLE_BUDGET_PERCENT: u64 = 90;
 
 const HOST_RAM_GIB: u64 = 1 << 30;
 static HOST_RAM_PRESSURED: AtomicBool = AtomicBool::new(false);
+static HOST_VISIBLE_PRESSURED: AtomicBool = AtomicBool::new(false);
+static LOCAL_MEMORY_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn host_visible_memory_pressure_active() -> bool {
+    HOST_VISIBLE_PRESSURED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn local_memory_pressure_active() -> bool {
+    LOCAL_MEMORY_PRESSURED.load(Ordering::Relaxed)
+}
 
 fn next_host_ram_pressure(was: bool, available_physical: u64, available_commit: u64) -> bool {
     if was {
