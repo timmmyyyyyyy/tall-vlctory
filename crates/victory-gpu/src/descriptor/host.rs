@@ -190,9 +190,10 @@ pub(crate) struct HostHeap {
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
-    /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
+    /// (`victory_shader::emit::SLOT_STRIDES`): a locally admitted GPU_UPLOAD
+    /// buffer of `SLOT_STRIDES_COUNT` dwords, its GPU address, mapping and
+    /// reservation. It is shader-read directly, so L0 UPLOAD is not valid.
+    strides: Option<(ID3D12Resource, u64, usize, crate::shadow::LocalVramReservation)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1732,14 +1733,17 @@ impl HostHeap {
                 // The strides, then the views' title addresses
                 // (`victory_shader::emit::VIEW_ADDRESSES`).
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_BYTES);
-                let (buffer, data) = host.upload_buffer(bytes)?;
+                // The translated shader reads this table through its
+                // root SRV. Keep it in admitted local GPU_UPLOAD memory;
+                // ordinary UPLOAD here is an L0/system-memory shader read.
+                let (buffer, data, reservation) = host.mapped_card_buffer_reserved(bytes, false)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
                     buffer.GetGPUVirtualAddress()
                 };
-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
+                crate::host::name(&buffer, || "element strides by view slot (GPU_UPLOAD local)".to_owned());
+                Some((buffer, gpu, data as usize, reservation))
             })
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
@@ -2771,7 +2775,7 @@ impl HostHeap {
         }
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
-        if let Some((_, _, data)) = &self.strides
+        if let Some((_, _, data, _)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
             // SAFETY: inside the mapping; shaders read it while we write (a
@@ -3158,7 +3162,7 @@ impl HostHeap {
         // A reused dynamic slot may previously have described a structured
         // buffer or a title-addressed view. A raw CBV twin must not inherit
         // either piece of metadata.
-        if let Some((_, _, data)) = &self.strides {
+        if let Some((_, _, data, _)) = &self.strides {
             clear_view_metadata(*data, index);
         }
         self.keep(index, Some(buffer.clone()));
