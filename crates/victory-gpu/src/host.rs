@@ -9440,10 +9440,12 @@ impl Host {
             )
         };
         drop(serial);
-        drop(host_admission);
         let made = made.and_then(|()| {
             let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
             resident(&self.device, b)?;
+            // Keep the host-memory reservation until residency is established:
+            // DXGI may not include a CREATE_NOT_RESIDENT resource in CurrentUsage.
+            drop(host_admission);
             // Mapping is CPU-side setup and must not serialize other L0 admissions.
             unsafe { b.Map(0, None, Some(&mut data)) }
         });
@@ -10520,10 +10522,12 @@ impl Host {
             )
         };
         drop(serial);
-        drop(host_admission);
         let made = made.and_then(|()| {
             let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
             resident(&self.device, b)?;
+            // Keep the host-memory reservation until residency is established;
+            // DXGI may not include a CREATE_NOT_RESIDENT resource in CurrentUsage.
+            drop(host_admission);
             mapped(&self.device)?;
             // Mapping is CPU-side setup after the global admission lock is released.
             unsafe { b.Map(0, None, Some(&mut data)) }
