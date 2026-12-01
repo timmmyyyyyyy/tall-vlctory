@@ -2346,6 +2346,7 @@ pub(crate) fn trim_spare_chunks() {
     // the memory they had pinned.
     let batches = std::mem::take(&mut *SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
     drop(batches);
+    crate::list::trim_idle();
     send::trim_spare();
     upq::trim_spare();
 }
@@ -7717,6 +7718,24 @@ impl HostList {
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// Local-VRAM scratch retained by an idle list, including its indirect
+    /// argument buffer and optional card-side budget buffer.
+    pub(crate) fn local_scratch_kept(&self) -> u64 {
+        let indirect = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().map_or(0, |(_, size, _)| *size);
+        let card = self.card_budget.get()
+            .and_then(Option::as_ref)
+            .map_or(0, |(_, reservation)| reservation.bytes());
+        indirect.saturating_add(card)
+    }
+
+    /// Releases the list's large indirect scratch after its last submission
+    /// completed. The small card budget is retained with the list.
+    pub(crate) fn trim_local_scratch(&self) {
+        let old = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
