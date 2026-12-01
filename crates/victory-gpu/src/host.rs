@@ -8141,13 +8141,16 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
-    /// A mapped upload-heap buffer of `size` bytes, alive until the list
-    /// is reset. CPU-filled uploads are read by the GPU, not written by it,
-    /// so they must use an UPLOAD heap even when card steps are enabled.
+    /// A CPU-filled upload buffer in adapter-local GPU_UPLOAD memory,
+    /// alive until the list is reset. The CPU writes it and the GPU reads it
+    /// directly as a copy source or shader resource; it is never an L0
+    /// UPLOAD-heap fallback.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.upload_buffer(size)?;
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let (buffer, data, reservation) = host.mapped_card_buffer_reserved(size, false)?;
+        name(&buffer, || format!("list upload {size:#x} (GPU_UPLOAD local)"));
+        let mut deferred = self.deferred();
+        deferred.hold_upload(buffer.clone(), size);
+        deferred.local_reservations.push(reservation);
         Some((buffer, data))
     }
 
