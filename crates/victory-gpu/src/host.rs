@@ -11287,7 +11287,7 @@ impl Host {
         };
         let Some(request) = local_reservation_growth_request(
             target,
-            info.AvailableForReservation,
+            fresh.AvailableForReservation,
             info.CurrentReservation,
         ) else {
             return;
@@ -11370,9 +11370,9 @@ impl Host {
                         } else {
                             tracing::info!(
                                 target_mb = target >> 20,
-                                budget_mb = info.Budget >> 20,
-                                current_usage_mb = info.CurrentUsage >> 20,
-                                available_mb = info.AvailableForReservation >> 20,
+                                budget_mb = fresh.Budget >> 20,
+                                current_usage_mb = fresh.CurrentUsage >> 20,
+                                available_mb = fresh.AvailableForReservation >> 20,
                                 current_reservation_mb = after.CurrentReservation >> 20,
                                 "DXGI local video-memory reservation reached the adapter-safe target"
                             );
@@ -11393,7 +11393,7 @@ impl Host {
             Err(error) => tracing::warn!(
                 error = %error,
                 requested_mb = request >> 20,
-                available_mb = info.AvailableForReservation >> 20,
+                available_mb = fresh.AvailableForReservation >> 20,
                 "DXGI rejected local video-memory reservation growth"
             ),
         }
