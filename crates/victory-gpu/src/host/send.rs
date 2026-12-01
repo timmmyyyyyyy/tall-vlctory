@@ -30,6 +30,29 @@ pub(super) fn own() -> bool {
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
+/// Upload payloads do not need power-of-two capacity. Round to D3D12's
+/// 4 MiB working granularity instead of potentially doubling a large L0
+/// allocation for a payload just over a power-of-two boundary.
+fn send_allocation_size(requested: u64) -> u64 {
+    const MIN: u64 = 8 << 20;
+    const GRANULARITY: u64 = 4 << 20;
+    requested.max(MIN).next_multiple_of(GRANULARITY)
+}
+
+#[cfg(test)]
+mod allocation_size_tests {
+    use super::send_allocation_size;
+
+    #[test]
+    fn send_upload_capacity_uses_four_mib_steps_not_power_of_two_doubling() {
+        assert_eq!(send_allocation_size(1), 8 << 20);
+        assert_eq!(send_allocation_size(8 << 20), 8 << 20);
+        assert_eq!(send_allocation_size((8 << 20) + 1), 12 << 20);
+        assert_eq!(send_allocation_size((15 << 20) + 1), 16 << 20);
+        assert_eq!(send_allocation_size((16 << 20) + 1), 20 << 20);
+    }
+}
+
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
     len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
@@ -146,7 +169,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = send_allocation_size(size);
     // GPU_UPLOAD is local VRAM on supported discrete adapters, but it
     // still needs explicit admission: without the reservation WDDM can
     // overcommit the local segment and page this frequently-read source to
