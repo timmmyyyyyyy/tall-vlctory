@@ -6692,8 +6692,9 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         );
         return None;
     }
-    // Exact views are persistent shader-visible allocations too. Keep
-    // them in local GPU_UPLOAD memory, never in a second non-local mirror.
+    // Exact views may include shader-writable ranges, so use the same
+    // local DEFAULT + CPU-readable L0 writeback path as other writable
+    // shadows. Do not bind CPU-readback-incompatible GPU_UPLOAD memory.
     let host = host()?;
     let Some(mut shadow) = mapped_local_shadow(
         host,
@@ -6711,7 +6712,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     };
     crate::host::name(&shadow.buffer, || {
-        format!("title view {address:#x}+{len:#x} GPU_UPLOAD local")
+        format!("title view {address:#x}+{len:#x} local DEFAULT with L0 writeback staging")
     });
     shadow.exact_view_bytes = allocation_bytes;
     EXACT_LIVE_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
