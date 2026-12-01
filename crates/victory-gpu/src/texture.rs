@@ -544,8 +544,32 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// interval is eligible for release.
 const STAGING_IDLE_MAX_MS: u64 = 10_000;
 
-fn staging_idle_ms(avail_phys: Option<u64>) -> u64 {
-    crate::host::ram_idle_ms(avail_phys).min(STAGING_IDLE_MAX_MS)
+fn staging_idle_ms(avail_phys: Option<u64>, video_memory: Option<[u64; 4]>) -> u64 {
+    let ram_limit = crate::host::ram_idle_ms(avail_phys).min(STAGING_IDLE_MAX_MS);
+    // Texture staging buffers are CPU-visible upload data and count against
+    // the non-local/shared segment. System RAM can be plentiful while DXGI's
+    // non-local budget is nearly exhausted, so RAM-only eviction leaves
+    // gigabytes of staging resident precisely when the GPU needs that
+    // segment back.
+    let shared_limit = match video_memory {
+        Some([_, _, budget, used]) if budget != 0 => {
+            let used = u128::from(used);
+            let budget = u128::from(budget);
+            if used * 100 >= budget * 90 {
+                1_000
+            } else if used * 100 >= budget * 85 {
+                2_000
+            } else if used * 100 >= budget * 75 {
+                5_000
+            } else {
+                STAGING_IDLE_MAX_MS
+            }
+        }
+        // Without shared-segment telemetry, avoid the 10-second cache
+        // lifetime: the staging allocation's residency cannot be verified.
+        _ => 2_000,
+    };
+    ram_limit.min(shared_limit)
 }
 
 /// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
@@ -565,7 +589,8 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = staging_idle_ms(crate::host::available_physical_ram());
+    let video_memory = crate::host::host().and_then(|host| host.video_memory());
+    let idle_ms = staging_idle_ms(crate::host::available_physical_ram(), video_memory);
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
@@ -2414,9 +2439,14 @@ mod allocation_costs {
 #[cfg(test)]
 mod staging_retention_tests {
     #[test]
-    fn texture_staging_idle_cache_is_bounded_on_high_ram_hosts() {
+    fn texture_staging_idle_cache_follows_non_local_budget_pressure() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB)), 10_000);
-        assert!(super::staging_idle_ms(None) <= 10_000);
+        let memory = |percent: u64| Some([16 * GIB, 8 * GIB, 16 * GIB, 16 * GIB * percent / 100]);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(50)), 10_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(80)), 5_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(87)), 2_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(95)), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), None), 2_000);
+        assert_eq!(super::staging_idle_ms(None, memory(50)), 2_000);
     }
 }
