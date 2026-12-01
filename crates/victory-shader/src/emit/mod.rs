@@ -2354,14 +2354,11 @@ mod tests {
         }
     }
 
-    /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
-    /// read as raw bytes through the raw twin of its slot, at a constant and
-    /// at a computed offset, and gives the dwords the constant buffer read
-    /// gives without the switch; the slot itself (a constant buffer view, of
-    /// other bytes here) is not read.
+    /// Compute table CBVs retain their legacy CBV reads when renderer port 5
+    /// (`VICTORY_PORT_CBV=1`) is enabled; graphics table CBVs use raw twins.
     #[test]
     #[cfg(windows)]
-    fn table_constant_buffers_read_as_raw_bytes_through_their_twins() {
+    fn compute_table_constant_buffers_stay_on_legacy_cbv_loads() {
         let mut words: Vec<u32> = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,
@@ -2428,11 +2425,12 @@ mod tests {
             l
         };
         let (before, after) = (lowered(false), lowered(true));
-        assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
+        assert_eq!(before.dxil, after.dxil, "compute table CBVs must ignore the raw switch");
         let data: Vec<u32> = (0..16u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
         let other: Vec<u32> = vec![0xdead_beef; 64];
         let s0 = 8u32;
         let want: Vec<u32> = vec![data[4], data[5], data[6], data[7], data[(s0 / 4) as usize]];
+        let legacy: Vec<u32> = vec![other[4], other[5], other[6], other[7], other[(s0 / 4) as usize]];
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         for (raw, l) in [(false, before), (true, after)] {
             let mut dxil = l.dxil;
@@ -2479,7 +2477,8 @@ mod tests {
                 .unwrap();
             // The UAV is written where the program reads it: its twin with the switch.
             let got = out.iter().find(|o| o[..5].iter().any(|&w| w != 0)).map(|o| o[..5].to_vec());
-            assert_eq!(got.as_deref(), Some(&want[..]), "switch {raw}: {out:x?}");
+            let expected = if raw { &legacy[..] } else { &want[..] };
+            assert_eq!(got.as_deref(), Some(expected), "switch {raw}: {out:x?}");
         }
     }
 
