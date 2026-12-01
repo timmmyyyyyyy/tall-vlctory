@@ -264,7 +264,7 @@ static LOCAL_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// reclaiming idle resources at 85%; allowing new allocations up to 97% while
 /// the same segment is already in its pressure band lets the layer race WDDM
 /// into over-budget residency and non-local migration.
-const LOCAL_VRAM_ADMISSION_PERCENT: u64 = 85;
+pub(crate) const LOCAL_VRAM_ADMISSION_PERCENT: u64 = 85;
 
 /// Device-local bytes admitted by this layer, before DXGI's process-usage sample catches up.
 /// Other processes affect the OS-provided budget; CurrentUsage is this process's
