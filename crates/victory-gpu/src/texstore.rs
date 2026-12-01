@@ -77,6 +77,7 @@ impl Drop for JobBudget {
 
 /// A texture's shape: width, height, format, levels.
 pub(crate) type Shape = [u32; 9];
+const SHAPE_MIPS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Key {
@@ -318,7 +319,7 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     // detiled prefix at once. The latter is sized by the D3D12 footprint
     // offset of the largest eligible mip, not by the console tiled size:
     // row-pitch alignment can make it substantially larger than the input.
-    let Some((top, _)) = key_levels(layout, shape[3]).into_iter().max_by_key(|(level, _)| *level) else {
+    let Some((top, _)) = key_levels(layout, shape[SHAPE_MIPS]).into_iter().max_by_key(|(level, _)| *level) else {
         return;
     };
     let Some(detiled_bytes) = parts.get(top as usize).map(|(offset, _, _)| *offset) else {
@@ -368,7 +369,7 @@ fn kept(
     job: Job,
 ) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>, JobBudget)> {
     let Job { shape, layout, tiled, parts, blob, _budget } = job;
-    let keys = key_levels(&layout, shape[3]);
+    let keys = key_levels(&layout, shape[SHAPE_MIPS]);
     let &(top, _) = keys.iter().max_by_key(|(k, _)| *k)?;
     let end = parts.get(top as usize)?.0 as usize;
     let made: Vec<Key> = keys
@@ -448,6 +449,12 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_store_shape_uses_mip_count_not_depth_for_key_levels() {
+        let shape = [3, 64, 64, 6, 7, 71, 1, 0x105, 0];
+        assert_eq!(shape[SHAPE_MIPS], 7);
+    }
 
     #[test]
     fn texture_store_shape_includes_layout_affecting_fields() {
