@@ -2205,16 +2205,13 @@ impl State {
         }
         let bake = bake_ms > 0
             && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
-        // frame has several, and together they get `bake_ms`.
-        static BAKED_MS: AtomicU64 = AtomicU64::new(0);
+        // frame has several, and together they get `bake_ms`. Use the same
+        // serialized frame transition as the texture byte budget: old list
+        // recording threads must not reset a newer frame's elapsed budget.
+        static BAKED_MS: FrameBudget = FrameBudget::new();
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
-            BAKED_MS.store(0, Ordering::Relaxed);
-        }
-        let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+        let left = bake_ms.saturating_sub(BAKED_MS.spent(frame));
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
@@ -2261,7 +2258,7 @@ impl State {
         crate::texture::BAKING.set(false);
         PASS_BUDGET.set(None);
         if bake {
-            BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+            BAKED_MS.charge(frame, began.elapsed().as_millis() as u64);
         }
     }
 
