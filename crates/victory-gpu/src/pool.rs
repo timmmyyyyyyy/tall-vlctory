@@ -100,7 +100,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let staging_limit = staging_retention_limit(
             memory,
             limit,
-            (residency && crate::residency::critical_commit()) || pressure,
+            (residency && crate::residency::critical_commit()) || pressure || crate::host::host_ram_pressured(),
         );
         pool.reclaim(tick, staging_limit, true);
     }
