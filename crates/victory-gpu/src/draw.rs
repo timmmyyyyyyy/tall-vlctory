@@ -2365,7 +2365,7 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
         }
-        let memory = crate::host::host().and_then(|h| h.video_memory());
+        let mut memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2394,6 +2394,9 @@ impl State {
         // the local budget is exhausted, then sample admission again.
         if !room && memory.is_some() {
             crate::host::trim_spare_chunks();
+            // The first sample predates releasing the cached allocations.
+            // Re-query DXGI so the retry sees the newly freed local segment.
+            memory = crate::host::host().and_then(|h| h.video_memory());
             room = crate::resource::room(memory);
         }
         // Bytes uploaded by this pass since the card was last asked
