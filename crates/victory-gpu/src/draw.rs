@@ -2389,6 +2389,13 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        // Idle list scratch is now GPU_UPLOAD memory in the local segment.
+        // Release its optional cache before refusing texture uploads when
+        // the local budget is exhausted, then sample admission again.
+        if !room && memory.is_some() {
+            crate::host::trim_spare_chunks();
+            room = crate::resource::room(memory);
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some

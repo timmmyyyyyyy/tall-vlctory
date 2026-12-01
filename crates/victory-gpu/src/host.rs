@@ -2170,7 +2170,10 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
-const SPARE_KEPT: u64 = 1 << 30;
+// These chunks are now GPU_UPLOAD allocations reserved from local VRAM,
+// not ordinary system-RAM uploads. Never retain the old 1 GiB high-RAM
+// allowance in the adapter-local segment.
+const SPARE_KEPT: u64 = SPARE_MOST;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2280,7 +2283,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 
 /// Lets go of the scratch chunks kept idle, when the system is short of
 /// memory (`VICTORY_RESIDENCY=1`, [`crate::residency::pressured`]).
-fn trim_spare_chunks() {
+pub(crate) fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
@@ -11026,6 +11029,11 @@ mod trail {
 #[cfg(test)]
 mod spare {
     use super::Spare;
+
+    #[test]
+    fn local_vram_scratch_cache_uses_the_small_cap() {
+        assert_eq!(super::SPARE_KEPT, 128 << 20);
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.
