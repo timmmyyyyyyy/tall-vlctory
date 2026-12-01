@@ -2293,6 +2293,20 @@ fn trim_spare_chunks() {
     drop(freed);
 }
 
+/// A persistently mapped CPU readback buffer. The GPU writes a local
+/// UAV first, then copies results here; shaders never write to L0 memory.
+struct MappedReadback {
+    buffer: ID3D12Resource,
+    data: usize,
+}
+
+impl Drop for MappedReadback {
+    fn drop(&mut self) {
+        // SAFETY: this resource was mapped once when the wrapper was made.
+        unsafe { self.buffer.Unmap(0, None) };
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -2308,9 +2322,12 @@ struct CardWork {
     fetch: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    /// One dword per piece compared, odd where the piece differs: PC
-    /// memory, mapped (buffer, mapping, bytes).
-    differs: (ID3D12Resource, usize, u64),
+    /// One dword per piece compared. The shader-written UAV is local;
+    /// its results are copied to the mapped readback resource for the CPU.
+    differs: ID3D12Resource,
+    differs_readback: MappedReadback,
+    _differs_local_reservation: crate::shadow::LocalVramReservation,
+    differs_bytes: u64,
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
@@ -4565,8 +4582,17 @@ impl Host {
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
-        name(&differs, || "card compare results".into());
+        // The compare shader writes this buffer every submission. Keep that
+        // write in local VRAM; only the final CPU readback crosses to L0.
+        let (differs, differs_local_reservation) =
+            self.uav_buffer_reserved(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        name(&differs, || "card compare results (local UAV)".into());
+        let readback = self.read_back_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        let range = D3D12_RANGE { Begin: 0, End: RESULTS as usize };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: map a readback heap for CPU reads after its copy fence.
+        unsafe { readback.Map(0, Some(&range), Some(&mut data))?; }
+        let differs_readback = MappedReadback { buffer: readback, data: data as usize };
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
         unsafe {
@@ -4588,7 +4614,10 @@ impl Host {
                 fetch: list()?,
                 root,
                 pso,
-                differs: (differs, data as usize, RESULTS),
+                differs,
+                differs_readback,
+                _differs_local_reservation: differs_local_reservation,
+                differs_bytes: RESULTS,
                 fetched: None,
                 taken: 0,
                 out: 0,
@@ -4738,9 +4767,14 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
+                    list.ResourceBarrier(&[transition(
+                        &work.differs,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, work.differs.GetGPUVirtualAddress());
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
@@ -4776,6 +4810,11 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    list.ResourceBarrier(&[transition(
+                        &work.differs,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -4799,7 +4838,8 @@ impl Host {
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        let result_start = work.taken;
+        let mut at = result_start;
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -4815,7 +4855,7 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs_bytes;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
@@ -4833,7 +4873,7 @@ impl Host {
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(span) = shadow.card_span(*from, from + len)
                 && twin
-                && u64::from(at + span.pieces) * 4 <= work.differs.2
+                && u64::from(at + span.pieces) * 4 <= work.differs_bytes
             {
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
@@ -4869,9 +4909,14 @@ impl Host {
                             }),
                         },
                     }]);
+                    list.ResourceBarrier(&[transition(
+                        &work.differs,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, work.differs.GetGPUVirtualAddress());
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
@@ -4882,6 +4927,45 @@ impl Host {
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    // The CPU consumes these flags after the submission's
+                    // fence. Copy only this plan's disjoint result interval
+                    // into a READBACK heap; the shader never writes L0.
+                    let result_bytes = u64::from(at - result_start) * 4;
+                    if result_bytes != 0 {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(Some(work.differs.clone())),
+                                }),
+                            },
+                        }]);
+                        list.ResourceBarrier(&[transition(
+                            &work.differs,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        let offset = u64::from(result_start) * 4;
+                        list.CopyBufferRegion(
+                            &work.differs_readback.buffer,
+                            offset,
+                            &work.differs,
+                            offset,
+                            result_bytes,
+                        );
+                        list.ResourceBarrier(&[transition(
+                            &work.differs,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    } else {
+                        list.ResourceBarrier(&[transition(
+                            &work.differs,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
                     }
                     list.Close()?;
                     list.cast()
@@ -4905,7 +4989,7 @@ impl Host {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs_bytes)
     }
 
     /// The plan's submission has run and its results were read
@@ -4996,7 +5080,7 @@ impl Host {
         let gathering = std::time::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
+            work.as_ref().map(|work| (work.differs_readback.data, (work.differs_bytes / 4) as usize))
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
@@ -5401,7 +5485,7 @@ impl Host {
         };
         // SAFETY: the mapping of the results, which the compare (it has
         // run) wrote.
-        let differs = unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
+        let differs = unsafe { std::slice::from_raw_parts(work.differs_readback.data as *const u32, (work.differs_bytes / 4) as usize) };
         // The pieces to fetch: the range, the offsets in its copy, and
         // where the bytes come down.
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
