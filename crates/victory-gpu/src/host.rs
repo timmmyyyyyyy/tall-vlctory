@@ -1258,15 +1258,39 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-/// Local allocations on 16 GiB adapters may use the full effective budget:
-/// `local_vram_budget` already leaves 512 MiB for the driver and display.
-/// Other adapters retain the conservative 85% admission watermark.
-pub(crate) fn local_vram_admission_percent() -> u64 {
+/// Keep a live WDDM margin even on 16 GiB adapters. The physical
+/// adapter ceiling leaves 512 MiB below dedicated capacity, but DXGI's
+/// per-process Budget can fall substantially below that ceiling while a
+/// title loads. Treating that dynamic budget as 100% allocatable allowed
+/// our reservations to consume the entire process budget, leaving no room
+/// for untracked driver/runtime allocations and causing local usage to run
+/// past the reported budget. Keep 5% of the live DXGI budget uncommitted.
+fn local_vram_admission_percent_for(dedicated_vram: u64) -> u64 {
     const GIB: u64 = 1 << 30;
-    if host().is_some_and(|h| (15 * GIB..17 * GIB).contains(&h.dedicated_vram)) {
-        100
+    if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
+        95
     } else {
         crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT
+    }
+}
+
+pub(crate) fn local_vram_admission_percent() -> u64 {
+    host().map_or(crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT, |h| {
+        local_vram_admission_percent_for(h.dedicated_vram)
+    })
+}
+
+#[cfg(test)]
+mod local_vram_admission_tests {
+    use super::local_vram_admission_percent_for;
+
+    #[test]
+    fn sixteen_gib_adapters_preserve_live_wddm_budget_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(local_vram_admission_percent_for(16 * GIB), 95);
+        assert_eq!(local_vram_admission_percent_for(15 * GIB), 95);
+        assert_eq!(local_vram_admission_percent_for(17 * GIB), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
+        assert_eq!(local_vram_admission_percent_for(8 * GIB), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
     }
 }
 
