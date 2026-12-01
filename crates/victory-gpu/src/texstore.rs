@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
@@ -110,19 +110,32 @@ fn parse_line(line: &str) -> Option<(Key, Entry)> {
     Some((Key { shape, level, digest }, Entry { blob, levels }))
 }
 
+/// Load only index rows whose blob is present. A stale row must not make
+/// the store treat a texture as cached when its file cannot be read.
+fn load_index(folder: &Path) -> HashMap<Key, Entry> {
+    let Ok(text) = std::fs::read_to_string(folder.join("index.txt")) else {
+        return HashMap::new();
+    };
+    let mut blobs = HashMap::<u128, bool>::new();
+    let mut index = HashMap::new();
+    for (key, entry) in text.lines().filter_map(parse_line) {
+        let exists = *blobs.entry(entry.blob).or_insert_with(|| {
+            folder.join(format!("{:032x}.lv", entry.blob)).is_file()
+        });
+        if exists {
+            index.insert(key, entry);
+        }
+    }
+    index
+}
+
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Option<Store>> = OnceLock::new();
     STORE
         .get_or_init(|| {
             let folder = PathBuf::from(std::env::var_os("VICTORY_TEXTURE_STORE").filter(|v| !v.is_empty() && v != "0")?);
             std::fs::create_dir_all(&folder).ok()?;
-            let mut index = HashMap::new();
-            if let Ok(text) = std::fs::read_to_string(folder.join("index.txt")) {
-                for (key, entry) in text.lines().filter_map(parse_line) {
-                    // (A blob whose file is gone is no entry.)
-                    index.insert(key, entry);
-                }
-            }
+            let index = load_index(&folder);
             STATS[0].store(index.len() as u64, Relaxed);
             tracing::info!(
                 folder = %folder.display(),
@@ -313,6 +326,26 @@ mod tests {
         cache_blob(&kept, &bytes, 3, Arc::new(vec![0; 4]), 10);
         assert_eq!(bytes.load(Relaxed), 7);
         assert!(!kept.lock().unwrap().contains_key(&3));
+    }
+
+    #[test]
+    fn index_ignores_rows_whose_blob_file_is_missing() {
+        let folder = tempfile::tempdir().unwrap();
+        let present = Key { shape: [64, 64, 71, 7], level: 2, digest: 0x11 };
+        let missing = Key { shape: [64, 64, 71, 7], level: 3, digest: 0x22 };
+        let present_entry = Entry { blob: 0x1234, levels: 2 };
+        let missing_entry = Entry { blob: 0x5678, levels: 3 };
+        std::fs::write(folder.path().join(format!("{:032x}.lv", present_entry.blob)), [1, 2, 3]).unwrap();
+        let index = format!(
+            "{}\\n{}\\n",
+            line_of(&present, &present_entry),
+            line_of(&missing, &missing_entry)
+        );
+        std::fs::write(folder.path().join("index.txt"), index).unwrap();
+
+        let loaded = load_index(folder.path());
+        assert_eq!(loaded.get(&present).map(|entry| entry.blob), Some(present_entry.blob));
+        assert!(!loaded.contains_key(&missing));
     }
 
     #[test]

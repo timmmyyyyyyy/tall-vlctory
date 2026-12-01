@@ -331,8 +331,8 @@ mod tests {
 
     #[test]
     fn a_gap_is_blocks_side_by_side() {
-        assert_eq!(gap(&[true, false, true, false, false, true], 1), Some(1));
-        assert_eq!(gap(&[true, false, true, false, false, true], 2), Some(3));
-        assert_eq!(gap(&[true, false, true, false, false, true], 3), None);
+        assert_eq!(gap(&[1, 0, 3, 0, 0, 6], 1), Some(1));
+        assert_eq!(gap(&[1, 0, 3, 0, 0, 6], 2), Some(3));
+        assert_eq!(gap(&[1, 0, 3, 0, 0, 6], 3), None);
     }
 }
