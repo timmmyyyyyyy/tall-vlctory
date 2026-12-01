@@ -104,12 +104,15 @@ impl Drop for Awake {
 
 /// Keeps the card of `device` busy while `wanted`.
 pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 'static) -> Option<Awake> {
+    let host = crate::host::host()?;
+    let allocation_bytes = host.uav_allocation_size(256)?;
+    let reservation = crate::shadow::reserve_local_allocation(host.video_memory(), allocation_bytes)?;
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let (device, ended) = (device.clone(), stop.clone());
     let thread = std::thread::Builder::new()
         .name("victory-card-awake".into())
         .spawn(move || {
-            if let Err(e) = run(&device, &wanted, &ended) {
+            if let Err(e) = run(&device, &wanted, &ended, reservation) {
                 tracing::warn!(error = %e, "the card is not kept awake");
             }
         })
@@ -120,7 +123,12 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
     })
 }
 
-fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> windows::core::Result<()> {
+fn run(
+    device: &ID3D12Device,
+    wanted: &dyn Fn() -> bool,
+    stop: &AtomicBool,
+    _reservation: crate::shadow::LocalVramReservation,
+) -> windows::core::Result<()> {
     let code = super::compile(COUNT, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
     // SAFETY: plain object creation; the code lives through the calls, the
     // root signature is inside it. Two closed lists, sent in turn, whose
