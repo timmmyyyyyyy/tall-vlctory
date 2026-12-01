@@ -105,6 +105,33 @@ impl ResourceDesc {
         [self.width as u32, self.height, self.format, u32::from(self.mip_levels)]
     }
 
+    /// The equivalent host D3D12 descriptor. The console descriptor has the
+    /// same conceptual fields but is a separate ABI type; do not pass it to
+    /// the Windows API as though the Rust types were interchangeable.
+    pub(crate) fn host_desc(&self) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION, D3D12_RESOURCE_FLAGS,
+            D3D12_TEXTURE_LAYOUT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION(self.dimension as i32),
+            Alignment: self.alignment,
+            Width: self.width,
+            Height: self.height,
+            DepthOrArraySize: self.depth_or_array_size,
+            MipLevels: self.mip_levels,
+            Format: DXGI_FORMAT(self.format as i32),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: self.sample_count,
+                Quality: self.sample_quality,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT(self.layout as i32),
+            Flags: D3D12_RESOURCE_FLAGS(self.flags as i32),
+        }
+    }
+
     /// The texture of this one's levels from `base` on.
     #[allow(clippy::wrong_self_convention)]
     fn from_level(&self, base: u32) -> ResourceDesc {
@@ -501,7 +528,7 @@ fn twin_texture(
     // Reserve the exact host allocation before asking D3D12 to create it.
     // The guard moves into HostTexture and remains until the twin is released.
     // SAFETY: a plain allocation-size query for the twin description.
-    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d.host_desc()]) };
     if info.SizeInBytes == u64::MAX {
         return None;
     }
@@ -600,7 +627,7 @@ fn twin_texture(
             39
         };
         // SAFETY: a plain allocation-size query for the depth-plane twin.
-        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d.host_desc()]) };
         let reservation = (info.SizeInBytes != u64::MAX)
             .then(|| crate::shadow::reserve_local_allocation(host.video_memory(), info.SizeInBytes))
             .flatten();
@@ -2848,7 +2875,7 @@ fn host_texture_as(
         None
     } else {
         // SAFETY: a plain allocation-size query for the host description.
-        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[d.host_desc()]) };
         if info.SizeInBytes == u64::MAX {
             return None;
         }
