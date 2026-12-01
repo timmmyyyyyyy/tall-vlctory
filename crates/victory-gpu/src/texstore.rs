@@ -178,7 +178,7 @@ pub(crate) fn trim_unused_cache() -> u64 {
 /// a different host-layout prefix and must never share a cache file.
 fn blob_id(shape: Shape, tiled: &[u8]) -> u128 {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"victory-texture-store-v2\\0");
+    hash.update(b"victory-texture-store-v3\\0");
     for field in [
         shape.dimension,
         shape.width,
@@ -199,7 +199,7 @@ fn blob_id(shape: Shape, tiled: &[u8]) -> u128 {
 
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
-        "v2 {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
+        "v3 {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
         key.shape.dimension,
         key.shape.width,
         key.shape.height,
@@ -218,9 +218,9 @@ fn line_of(key: &Key, entry: &Entry) -> String {
 
 fn parse_line(line: &str) -> Option<(Key, Entry)> {
     let mut p = line.split_whitespace();
-    if p.next()? != "v2" {
-        // Older rows omitted layout-affecting descriptor fields and are
-        // unsafe to reuse; new rows are written with the complete shape.
+    if p.next()? != "v3" {
+        // Older rows omitted layout-affecting descriptor fields or used a
+        // content-only blob id; new rows use the complete shape and blob id.
         return None;
     }
     let mut n = || p.next();
