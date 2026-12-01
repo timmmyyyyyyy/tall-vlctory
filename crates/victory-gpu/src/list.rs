@@ -215,7 +215,7 @@ impl Detached {
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -230,7 +230,7 @@ unsafe impl Send for Idle {}
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<(Vec<Idle>, u64, u64)> = std::sync::Mutex::new((Vec::new(), 0, 0));
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -239,7 +239,19 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+const IDLE_MOST: (usize, u64, u64) = (512, 256 << 20, 512 << 20);
+
+/// Drops large local-VRAM scratch buffers from lists waiting in the idle
+/// pool. Their allocators and small per-list budget buffers remain reusable.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in &mut idle.0 {
+        entry.0.trim_local_scratch();
+        entry.2 = entry.0.local_scratch_kept();
+    }
+    idle.2 = idle.0.iter().fold(0u64, |sum, entry| sum.saturating_add(entry.2));
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -256,13 +268,14 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
-            idle.1 -= bytes;
+        if let Some(Idle(_, bytes, local_bytes)) = &taken {
+            idle.1 = idle.1.saturating_sub(*bytes);
+            idle.2 = idle.2.saturating_sub(*local_bytes);
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -287,10 +300,15 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        let local_bytes = host.local_scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
+        if idle.0.len() < IDLE_MOST.0
+            && idle.1.saturating_add(bytes) <= IDLE_MOST.1
+            && idle.2.saturating_add(local_bytes) <= IDLE_MOST.2
+        {
+            idle.0.push(Idle(host, bytes, local_bytes));
+            idle.1 = idle.1.saturating_add(bytes);
+            idle.2 = idle.2.saturating_add(local_bytes);
         }
     }
 }
