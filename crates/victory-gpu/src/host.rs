@@ -10270,7 +10270,7 @@ impl Host {
         *UMA.get_or_init(|| {
             let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
             // SAFETY: the device writes the feature structure of the supplied size.
-            unsafe {
+            let query_succeeded = unsafe {
                 self.device
                     .CheckFeatureSupport(
                         D3D12_FEATURE_ARCHITECTURE,
@@ -10278,7 +10278,8 @@ impl Host {
                         size_of_val(&architecture) as u32,
                     )
                     .is_ok()
-            } && architecture.UMA.as_bool()
+            };
+            query_succeeded && architecture.UMA.as_bool()
         })
     }
 
