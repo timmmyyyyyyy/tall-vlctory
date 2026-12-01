@@ -1011,10 +1011,20 @@ impl PreludeUpload {
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.
         let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((levels, bytes)) = prefill
-            && prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes)
-        {
-            crate::texlate::whole(self.resource);
+        if let Some((levels, bytes)) = prefill {
+            match prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes) {
+                PrefillResult::Uploaded => crate::texlate::whole(self.resource),
+                PrefillResult::Retry => {
+                    // The cached lower mips are the only source for levels
+                    // the title has not mapped yet. Do not discard them when
+                    // temporary L0 allocation or host setup prevents upload.
+                    let mut pending = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.is_none() {
+                        *pending = Some((levels, bytes));
+                    }
+                }
+                PrefillResult::Invalid => {}
+            }
         }
         // The staging buffer lives as long as `self.staging`, which the list's
         // deferred steps hold until the list is reset after GPU completion.
@@ -1047,22 +1057,28 @@ impl PreludeUpload {
 /// Records copies of levels `0..levels` of `copy` (in the copy destination
 /// state) from `bytes`, laid out as the host lays out those subresources;
 /// its views show them from then on.
+enum PrefillResult {
+    Uploaded,
+    Retry,
+    Invalid,
+}
+
 fn prefill_levels(
     host_list: &HostList,
     cmd_list: &ID3D12GraphicsCommandList,
     copy: &crate::resource::HostTexture,
     levels: u32,
     bytes: &[u8],
-) -> bool {
+) -> PrefillResult {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(host) = host() else {
-        return false;
+        return PrefillResult::Retry;
     };
     let texture = &copy.texture;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     if levels == 0 || levels > u32::from(d.MipLevels) || d.DepthOrArraySize != 1 {
-        return false;
+        return PrefillResult::Invalid;
     }
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels as usize];
     let mut total = 0;
@@ -1070,11 +1086,11 @@ fn prefill_levels(
     unsafe {
         host.device.GetCopyableFootprints(&d, 0, levels, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut total));
     }
-    if total as usize > bytes.len() {
-        return false;
+    if total == 0 || total as usize > bytes.len() {
+        return PrefillResult::Invalid;
     }
     let Some((buffer, data)) = host.upload_buffer(total) else {
-        return false;
+        return PrefillResult::Retry;
     };
     // SAFETY: the mapping holds `total` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
@@ -1097,7 +1113,7 @@ fn prefill_levels(
     }
     copy.prefilled.store(levels, Relaxed);
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
-    true
+    PrefillResult::Uploaded
 }
 
 /// Levels on demand: the levels a list claimed for its zeros
