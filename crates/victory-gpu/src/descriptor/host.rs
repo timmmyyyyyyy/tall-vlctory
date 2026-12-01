@@ -4171,7 +4171,9 @@ fn buffer_uav(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     retryable: &mut bool,
 ) -> Option<Kept> {
-    let Some(mut shadow) = crate::shadow::find(address, len) else {
+    // A loose GPU_UPLOAD window is read-only. Do not allocate one for a UAV
+    // that will immediately be rejected for lacking unordered-access support.
+    let Some(mut shadow) = crate::shadow::find_buffer(address, len) else {
         *retryable = true;
         return None;
     };
