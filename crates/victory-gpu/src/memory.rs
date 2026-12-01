@@ -159,6 +159,8 @@ struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
+    /// The shader-written fault queue is a GPU_UPLOAD resource in local VRAM.
+    faults_local_reservation: crate::shadow::LocalVramReservation,
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
@@ -247,8 +249,15 @@ impl Memory {
         let entries_at = entries.address();
         let directory = crate::shadow::by_address(entries_at as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
-        crate::host::name(&faults, || "title memory by address: faults".into());
+        // This is a shader-written root UAV, not a CPU staging buffer.
+        // GPU_UPLOAD places it in adapter-local memory on discrete GPUs;
+        // never bind an L0/system-memory allocation for this hot fault path.
+        let faults_size = u64::from(MEMORY_FAULTS) * 4;
+        let faults_allocation = host.mapped_card_allocation_size(faults_size, true)?;
+        let faults_local_reservation =
+            crate::shadow::reserve_local_allocation(host.video_memory(), faults_allocation)?;
+        let (faults, data) = host.mapped_card_buffer(faults_size, true)?;
+        crate::host::name(&faults, || "title memory by address: faults (GPU_UPLOAD local)".into());
         // SAFETY: a fresh mapping of at least that many bytes.
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
         // SAFETY: a live buffer.
@@ -259,6 +268,7 @@ impl Memory {
         Some(Memory {
             directory: (entries_at as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
+            faults_local_reservation,
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
