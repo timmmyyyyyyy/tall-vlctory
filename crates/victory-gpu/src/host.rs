@@ -2369,9 +2369,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Releases idle upload and local-VRAM caches when memory is pressured:
-/// list scratch chunks, batch buffers, idle-list indirect scratch, send memory,
-/// and copy-queue bounce buffers.
+/// Releases idle local-VRAM caches when the adapter budget is pressured:
+/// list scratch chunks, batch buffers, idle-list indirect scratch, BAR-backed
+/// send buffers, and copy-queue bounce buffers.
 pub(crate) fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
