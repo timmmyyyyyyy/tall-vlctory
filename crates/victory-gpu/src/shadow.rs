@@ -6124,12 +6124,8 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let card_copy = card_copy_required(cards(), allocation_bytes, card_limits().0, card_all());
     let card_allocation = card_for(allocation_bytes);
     if card_copy && card_allocation.is_none() {
-        tracing::warn!(
-            address = format_args!("{address:#x}"),
-            len,
-            allocation_bytes,
-            "refusing exact-view L0 shader-visible fallback because device-local admission failed"
-        );
+        // This is an expected fail-closed admission miss: the caller must
+        // leave the misaligned descriptor null, never bind an L0 substitute.
         return None;
     }
     let (buffer, data, card) = match card_allocation {
