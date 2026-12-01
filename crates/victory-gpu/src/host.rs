@@ -10662,7 +10662,7 @@ impl Host {
         }
     }
 
-    fn unified_memory(&self) -> bool {
+    pub(crate) fn unified_memory(&self) -> bool {
         static UMA: OnceLock<bool> = OnceLock::new();
         *UMA.get_or_init(|| {
             let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
