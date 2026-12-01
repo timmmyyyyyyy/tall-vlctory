@@ -3550,6 +3550,19 @@ pub(crate) fn let_go_idle() {
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let mut keep = budget;
+    let (video_memory, uma) = crate::host::host()
+        .map(|host| (host.video_memory(), host.unified_memory()))
+        .unwrap_or((None, false));
+    let total_physical = crate::host::ram_sample().map(|(_, _, _, _, total, _)| total).unwrap_or(0);
+    let shared_pressure = crate::host::shared_memory_pressured(video_memory, total_physical, uma);
+    if shared_pressure {
+        // Loose title-memory windows own full-size L0 staging copies. When
+        // the effective shared-memory cap is pressured, retain no idle L0
+        // windows and shorten their grace period; local GPU_UPLOAD windows
+        // remain governed by the separate local-segment policy below.
+        idle_ms = idle_ms.min(1_000);
+        keep = 0;
+    }
     if let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample() {
         let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
         *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
@@ -3568,8 +3581,7 @@ pub(crate) fn let_go_idle() {
     // memory. Their eviction must follow the DXGI local-segment budget too;
     // basing their lifetime only on system-RAM pressure lets idle BAR-backed
     // allocations remain resident while local VRAM is over budget.
-    let (local_idle_ms, local_release) = crate::host::host()
-        .and_then(|host| host.video_memory())
+    let (local_idle_ms, local_release) = video_memory
         .map(|[local_budget, local_used, ..]| {
             let used = local_vram_usage(local_used);
             let used = used
