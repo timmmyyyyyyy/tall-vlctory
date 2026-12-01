@@ -1973,6 +1973,7 @@ struct TextureRoomAdmission {
     limit: Option<u64>,
     floor: u64,
     percent: u64,
+    admission_percent: u64,
 }
 
 /// Decide whether another texture copy fits both its class allowance and
@@ -2000,7 +2001,7 @@ fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
         return false;
     }
     let effective_used = texture_sweep_effective_usage(used, card_reserved, target_reserved);
-    let hard_ceiling = budget / 100 * crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT;
+    let hard_ceiling = budget / 100 * room.admission_percent;
     if let Some(limit) = limit {
         return filled < limit && effective_used < hard_ceiling;
     }
@@ -2042,6 +2043,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         limit,
         floor: texture_floor_bytes(Some(budget)),
         percent: room_percent(),
+        admission_percent: crate::host::local_vram_admission_percent(),
     })
 }
 
@@ -2059,6 +2061,7 @@ mod texture_room_admission_tests {
             limit,
             floor,
             percent,
+            admission_percent: 85,
         }
     }
 
@@ -2079,6 +2082,15 @@ mod texture_room_admission_tests {
         assert!(texture_room_admitted(room(16_000, 13_000, 999, Some(1_000), 2_000, 85)));
         assert!(!texture_room_admitted(room(16_000, 15_600, 999, Some(1_000), 2_000, 85)));
         assert!(!texture_room_admitted(room(16_000, 13_000, 1_000, Some(1_000), 2_000, 85)));
+    }
+
+    #[test]
+    fn sixteen_gib_adapter_uses_its_full_effective_local_budget() {
+        let mut admission = room(16_000, 15_400, 0, None, 2_000, 97);
+        admission.admission_percent = 100;
+        assert!(texture_room_admitted(admission));
+        admission.used = 16_000;
+        assert!(!texture_room_admitted(admission));
     }
 
     #[test]
