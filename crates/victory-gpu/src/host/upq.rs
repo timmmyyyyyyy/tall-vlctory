@@ -89,16 +89,18 @@ fn slot_bytes(slot: &Slot) -> u64 {
 
 fn choose_slot(sizes: &[u64], needed: u64) -> Option<usize> {
     let mut fitting: Option<(usize, u64)> = None;
-    let mut largest: Option<(usize, u64)> = None;
+    let mut smallest: Option<(usize, u64)> = None;
     for (index, &size) in sizes.iter().enumerate() {
-        if largest.is_none_or(|(_, best)| size > best) {
-            largest = Some((index, size));
+        if smallest.is_none_or(|(_, best)| size < best) {
+            smallest = Some((index, size));
         }
         if size >= needed && fitting.is_none_or(|(_, best)| size < best) {
             fitting = Some((index, size));
         }
     }
-    fitting.or(largest).map(|(index, _)| index)
+    // If none fits, resize the smallest slot (prefer an empty one) and
+    // preserve larger cached buffers for other size classes.
+    fitting.or(smallest).map(|(index, _)| index)
 }
 
 fn free_cache_fits(count: usize, bytes: u64, next: u64) -> bool {
@@ -340,7 +342,7 @@ mod tests {
 
     #[test]
     fn copy_queue_grows_the_largest_cached_slot_when_none_fits() {
-        assert_eq!(choose_slot(&[4, 8, 16], 32), Some(2));
+        assert_eq!(choose_slot(&[4, 8, 16], 32), Some(0));
         assert_eq!(choose_slot(&[], 32), None);
     }
 }
