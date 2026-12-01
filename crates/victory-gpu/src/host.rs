@@ -12375,7 +12375,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn host_visible_allocations_preserve_dxgi_and_system_memory_budgets() {
         const GIB: u64 = 1 << 30;
         // Discrete GPU: 1/8 of 64 GiB = 8 GiB, further bounded by DXGI.
-        assert!(super::host_visible_memory_fits(16 * GIB, 1 * GIB, 6 * GIB, 64 * GIB, false));
+        assert!(super::host_visible_memory_fits(16 * GIB, GIB, 6 * GIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, 2 * GIB, 7 * GIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, 15 * GIB, 1, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(0, 0, 1, 64 * GIB, false));
@@ -12474,7 +12474,7 @@ mod local_memory_pressure_tests {
     #[test]
     fn local_cache_pressure_includes_reserved_headroom_and_unknown_budgets() {
         const GIB: u64 = 1 << 30;
-        assert!(!local_memory_pressure(16 * GIB, 10 * GIB, 1 * GIB, 2 * GIB));
+        assert!(!local_memory_pressure(16 * GIB, 10 * GIB, GIB, 2 * GIB));
         assert!(local_memory_pressure(16 * GIB, 10 * GIB, 2 * GIB, 2 * GIB));
         assert!(local_memory_pressure(0, 0, 0, 0));
     }
