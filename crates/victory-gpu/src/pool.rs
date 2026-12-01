@@ -62,11 +62,6 @@ fn staging_spares() -> usize {
     })
 }
 
-fn staging_pool_limit_configured() -> bool {
-    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| std::env::var_os("VICTORY_STAGE_POOL_MB").is_some())
-}
-
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
