@@ -574,50 +574,41 @@ const STAGING_IDLE_MAX_MS: u64 = 10_000;
 fn staging_idle_ms(
     avail_phys: Option<u64>,
     video_memory: Option<[u64; 4]>,
-    uma: bool,
-    shared_pressure: bool,
+    local_pressure: bool,
     host_ram_pressure: bool,
 ) -> u64 {
     let ram_limit = crate::host::ram_idle_ms(avail_phys).min(STAGING_IDLE_MAX_MS);
-    // Texture staging buffers are CPU-visible upload data and count against
-    // the host-visible segment (non-local on discrete adapters, local on UMA).
-    // System RAM can be plentiful while DXGI's
-    // non-local budget is nearly exhausted, so RAM-only eviction leaves
-    // gigabytes of staging resident precisely when the GPU needs that
-    // segment back.
-    let shared_limit = match video_memory {
-        Some([local_budget, local_used, non_local_budget, non_local_used]) => {
-            let (budget, used) = if uma {
-                (local_budget, local_used)
-            } else {
-                (non_local_budget, non_local_used)
-            };
-            if budget == 0 {
-                // Without host-visible-segment telemetry, avoid the
-                // 10-second cache lifetime: residency cannot be verified.
+    // These staging buffers are GPU_UPLOAD resources, not L0 upload/readback
+    // buffers: on discrete adapters they occupy the local segment through the
+    // BAR-backed GPU_UPLOAD heap. Their cache lifetime must therefore follow
+    // local-VRAM pressure, not the non-local segment's shared-memory budget.
+    let local_limit = match video_memory {
+        Some([budget, used, ..]) if budget != 0 => {
+            let used = crate::shadow::local_vram_usage(used)
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(crate::resource::targets_room_kept());
+            let used = u128::from(used);
+            let budget = u128::from(budget);
+            if used * 100 >= budget * 90 {
+                1_000
+            } else if used * 100 >= budget * 85 {
                 2_000
+            } else if used * 100 >= budget * 75 {
+                5_000
             } else {
-                let used = u128::from(used);
-                let budget = u128::from(budget);
-                if used * 100 >= budget * 90 {
-                    1_000
-                } else if used * 100 >= budget * 85 {
-                    2_000
-                } else if used * 100 >= budget * 75 {
-                    5_000
-                } else {
-                    STAGING_IDLE_MAX_MS
-                }
+                STAGING_IDLE_MAX_MS
             }
         }
-        None => 2_000,
+        // Admission fails closed without a valid local budget, so do not
+        // retain old GPU_UPLOAD staging for the normal ten-second interval.
+        _ => 1_000,
     };
-    let shared_limit = if shared_pressure || host_ram_pressure {
-        shared_limit.min(1_000)
+    let local_limit = if local_pressure || host_ram_pressure {
+        local_limit.min(1_000)
     } else {
-        shared_limit
+        local_limit
     };
-    ram_limit.min(shared_limit)
+    ram_limit.min(local_limit)
 }
 
 /// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
@@ -644,8 +635,7 @@ pub(crate) fn let_go_idle() {
     let idle_ms = staging_idle_ms(
         crate::host::available_physical_ram(),
         video_memory,
-        uma,
-        crate::host::shared_memory_pressured(video_memory, total_physical, uma),
+        crate::host::local_memory_pressured(video_memory),
         crate::host::host_ram_pressured(),
     );
     // A list that recorded an upload or a check holds the staging until it
@@ -2570,51 +2560,32 @@ mod staging_retention_tests {
     use super::staging_idle_ms;
 
     #[test]
-    fn discrete_staging_retention_honors_the_one_gib_effective_l0_cap() {
+    fn discrete_gpu_upload_staging_retention_follows_local_vram_not_non_local_ram() {
         const GIB: u64 = 1 << 30;
-        const MIB: u64 = 1 << 20;
-        // The discrete adapter's host-visible limit is the lower of its
-        // 2.5 GiB L0 cap and 90% of the DXGI non-local budget. The caller
-        // supplies the pressure signal computed from that effective limit.
-        let memory = |used| Some([16 * GIB, 8 * GIB, 32 * GIB, used]);
-        assert_eq!(
-            staging_idle_ms(Some(64 * GIB), memory(2_175 * MIB), false, false, false),
-            10_000,
-        );
-        assert_eq!(
-            staging_idle_ms(Some(64 * GIB), memory(2_176 * MIB), false, true, false),
-            1_000,
-        );
-        // DXGI pressure and the host-RAM pressure signal independently
-        // shorten the idle lifetime.
-        assert_eq!(
-            staging_idle_ms(Some(64 * GIB), memory(6 * GIB), false, true, false),
-            1_000,
-        );
-        assert_eq!(
-            staging_idle_ms(Some(64 * GIB), None, false, true, false),
-            1_000,
-        );
-        // Missing physical-RAM telemetry is not itself pressure when
-        // the DXGI segment is known and below the effective-cap watermark.
-        assert_eq!(staging_idle_ms(None, memory(2_175 * MIB), false, false, false), 10_000);
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(2_175 * MIB), false, false, true), 1_000);
+        let memory = |local_used, non_local_used| Some([16 * GIB, local_used, 32 * GIB, non_local_used]);
+        // Non-local usage can be high while the GPU_UPLOAD cache is in local
+        // VRAM; local usage, not the non-local segment, controls retention.
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(8 * GIB, 30 * GIB), false, false), 10_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(12 * GIB, 0), false, false), 5_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(14 * GIB, 0), false, false), 2_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(15 * GIB, 0), true, false), 1_000);
     }
 
     #[test]
-    fn uma_staging_retention_uses_the_shared_local_memory_pool() {
+    fn uma_gpu_upload_staging_retention_uses_the_same_local_segment() {
         const GIB: u64 = 1 << 30;
         let memory = |used| Some([64 * GIB, used, 0, 0]);
-        // UMA uses half of physical RAM as its host-visible cap; pressure
-        // trims CPU-visible staging even when the non-local segment is absent.
-        assert_eq!(
-            staging_idle_ms(Some(64 * GIB), memory(20 * GIB), true, false, false),
-            10_000,
-        );
-        assert_eq!(
-            staging_idle_ms(Some(64 * GIB), memory(28 * GIB), true, true, false),
-            1_000,
-        );
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(20 * GIB), false, false), 10_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(48 * GIB), true, false), 1_000);
+    }
+
+    #[test]
+    fn missing_local_budget_and_host_ram_pressure_release_idle_staging_quickly() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(staging_idle_ms(Some(64 * GIB), None, false, false), 1_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), Some([0, 0, 32 * GIB, 0]), false, false), 1_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), Some([16 * GIB, 8 * GIB, 32 * GIB, 0]), false, true), 1_000);
+        assert_eq!(staging_idle_ms(None, Some([16 * GIB, 8 * GIB, 32 * GIB, 0]), false, false), 10_000);
     }
 }
 
