@@ -3573,7 +3573,7 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::RamBand::High => {
                 idle_ms = idle_ms.min(2_000);
-                keep = budget / 2;
+                keep = keep.min(budget / 2);
             }
         }
     }
