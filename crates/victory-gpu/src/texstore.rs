@@ -76,8 +76,18 @@ impl Drop for JobBudget {
 }
 
 /// A texture's shape: width, height, format, levels.
-pub(crate) type Shape = [u32; 9];
-const SHAPE_MIPS: usize = 4;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Shape {
+    pub(crate) dimension: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) mips: u32,
+    pub(crate) format: u32,
+    pub(crate) samples: u32,
+    pub(crate) layout: u32,
+    pub(crate) flags: u32,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Key {
@@ -166,15 +176,15 @@ pub(crate) fn trim_unused_cache() -> u64 {
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
         "v2 {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
-        key.shape[0],
-        key.shape[1],
-        key.shape[2],
-        key.shape[3],
-        key.shape[4],
-        key.shape[5],
-        key.shape[6],
-        key.shape[7],
-        key.shape[8],
+        key.shape.dimension,
+        key.shape.width,
+        key.shape.height,
+        key.shape.depth,
+        key.shape.mips,
+        key.shape.format,
+        key.shape.samples,
+        key.shape.layout,
+        key.shape.flags,
         key.level,
         key.digest,
         entry.blob,
@@ -190,17 +200,17 @@ fn parse_line(line: &str) -> Option<(Key, Entry)> {
         return None;
     }
     let mut n = || p.next();
-    let shape = [
-        n()?.parse().ok()?,
-        n()?.parse().ok()?,
-        n()?.parse().ok()?,
-        n()?.parse().ok()?,
-        n()?.parse().ok()?,
-        n()?.parse().ok()?,
-        n()?.parse().ok()?,
-        n()?.parse().ok()?,
-        n()?.parse().ok()?,
-    ];
+    let shape = Shape {
+        dimension: n()?.parse().ok()?,
+        width: n()?.parse().ok()?,
+        height: n()?.parse().ok()?,
+        depth: n()?.parse().ok()?,
+        mips: n()?.parse().ok()?,
+        format: n()?.parse().ok()?,
+        samples: n()?.parse().ok()?,
+        layout: n()?.parse().ok()?,
+        flags: n()?.parse().ok()?,
+    };
     let level = n()?.parse().ok()?;
     let digest = u128::from_str_radix(n()?, 16).ok()?;
     let blob = u128::from_str_radix(n()?, 16).ok()?;
@@ -319,7 +329,7 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     // detiled prefix at once. The latter is sized by the D3D12 footprint
     // offset of the largest eligible mip, not by the console tiled size:
     // row-pitch alignment can make it substantially larger than the input.
-    let Some((top, _)) = key_levels(layout, shape[SHAPE_MIPS]).into_iter().max_by_key(|(level, _)| *level) else {
+    let Some((top, _)) = key_levels(layout, shape.mips).into_iter().max_by_key(|(level, _)| *level) else {
         return;
     };
     let Some(detiled_bytes) = parts.get(top as usize).map(|(offset, _, _)| *offset) else {
@@ -369,7 +379,7 @@ fn kept(
     job: Job,
 ) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)>, JobBudget)> {
     let Job { shape, layout, tiled, parts, blob, _budget } = job;
-    let keys = key_levels(&layout, shape[SHAPE_MIPS]);
+    let keys = key_levels(&layout, shape.mips);
     let &(top, _) = keys.iter().max_by_key(|(k, _)| *k)?;
     let end = parts.get(top as usize)?.0 as usize;
     let made: Vec<Key> = keys
@@ -452,16 +462,16 @@ mod tests {
 
     #[test]
     fn texture_store_shape_uses_mip_count_not_depth_for_key_levels() {
-        let shape = [3, 64, 64, 6, 7, 71, 1, 0x105, 0];
-        assert_eq!(shape[SHAPE_MIPS], 7);
+        let shape = Shape { dimension: 3, width: 64, height: 64, depth: 6, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        assert_eq!(shape.mips, 7);
     }
 
     #[test]
     fn texture_store_shape_includes_layout_affecting_fields() {
-        let base = [3, 64, 64, 1, 7, 71, 1, 0x105, 0];
-        let other_swizzle = [3, 64, 64, 1, 7, 71, 1, 0x106, 0];
-        let other_depth = [3, 64, 64, 2, 7, 71, 1, 0x105, 0];
-        let other_flags = [3, 64, 64, 1, 7, 71, 1, 0x105, 1];
+        let base = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let other_swizzle = Shape { layout: 0x106, ..base };
+        let other_depth = Shape { depth: 2, ..base };
+        let other_flags = Shape { flags: 1, ..base };
         assert_ne!(base, other_swizzle);
         assert_ne!(base, other_depth);
         assert_ne!(base, other_flags);
@@ -528,7 +538,7 @@ mod tests {
     #[test]
     fn index_ignores_rows_whose_blob_file_is_missing() {
         let folder = tempfile::tempdir().unwrap();
-        let shape = [3, 64, 64, 1, 7, 71, 1, 0x105, 0];
+        let shape = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
         let present = Key { shape, level: 2, digest: 0x11 };
         let missing = Key { shape, level: 3, digest: 0x22 };
         let present_entry = Entry { blob: 0x1234, levels: 2 };
