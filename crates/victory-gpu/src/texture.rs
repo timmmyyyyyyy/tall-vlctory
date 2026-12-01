@@ -552,7 +552,8 @@ fn staging_idle_ms(
 ) -> u64 {
     let ram_limit = crate::host::ram_idle_ms(avail_phys).min(STAGING_IDLE_MAX_MS);
     // Texture staging buffers are CPU-visible upload data and count against
-    // the non-local/shared segment. System RAM can be plentiful while DXGI's
+    // the host-visible segment (non-local on discrete adapters, local on UMA).
+    // System RAM can be plentiful while DXGI's
     // non-local budget is nearly exhausted, so RAM-only eviction leaves
     // gigabytes of staging resident precisely when the GPU needs that
     // segment back.
