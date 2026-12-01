@@ -547,8 +547,8 @@ const STAGING_IDLE_MAX_MS: u64 = 10_000;
 fn staging_idle_ms(
     avail_phys: Option<u64>,
     video_memory: Option<[u64; 4]>,
-    total_physical: u64,
     uma: bool,
+    shared_pressure: bool,
     host_ram_pressure: bool,
 ) -> u64 {
     let ram_limit = crate::host::ram_idle_ms(avail_phys).min(STAGING_IDLE_MAX_MS);
@@ -585,9 +585,7 @@ fn staging_idle_ms(
         }
         None => 2_000,
     };
-    let shared_limit = if crate::host::shared_memory_pressured(video_memory, total_physical, uma)
-        || host_ram_pressure
-    {
+    let shared_limit = if shared_pressure || host_ram_pressure {
         shared_limit.min(1_000)
     } else {
         shared_limit
@@ -619,8 +617,8 @@ pub(crate) fn let_go_idle() {
     let idle_ms = staging_idle_ms(
         crate::host::available_physical_ram(),
         video_memory,
-        total_physical,
         uma,
+        crate::host::shared_memory_pressured(video_memory, total_physical, uma),
         crate::host::host_ram_pressured(),
     );
     // A list that recorded an upload or a check holds the staging until it
@@ -2477,17 +2475,17 @@ mod staging_retention_tests {
         // With 256 GiB of RAM, the 90% DXGI budget is the tighter
         // host-visible limit (14.4 GiB), so the 75% retention tier is
         // reachable before the 85%-of-effective-limit pressure watermark.
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(50), 256 * GIB, false, false), 10_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(75), 256 * GIB, false, false), 5_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(76), 256 * GIB, false, false), 5_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(80), 256 * GIB, false, false), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(87), 256 * GIB, false, false), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(95), 256 * GIB, false, false), 1_000);
-        assert_eq!(super::staging_idle_ms(Some(256 * GIB), None, 256 * GIB, false, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(50), 256 * GIB, false, false, false), 10_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(75), 256 * GIB, false, false, false), 5_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(76), 256 * GIB, false, false, false), 5_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(80), 256 * GIB, false, true, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(87), 256 * GIB, false, false, false), 2_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), memory(95), 256 * GIB, false, false, false), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(256 * GIB), None, 256 * GIB, false, true, false), 1_000);
         // The effective 8 GiB host-visible cap triggers cleanup even when
         // the DXGI non-local segment itself is only 25% occupied.
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), Some([16 * GIB, 8 * GIB, 32 * GIB, 7 * GIB]), 64 * GIB, false, false), 1_000);
-        assert_eq!(super::staging_idle_ms(None, memory(25), 64 * GIB, false, false), 10_000);
-        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(25), 64 * GIB, false, true), 1_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), Some([16 * GIB, 8 * GIB, 32 * GIB, 7 * GIB]), false, true, false), 1_000);
+        assert_eq!(super::staging_idle_ms(None, memory(25), false, false, false), 10_000);
+        assert_eq!(super::staging_idle_ms(Some(64 * GIB), memory(25), false, false, true), 1_000);
     }
 }
