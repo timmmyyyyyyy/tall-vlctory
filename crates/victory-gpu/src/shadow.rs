@@ -729,10 +729,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// Largest 64 KiB-aligned copy whose piece indices and byte offsets fit
 /// CARD_COMPARE's 32-bit arithmetic, including the extra piece when the
 /// title allocation starts at the end of a 64 KiB page.
-#[cfg(test)]
 const CARD_COMPARE_MAX_BYTES: u64 = 0xFFFE_0000;
 
-#[cfg(test)]
 fn card_compare_size_supported(size: u64) -> bool {
     size <= CARD_COMPARE_MAX_BYTES
 }
@@ -747,8 +745,48 @@ fn mapped_local_shadow(
     window: bool,
     shader_writable: bool,
 ) -> Option<Shadow> {
-    let (buffer, data, reservation) =
-        host.mapped_card_buffer_reserved(allocation_width, shader_writable)?;
+    if shader_writable {
+        // GPU_UPLOAD heaps are WRITE_COMBINE on discrete adapters. A shader
+        // may write them, but the CPU must not read those mapped bytes back:
+        // snapshot/diff/copy-back code reads the CPU side. Keep the shader
+        // resource in local DEFAULT memory and use a bounded, CPU-readable
+        // L0 staging resource only for shader-writable copies.
+        if !card_compare_size_supported(allocation_width) || !host.card_ready() {
+            return None;
+        }
+        let (buffer, reservation) = host.uav_buffer_reserved(allocation_width)?;
+        let (staging, data) = host.shared_buffer(allocation_width)?;
+        // SAFETY: the DEFAULT resource is live; the staging buffer is mapped.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let allocation_bytes = reservation.bytes;
+        if window {
+            WINDOW_CARD_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
+            LOCAL_WINDOW_CARD_BYTES.fetch_add(allocation_width, Ordering::Relaxed);
+        } else {
+            CARD_BYTES[0].fetch_add(allocation_bytes, Ordering::Relaxed);
+            LOCAL_CARD_BYTES.fetch_add(allocation_width, Ordering::Relaxed);
+        }
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.window = window;
+        shadow.card = Some(Card {
+            staging,
+            before: Mutex::default(),
+            before_allocation_bytes: AtomicU64::new(0),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            size: allocation_width,
+            allocation_bytes,
+            local_vram_reservations: Mutex::new(vec![reservation]),
+            local_vram: true,
+        });
+        return Some(shadow);
+    }
+
+    // Read-only title shadows never need the CPU to read from the GPU
+    // resource. GPU_UPLOAD keeps their shader-visible backing in VRAM and
+    // lets the CPU refresh it without a persistent L0 mirror.
+    let (buffer, data, reservation) = host.mapped_card_buffer_reserved(allocation_width, false)?;
     // SAFETY: buffer is a live mapped GPU_UPLOAD resource.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let allocation_bytes = reservation.bytes;
@@ -763,6 +801,12 @@ fn mapped_local_shadow(
     shadow.mapped_allocation_bytes = allocation_bytes;
     shadow.local_vram_reservation = Some(reservation);
     Some(shadow)
+}
+
+fn note_carded(shadow: &Arc<Shadow>) {
+    if shadow.card.is_some() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    }
 }
 
 /// Whether a shader-visible title-buffer copy must be device-local.
@@ -6046,7 +6090,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Persistent title-buffer shadows must always be local. If the
         // adapter cannot expose GPU_UPLOAD heaps, refuse rather than create
         // a DEFAULT+L0 mirror or bind a system-memory resource to shaders.
-        if !host.mapped_card_memory() {
+        if entry.shader_writable && !card_compare_size_supported(size) {
+            entry.local_mapping_unavailable = true;
+            return None;
+        }
+        if !entry.shader_writable && !host.mapped_card_memory() {
             entry.local_mapping_unavailable = true;
             return None;
         }
@@ -6075,8 +6123,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&shadow.buffer, || {
             format!("title buffer {:#x}+{len:#x} GPU_UPLOAD local", key.0)
         });
-        entry.shadow = Some(Arc::new(shadow));
-    }    entry.shadow.clone()
+        let shadow = Arc::new(shadow);
+        note_carded(&shadow);
+        entry.shadow = Some(shadow);
+    }
+    entry.shadow.clone()
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -6239,17 +6290,15 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// Refreshes write it directly; there is no full-size non-local mirror.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
-    if !host.mapped_card_memory() {
-        return None;
-    }
-    // The cap now applies to the single local GPU_UPLOAD allocation per arena.
+    // The cap applies to the local DEFAULT resource; its CPU staging side is
+    // L0 and is admitted separately by Host::shared_buffer.
     // No full-size L0 staging mirror is created.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         by_address_local_budget_bytes(mb)
     });
-    let allocation_bytes = host.mapped_card_allocation_size(len, true)?;
+    let allocation_bytes = host.uav_allocation_size(len)?;
     if !reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
         return None;
     }
@@ -6264,7 +6313,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.by_address_card = true;
     shadow.by_address_card_reserved_bytes = allocation_bytes;
     shadow.changes_only.store(true, Ordering::Relaxed);
-    Some(Arc::new(shadow))
+    let shadow = Arc::new(shadow);
+    note_carded(&shadow);
+    Some(shadow)
 }
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
@@ -6354,9 +6405,9 @@ fn exact_local_allocation_bytes(shadow: &Shadow) -> u64 {
     }
 }
 
-/// Exact-view shadows do not retain L0 staging allocations.
-fn exact_l0_allocation_bytes(_shadow: &Shadow) -> u64 {
-    0
+/// Exact-view shader-writable shadows retain a CPU-readable L0 staging side.
+fn exact_l0_allocation_bytes(shadow: &Shadow) -> u64 {
+    shadow.card.as_ref().map_or(0, |card| card.size)
 }
 
 /// Remove idle exact-view resources when local VRAM pressure requires it.
@@ -6559,9 +6610,6 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Exact views are persistent shader-visible allocations too. Keep
     // them in local GPU_UPLOAD memory, never in a second non-local mirror.
     let host = host()?;
-    if !host.mapped_card_memory() {
-        return None;
-    }
     let Some(mut shadow) = mapped_local_shadow(
         host,
         address,
@@ -6583,6 +6631,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.exact_view_bytes = allocation_bytes;
     EXACT_LIVE_BYTES.fetch_add(allocation_bytes, Ordering::Relaxed);
     let shadow = Arc::new(shadow);
+    note_carded(&shadow);
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
