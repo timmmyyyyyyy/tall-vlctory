@@ -2,7 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -41,7 +41,14 @@ struct Queue {
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
     held: std::sync::Mutex<Vec<Held>>,
+    /// Stable identity for the asynchronous submission lane. The lane may
+    /// still contain work after the title releases its queue COM reference.
+    #[cfg(windows)]
+    id: usize,
 }
+#[cfg(windows)]
+static NEXT_QUEUE_ID: AtomicUsize = AtomicUsize::new(1);
+
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
 /// One thing a waiting queue holds back.
@@ -527,6 +534,8 @@ pub(crate) extern "system" fn create(
         desc,
         #[cfg(windows)]
         held: Default::default(),
+        #[cfg(windows)]
+        id: NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
