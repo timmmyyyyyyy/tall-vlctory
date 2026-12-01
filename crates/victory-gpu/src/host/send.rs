@@ -194,12 +194,10 @@ pub(super) fn give_back(memory: Memory) {
 }
 
 pub(super) fn trim_spare() {
-    // The default send memory is L0 and does not consume local VRAM. Keep it
-    // unless host RAM is pressured; BAR-backed send memory is local and is
-    // released whenever the local-VRAM spare caches are trimmed.
-    if !on_card() && !crate::residency::pressured() && !crate::residency::limited_host_ram() {
-        return;
-    }
+    // Called by the host's periodic memory-pressure sweep. Default send
+    // buffers are L0 allocations: they must be released for non-local DXGI
+    // pressure as well as ordinary host-RAM pressure. BAR-backed buffers
+    // are also released here to return their local-VRAM reservation.
     let freed = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *spare)
