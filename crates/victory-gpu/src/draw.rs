@@ -772,16 +772,19 @@ impl FrameBudget {
         }
     }
 
-    fn advance(&self, frame: u64) {
+    fn advance(&self, frame: u64) -> bool {
         let current = self.frame.load(Ordering::Acquire);
         if current != u64::MAX && frame <= current {
-            return;
+            return false;
         }
         let _reset = self.reset.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.frame.load(Ordering::Relaxed);
         if current == u64::MAX || frame > current {
             self.spent.store(0, Ordering::Relaxed);
             self.frame.store(frame, Ordering::Release);
+            true
+        } else {
+            false
         }
     }
 
@@ -2211,6 +2214,7 @@ impl State {
         // recording threads must not reset a newer frame's elapsed budget.
         static BAKED_MS: FrameBudget = FrameBudget::new();
         let frame = crate::frame::current();
+        let first = BAKED_MS.advance(frame);
         let left = bake_ms.saturating_sub(BAKED_MS.spent(frame));
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.

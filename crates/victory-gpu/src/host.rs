@@ -7635,9 +7635,7 @@ impl HostList {
             });
             deferred.copies.push(Step::Host(notes, (0, 0)));
             drop(deferred);
-            if let Some(card) = card {
-                self.zero_card_budget(card);
-            }
+            self.zero_card_budget(card);
         }
         // SAFETY: a live device-local UAV buffer.
         Some(unsafe { card.GetGPUVirtualAddress() })
