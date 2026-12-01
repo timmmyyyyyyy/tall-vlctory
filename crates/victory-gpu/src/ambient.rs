@@ -446,13 +446,19 @@ struct Pass {
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
+    _cells_local_reservation: crate::shadow::LocalVramReservation,
+    _points_local_reservation: crate::shadow::LocalVramReservation,
+    _stats_local_reservation: crate::shadow::LocalVramReservation,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<(ID3D12Resource, crate::shadow::LocalVramReservation)>,
+) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
@@ -476,6 +482,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
+    let (cells, cells_reservation) = made(CELL_BYTES)?;
+    let (points, points_reservation) = made(POINT_BYTES)?;
+    let (stats, stats_reservation) = made(256)?;
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
@@ -484,9 +493,12 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         raise,
         air,
-        cells: made(CELL_BYTES)?,
-        points: made(POINT_BYTES)?,
-        stats: made(256)?,
+        cells,
+        points,
+        stats,
+        _cells_local_reservation: cells_reservation,
+        _points_local_reservation: points_reservation,
+        _stats_local_reservation: stats_reservation,
     })
 }
 
@@ -494,7 +506,7 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        make(&host.device, |bytes| host.uav_buffer_reserved(bytes))
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
