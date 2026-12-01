@@ -10644,6 +10644,21 @@ impl Host {
         (info.SizeInBytes != 0 && info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
     }
 
+    /// A CPU-mapped GPU_UPLOAD buffer admitted against the actual local
+    /// allocation size. Keep the returned reservation alive with the resource:
+    /// without it WDDM may migrate GPU_UPLOAD storage to system memory under
+    /// local-segment pressure.
+    pub(crate) fn mapped_card_buffer_reserved(
+        &self,
+        size: u64,
+        written: bool,
+    ) -> Option<(ID3D12Resource, *mut u8, crate::shadow::LocalVramReservation)> {
+        let allocation_bytes = self.mapped_card_allocation_size(size, written)?;
+        let reservation = crate::shadow::reserve_local_allocation(self.video_memory(), allocation_bytes)?;
+        let (buffer, data) = self.mapped_card_buffer(size, written)?;
+        Some((buffer, data, reservation))
+    }
+
     /// A device-local UAV buffer admitted against the actual D3D12 allocation
     /// size. The reservation is returned to, and must be retained by, its owner.
     pub(crate) fn uav_buffer_reserved(
