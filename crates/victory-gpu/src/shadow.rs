@@ -86,8 +86,8 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
-    /// With [`cards`], for a big title buffer: `buffer` is in the card's
-    /// own memory, and this is the rest of the copy.
+    /// With [`cards`], for a card-backed title buffer: `buffer` is in
+    /// device-local memory, and this is the CPU-visible staging side.
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
@@ -149,7 +149,7 @@ struct Card {
     local_vram: bool,
 }
 
-/// Whether the host copies of big title buffers are in the card's own
+/// Whether the host copies of title buffers are in the card's own
 /// memory (on by default since run 75 showed it holds: the BVH skinning
 /// list went from 50.5 to 4.5 ms on the card; `VICTORY_CARD_BUFFERS=0`
 /// keeps every copy in the PC's memory, as before. Read when a copy is
@@ -164,8 +164,8 @@ struct Card {
 /// (run 70): the time of some 170 loads one after the other, not of the
 /// arithmetic.
 ///
-/// With the switch, a title buffer of [`card_limits`]' size or more has two
-/// sides. Shaders see `Shadow::buffer`, in the card's memory. The CPU's
+/// With the switch, every title buffer meeting [`card_limits`]' minimum
+/// has two sides. Shaders see `Shadow::buffer`, in device-local memory. The CPU's
 /// side (`Card::staging`, what `Shadow::data` maps) takes title memory as
 /// before, and the ranges that changed in it are copied to the card's side
 /// before each submission (`Host::card_before`). What shaders wrote is
@@ -5575,14 +5575,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
+        let card_copy = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if !card_copy && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
