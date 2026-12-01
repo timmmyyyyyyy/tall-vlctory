@@ -6204,10 +6204,13 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Admit the shader-visible resource before allocating its CPU mirror.
     // A failed mirror allocation rolls back the local-VRAM reservation.
     let card_copy = card_copy_required(cards(), allocation_bytes, card_limits().0, card_all());
-    let card_allocation = card_for(allocation_bytes);
-    if card_copy && card_allocation.is_none() {
-        // This is an expected fail-closed admission miss: the caller must
-        // leave the misaligned descriptor null, never bind an L0 substitute.
+    // An exact-range shadow is shader-visible. If it cannot be backed by a
+    // locally admitted card resource, refuse the view; never bind its CPU
+    // staging allocation directly as the shader resource.
+    if !card_copy {
+        return None;
+    }
+    let Some((on_card, local_vram_reservation)) = card_for(allocation_bytes) else {
         // Remember the miss so repeated descriptor construction for the same
         // exact view does not keep retrying the same impossible allocation.
         if let Some([budget, used, ..]) = host().and_then(|h| h.video_memory()) {
@@ -6215,34 +6218,29 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 .insert((address, len), (budget, used, now.saturating_add(LATELY)));
         }
         return None;
-    }
-    let (buffer, data, card) = match card_allocation {
-        Some((on_card, local_vram_reservation)) => {
-            let Some((staging, data)) = host()?.shared_buffer(allocation_bytes) else {
-                discard_card_allocation(allocation_bytes, local_vram_reservation);
-                return None;
-            };
-            crate::host::name(&staging, || format!("title view {address:#x}+{len:#x} CPU staging"));
-            crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x} on the card"));
-            let reserved_bytes = local_vram_reservation.as_ref().map_or(allocation_bytes, |r| r.bytes);
-            (on_card, data, Some(Card {
-                staging,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                touched: Default::default(),
-                size: allocation_bytes,
-                allocation_bytes: reserved_bytes,
-                local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
-                local_vram: true,
-            }))
-        }
-        None => {
-            let (staging, data) = host()?.shared_buffer(allocation_bytes)?;
-            crate::host::name(&staging, || format!("title view {address:#x}+{len:#x}"));
-            (staging, data, None)
-        }
     };
+    let Some(host) = host() else {
+        discard_card_allocation(allocation_bytes, local_vram_reservation);
+        return None;
+    };
+    let Some((staging, data)) = host.shared_buffer(allocation_bytes) else {
+        discard_card_allocation(allocation_bytes, local_vram_reservation);
+        return None;
+    };
+    crate::host::name(&staging, || format!("title view {address:#x}+{len:#x} CPU staging"));
+    crate::host::name(&on_card, || format!("title view {address:#x}+{len:#x} on the card"));
+    let reserved_bytes = local_vram_reservation.as_ref().map_or(allocation_bytes, |r| r.bytes);
+    let (buffer, card) = (on_card, Some(Card {
+        staging,
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        size: allocation_bytes,
+        allocation_bytes: reserved_bytes,
+        local_vram_reservations: Mutex::new(local_vram_reservation.into_iter().collect()),
+        local_vram: true,
+    }));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, address, len);
