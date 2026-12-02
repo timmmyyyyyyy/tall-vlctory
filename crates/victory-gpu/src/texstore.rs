@@ -531,11 +531,9 @@ fn load_index(folder: &Path) -> Index {
     if line.try_reserve_exact(MAX_INDEX_LINE_BYTES).is_err() {
         return index;
     }
-    loop {
-        let valid = match next_bounded_index_line(&mut reader, &mut line) {
-            Ok(Some(valid)) => valid,
-            Ok(None) | Err(_) => break,
-        };
+    // EOF or an I/O error ends this optional cache-index scan. Rows
+    // already parsed remain valid; a later load can retry the rest.
+    while let Ok(Some(valid)) = next_bounded_index_line(&mut reader, &mut line) {
         if !valid {
             continue;
         }
