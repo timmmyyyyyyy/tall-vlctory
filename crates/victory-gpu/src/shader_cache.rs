@@ -217,12 +217,13 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     if validate_enabled() {
         translate(container)?;
-    } else {
-        let convert = |c: &[u8]| translate(c);
-        match CACHE.get() {
-            Some(cache) => cached(cache, &build(), container, convert, true)?,
-            None => convert(container)?,
-        }
+        // Validation mode bypasses disk cache by design, so this was not a hit.
+        return Ok(false);
+    }
+    let convert = |c: &[u8]| translate(c);
+    match CACHE.get() {
+        Some(cache) => cached(cache, &build(), container, convert, true)?,
+        None => convert(container)?,
     }
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
