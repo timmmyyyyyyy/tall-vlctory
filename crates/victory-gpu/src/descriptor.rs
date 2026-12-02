@@ -623,7 +623,11 @@ pub(crate) fn sync_heaps() {
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
-        let copied = host.copied_begin(step as usize);
+        let Some(copied) = host.copied_begin(step as usize) else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("descriptor heap sync skipped: last-seen snapshot allocation failed"));
+            continue;
+        };
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
