@@ -19,9 +19,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 /// Resource states without the console's own bits (compression hints from
-/// bit 25 up), which the host rejects.
+/// bit 25 up), which the host rejects. The console's PRESENT is its own bit
+/// (0x10_0000, GDK gen9 header) where the host's is 0 (common) and
+/// 0x10_0000 an internal bit the host refuses.
 pub(crate) fn pc_state(state: u32) -> u32 {
-    state & 0x01ff_ffff
+    const CONSOLE_PRESENT: u32 = 0x10_0000;
+    state & 0x01ff_ffff & !CONSOLE_PRESENT
 }
 
 /// A console state as a host texture state: PC bits only, and none of the
@@ -13683,5 +13686,19 @@ mod mapped_fence_tests {
         assert_eq!(next_mapped_fence_value(u64::MAX - 2), Some(u64::MAX - 1));
         assert_eq!(next_mapped_fence_value(u64::MAX - 1), None);
         assert_eq!(next_mapped_fence_value(u64::MAX), None);
+    }
+}
+
+
+#[cfg(test)]
+mod console_resource_state_tests {
+    use super::{pc_state, texture_state};
+
+    #[test]
+    fn console_present_is_translated_to_host_common() {
+        assert_eq!(pc_state(0x10_0000), 0);
+        assert_eq!(pc_state(0x10_0000 | 0x80), 0x80);
+        assert_eq!(pc_state(0x40_0000 | 0x0200_0000), 0x40_0000);
+        assert_eq!(texture_state(0x10_0000 | 0x1 | 0x4), 0x4);
     }
 }
