@@ -1,6 +1,6 @@
 //! Persistent, content-addressed PCM cache shared by the offline tool and runtime.
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use crate::xma;
@@ -46,7 +46,16 @@ pub fn save_wav(root: &Path, hash: &str, channels: usize, sample_rate: u32, pcm:
     anyhow::ensure!(sample_rate > 0 && pcm.len().is_multiple_of(channels), "invalid PCM format");
     fs::create_dir_all(root).with_context(|| format!("creating audio cache {}", root.display()))?;
     let path = wav_path(root, hash);
-    if path.is_file() { return Ok(path); }
+    if path.is_file() {
+        if let Ok(reader) = WavReader::open(&path)
+            && reader.channels == channels && reader.sample_rate == sample_rate
+        {
+            update_manifest(root, hash, &path, channels, sample_rate,
+                (reader.remaining / (2 * channels as u64)) as usize)?;
+            return Ok(path);
+        }
+        fs::remove_file(&path).with_context(|| format!("removing invalid cache file {}", path.display()))?;
+    }
     let data_len = u32::try_from(pcm.len().checked_mul(2).context("WAV size overflow")?)
         .context("WAV exceeds RIFF's 4 GiB limit")?;
     let riff_len = 36u32.checked_add(data_len).context("WAV size overflow")?;
@@ -78,6 +87,79 @@ fn update_manifest(root: &Path, hash: &str, path: &Path, channels: usize, rate: 
         .with_context(|| format!("opening {}", manifest.display()))?;
     writeln!(file, "{hash}\t{name}\t{channels}\t{rate}\t{frames}")
         .with_context(|| format!("updating {}", manifest.display()))
+}
+
+/// Streaming reader for cached PCM16 WAV data. It keeps the file open and
+/// reads only the samples requested by the audio ring, rather than loading an
+/// entire soundtrack into memory when a voice is enabled.
+pub struct WavReader {
+    file: File,
+    channels: usize,
+    sample_rate: u32,
+    remaining: u64,
+}
+
+impl WavReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut header = [0u8; 12];
+        file.read_exact(&mut header).with_context(|| format!("reading {}", path.display()))?;
+        anyhow::ensure!(&header[..4] == b"RIFF" && &header[8..12] == b"WAVE", "not RIFF/WAVE");
+        let (mut format, mut channels, mut rate, mut bits) = (0u16, 0usize, 0u32, 0u16);
+        let mut data_chunk: Option<(u64, u64)> = None;
+        loop {
+            let mut chunk = [0u8; 8];
+            match file.read_exact(&mut chunk) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => return Err(error).context("reading WAV chunk header"),
+            }
+            let len = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as u64;
+            let start = file.stream_position()?;
+            if &chunk[..4] == b"fmt " {
+                anyhow::ensure!(len >= 16, "short WAV fmt chunk");
+                let mut fmt = [0u8; 16];
+                file.read_exact(&mut fmt)?;
+                format = u16::from_le_bytes(fmt[0..2].try_into().unwrap());
+                channels = u16::from_le_bytes(fmt[2..4].try_into().unwrap()) as usize;
+                rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+                bits = u16::from_le_bytes(fmt[14..16].try_into().unwrap());
+            } else if &chunk[..4] == b"data" {
+                data_chunk = Some((start, len));
+            }
+            file.seek(SeekFrom::Start(start.checked_add(len).context("WAV chunk offset overflow")?.checked_add(len & 1).context("WAV chunk padding overflow")?))?;
+        }
+        anyhow::ensure!(format == 1 && bits == 16 && (1..=2).contains(&channels) && rate > 0,
+            "cached WAV is not PCM16 mono/stereo");
+        let (offset, remaining) = data_chunk.context("WAV has no data chunk")?;
+        anyhow::ensure!(remaining.is_multiple_of((channels * 2) as u64), "WAV data is not sample-aligned");
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Self { file, channels, sample_rate: rate, remaining })
+    }
+
+    pub fn channels(&self) -> usize { self.channels }
+    pub fn sample_rate(&self) -> u32 { self.sample_rate }
+
+    /// Read at most max_samples interleaved samples, rounded down to a whole frame.
+    pub fn read_samples(&mut self, max_samples: usize) -> Result<Vec<i16>> {
+        let mut count = max_samples.min((self.remaining / 2) as usize);
+        count -= count % self.channels;
+        if count == 0 { return Ok(Vec::new()); }
+        let byte_count = count.checked_mul(2).context("PCM read size overflow")?;
+        let mut bytes = vec![0u8; byte_count];
+        self.file.read_exact(&mut bytes).context("reading cached PCM samples")?;
+        self.remaining -= byte_count as u64;
+        Ok(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect())
+    }
+
+    /// Skip the title's initial subframe trim without reading those samples.
+    pub fn skip_samples(&mut self, samples: usize) -> Result<()> {
+        anyhow::ensure!(samples.is_multiple_of(self.channels), "PCM skip is not frame-aligned");
+        let bytes = (samples as u64).saturating_mul(2).min(self.remaining);
+        self.file.seek(SeekFrom::Current(bytes as i64))?;
+        self.remaining -= bytes;
+        Ok(())
+    }
 }
 
 /// Read a cached PCM16 WAV. Returns channels, sample rate and interleaved samples.
