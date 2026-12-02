@@ -218,11 +218,18 @@ fn version_number(file: &str) -> Option<u64> {
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    let path = dir.join(MANIFEST);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
+    // The manifest controls which blobs the save API exposes. Never follow a
+    // symbolic link or Windows reparse point while reading it.
+    if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)?;
     let Some(mut names) = parse_manifest(&bytes) else {
         return Ok(None);
     };
@@ -401,21 +408,40 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
     // old directory. Preserve that idempotent recovery path.
     let done = current_named(&dir, name)?.is_some();
     if !done {
-        let display = match std::fs::read_to_string(old.join(".display")) {
-            Ok(display) => display,
+        let display_path = old.join(".display");
+        let display = match std::fs::symlink_metadata(&display_path) {
+            Ok(metadata)
+                if metadata.file_type().is_file() && !is_reparse_point(&metadata) =>
+            {
+                std::fs::read_to_string(display_path)?
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "legacy save display file is not a regular file",
+                ));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
         let mut blobs = Vec::new();
         for entry in std::fs::read_dir(old)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
             let Some(blob) = entry.file_name().to_str().and_then(decode) else {
                 continue;
             };
-            blobs.push((blob, std::fs::read(entry.path())?));
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if is_reparse_point(&metadata) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("legacy save blob is a reparse point: {}", path.display()),
+                ));
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            blobs.push((blob, std::fs::read(path)?));
         }
         blobs.sort();
         let sources: Vec<_> = blobs
@@ -1277,6 +1303,68 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn manifests_and_legacy_migration_never_follow_linked_files() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        // A linked manifest must not supply the metadata for a committed save.
+        assert_eq!(update(root.path(), "one", &[("a", Some("data"))]), S_OK);
+        let slot = container_dir(root.path(), "Slot");
+        let manifest_path = slot.join("v1").join(MANIFEST);
+        std::fs::remove_file(&manifest_path).unwrap();
+        let outside_manifest = outside.path().join("manifest");
+        std::fs::write(&outside_manifest, manifest("Slot", "external", &[])).unwrap();
+        if let Err(error) = symlink_file(&outside_manifest, &manifest_path) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked manifest fixture: {error}");
+        }
+        assert_eq!(
+            current_named(&slot, "Slot").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // The legacy layout used one file per blob plus an optional .display.
+        // Neither path may redirect a migration outside its old directory.
+        let legacy_display = outside.path().join("display");
+        std::fs::write(&legacy_display, "external display").unwrap();
+        let legacy = root.path().join(file_name("LegacyDisplay"));
+        std::fs::create_dir(&legacy).unwrap();
+        symlink_file(&legacy_display, legacy.join(".display"))
+            .unwrap_or_else(|error| {
+                if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
+                    panic!("symlink privilege disappeared after manifest fixture succeeded: {error}");
+                }
+                panic!("could not create linked legacy display fixture: {error}");
+            });
+        assert_eq!(
+            migrate(root.path(), "LegacyDisplay", &legacy).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(!container_dir(root.path(), "LegacyDisplay").join("v1").exists());
+
+        std::fs::remove_file(legacy.join(".display")).unwrap();
+        let legacy_blob = legacy.join(file_name("blob"));
+        let outside_blob = outside.path().join("blob");
+        std::fs::write(&outside_blob, b"external blob").unwrap();
+        symlink_file(&outside_blob, &legacy_blob).unwrap();
+        assert_eq!(
+            migrate(root.path(), "LegacyDisplay", &legacy).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(!container_dir(root.path(), "LegacyDisplay").join("v1").exists());
+        assert_eq!(std::fs::read(&outside_blob).unwrap(), b"external blob");
     }
 
     #[test]
