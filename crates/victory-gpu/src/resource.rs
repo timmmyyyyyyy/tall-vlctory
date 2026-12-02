@@ -2755,20 +2755,37 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    // Copies replaced by ones with more levels must be retired even when
+    // the optional idle-texture sweep is disabled. Otherwise every streamed
+    // mip upgrade leaves another full host resource in this process-lifetime
+    // vector.
+    let gone = {
+        let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        let mut index = 0;
+        while index < replaced.len() {
+            if crate::host::long_ago(replaced[index].0, 1000, IDLE_FRAMES) {
+                if gone.try_reserve(1).is_err() {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!("replaced texture copies kept temporarily: could not reserve retirement list");
+                    });
+                    break;
+                }
+                gone.push(replaced.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        gone
+    };
+    for (_, made) in gone {
+        crate::host::retire(made);
+    }
+
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
-    }
-    // Copies replaced by ones with more levels, as any let go.
-    {
-        let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
-        *replaced = keep;
-        drop(replaced);
-        for (_, made) in gone {
-            crate::host::retire(made);
-        }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
