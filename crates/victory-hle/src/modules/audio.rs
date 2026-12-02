@@ -601,7 +601,7 @@ fn pump(context: Context, voice: &mut Voice) {
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
         let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+        let Some(mut out) = heap_bytes(address as u32, BLOCK_BYTES) else {
             return;
         };
         for pair in out.as_chunks_mut::<2>().0 {
@@ -861,7 +861,7 @@ impl State {
         if self.mask & kind == 0 {
             return;
         }
-        if self.messages.len() >= self.capacity {
+        if self.messages.len() >= self.capacity || self.messages.try_reserve(1).is_err() {
             self.dropped = self.dropped.saturating_add(1);
             tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
             return;
