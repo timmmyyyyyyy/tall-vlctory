@@ -12,7 +12,8 @@ permissions:
 concurrency:
   # Keep each pushed revision's CI result; don't cancel a running audit/build
   # just because another commit lands on the same branch.
-  group: ci-${{ github.ref }}
+  # Each workflow run is independent: preserve queued revisions too.
+  group: ci-${{ github.run_id }}
   cancel-in-progress: false
 
 env:
