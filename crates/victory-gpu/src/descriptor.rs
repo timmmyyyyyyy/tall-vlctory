@@ -1763,6 +1763,46 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     }
 }
 
+/// Snapshot a title-provided descriptor range array before copying. Reserve
+/// fallibly and validate pointer arithmetic and each descriptor span first;
+/// malformed or excessive counts then fail closed before any destination
+/// descriptor is modified.
+fn descriptor_ranges(
+    count: u32,
+    starts: *const u64,
+    sizes: *const u32,
+    step: u64,
+) -> Option<Vec<(u64, u32)>> {
+    let count = usize::try_from(count).ok()?;
+    if starts.is_null() {
+        return None;
+    }
+    let starts_bytes = count.checked_mul(std::mem::size_of::<u64>())?;
+    (starts as usize).checked_add(starts_bytes)?;
+    if !sizes.is_null() {
+        let sizes_bytes = count.checked_mul(std::mem::size_of::<u32>())?;
+        (sizes as usize).checked_add(sizes_bytes)?;
+    }
+
+    let mut ranges = Vec::new();
+    ranges.try_reserve_exact(count).ok()?;
+    for index in 0..count {
+        // SAFETY: the title supplies `count` readable starts and, unless
+        // null, `count` readable sizes; the complete pointer spans above
+        // were checked for arithmetic overflow.
+        let (start, length) = unsafe {
+            (
+                starts.add(index).read(),
+                if sizes.is_null() { 1 } else { sizes.add(index).read() },
+            )
+        };
+        let bytes = u64::from(length).checked_mul(step)?;
+        start.checked_add(bytes)?;
+        ranges.push((start, length));
+    }
+    Some(ranges)
+}
+
 /// Device method: ranges of descriptors (start and count each) gathered
 /// from the sources and scattered to the destinations, in order.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
@@ -1779,26 +1819,15 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
+    // Snapshot both arrays before modifying destinations: title callers may
+    // keep the range metadata adjacent to or inside descriptor storage.
+    let Some(src) = descriptor_ranges(src_ranges, src_starts, src_sizes, step) else {
         return;
-    }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    };
+    let Some(dst) = descriptor_ranges(dst_ranges, dst_starts, dst_sizes, step) else {
+        return;
+    };
+    let mut dst = dst.into_iter();
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {
@@ -1959,6 +1988,42 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod descriptor_range_tests {
+    use super::descriptor_ranges;
+
+    #[test]
+    fn snapshots_ranges_and_defaults_missing_sizes_to_one() {
+        let starts = [0x1000u64, 0x2000];
+        let sizes = [3u32, 5];
+        assert_eq!(
+            descriptor_ranges(2, starts.as_ptr(), sizes.as_ptr(), 32),
+            Some(vec![(0x1000, 3), (0x2000, 5)])
+        );
+        assert_eq!(
+            descriptor_ranges(2, starts.as_ptr(), std::ptr::null(), 16),
+            Some(vec![(0x1000, 1), (0x2000, 1)])
+        );
+    }
+
+    #[test]
+    fn rejects_null_or_overflowing_range_arrays_before_dereferencing() {
+        assert!(descriptor_ranges(1, std::ptr::null(), std::ptr::null(), 32).is_none());
+        let starts = std::ptr::without_provenance::<u64>(usize::MAX - 3);
+        assert!(descriptor_ranges(1, starts, std::ptr::null(), 32).is_none());
+        let starts = [0x1000u64];
+        let sizes = std::ptr::without_provenance::<u32>(usize::MAX - 1);
+        assert!(descriptor_ranges(1, starts.as_ptr(), sizes, 32).is_none());
+    }
+
+    #[test]
+    fn rejects_descriptor_span_overflow_before_copying() {
+        let starts = [u64::MAX - 15];
+        let counts = [1u32];
+        assert!(descriptor_ranges(1, starts.as_ptr(), counts.as_ptr(), 32).is_none());
+    }
+}
 
 #[cfg(test)]
 mod pending_replay_tests {
