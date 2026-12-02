@@ -413,8 +413,15 @@ fn ours() -> bool {
     OURS.with(|o| o.get() > 0)
 }
 
+fn check_recording_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    victory_core::ensure_outside_repo(folder).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, error)
+    })
+}
+
 impl Recorder {
     fn new(settings: Settings) -> std::io::Result<Recorder> {
+        check_recording_folder(&settings.folder)?;
         std::fs::create_dir_all(&settings.folder)?;
         let mut n = 1;
         let folder = loop {
@@ -2758,6 +2765,21 @@ mod tests {
         assert_eq!(parse_at("f900"), At::Frame(900));
         assert_eq!(parse_at(""), At::Trigger);
         assert_eq!(parse_at("later"), At::Trigger);
+    }
+
+    #[test]
+    fn recording_output_folder_must_be_outside_the_repository() {
+        let inside = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(
+            check_recording_folder(&inside).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let outside = std::env::temp_dir().join(format!(
+            "victory-record-policy-test-{}",
+            std::process::id()
+        ));
+        assert!(check_recording_folder(&outside).is_ok());
     }
 
     #[test]
