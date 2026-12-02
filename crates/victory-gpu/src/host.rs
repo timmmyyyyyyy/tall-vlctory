@@ -13129,7 +13129,7 @@ mod local_vram_budget_tests {
         const GIB: u64 = 1 << 30;
         assert_eq!(local_vram_budget(9 * GIB, 8 * GIB), 9 * GIB);
         assert_eq!(local_vram_budget(9 * GIB, 24 * GIB), 9 * GIB);
-        assert_eq!(local_vram_budget(10 * GIB, 15 * GIB), 10 * GIB);
+        assert_eq!(local_vram_budget(10 * GIB, 14 * GIB), 10 * GIB);
     }
 
     #[test]
