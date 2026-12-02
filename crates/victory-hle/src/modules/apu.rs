@@ -132,6 +132,8 @@ pub struct Connection {
 
 struct State {
     streams: Vec<Option<OpusDecoder>>,
+    /// Reusable maximum-packet decode buffers, indexed like streams.
+    scratch: Vec<Vec<f32>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -141,6 +143,40 @@ struct State {
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Allocate every per-connection queue before publishing the connection.
+/// A later command push then cannot grow the result queue: its maximum length
+/// is the sum of each stream's advertised outstanding-command limit.
+fn new_state(streams: usize, commands_per_stream: u32) -> Result<State, HRESULT> {
+    let mut decoders = Vec::new();
+    decoders.try_reserve_exact(streams).map_err(|_| E_OUTOFMEMORY)?;
+    decoders.resize_with(streams, || None);
+
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(streams).map_err(|_| E_OUTOFMEMORY)?;
+    scratch.resize_with(streams, Vec::new);
+
+    let mut queued = Vec::new();
+    queued.try_reserve_exact(streams).map_err(|_| E_OUTOFMEMORY)?;
+    queued.resize(streams, 0);
+
+    let maximum_results = streams
+        .checked_mul(commands_per_stream as usize)
+        .ok_or(E_OUTOFMEMORY)?;
+    let mut results = VecDeque::new();
+    results
+        .try_reserve_exact(maximum_results)
+        .map_err(|_| E_OUTOFMEMORY)?;
+
+    Ok(State {
+        streams: decoders,
+        scratch,
+        queued,
+        results,
+        commands: 0,
+        dequeued: 0,
+    })
 }
 
 pub extern "system" fn XApuConnect(
@@ -192,6 +228,18 @@ pub extern "system" fn XApuConnect(
         std::ptr::null_mut()
     };
     let streams = input.streams as usize;
+    let state = match new_state(streams, input.commands_per_stream) {
+        Ok(state) => state,
+        Err(error) => {
+            if !event.is_null() {
+                // SAFETY: the event was created by this connection attempt.
+                unsafe { CloseHandle(event) };
+            }
+            // SAFETY: allocated above with this layout.
+            unsafe { std::alloc::dealloc(memory, layout) };
+            return error;
+        }
+    };
     tracing::info!(
         streams,
         memory = input.memory,
@@ -204,13 +252,7 @@ pub extern "system" fn XApuConnect(
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
-        state: Mutex::new(State {
-            streams: (0..streams).map(|_| None).collect(),
-            queued: vec![0; streams],
-            results: VecDeque::new(),
-            commands: 0,
-            dequeued: 0,
-        }),
+        state: Mutex::new(state),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -269,7 +311,9 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let State { streams, scratch, .. } = &mut *state;
+    let decoder = &mut streams[stream];
+    let pcm = &mut scratch[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -281,15 +325,21 @@ pub extern "system" fn XApuEnqueueCommand(
                 E_INVALIDARG
             } else {
                 match OpusDecoder::new(48_000, channels as usize) {
-                    Ok(d) => {
-                        *decoder = Some(d);
-                        S_OK
-                    }
+                    Ok(d) => match ensure_scratch(pcm, MAX_FRAMES * channels as usize) {
+                        Ok(()) => {
+                            *decoder = Some(d);
+                            S_OK
+                        }
+                        Err(error) => error,
+                    },
                     Err(_) => E_INVALIDARG,
                 }
             };
         }
-        DEACTIVATE => *decoder = None,
+        DEACTIVATE => {
+            *decoder = None;
+            pcm.clear();
+        }
         RESET => {
             if let Some(d) = decoder {
                 let _ = d.reset_state();
@@ -300,7 +350,7 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(d, pcm, connection.options, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             }
         }
@@ -322,7 +372,21 @@ pub extern "system" fn XApuEnqueueCommand(
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+/// Ensures a per-stream decode buffer can hold the longest supported packet.
+fn ensure_scratch(scratch: &mut Vec<f32>, samples: usize) -> Result<(), HRESULT> {
+    scratch.clear();
+    scratch.try_reserve_exact(samples).map_err(|_| E_OUTOFMEMORY)?;
+    scratch.resize(samples, 0.0);
+    Ok(())
+}
+
+fn process(
+    decoder: &mut OpusDecoder,
+    pcm: &mut [f32],
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -335,8 +399,12 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let required = MAX_FRAMES * channels;
+    if pcm.len() < required {
+        result.error = E_OUTOFMEMORY;
+        return;
+    }
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -428,6 +496,16 @@ mod tests {
             options: 0,
             context: 0x1234,
         }
+    }
+
+    #[test]
+    fn connection_state_preallocates_all_bounded_result_slots_fallibly() {
+        let state = new_state(3, 4).unwrap();
+        assert_eq!(state.streams.len(), 3);
+        assert_eq!(state.scratch.len(), 3);
+        assert_eq!(state.queued, [0, 0, 0]);
+        assert!(state.results.capacity() >= 12);
+        assert!(new_state(usize::MAX, 1).is_err());
     }
 
     #[test]
@@ -538,6 +616,19 @@ mod tests {
         let error = unsafe { result.assume_init() }.error;
         assert_eq!(error, INVALID_STREAM);
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn opus_scratch_reservation_reuses_capacity_between_activations() {
+        let mut scratch = Vec::new();
+        ensure_scratch(&mut scratch, MAX_FRAMES * 2).unwrap();
+        let capacity = scratch.capacity();
+        assert_eq!(scratch.len(), MAX_FRAMES * 2);
+
+        scratch.clear();
+        ensure_scratch(&mut scratch, MAX_FRAMES).unwrap();
+        assert_eq!(scratch.len(), MAX_FRAMES);
+        assert_eq!(scratch.capacity(), capacity);
     }
 
     #[test]

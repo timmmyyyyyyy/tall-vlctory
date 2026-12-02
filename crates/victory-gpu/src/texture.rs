@@ -153,6 +153,42 @@ struct Through {
     )>,
 }
 
+/// D3D12 subresource count: 3D depth belongs to each mip footprint,
+/// whereas 1D/2D depth-or-array-size counts independent array slices.
+fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    let mips = u32::from(desc.MipLevels);
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize)
+    };
+    if mips == 0 || slices == 0 {
+        return None;
+    }
+    mips.checked_mul(slices)
+}
+
+/// Allocate D3D12 footprint output arrays without allowing a texture
+/// description to abort the process on host allocation failure.
+fn footprint_array(count: u32) -> Option<Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>> {
+    let count = usize::try_from(count).ok()?;
+    let mut footprints = Vec::new();
+    footprints.try_reserve_exact(count).ok()?;
+    footprints.resize(count, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+    Some(footprints)
+}
+
+fn footprint_buffers(count: u32) -> Option<(Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, Vec<u32>)> {
+    let count = usize::try_from(count).ok()?;
+    let mut footprints = Vec::new();
+    footprints.try_reserve_exact(count).ok()?;
+    footprints.resize(count, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count).ok()?;
+    rows.resize(count, 0u32);
+    Some((footprints, rows))
+}
+
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
 const ALIAS_PARTS: u32 = 54;
 
@@ -196,20 +232,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
-                let count = |d: &D3D12_RESOURCE_DESC| {
-                    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                        1
-                    } else {
-                        u32::from(d.DepthOrArraySize)
-                    };
-                    u32::from(d.MipLevels) * layers
+                let Some(parts) = subresource_count(&of_from) else {
+                    return false;
                 };
-                let parts = count(&of_from);
-                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                if parts > ALIAS_PARTS || Some(parts) != subresource_count(&of_to) {
                     return false;
                 }
-                let mut rows = [(); 2]
-                    .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+                let (Some(mut from_rows), Some(mut to_rows)) =
+                    (footprint_array(parts), footprint_array(parts))
+                else {
+                    return false;
+                };
                 let mut bytes = [0u64; 2];
                 // SAFETY: plain queries; the out pointers are ours and
                 // hold `parts` layouts each.
@@ -219,7 +252,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         0,
                         parts,
                         0,
-                        Some(rows[0].as_mut_ptr()),
+                        Some(from_rows.as_mut_ptr()),
                         None,
                         None,
                         Some(&mut bytes[0]),
@@ -229,13 +262,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         0,
                         parts,
                         0,
-                        Some(rows[1].as_mut_ptr()),
+                        Some(to_rows.as_mut_ptr()),
                         None,
                         None,
                         Some(&mut bytes[1]),
                     );
                 }
-                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                let alike = from_rows.iter().zip(&to_rows).all(|(a, b)| {
                     let (fa, fb) = (a.Footprint, b.Footprint);
                     a.Offset == b.Offset
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
@@ -295,11 +328,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     read_as = of_to.Format.0,
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
-                let [of_written, of_read] = rows;
+                let mut paired = Vec::new();
+                if paired.try_reserve_exact(parts as usize).is_err()
+                    || map.try_reserve(1).is_err()
+                {
+                    return false;
+                }
+                paired.extend(from_rows.into_iter().zip(to_rows));
                 let through = Arc::new(Through {
                     buffer,
                     _reservation: reservation,
-                    parts: of_written.into_iter().zip(of_read).collect(),
+                    parts: paired,
                 });
                 map.insert(placed as usize, through.clone());
                 through
@@ -367,7 +406,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    // The COM reference keeps the D3D12 allocation alive, but the
+    // admission reservation is Rust-side state owned by Through. Keep that
+    // owner with the recording too: Resource::drop can evict the global cache
+    // before this list is submitted or reset.
     list.keep(&through.buffer);
+    list.keep_owner(through.clone());
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -469,7 +513,11 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn with_read_buffer<R>(cache: &mut Vec<u8>, size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+fn with_read_buffer<R>(
+    cache: &mut Vec<u8>,
+    size: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> Option<R> {
     if size > READ_CACHE_MAX {
         // Also release a previously oversized cache, should a caller have
         // grown it before this bounded policy was in effect.
@@ -478,36 +526,36 @@ fn with_read_buffer<R>(cache: &mut Vec<u8>, size: usize, f: impl FnOnce(&mut [u8
         } else {
             cache.clear();
         }
-        let mut temporary = vec![0; size];
-        return f(&mut temporary);
+        // Large texture reads are temporary, but their size is title-driven.
+        // A failed reservation is a skipped read, not a process-aborting OOM.
+        let mut temporary = Vec::new();
+        temporary.try_reserve_exact(size).ok()?;
+        temporary.resize(size, 0);
+        return Some(f(&mut temporary));
     }
     if cache.capacity() > READ_CACHE_MAX {
         *cache = Vec::new();
     }
     if cache.len() < size {
+        cache.try_reserve_exact(size - cache.len()).ok()?;
         cache.resize(size, 0);
     }
-    f(&mut cache[..size])
+    Some(f(&mut cache[..size]))
 }
 
 /// Calls `f` with a reusable, bounded buffer for ordinary texture reads.
 /// Reads larger than `READ_CACHE_MAX` are temporary and released on return.
-fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+/// Returns `None` when the requested scratch buffer cannot be allocated.
+fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         with_read_buffer(&mut read, size, f)
     })
 }
 
-/// Whether a texture all of whose memory is mapped is read through the
-/// kernel's copy instead of in place (`VICTORY_TEXTURE_COPY=1`; off by
-/// default). Round 3 of the memory work read every such texture that way
-/// to be safe from pages taken away under the read; it cost 0.6 ms per MB
-/// against 0.3 in place (90-105 ms a frame while the world streams in, runs
-/// 72 and 73, against 20-40), and both runs with it lost the graphics
-/// device, for a reason not found. The read in place is safe now for
-/// another reason (`crate::watch::title_memory_reading`); this switch is
-/// left to tell whether the copy was what lost the device.
+/// Whether title-memory reads use the kernel copy instead of a direct
+/// mapped slice (`VICTORY_TEXTURE_COPY=1`). This remains an opt-in diagnostic
+/// path because prior device-loss runs made it slower and unstable.
 fn through_copy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COPY").is_some_and(|v| v == "1"))
@@ -515,8 +563,8 @@ fn through_copy() -> bool {
 
 /// Calls `f` with the `size` bytes of title memory at `memory`, read
 /// through the kernel into this thread's read buffer; pages that are not
-/// there read as zeros. The bytes are those a read in place would see.
-fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+/// there read as zeros. The bytes are the same as a read in place would see.
+fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     with_read(size, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
         f(read)
@@ -1117,7 +1165,10 @@ fn prefill_levels(
     if levels == 0 || levels > u32::from(d.MipLevels) || d.DepthOrArraySize != 1 {
         return PrefillResult::Invalid;
     }
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels as usize];
+    let Some(mut footprints) = footprint_array(levels) else {
+        defer_prefill_retry();
+        return PrefillResult::Retry;
+    };
     let mut total = 0;
     // SAFETY: outputs for `levels` subresources.
     unsafe {
@@ -1183,9 +1234,12 @@ impl Drop for Claimed {
 pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
-    let count = u32::from(d.MipLevels) * layers;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+    let Some(count) = subresource_count(&d) else {
+        return;
+    };
+    let Some(mut footprints) = footprint_array(count) else {
+        return;
+    };
     let mut bytes = 0u64;
     // SAFETY: outputs for `count` subresources.
     unsafe {
@@ -1427,10 +1481,13 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            with_read(size, |read| {
+            if with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 self.detile(read);
-            });
+            }).is_none() {
+                last.asked = 0;
+                return 0;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -1508,9 +1565,7 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-            let changed = with_read(size, |read| {
+            let Some(changed) = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
                 if last.hash == Some(hash) {
@@ -1522,7 +1577,15 @@ impl Staging {
                 }
                 self.detile(read);
                 true
-            });
+            }) else {
+                // Allocation failure is temporary; do not apply the normal
+                // 30-frame partial-texture retry delay to a read never made.
+                last.asked = 0;
+                last.partial = None;
+                return 0;
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1533,7 +1596,7 @@ impl Staging {
             return size;
         }
         if through_copy() {
-            return with_title(self.memory, size, |tiled| {
+            let Some(read) = with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1547,7 +1610,11 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
-            });
+            }) else {
+                last.asked = 0;
+                return 0;
+            };
+            return read;
         }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
@@ -1588,7 +1655,7 @@ impl Staging {
             }
             true
         });
-        if read {
+        if read == Some(true) {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {
@@ -1612,7 +1679,7 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let mut there = 0;
-        let got = with_read(size, |read| {
+        let Some(got) = with_read(size, |read| {
             let mut got = 0;
             for _ in 0..4 {
                 got = crate::host::read_there(self.memory, read) as u64;
@@ -1627,7 +1694,13 @@ impl Staging {
                 self.detile(read);
             }
             got
-        });
+        }) else {
+            last.asked = 0;
+            last.partial = Some(crate::frame::current());
+            UNLOCKED[2].fetch_add(1, Relaxed);
+            UNLOCKED[3].fetch_add(1, Relaxed);
+            return 0;
+        };
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
@@ -1821,7 +1894,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
             return false;
         }
         digest(read) == held
-    })
+    }).unwrap_or(false)
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -1923,10 +1996,16 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+fn checked_range_end(start: usize, len: usize) -> Option<usize> {
+    start.checked_add(len)
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
-    let end = p + len;
+    let Some(end) = checked_range_end(p, len) else {
+        return false;
+    };
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1935,7 +2014,13 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
         if n == 0 || info.State != MEM_COMMIT {
             return false;
         }
-        p = info.BaseAddress as usize + info.RegionSize;
+        let Some(region_end) = checked_range_end(info.BaseAddress as usize, info.RegionSize) else {
+            return false;
+        };
+        if region_end <= p {
+            return false;
+        }
+        p = region_end.min(end);
     }
     true
 }
@@ -2042,16 +2127,24 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
-    let mips = level0 + u32::from(d.MipLevels);
+    let mip_count = u32::from(d.MipLevels);
+    if mip_count == 0 {
+        return None;
+    }
+    let mips = level0.checked_add(mip_count)?;
     let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
-    let read = layout.bytes_from(first) as usize;
-    let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        mips - first
+    let read = usize::try_from(layout.bytes_from(first)).ok()?;
+    let remaining_mips = mips.checked_sub(first)?;
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
     } else {
-        (mips - first) * u32::from(d.DepthOrArraySize)
+        u32::from(d.DepthOrArraySize)
     };
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
-    let mut rows = vec![0u32; count as usize];
+    let count = remaining_mips.checked_mul(slices)?;
+    if count == 0 {
+        return None;
+    }
+    let (mut footprints, mut rows) = footprint_buffers(count)?;
     let mut total = 0;
     // SAFETY: outputs for `count` subresources.
     unsafe {
@@ -2065,6 +2158,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             None,
             Some(&mut total),
         );
+    }
+    if total == 0 || total == u64::MAX {
+        return None;
     }
     let (piece, buffer, base, data, local_reservation) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data, None),
@@ -2132,6 +2228,64 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 }
 
 #[cfg(test)]
+mod texture_footprint_allocation_tests {
+    use super::{footprint_array, footprint_buffers, subresource_count};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn subresource_count_rejects_zero_and_counts_array_slices() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 3,
+            MipLevels: 4,
+            ..Default::default()
+        };
+        assert_eq!(subresource_count(&desc), Some(12));
+        assert_eq!(
+            subresource_count(&D3D12_RESOURCE_DESC { MipLevels: 0, ..desc }),
+            None
+        );
+        let volume = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DepthOrArraySize: 32,
+            ..desc
+        };
+        assert_eq!(subresource_count(&volume), Some(4));
+    }
+
+    #[test]
+    fn footprint_arrays_are_initialized_to_d3d12_defaults() {
+        assert_eq!(footprint_array(0).unwrap().len(), 0);
+        assert_eq!(footprint_array(2).unwrap().len(), 2);
+        let (footprints, rows) = footprint_buffers(2).unwrap();
+        assert_eq!(footprints.len(), 2);
+        assert_eq!(rows, [0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod read_buffer_tests {
+    use super::with_read_buffer;
+
+    #[test]
+    fn oversized_read_buffer_returns_none_when_reservation_fails() {
+        let mut cache = Vec::new();
+        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
+    }
+
+    #[test]
+    fn ordinary_read_buffer_is_reused_and_zero_initialized() {
+        let mut cache = Vec::new();
+        let first = with_read_buffer(&mut cache, 32, |bytes| bytes.iter().all(|&byte| byte == 0));
+        assert_eq!(first, Some(true));
+        let capacity = cache.capacity();
+        let second = with_read_buffer(&mut cache, 16, |bytes| bytes.len());
+        assert_eq!(second, Some(16));
+        assert_eq!(cache.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
 
@@ -2149,7 +2303,7 @@ mod title_memory_tests {
         unsafe {
             // The read buffer holds something else first.
             let other = vec![0x77u8; SIZE];
-            with_title(other.as_ptr(), SIZE, |bytes| assert!(bytes.iter().all(|&b| b == 0x77)));
+            with_title(other.as_ptr(), SIZE, |bytes| assert!(bytes.iter().all(|&b| b == 0x77))).unwrap();
             let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
             assert!(!base.is_null());
             assert_eq!(VirtualAlloc(base.cast(), HEAD, MEM_COMMIT, PAGE_READWRITE), base.cast());
@@ -2157,7 +2311,7 @@ mod title_memory_tests {
             with_title(base, SIZE, |bytes| {
                 assert!(bytes[..HEAD].iter().all(|&b| b == 0x5a), "what is mapped");
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0), "what is not: zeros");
-            });
+            }).unwrap();
             // The title takes a page in the middle away: zeros from then
             // on, the rest as before.
             assert_ne!(VirtualFree(base.add(0x4_0000).cast(), 0x1_0000, MEM_DECOMMIT), 0);
@@ -2166,7 +2320,7 @@ mod title_memory_tests {
                 assert!(bytes[0x4_0000..0x5_0000].iter().all(|&b| b == 0));
                 assert!(bytes[0x5_0000..HEAD].iter().all(|&b| b == 0x5a));
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0));
-            });
+            }).unwrap();
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
@@ -2211,7 +2365,7 @@ mod title_memory_tests {
                 let memory = base.add(within);
                 let in_place = std::slice::from_raw_parts(memory, size);
                 // The bytes: the same in place and through the copy.
-                with_title(memory, size, |copied| assert_eq!(copied, in_place));
+                with_title(memory, size, |copied| assert_eq!(copied, in_place)).unwrap();
                 // What the detiling writes: the same, and inside the bytes
                 // the host's staging buffer for this texture has.
                 let staged = (height as usize - 1) * pitch + row;
@@ -2225,7 +2379,7 @@ mod title_memory_tests {
                     linear
                 };
                 let direct = detile(in_place);
-                let through = with_title(memory, size, |copied| detile(copied));
+                let through = with_title(memory, size, |copied| detile(copied)).unwrap();
                 assert_eq!(direct, through);
                 for y in 0..height as usize {
                     assert!(direct[y * pitch..][..row].iter().any(|&b| b != 0xee), "row {y} written");
@@ -2595,9 +2749,9 @@ mod read_buffer_retention_tests {
     #[test]
     fn small_reads_reuse_a_bounded_per_thread_buffer() {
         let mut cache = Vec::new();
-        let first = with_read_buffer(&mut cache, 4096, |bytes| bytes.as_mut_ptr());
+        let first = with_read_buffer(&mut cache, 4096, |bytes| bytes.as_mut_ptr()).unwrap();
         let capacity = cache.capacity();
-        let second = with_read_buffer(&mut cache, 2048, |bytes| bytes.as_mut_ptr());
+        let second = with_read_buffer(&mut cache, 2048, |bytes| bytes.as_mut_ptr()).unwrap();
         assert_eq!(first, second);
         assert_eq!(cache.capacity(), capacity);
         assert!(cache.capacity() <= READ_CACHE_MAX);
@@ -2612,7 +2766,7 @@ mod read_buffer_retention_tests {
             assert_eq!(bytes.len(), len);
             bytes[0] = 0x5a;
             bytes[len - 1] = 0xa5;
-        });
+        }).unwrap();
         assert_eq!(cache.capacity(), before);
         assert_eq!(cache.len(), 0);
     }
@@ -2622,12 +2776,32 @@ mod read_buffer_retention_tests {
         let mut cache = Vec::with_capacity(READ_CACHE_MAX * 2);
         with_read_buffer(&mut cache, READ_CACHE_MAX + 1, |bytes| {
             assert_eq!(bytes.len(), READ_CACHE_MAX + 1);
-        });
+        }).unwrap();
         assert!(cache.capacity() <= READ_CACHE_MAX);
         assert_eq!(cache.len(), 0);
     }
+
+    #[test]
+    fn impossible_read_scratch_size_is_rejected_without_panicking() {
+        let mut cache = Vec::new();
+        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
+    }
 }
 
+
+
+#[cfg(test)]
+mod committed_range_tests {
+    use super::checked_range_end;
+
+    #[test]
+    fn committed_query_range_end_rejects_wrapping_addresses() {
+        assert_eq!(checked_range_end(0x1000, 0), Some(0x1000));
+        assert_eq!(checked_range_end(0x1000, 0x2000), Some(0x3000));
+        assert_eq!(checked_range_end(usize::MAX - 4, 4), Some(usize::MAX));
+        assert_eq!(checked_range_end(usize::MAX - 4, 5), None);
+    }
+}
 
 #[cfg(test)]
 mod prefill_retry_backoff_tests {
