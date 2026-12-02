@@ -7496,6 +7496,15 @@ impl Host {
 }
 
 impl HostList {
+    /// Query the host list for ID3D12GraphicsCommandList4 when DXR 1.1 is
+    /// available. The returned COM interface keeps the host list alive.
+    pub(crate) fn raytracing_list4(&self) -> Option<ID3D12GraphicsCommandList4> {
+        if !host().is_some_and(Host::native_dxr_11) {
+            return None;
+        }
+        self.list.cast::<ID3D12GraphicsCommandList4>().ok()
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
