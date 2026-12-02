@@ -5347,6 +5347,23 @@ impl Host {
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        // The card-side compare/fetch plan must not fetch title memory the
+        // title explicitly marked write-combined. Keep the full declarations
+        // elsewhere so pending-write lifetimes still end normally.
+        let declared: Vec<Declared> = declared
+            .into_iter()
+            .map(|(shadow, ranges)| {
+                let mut kept = Vec::new();
+                for (from, to) in ranges {
+                    if let Some(subranges) = shadow.wc_writeback_subranges(from, to - from) {
+                        kept.extend(subranges);
+                    } else {
+                        kept.push((from, to));
+                    }
+                }
+                (shadow, kept)
+            })
+            .collect();
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
