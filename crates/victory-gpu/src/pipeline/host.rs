@@ -224,22 +224,31 @@ impl GraphicsState {
         // descriptors unaligned rather than forming aligned references.
         unsafe {
             match tag {
-                0 if self.has_depth && payload.len() >= DEPTH_SIZE => {
+                // Tags 0-3 carry complete replacements, not partial
+                // patches. They are valid even when the base stream omitted
+                // the corresponding subobject: the payload itself supplies
+                // the entire state. Mark it present so a later partial tag 5
+                // can safely update the stencil masks.
+                0 if payload.len() >= DEPTH_SIZE => {
                     self.depth = payload.as_ptr().cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
+                    self.has_depth = true;
                     // Depth-bounds is a separate extension and remains as
                     // supplied by the base stream.
                     true
                 }
-                1 if self.has_rasterizer && payload.len() >= RASTER_SIZE => {
+                1 if payload.len() >= RASTER_SIZE => {
                     self.rasterizer = payload.as_ptr().cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.has_rasterizer = true;
                     true
                 }
-                2 if self.has_blend && payload.len() >= BLEND_SIZE => {
+                2 if payload.len() >= BLEND_SIZE => {
                     self.blend = payload.as_ptr().cast::<D3D12_BLEND_DESC>().read_unaligned();
+                    self.has_blend = true;
                     true
                 }
-                3 if self.has_sample_mask && payload.len() >= 4 => {
+                3 if payload.len() >= 4 => {
                     self.sample_mask = payload.as_ptr().cast::<u32>().read_unaligned();
+                    self.has_sample_mask = true;
                     true
                 }
                 5 if self.has_depth && payload.len() > 0x11 => {
@@ -1958,20 +1967,20 @@ mod derived_tests {
     use super::*;
 
     #[test]
-    fn derived_patches_apply_only_to_states_present_in_the_base() {
+    fn complete_derived_patches_supply_missing_base_states() {
         let mut state = GraphicsState::default();
         let mut payload = vec![0u8; 0x148];
 
-        assert!(!state.apply_derived_patch(0, &payload));
-        assert!(!state.apply_derived_patch(1, &payload));
-        assert!(!state.apply_derived_patch(2, &payload));
-        assert!(!state.apply_derived_patch(3, &payload));
-        assert!(!state.apply_derived_patch(5, &payload));
+        assert!(state.apply_derived_patch(0, &payload));
+        assert!(state.has_depth);
+        assert!(state.apply_derived_patch(1, &payload));
+        assert!(state.has_rasterizer);
+        assert!(state.apply_derived_patch(2, &payload));
+        assert!(state.has_blend);
+        assert!(state.apply_derived_patch(3, &payload));
+        assert!(state.has_sample_mask);
+        assert!(state.apply_derived_patch(5, &payload));
 
-        state.has_depth = true;
-        state.has_rasterizer = true;
-        state.has_blend = true;
-        state.has_sample_mask = true;
 
         let depth = D3D12_DEPTH_STENCIL_DESC {
             StencilReadMask: 0x21,
