@@ -3135,18 +3135,19 @@ pub(crate) mod tests {
                 0xF408_0204,
                 0xFA00_0160, // s_load_dwordx4 s[8:11], s[8:9], 0x160
                 0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBEB4_0308, // s_mov_b32 s52, s8
                 0x938C_FF09,
                 0x000E_0010, // s_bfe_u32 s12, s9, 0x000e0010
                 0x848C_810C, // s_max_u32 s12, s12, 1
-                0x8709_FF09,
-                mask, // s_and_b32 s9, s9, mask
-                0x870B_FF0B,
-                0xCFFF_FFFF, // s_and_b32 s11, s11, 0xcfffffff
-                0x930A_0C0A, // s_mul_i32 s10, s10, s12
-                0x880B_FF0B,
-                0x3000_0000, // s_or_b32 s11, s11, 0x30000000
+                0x8735_FF09,
+                mask, // s_and_b32 s53, s9, mask
+                0x8737_FF0B,
+                0xCFFF_FFFF, // s_and_b32 s55, s11, 0xcfffffff
+                0x9336_0C0A, // s_mul_i32 s54, s10, s12
+                0x8837_FF37,
+                0x3000_0000, // s_or_b32 s55, s55, 0x30000000
                 0xE8C1_1000,
-                0x8002_0000, // tbuffer_load_format_xy v[0:1], v0, s[8:11], off (format 24)
+                0x800D_0000, // tbuffer_load_format_xy v[0:1], v0, s[52:55], off (format 24)
                 S_ENDPGM,
             ]
             .iter()
