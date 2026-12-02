@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, E_NOTIMPL, E_OUTOFMEMORY, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
@@ -59,6 +59,16 @@ pub(crate) extern "system" fn create(
         waiters: Mutex::new(Vec::new()),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
+}
+
+/// Reserve a waiter slot without allowing title-controlled registrations
+/// to turn memory pressure into a process-aborting Vec growth.
+fn reserve_waiters(waiters: &mut Vec<(u64, usize)>, additional: usize) -> HRESULT {
+    if waiters.try_reserve(additional).is_err() {
+        E_OUTOFMEMORY
+    } else {
+        S_OK
+    }
 }
 
 fn set_event(event: usize) {
@@ -133,6 +143,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
+    let result = reserve_waiters(&mut waiters, 1);
+    if result != S_OK {
+        return result;
+    }
     waiters.push((value, event as usize));
     S_OK
 }
@@ -187,6 +201,13 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn waiter_capacity_failure_returns_out_of_memory() {
+        let mut waiters = Vec::new();
+        assert_eq!(reserve_waiters(&mut waiters, usize::MAX), E_OUTOFMEMORY);
+        assert!(waiters.is_empty());
+    }
 
     #[cfg(windows)]
     #[test]
