@@ -1679,6 +1679,15 @@ fn into_destination(
     Ok(())
 }
 
+/// Allocates and zeroes a staging buffer without turning an allocation
+/// failure into a process-aborting infallible allocation.
+fn zeroed_output(len: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| E_OUTOFMEMORY)?;
+    data.resize(len, 0);
+    Ok(data)
+}
+
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
 fn into_pages(
     pages: &[usize],
@@ -1693,7 +1702,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
+    let mut data = zeroed_output(len)?;
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
@@ -2444,6 +2453,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    #[test]
+    fn fragmented_page_output_allocation_is_fallible() {
+        let mut data = zeroed_output(8).unwrap();
+        assert_eq!(data, [0; 8]);
+        data.copy_from_slice(b"12345678");
+        assert_eq!(data, b"12345678");
+        assert_eq!(zeroed_output(usize::MAX).unwrap_err(), E_OUTOFMEMORY);
     }
 
     #[test]
