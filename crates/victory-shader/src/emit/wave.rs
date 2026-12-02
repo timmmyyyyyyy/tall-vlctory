@@ -1432,11 +1432,19 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
         // value as a recognised mask so a following v_cndmask can preserve
         // its lane-wise source/identity pair. Do not classify readlane writes
         // to VCC as masks: those are scalar data.
-        let writes_lane_mask = name.starts_with("v_cmp")
-            || matches!(v.carry, Some(Operand::Scalar { code, .. }) if code == crate::ir::VCC);
-        if writes_lane_mask {
+        if name.starts_with("v_cmp") {
+            // VOPC/VOP3 compares can target VCC or an SGPR pair.
             for &(reg, value) in &inst.writes {
-                if matches!(reg, Reg::S(code) if code == crate::ir::VCC || code == crate::ir::VCC + 1) {
+                if matches!(reg, Reg::S(_)) {
+                    uni.insert(value, Sym::Unknown);
+                    masked.push(value);
+                }
+            }
+        } else if let Some(Operand::Scalar { code, dwords }) = v.carry {
+            // VOP3B carry-out is also a bit-per-lane mask. It is not
+            // necessarily VCC when the shader explicitly names a pair.
+            for &(reg, value) in &inst.writes {
+                if matches!(reg, Reg::S(r) if (code..code.saturating_add(dwords)).contains(&r)) {
                     uni.insert(value, Sym::Unknown);
                     masked.push(value);
                 }
