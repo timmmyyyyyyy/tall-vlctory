@@ -226,10 +226,10 @@ impl ImageInfo {
         }
 
         let imports = match file.import_table()? {
-            Some(table) => parse_imports(&table, opt.size_of_image())?,
+            Some(table) => parse_imports(&table, opt.size_of_image(), &sections)?,
             None => Vec::new(),
         };
-        let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
+        let delay_imports = parse_delay_imports(&file, opt.size_of_image(), &sections)?;
         let exports = parse_exports(&file, opt.image_base(), opt.size_of_image())?;
         let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image(), &sections)?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
@@ -321,6 +321,7 @@ fn convert_import(import: Import<'_>) -> ImportSymbol {
 fn parse_imports(
     table: &ImportTable<'_>,
     size_of_image: u32,
+    sections: &[SectionInfo],
 ) -> Result<Vec<ImportModule>, PeError> {
     let mut modules = Vec::new();
     let mut descriptors = table.descriptors()?;
@@ -333,9 +334,13 @@ fn parse_imports(
         };
         modules.push(ImportModule {
             dll: utf8(table.name(desc.name.get(LE))?),
-            entries: entries(table.thunks(int_rva)?, iat_rva, size_of_image, |t| {
-                table.import::<ImageNtHeaders64>(t)
-            })?,
+            entries: entries(
+                table.thunks(int_rva)?,
+                iat_rva,
+                size_of_image,
+                sections,
+                |t| table.import::<ImageNtHeaders64>(t),
+            )?,
         });
     }
     Ok(modules)
@@ -344,6 +349,7 @@ fn parse_imports(
 fn parse_delay_imports(
     file: &PeFile64<'_>,
     size_of_image: u32,
+    sections: &[SectionInfo],
 ) -> Result<Vec<ImportModule>, PeError> {
     let Some(table) = file.delay_load_import_table()? else {
         return Ok(Vec::new());
@@ -357,6 +363,7 @@ fn parse_delay_imports(
                 table.thunks(desc.import_name_table_rva.get(LE))?,
                 desc.import_address_table_rva.get(LE),
                 size_of_image,
+                sections,
                 |t| table.import::<ImageNtHeaders64>(t),
             )?,
         });
@@ -364,23 +371,53 @@ fn parse_delay_imports(
     Ok(modules)
 }
 
+/// Checks that one 8-byte IAT slot is aligned and wholly backed by a
+/// mapped section. The loader later writes a `u64` through this address;
+/// checking only SizeOfImage would also accept DOS/NT headers and gaps.
+fn checked_iat_slot_rva(
+    iat_rva: u32,
+    index: usize,
+    size_of_image: u32,
+    sections: &[SectionInfo],
+) -> Option<u32> {
+    if iat_rva == 0 || !iat_rva.is_multiple_of(8) {
+        return None;
+    }
+    let offset = u32::try_from(index).ok()?.checked_mul(8)?;
+    let rva = iat_rva.checked_add(offset)?;
+    if !image_range_fits(rva, 8, size_of_image) {
+        return None;
+    }
+    sections.iter().any(|section| {
+        let span = section.virtual_size.max(section.file_size);
+        rva.checked_sub(section.rva)
+            .and_then(|within| within.checked_add(8))
+            .is_some_and(|end| end <= span)
+    }).then_some(rva)
+}
+
 /// Pairs each name-table entry with its IAT slot. The IAT RVA is not checked
-/// by `object`, so every slot is checked to lie inside the image here.
+/// by `object`, so every slot is checked to be an aligned, mapped 8-byte range.
 fn entries<'data>(
     mut thunks: ImportThunkList<'data>,
     iat_rva: u32,
     size_of_image: u32,
+    sections: &[SectionInfo],
     import: impl Fn(pe::ImageThunkData64) -> object::read::Result<Import<'data>>,
 ) -> Result<Vec<ImportEntry>, PeError> {
     let mut entries = Vec::new();
     while let Some(thunk) = thunks.next::<ImageNtHeaders64>()? {
-        let iat_slot_rva = u32::try_from(entries.len() * 8)
-            .ok()
-            .and_then(|offset| iat_rva.checked_add(offset))
-            .filter(|&rva| rva.checked_add(8).is_some_and(|end| end <= size_of_image))
-            .ok_or_else(|| {
-                PeError::Malformed(format!("IAT at {iat_rva:#x} runs outside the image"))
-            })?;
+        let iat_slot_rva = checked_iat_slot_rva(
+            iat_rva,
+            entries.len(),
+            size_of_image,
+            sections,
+        )
+        .ok_or_else(|| {
+            PeError::Malformed(format!(
+                "IAT at {iat_rva:#x} has an unaligned or unmapped slot"
+            ))
+        })?;
         entries.push(ImportEntry {
             symbol: convert_import(import(thunk)?),
             iat_slot_rva,
@@ -809,6 +846,27 @@ mod tests {
         let mut truncated = own_image();
         truncated.truncate(0x200);
         assert!(ImageInfo::parse(&truncated).is_err());
+    }
+
+    #[test]
+    fn iat_slots_must_be_aligned_and_backed_by_a_mapped_section() {
+        let sections = [
+            SectionInfo {
+                name: ".text".into(),
+                rva: 0x1000,
+                virtual_size: 0x1000,
+                file_offset: 0x200,
+                file_size: 0x800,
+                characteristics: 0x6000_0020,
+            },
+        ];
+        assert_eq!(checked_iat_slot_rva(0x1010, 0, 0x3000, &sections), Some(0x1010));
+        assert_eq!(checked_iat_slot_rva(0x1010, 1, 0x3000, &sections), Some(0x1018));
+        assert_eq!(checked_iat_slot_rva(0, 0, 0x3000, &sections), None);
+        assert_eq!(checked_iat_slot_rva(0x1011, 0, 0x3000, &sections), None);
+        assert_eq!(checked_iat_slot_rva(0x0800, 0, 0x3000, &sections), None);
+        assert_eq!(checked_iat_slot_rva(0x1ff8, 0, 0x3000, &sections), None);
+        assert_eq!(checked_iat_slot_rva(0x1010, usize::MAX, 0x3000, &sections), None);
     }
 
     #[test]
