@@ -680,15 +680,23 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
                 _ => Sym::Unknown,
             }
         }
-        "s_bfm_b64" => match (a, b) {
-            (Sym::K(width), Sym::K(offset)) => {
-                let width = (width & 63).min(64);
-                let offset = offset & 63;
-                let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
-                let result = mask.wrapping_shl(offset);
-                Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
+        "s_bfm_b64" => {
+            let (Some(width), Some(offset)) = (src.first(), src.get(1)) else {
+                return Sym::Unknown;
+            };
+            match (
+                scalar_operand(inst, width, 0, false, uni),
+                scalar_operand(inst, offset, 0, false, uni),
+            ) {
+                (Sym::K(width), Sym::K(offset)) => {
+                    let width = width & 63;
+                    let offset = offset & 63;
+                    let mask = if width == 0 { 0 } else { (1u64 << width) - 1 };
+                    let result = mask.wrapping_shl(offset);
+                    Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
+                }
+                _ => Sym::Unknown,
             }
-            _ => Sym::Unknown,
         }
         "s_abs_i32" => match a {
             Sym::K(value) => Sym::K((value as i32).wrapping_abs() as u32),
@@ -785,17 +793,20 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
                 _ => Sym::Unknown,
             }
         }
-        "s_bitreplicate_b64_b32" => match a {
-            Sym::K(value) => {
-                let mut result = 0u64;
-                for bit in 0..32 {
-                    if (value >> bit) & 1 != 0 {
-                        result |= 3u64 << (bit * 2);
+        "s_bitreplicate_b64_b32" => {
+            let Some(source) = src.first() else { return Sym::Unknown };
+            match scalar_operand(inst, source, 0, false, uni) {
+                Sym::K(value) => {
+                    let mut result = 0u64;
+                    for bit in 0..32 {
+                        if (value >> bit) & 1 != 0 {
+                            result |= 3u64 << (bit * 2);
+                        }
                     }
+                    Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
                 }
-                Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
+                _ => Sym::Unknown,
             }
-            _ => Sym::Unknown,
         }
         "s_mul_i32" => match (a, b) {
             (Sym::K(x), Sym::K(y)) => Sym::K(((x as i32).wrapping_mul(y as i32)) as u32),
@@ -823,14 +834,14 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
         },
         "s_movk_i32" => imm.map(|k| Sym::K(i32::from(k as i16) as u32)).unwrap_or(Sym::Unknown),
         "s_mulk_i32" => match (dst.as_ref().map(|d| scalar_operand(inst, d, 0, false, uni)), imm) {
-            (Some(Sym::K(x)), Some(k)) => Sym::K(((x as i32).wrapping_mul(i32::from(k as i16))) as u32),
+            (Some(Sym::K(x)), Some(k)) => Sym::K(((x as i32).wrapping_mul(i32::from(*k as i16))) as u32),
             _ => Sym::Unknown,
         },
         "s_cmovk_i32" => {
             let Some(scc) = inst.read(Reg::Scc) else { return Sym::Unknown };
             let Some(k) = imm else { return Sym::Unknown };
             match uni.get(&scc).copied().unwrap_or(Sym::Unknown) {
-                Sym::K(flag) if flag != 0 => Sym::K(i32::from(k as i16) as u32),
+                Sym::K(flag) if flag != 0 => Sym::K(i32::from(*k as i16) as u32),
                 Sym::K(_) => dst.as_ref().map(|d| scalar_operand(inst, d, 0, false, uni)).unwrap_or(Sym::Unknown),
                 _ => Sym::Unknown,
             }
@@ -847,12 +858,15 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
             _ => Sym::Unknown,
         },
         "s_bitset0_b64" | "s_bitset1_b64" => {
-            let Some(dst) = dst.as_ref() else { return Sym::Unknown };
-            let (lo, hi) = (
+            let (Some(dst), Some(source)) = (dst.as_ref(), src.first()) else {
+                return Sym::Unknown;
+            };
+            let (lo, hi, bit) = (
                 scalar_operand(inst, dst, 0, true, uni),
                 scalar_operand(inst, dst, 1, true, uni),
+                scalar_operand(inst, source, 0, false, uni),
             );
-            match (lo, hi, a) {
+            match (lo, hi, bit) {
                 (Sym::K(lo), Sym::K(hi), Sym::K(bit)) => {
                     let value = u64::from(lo) | (u64::from(hi) << 32);
                     let mask = 1u64 << (bit & 63);
