@@ -4657,6 +4657,22 @@ impl<'a> Lower<'a> {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
+            if std::env::var_os("VICTORY_MASK_WHY").is_some() {
+                let producer = made.and_then(|b| {
+                    self.x.p.blocks.get(b).and_then(|block| {
+                        block
+                            .insts
+                            .iter()
+                            .find(|i| i.writes.iter().any(|w| w.1 == lo))
+                    })
+                });
+                eprintln!(
+                    "MASK-WHY value={lo:?} half_high={high} mask={m:?} current_block={} definition_block={made:?} active={} whole={} producer={producer:?}",
+                    self.cur_ir,
+                    self.x.st.active.contains(&lo),
+                    whole,
+                );
+            }
             return Err(MASK_ELSEWHERE);
         }
         let (x, y) = match self.ballots.get(&lo) {
