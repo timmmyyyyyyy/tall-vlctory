@@ -1685,6 +1685,15 @@ fn write_notification_bytes(result: &Result<usize, HRESULT>, requested: usize) -
     result.as_ref().map_or(requested, |&written| written)
 }
 
+/// Allocates a zeroed staging buffer without aborting the process when a
+/// title-controlled DirectStorage request cannot be buffered.
+fn staging_buffer(len: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| E_OUTOFMEMORY)?;
+    data.resize(len, 0);
+    Ok(data)
+}
+
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
 fn into_pages(
     pages: &[usize],
@@ -1710,7 +1719,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, write_notification_bytes(&filled, len));
         return filled.map(drop);
     }
-    let mut data = vec![0; len];
+    let mut data = staging_buffer(len)?;
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
@@ -1813,6 +1822,22 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod staging_buffer_tests {
+    use super::{staging_buffer, E_OUTOFMEMORY};
+
+    #[test]
+    fn staging_buffer_is_zero_initialized() {
+        assert_eq!(staging_buffer(32).unwrap(), [0; 32]);
+        assert!(staging_buffer(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn impossible_staging_size_returns_out_of_memory_instead_of_aborting() {
+        assert_eq!(staging_buffer(usize::MAX).unwrap_err(), E_OUTOFMEMORY);
     }
 }
 
