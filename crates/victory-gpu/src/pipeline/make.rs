@@ -111,10 +111,20 @@ impl Pending {
                     let _ = self.failure.set("the driver compiler crashed on this pipeline in an earlier run".into());
                 }
                 None
+            } else if driver_oom_exhausted(&self.key) {
+                tracing::warn!(key = self.key, shaders = ?self.shaders, "host pipeline refused after repeated D3D12 E_OUTOFMEMORY failures; further attempts are capped");
+                None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
-                let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+                let mut driver_oom = false;
+                let made = HostPipeline::new(&self.shaders, self.graphics.as_deref(), &mut driver_oom);
+                if driver_oom {
+                    let failures = note_driver_oom(&self.key);
+                    if failures > MAX_DRIVER_OOM_RETRIES {
+                        tracing::warn!(key = self.key, failures, shaders = ?self.shaders, "host pipeline refused after {failures} D3D12 E_OUTOFMEMORY failures; stopping retries to prevent driver leak");
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 if let Some(reason) = super::host::take_failure() {
                     let _ = self.failure.set(reason);
@@ -156,6 +166,58 @@ pub(crate) fn shared(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsSta
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// D3D12 pipeline-state E_OUTOFMEMORY failures remembered across recreated
+/// Pending objects, so the same deterministic driver compile fault cannot
+/// allocate/leak forever (`MAX_DRIVER_OOM_RETRIES` after the initial attempt).
+/// The history is bounded; the oldest keys are evicted first.
+/// Credit: B3hnamR/EZBG patch 0008, GPL-3.0-or-later.
+const MAX_DRIVER_OOM_RETRIES: u8 = 2;
+const MAX_DRIVER_OOM_KEYS: usize = 4096;
+
+#[derive(Default)]
+struct DriverOomFailures {
+    counts: HashMap<String, u8>,
+    order: VecDeque<String>,
+}
+
+impl DriverOomFailures {
+    fn count(&self, key: &str) -> u8 {
+        self.counts.get(key).copied().unwrap_or(0)
+    }
+
+    fn record(&mut self, key: &str) -> u8 {
+        if !self.counts.contains_key(key) {
+            if self.order.len() >= MAX_DRIVER_OOM_KEYS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.counts.remove(&oldest);
+                }
+            }
+            self.order.push_back(key.to_owned());
+        }
+        let count = self.counts.entry(key.to_owned()).or_default();
+        *count = count.saturating_add(1);
+        *count
+    }
+}
+
+static DRIVER_OOM_FAILURES: Mutex<Option<DriverOomFailures>> = Mutex::new(None);
+
+fn driver_oom_exhausted(key: &str) -> bool {
+    DRIVER_OOM_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(DriverOomFailures::default)
+        .count(key) > MAX_DRIVER_OOM_RETRIES
+}
+
+fn note_driver_oom(key: &str) -> u8 {
+    DRIVER_OOM_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(DriverOomFailures::default)
+        .record(key)
+}
 
 /// The keys of the pipelines the driver's compiler crashed or hung on
 /// (`warm-bad.txt` beside the pipeline library). Recorded entries use
@@ -788,6 +850,32 @@ fn drained() {
         );
     }
     super::library::save(false);
+}
+
+#[cfg(test)]
+mod driver_oom_tests {
+    use super::{DriverOomFailures, MAX_DRIVER_OOM_KEYS, MAX_DRIVER_OOM_RETRIES};
+
+    #[test]
+    fn allows_two_retries_after_the_initial_oom_then_caps_the_key() {
+        let mut failures = DriverOomFailures::default();
+        assert_eq!(failures.record("pipeline-a"), 1);
+        assert_eq!(failures.record("pipeline-a"), 2);
+        assert_eq!(failures.record("pipeline-a"), 3);
+        assert!(failures.count("pipeline-a") > MAX_DRIVER_OOM_RETRIES);
+        assert_eq!(failures.count("pipeline-b"), 0);
+    }
+
+    #[test]
+    fn remembered_oom_keys_are_bounded() {
+        let mut failures = DriverOomFailures::default();
+        for index in 0..=MAX_DRIVER_OOM_KEYS {
+            failures.record(&format!("pipeline-{index}"));
+        }
+        assert_eq!(failures.counts.len(), MAX_DRIVER_OOM_KEYS);
+        assert_eq!(failures.count("pipeline-0"), 0);
+        assert_eq!(failures.count(&format!("pipeline-{MAX_DRIVER_OOM_KEYS}")), 1);
+    }
 }
 
 #[cfg(test)]
