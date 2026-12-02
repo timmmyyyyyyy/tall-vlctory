@@ -4400,7 +4400,7 @@ impl<'a> Lower<'a> {
         match op {
             "addc" | "subb" => {
                 let rhs = b?;
-                let carry_or_borrow = self.scc_in(inst)?;
+                let carry_or_borrow = self.scc_in(inst).ok()?;
                 let carry_or_borrow = self
                     .s
                     .m
