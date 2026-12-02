@@ -560,7 +560,21 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        let number = match current.as_ref().map(|v| v.highest) {
+            Some(highest) => match highest.checked_add(1) {
+                Some(number) => number,
+                None => {
+                    return io_error(
+                        &self.dir,
+                        &std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "game save version number overflow",
+                        ),
+                    );
+                }
+            },
+            None => 1,
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -1625,6 +1639,23 @@ mod tests {
         for stray in ["v01", "v001", "v+1", "v0", "v02"] {
             assert!(slot.join(stray).exists(), "{stray} was removed");
         }
+    }
+
+    #[test]
+    fn exhausted_version_numbers_refuse_updates_without_wrapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        // The highest canonical version name is reserved even when it is
+        // an unrelated file rather than a readable version directory.
+        let exhausted = slot.join(format!("v{}", u64::MAX));
+        std::fs::write(&exhausted, b"reserved").unwrap();
+
+        assert_eq!(update(root, "two", &[("a", Some("new"))]), NO_ACCESS);
+        assert_eq!(state(root), Some(("one".into(), vec![("a".into(), "old".into())])));
+        assert_eq!(std::fs::read(exhausted).unwrap(), b"reserved");
+        assert!(!slot.join("v1.new").exists());
     }
 
     /// A newer version folder that does not read (an empty folder, a file,
