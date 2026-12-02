@@ -1185,7 +1185,7 @@ fn stub_compute_shader() -> Result<&'static [u8], String> {
 
 fn stub_pixel_shader() -> Result<&'static [u8], String> {
     static CODE: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
-    match CODE.get_or_init(|| compile_stub_shader("void main() {}", b"ps_5_1\\0")) {
+    match CODE.get_or_init(|| compile_stub_shader("void main() {}", b"ps_5_1\0")) {
         Ok(code) => Ok(code),
         Err(error) => Err(error.clone()),
     }
