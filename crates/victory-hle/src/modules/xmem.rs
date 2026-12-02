@@ -2225,48 +2225,47 @@ fn commit_limit_message(
     message
 }
 
+/// The ordered view starts intersecting `[base, base + len)`. Build the
+/// complete list before changing any mapping; the allocation is fallible.
+fn unmap_hits(
+    views: &BTreeMap<usize, (usize, Slice)>,
+    base: usize,
+    len: usize,
+) -> Option<(usize, Vec<usize>)> {
+    if len == 0 {
+        return Some((base, Vec::new()));
+    }
+    let end = base.checked_add(len)?;
+    let first = views
+        .range(..=base)
+        .next_back()
+        .filter(|(at, (size, _))| at.checked_add(**size).is_some_and(|view_end| view_end > base))
+        .map(|(at, _)| *at);
+    let additional = views.range(base + 1..end).count();
+    let count = additional.checked_add(if first.is_some() { 1 } else { 0 })?;
+    let mut hit = Vec::new();
+    hit.try_reserve_exact(count).ok()?;
+    if let Some(first) = first {
+        hit.push(first);
+    }
+    hit.extend(views.range(base + 1..end).map(|(at, _)| *at));
+    Some((end, hit))
+}
+
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
 fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
-    if len == 0 {
-        return true;
-    }
-    let Some(end) = base.checked_add(len) else {
-        return false;
-    };
-    // Views do not overlap: the one holding `base`, then those starting
-    // inside (the GPU's page mappings make one view per page).
-    let first = physical
-        .views
-        .range(..=base)
-        .next_back()
-        .filter(|(at, (size, _))| at.checked_add(**size).is_some_and(|view_end| view_end > base))
-        .map(|(at, _)| *at);
-    let additional = physical.views.range(base + 1..end).count();
-    let Some(count) = additional.checked_add(if first.is_some() { 1 } else { 0 }) else {
-        return false;
-    };
-    // Reserve the complete worklist before removing or remapping any view.
-    // A title-controlled unmap range can cover many thousands of mappings;
-    // Vec::collect used to make allocation failure abort the whole process.
-    let mut hit = Vec::new();
-    if hit.try_reserve_exact(count).is_err() {
+    let Some((end, hit)) = unmap_hits(&physical.views, base, len) else {
         tracing::warn!(
             address = format_args!("{base:#x}"),
             len,
-            mappings = count,
-            "could not allocate physical-page unmap worklist"
+            "could not prepare the physical-page unmap worklist"
         );
         return false;
-    }
-    if let Some(first) = first {
-        hit.push(first);
-    }
-    hit.extend(physical.views.range(base + 1..end).map(|(at, _)| *at));
-
+    };
     let mut ok = true;
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
@@ -2277,10 +2276,6 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
             continue;
         };
         shown_mut().forget(at, size, &slice);
-        if at < base || view_end > end {
-            // Parts of it stay, and are mapped again below.
-            victory_gpu::title_memory_splitting(at, size);
-        }
         victory_gpu::title_memory_unmapping(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = counted(Call::Unmap, || unsafe {
@@ -2292,7 +2287,33 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
-        if gone != 0 && at >= base && view_end <= end {
+        if gone == 0 {
+            // The view is still live. Restore both the page table and the
+            // GPU's in-place census rather than losing track of a mapping
+            // that Windows refused to remove.
+            tracing::warn!(
+                address = format_args!("{at:#x}"),
+                len = size,
+                error = %std::io::Error::last_os_error(),
+                "UnmapViewOfFile2 failed for a physical-page view"
+            );
+            shown_mut().note(at, size, &slice);
+            victory_gpu::title_memory_remapped(at, size);
+            victory_gpu::title_memory_view(
+                at,
+                size,
+                slice.section.handle as usize,
+                (slice.index * PAGE) as u64,
+            );
+            physical.views.insert(at, (size, slice));
+            ok = false;
+            continue;
+        }
+        if at < base || view_end > end {
+            // Parts of it stay, and are mapped again below.
+            victory_gpu::title_memory_splitting(at, size);
+        }
+        if at >= base && view_end <= end {
             physical.holes.insert(at, size);
         }
         if at < base && !map(physical, at, base - at, slice.clone()) {
@@ -3034,6 +3055,32 @@ mod tests {
             }
         }
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn physical_unmap_worklist_covers_only_intersecting_views() {
+        let section = Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            pages: 8,
+            window: std::sync::OnceLock::new(),
+            committed: Vec::new(),
+        });
+        let slice = |index| Slice {
+            section: section.clone(),
+            index,
+        };
+        let mut views = BTreeMap::new();
+        views.insert(0x0f000, (0x2000, slice(0)));
+        views.insert(0x12000, (PAGE, slice(2)));
+        views.insert(0x20000, (PAGE, slice(3)));
+
+        // The first view overlaps the left boundary; the second starts
+        // inside; the third begins exactly at the exclusive end.
+        let (end, hit) = unmap_hits(&views, 0x10000, 0x10000).unwrap();
+        assert_eq!(end, 0x20000);
+        assert_eq!(hit, [0x0f000, 0x12000]);
+        assert!(unmap_hits(&views, 0x10000, 0).unwrap().1.is_empty());
+        assert!(unmap_hits(&views, usize::MAX - 0x7fff, PAGE).is_none());
     }
 
     #[test]

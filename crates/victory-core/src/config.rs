@@ -4,7 +4,7 @@
 //! file (`VICTORY_CONFIG`, else `./victory.toml`), then the default.
 //! See `victory.example.toml` at the repository root.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -132,6 +132,14 @@ fn explicit_config_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Opt
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
+    let sub = Path::new(sub);
+    if sub.is_absolute()
+        || sub
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        anyhow::bail!("subdirectory must be a relative path without `.` or `..` components");
+    }
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -254,6 +262,27 @@ mod tests {
         let text = include_str!("../../../victory.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
+    }
+
+    #[test]
+    fn cache_and_data_subdirectories_cannot_escape_their_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let data = tmp.path().join("data");
+        let cfg = Config {
+            cache_dir: cache.clone(),
+            data_dir: data.clone(),
+            ..Default::default()
+        };
+        assert!(cfg.cache_subdir("../outside").is_err());
+        assert!(cfg.cache_subdir(".").is_err());
+        assert!(
+            cfg.data_subdir(tmp.path().join("outside").to_str().unwrap())
+                .is_err()
+        );
+        assert!(!tmp.path().join("outside").exists());
+        assert!(!cache.join("../outside").exists());
+        assert!(!data.join("../outside").exists());
     }
 
     #[test]
