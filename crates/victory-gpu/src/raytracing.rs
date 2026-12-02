@@ -93,7 +93,9 @@ impl NativeAsRegistry {
 
     /// Remove an entry when the corresponding Xbox structure is destroyed.
     pub fn remove(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
-        self.entries.write().unwrap_or_else(|e| e.into_inner()).remove(&console_gpuva)
+        let removed = self.entries.write().unwrap_or_else(|e| e.into_inner()).remove(&console_gpuva);
+        self.pending.write().unwrap_or_else(|e| e.into_inner()).remove(&console_gpuva);
+        removed
     }
 
     /// Whether a destination has been observed but not yet converted.
@@ -116,4 +118,19 @@ pub static NATIVE_AS: LazyLock<NativeAsRegistry> = LazyLock::new(NativeAsRegistr
 /// Look up a console acceleration-structure address for shader binding.
 pub fn lookup(console_gpuva: u64) -> Option<Arc<NativeAs>> {
     NATIVE_AS.get(console_gpuva)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NativeAsRegistry;
+
+    #[test]
+    fn destinations_are_pending_until_a_native_structure_is_installed_or_removed() {
+        let registry = NativeAsRegistry::default();
+        registry.note_destination(0x1234);
+        assert!(registry.is_pending(0x1234));
+        assert!(!registry.is_pending(0));
+        assert!(registry.remove(0x1234).is_none());
+        assert!(!registry.is_pending(0x1234));
+    }
 }
