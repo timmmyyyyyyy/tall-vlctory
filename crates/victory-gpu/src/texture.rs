@@ -238,8 +238,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if parts > ALIAS_PARTS || Some(parts) != subresource_count(&of_to) {
                     return false;
                 }
-                let mut rows = [(); 2]
-                    .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+                let (Some(mut from_rows), Some(mut to_rows)) =
+                    (footprint_array(parts), footprint_array(parts))
+                else {
+                    return false;
+                };
                 let mut bytes = [0u64; 2];
                 // SAFETY: plain queries; the out pointers are ours and
                 // hold `parts` layouts each.
@@ -249,7 +252,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         0,
                         parts,
                         0,
-                        Some(rows[0].as_mut_ptr()),
+                        Some(from_rows.as_mut_ptr()),
                         None,
                         None,
                         Some(&mut bytes[0]),
@@ -259,13 +262,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         0,
                         parts,
                         0,
-                        Some(rows[1].as_mut_ptr()),
+                        Some(to_rows.as_mut_ptr()),
                         None,
                         None,
                         Some(&mut bytes[1]),
                     );
                 }
-                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                let alike = from_rows.iter().zip(&to_rows).all(|(a, b)| {
                     let (fa, fb) = (a.Footprint, b.Footprint);
                     a.Offset == b.Offset
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
@@ -325,11 +328,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     read_as = of_to.Format.0,
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
-                let [of_written, of_read] = rows;
+                let mut paired = Vec::new();
+                if paired.try_reserve_exact(parts as usize).is_err()
+                    || map.try_reserve(1).is_err()
+                {
+                    return false;
+                }
+                paired.extend(from_rows.into_iter().zip(to_rows));
                 let through = Arc::new(Through {
                     buffer,
                     _reservation: reservation,
-                    parts: of_written.into_iter().zip(of_read).collect(),
+                    parts: paired,
                 });
                 map.insert(placed as usize, through.clone());
                 through
