@@ -6498,20 +6498,23 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// between the buffer-table miss and the loose-window lookup. Otherwise its
 /// address may have become a title buffer while the old loose snapshot was
 /// being fetched; discard it rather than hand out bytes from the old lifetime.
-fn loose_if_buffer_table_unchanged(
+fn loose_if_address_lifetimes_unchanged(
     address: u64,
     end: u64,
     unsized_ask: bool,
     any: bool,
-    changed: u64,
+    buffers_changed: u64,
+    loose_changed: u64,
 ) -> Option<Arc<Shadow>> {
     let shadow = loose(address, end, unsized_ask, any)?;
     std::sync::atomic::fence(Ordering::SeqCst);
-    if BUFFERS_CHANGED.load(Ordering::SeqCst) == changed {
+    if BUFFERS_CHANGED.load(Ordering::SeqCst) == buffers_changed
+        && LOOSE_EPOCH.load(Ordering::SeqCst) == loose_changed
+    {
         Some(shadow)
     } else {
-        // The buffer update's invalidation can have run before this lookup
-        // inserted its loose entry. Remove that late entry too.
+        // A buffer registration or mapping change can invalidate before this
+        // lookup inserts its loose entry. Remove that late entry as well.
         forget_loose_range(address, end.saturating_sub(address));
         None
     }
@@ -6536,10 +6539,18 @@ fn lookup(address: u64, len: u64, any: bool, allow_loose: bool) -> Option<Arc<Sh
             }
             Some(_) => {}
             None => {
-                let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                let buffers_changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                let loose_changed = LOOSE_EPOCH.load(Ordering::SeqCst);
                 drop(map);
                 return if allow_loose {
-                    loose_if_buffer_table_unchanged(address, end, len <= 1, any, changed)
+                    loose_if_address_lifetimes_unchanged(
+                        address,
+                        end,
+                        len <= 1,
+                        any,
+                        buffers_changed,
+                        loose_changed,
+                    )
                 } else {
                     None
                 };
@@ -6554,10 +6565,18 @@ fn lookup(address: u64, len: u64, any: bool, allow_loose: bool) -> Option<Arc<Sh
         .find(|(_, e)| e.end >= end)
         .map(|(k, _)| *k);
     let Some(key) = key else {
-        let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+        let buffers_changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+        let loose_changed = LOOSE_EPOCH.load(Ordering::SeqCst);
         drop(map);
         return if allow_loose {
-            loose_if_buffer_table_unchanged(address, end, len <= 1, any, changed)
+            loose_if_address_lifetimes_unchanged(
+                address,
+                end,
+                len <= 1,
+                any,
+                buffers_changed,
+                loose_changed,
+            )
         } else {
             None
         };
@@ -6827,6 +6846,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 // Maximum span ever inserted, so invalidation also finds long multi-cell asks.
 static LOOSE_MOST: AtomicU64 = AtomicU64::new(WINDOW);
+// Bumped under LOOSE's write lock whenever an address range changes lifetime.
+static LOOSE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn loose_range_overlaps(key: (u64, u64), start: u64, end: u64) -> bool {
     key.0 < end && key.0.saturating_add(key.1) > start
@@ -6842,37 +6863,66 @@ pub(crate) fn forget_loose_range(start: u64, len: u64) {
     if start >= end {
         return;
     }
+
+    let first = start.saturating_sub(LOOSE_MOST.load(Ordering::Relaxed));
+    let mut deferred = false;
     let gone = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        // Read the maximum while holding the same lock used by insertions:
-        // otherwise a concurrent long-window insert could publish a larger
-        // key span after this bound was sampled but before the map is locked.
-        let first = start.saturating_sub(LOOSE_MOST.load(Ordering::Relaxed));
+        // Synchronize the invalidation epoch and maximum span with insertions:
+        // an insert that wins the map lock first is removed below; one that
+        // follows this pass is rejected by the caller's epoch check.
+        LOOSE_EPOCH.fetch_add(1, Ordering::SeqCst);
         let range = (first, 0)..(end, 0);
         let count = map.range(range.clone()).count();
         let mut keys = Vec::new();
         if keys.try_reserve_exact(count).is_err() {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| tracing::warn!("loose-window invalidation deferred: could not reserve its key list"));
-            return;
-        }
-        keys.extend(
-            map.range(range)
-                .filter_map(|(&key, _)| loose_range_overlaps(key, start, end).then_some(key)),
-        );
-        let mut gone = Vec::new();
-        if gone.try_reserve_exact(keys.len()).is_err() {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| tracing::warn!("loose-window invalidation deferred: could not reserve its retirement list"));
-            return;
-        }
-        for key in keys {
-            if let Some(shadow) = map.remove(&key) {
-                gone.push(shadow);
+            deferred = true;
+            Vec::new()
+        } else {
+            keys.extend(
+                map.range(range)
+                    .filter_map(|(&key, _)| loose_range_overlaps(key, start, end).then_some(key)),
+            );
+            let mut gone = Vec::new();
+            if gone.try_reserve_exact(keys.len()).is_err() {
+                deferred = true;
+                Vec::new()
+            } else {
+                for key in keys {
+                    if let Some(shadow) = map.remove(&key) {
+                        gone.push(shadow);
+                    }
+                }
+                gone
             }
         }
-        gone
     };
+
+    if deferred {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("loose-window invalidation is using its allocation-free fallback");
+        });
+        // Do not leave stale address snapshots merely because the preferred
+        // retirement list could not be allocated. Remove one key at a time
+        // and retire each Arc after releasing the map lock.
+        loop {
+            let removed = {
+                let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                let range = (first, 0)..(end, 0);
+                let key = map
+                    .range(range)
+                    .find_map(|(&key, _)| loose_range_overlaps(key, start, end).then_some(key));
+                key.and_then(|key| map.remove(&key))
+            };
+            let Some(shadow) = removed else {
+                break;
+            };
+            crate::host::retire(shadow);
+        }
+        return;
+    }
+
     for shadow in gone {
         crate::host::retire(shadow);
     }
