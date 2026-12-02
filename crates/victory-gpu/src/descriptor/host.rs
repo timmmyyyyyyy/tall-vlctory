@@ -4124,10 +4124,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_buffer_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The address a shader finds in a descriptor of title memory: where a
@@ -4256,10 +4253,16 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_buffer_range(base, buffer.FirstElement, buffer.NumElements, element)
+}
+
+/// Compute a buffer view's title-memory range without wrapping its offset,
+/// address, or byte length.
+fn checked_buffer_range(base: u64, first: u64, count: u32, element: u64) -> Option<(u64, u64)> {
+    let offset = first.checked_mul(element)?;
+    let address = base.checked_add(offset)?;
+    let bytes = u64::from(count).checked_mul(element)?;
+    Some((address, bytes))
 }
 
 /// The host resource and its Rust-side owner(s) retained by a descriptor
@@ -6893,3 +6896,17 @@ mod texture_retry_cleanup_tests {
         assert_eq!(short, before_short);
     }
 }
+#[cfg(test)]
+mod checked_buffer_range_tests {
+    use super::checked_buffer_range;
+
+    #[test]
+    fn buffer_view_ranges_use_checked_offset_address_and_length() {
+        assert_eq!(checked_buffer_range(0x1000, 3, 4, 16), Some((0x1030, 64)));
+        assert_eq!(checked_buffer_range(u64::MAX - 4, 1, 1, 8), None);
+        assert_eq!(checked_buffer_range(0x1000, u64::MAX, 1, 4), None);
+        assert_eq!(checked_buffer_range(0x1000, 0, u32::MAX, u64::MAX), None);
+        assert_eq!(checked_buffer_range(0x1000, 0, 0, 4), Some((0x1000, 0)));
+    }
+}
+
