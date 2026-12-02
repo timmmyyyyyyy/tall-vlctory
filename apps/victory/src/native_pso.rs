@@ -608,7 +608,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(carved.len(), 1);
-        assert_eq!(&carved[0], b"DXBCsynthetic shader payload");
+        assert_eq!(
+            &carved[0],
+            b"DXBC synthetic shader payload with enough bytes for a container"
+        );
         assert_eq!(stats.candidates, 2);
         assert_eq!(stats.rejected, 1);
     }
