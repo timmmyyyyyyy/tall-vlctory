@@ -1915,6 +1915,44 @@ mod tests {
     }
 
     #[test]
+    fn wrexec_opcode_names_and_masks_follow_their_operation() {
+        assert_eq!(exec_mask_instruction("s_andn2_wrexec_b64"), Some(("andn2", false, true)));
+        assert_eq!(exec_mask_instruction("s_andn1_wrexec_b32"), Some(("andn1", false, false)));
+        assert_eq!(exec_mask_instruction("s_or_saveexec_b32"), Some(("or", true, false)));
+        assert_eq!(exec_mask_instruction("s_andn2_saveexec_b64"), Some(("andn2", true, true)));
+        assert_eq!(exec_mask_instruction("s_mov_b64"), None);
+
+        assert_eq!(exec_mask_result("andn2", 0b1010, 0b1100), Some(0b0010));
+        assert_eq!(exec_mask_result("andn1", 0b1100, 0b1010), Some(0b0010));
+        assert_eq!(exec_mask_result("or", 0b0101, 0b1010), Some(0b1111));
+        assert_eq!(exec_mask_result("xor", 0b0101, 0b0011), Some(0b0110));
+    }
+
+    #[test]
+    fn wrexec_simulation_updates_only_the_selected_exec_width() {
+        // s_andn2_wrexec_b32 exec_lo, 0: clear only the low EXEC dword.
+        // The high half stays live. s_andn2_wrexec_b64 then clears both.
+        let p = build(
+            &[
+                sop1(EXEC, 0x47, 128),
+                sop1(4, 0x04, EXEC), // s_mov_b64 s[4:5], exec
+                sop1(EXEC, 0x3A, 128),
+                sop1(6, 0x04, EXEC), // s_mov_b64 s[6:7], exec
+            ],
+            true,
+        );
+        let insts = &p.blocks[0].insts;
+        let saved = p.inputs.iter().find_map(|&(reg, value)| {
+            (reg == Reg::S(EXEC)).then_some(value)
+        }).expect("wrexec reads the entry EXEC");
+        let (_, uni) = simulate(insts, 64, saved);
+        assert_eq!(uni.get(&insts[1].write(Reg::S(4)).unwrap()), Some(&Sym::K(0)));
+        assert_eq!(uni.get(&insts[1].write(Reg::S(5)).unwrap()), Some(&Sym::K(u32::MAX)));
+        assert_eq!(uni.get(&insts[3].write(Reg::S(6)).unwrap()), Some(&Sym::K(0)));
+        assert_eq!(uni.get(&insts[3].write(Reg::S(7)).unwrap()), Some(&Sym::K(0)));
+    }
+
+    #[test]
     fn dpp_lanes_follow_the_isa() {
         // row_shr:1 with bound_ctrl: lane 16 reads 0, lane 17 lane 16.
         let shr = Dpp::Row {
