@@ -23,7 +23,7 @@
 //! same bytes (at least `MIN_PREFIX` of them) have the same larger levels.
 //! A texture shown wrong would be one of two such. Files are never trimmed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead as _, Read as _, Write as _};
 
 const MAX_INDEX_LINE_BYTES: usize = 512;
@@ -151,9 +151,16 @@ struct Entry {
     levels: u32,
 }
 
+/// Bounded cache index with deterministic oldest-first eviction.
+#[derive(Default)]
+struct Index {
+    entries: HashMap<Key, Entry>,
+    order: VecDeque<Key>,
+}
+
 struct Store {
     folder: PathBuf,
-    index: Mutex<HashMap<Key, Entry>>,
+    index: Mutex<Index>,
     kept: Mutex<HashMap<u128, Arc<Vec<u8>>>>,
     kept_bytes: AtomicU64,
     jobs: Mutex<mpsc::SyncSender<Job>>,
@@ -419,12 +426,7 @@ mod blob_file_tests {
 
 /// Load only index rows whose blob is present. A stale row must not make
 /// the store treat a texture as cached when its file cannot be read.
-fn insert_index_bounded(
-    index: &mut HashMap<Key, Entry>,
-    key: Key,
-    entry: Entry,
-    limit: usize,
-) {
+fn insert_index_bounded(index: &mut Index, key: Key, entry: Entry, limit: usize) {
     if limit == 0 {
         return;
     }
@@ -440,7 +442,16 @@ fn insert_index_bounded(
             return;
         }
     }
-    index.insert(key, entry);
+    while index.entries.len() >= limit {
+        let Some(oldest) = index.order.pop_front() else {
+            return;
+        };
+        if index.entries.remove(&oldest).is_some() {
+            break;
+        }
+    }
+    index.entries.insert(key, entry);
+    index.order.push_back(key);
 }
 
 /// Write a blob to a process-unique temporary file before atomically publishing it.
@@ -487,7 +498,7 @@ fn blob_file_has_size(path: &Path, expected_bytes: u64) -> bool {
 }
 
 fn publish_entries_if_blob_exists(
-    index: &Mutex<HashMap<Key, Entry>>,
+    index: &Mutex<Index>,
     blob_path: &Path,
     expected_bytes: u64,
     entries: &[(Key, Entry)],
@@ -502,12 +513,12 @@ fn publish_entries_if_blob_exists(
     true
 }
 
-fn load_index(folder: &Path) -> HashMap<Key, Entry> {
+fn load_index(folder: &Path) -> Index {
     let Ok(file) = std::fs::File::open(folder.join("index.txt")) else {
-        return HashMap::new();
+        return Index::default();
     };
     let mut blobs = HashMap::<u128, bool>::new();
-    let mut index = HashMap::new();
+    let mut index = Index::default();
     // Stream the append-only index with a per-row bound: a damaged file
     // must not make one `lines()` allocation grow without limit.
     let mut reader = std::io::BufReader::new(file);
@@ -553,10 +564,10 @@ fn store() -> Option<&'static Store> {
             let folder = PathBuf::from(std::env::var_os("VICTORY_TEXTURE_STORE").filter(|v| !v.is_empty() && v != "0")?);
             std::fs::create_dir_all(&folder).ok()?;
             let index = load_index(&folder);
-            STATS[0].store(index.len() as u64, Relaxed);
+            STATS[0].store(index.entries.len() as u64, Relaxed);
             tracing::info!(
                 folder = %folder.display(),
-                keys = index.len(),
+                keys = index.entries.len(),
                 "texture store: larger levels kept from earlier runs (VICTORY_TEXTURE_STORE)"
             );
             let (send, receive) = mpsc::sync_channel::<Job>(JOB_QUEUE_CAPACITY);
@@ -752,7 +763,7 @@ fn kept(
         .collect();
     let made: Vec<Key> = {
         let index = store.index.lock().unwrap_or_else(|e| e.into_inner());
-        let missing: Vec<Key> = made.into_iter().filter(|key| !index.contains_key(key)).collect();
+        let missing: Vec<Key> = made.into_iter().filter(|key| !index.entries.contains_key(key)).collect();
         if missing.is_empty() {
             return None;
         }
@@ -796,7 +807,7 @@ pub(crate) fn find(
     let store = store()?;
     STATS[2].fetch_add(1, Relaxed);
     let key = Key { shape, level, digest: crate::texture::digest(smaller).0 };
-    let entry = *store.index.lock().unwrap_or_else(|e| e.into_inner()).get(&key)?;
+    let entry = *store.index.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&key)?;
     if entry.levels != level {
         return None;
     }
@@ -900,7 +911,7 @@ mod tests {
 
     #[test]
     fn texture_store_index_is_bounded() {
-        let mut index = HashMap::new();
+        let mut index = Index::default();
         let shape = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
         for level in 0..4 {
             insert_index_bounded(
@@ -910,16 +921,24 @@ mod tests {
                 2,
             );
         }
-        assert_eq!(index.len(), 2);
-        assert!(index.contains_key(&Key { shape, level: 3, digest: 3 }));
+        assert_eq!(index.entries.len(), 2);
+        assert!(!index.entries.contains_key(&Key { shape, level: 0, digest: 0 }));
+        assert!(!index.entries.contains_key(&Key { shape, level: 1, digest: 1 }));
+        assert!(index.entries.contains_key(&Key { shape, level: 2, digest: 2 }));
+        assert!(index.entries.contains_key(&Key { shape, level: 3, digest: 3 }));
+        assert_eq!(index.order, VecDeque::from([
+            Key { shape, level: 2, digest: 2 },
+            Key { shape, level: 3, digest: 3 },
+        ]));
         insert_index_bounded(
             &mut index,
             Key { shape, level: 3, digest: 3 },
             Entry { blob: 99, levels: 3 },
             2,
         );
-        assert_eq!(index.len(), 2);
-        assert_eq!(index.get(&Key { shape, level: 3, digest: 3 }).unwrap().blob, 99);
+        assert_eq!(index.entries.len(), 2);
+        assert_eq!(index.entries.get(&Key { shape, level: 3, digest: 3 }).unwrap().blob, 99);
+        assert_eq!(index.order.len(), 2);
     }
 
     #[test]
@@ -947,7 +966,7 @@ mod tests {
     fn cache_keys_are_not_published_before_their_blob_file_exists() {
         let folder = tempfile::tempdir().unwrap();
         let blob_path = folder.path().join("blob.lv");
-        let index = Mutex::new(HashMap::new());
+        let index = Mutex::new(Index::default());
         let shape = Shape {
             dimension: 3,
             alignment: 0,
@@ -1084,8 +1103,9 @@ mod tests {
         std::fs::write(folder.path().join("index.txt"), index).unwrap();
 
         let loaded = load_index(folder.path());
-        assert_eq!(loaded.get(&present).map(|entry| entry.blob), Some(present_entry.blob));
-        assert!(!loaded.contains_key(&missing));
+        assert_eq!(loaded.entries.get(&present).map(|entry| entry.blob), Some(present_entry.blob));
+        assert_eq!(loaded.order, vec![present]);
+        assert!(!loaded.entries.contains_key(&missing));
     }
 
     #[test]
