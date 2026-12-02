@@ -37,12 +37,12 @@ impl Error {
     }
 }
 
-/// Allocate a zeroed scratch buffer without turning allocation failure into a panic.
-fn zeroed_records(len: usize) -> Result<Vec<u8>, Error> {
-    let mut records = Vec::new();
-    records.try_reserve_exact(len).map_err(|_| OUT_OF_MEMORY)?;
-    records.resize(len, 0);
-    Ok(records)
+/// Allocate the bounded block-history ring without panicking on allocation failure.
+fn history<T: Clone>(value: T) -> Result<Vec<T>, Error> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(HISTORY).map_err(|_| OUT_OF_MEMORY)?;
+    values.resize(HISTORY, value);
+    Ok(values)
 }
 
 impl fmt::Display for Error {
@@ -785,7 +785,7 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain + 'a,
     pack: fn(&Plain, &mut [u8]),
 ) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a {
-    let mut history = vec![Plain::default(); HISTORY];
+    let mut history = history(Plain::default())?;
     let zero = Plain::default();
     let (ep_mask, ix_mask) = (
         w.ep.map(|bits| ((1u16 << bits) - 1) as u8),
@@ -1037,7 +1037,7 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
 
 /// Makes the blocks of BC7 (block `i` from its record).
 fn bc7(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    let mut history = history((Bc7Ep::default(), Bc7Ix::default()))?;
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     move |i, s, block| {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1345,7 +1345,7 @@ fn bc6_index_bits(mode: u8) -> u8 {
 fn bc6(
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    let mut history = history((Bc6Ep::default(), Bc6Ix::default()))?;
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1455,12 +1455,6 @@ fn bc6(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn record_buffer_allocation_is_fallible_and_zeroed() {
-        assert_eq!(zeroed_records(4).unwrap(), [0; 4]);
-        assert!(zeroed_records(usize::MAX).is_err());
-    }
-
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
