@@ -162,7 +162,7 @@ fn decode_entities(text: &str) -> String {
     [
         ("&lt;", "<"),
         ("&gt;", ">"),
-        ("&quot;", "\\""),
+        ("&quot;", "\""),
         ("&apos;", "'"),
         ("&amp;", "&"),
     ]
