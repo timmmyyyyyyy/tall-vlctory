@@ -1066,8 +1066,7 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
                 scalar_result(inst, 1, uni),
             )
         }
-        "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32" | "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64"
-        | "s_ff0_i32_b32" | "s_ff0_i32_b64" | "s_ff1_i32_b32" | "s_ff1_i32_b64" => {
+        "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32" | "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" => {
             nonzero(scalar_result(inst, 0, uni))
         }
         "s_min_i32" | "s_min_u32" | "s_max_i32" | "s_max_u32" => {
