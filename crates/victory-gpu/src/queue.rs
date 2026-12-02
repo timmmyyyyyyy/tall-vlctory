@@ -1370,10 +1370,10 @@ extern "system" fn copy_page_mappings(
         None => map_page(to, from, len),
     };
     for batch in batches.into_iter().flatten() {
-        if batch.ranges.is_null() {
+        if batch.ranges.is_null() || batch.count == 0 {
             continue;
         }
-        // SAFETY: each batch holds `count` ranges.
+        // SAFETY: the non-null range pointer was validated above.
         let ranges = unsafe { std::slice::from_raw_parts(batch.ranges, batch.count as usize) };
         let mut at = batch.destination;
         for range in ranges {
