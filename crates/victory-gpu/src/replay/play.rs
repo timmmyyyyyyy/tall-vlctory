@@ -3072,8 +3072,10 @@ impl Player {
             for all in &submissions {
                 if !o.wait_lists {
                     self.worker.queue.ExecuteCommandLists(all);
-                    if o.pace > 0.0 {
-                        let until = Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
+                    if let Some(duration) = pace_duration(o.pace)? {
+                        let until = Instant::now()
+                            .checked_add(duration)
+                            .context("replay pace exceeds the monotonic clock range")?;
                         while Instant::now() < until {
                             std::thread::yield_now();
                         }
@@ -3423,6 +3425,17 @@ fn uav_barrier(res: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Converts the user-supplied pacing interval (milliseconds) without
+/// allowing `Duration::from_secs_f64` or `Instant + Duration` to panic.
+fn pace_duration(milliseconds: f64) -> Result<Option<std::time::Duration>> {
+    if milliseconds == 0.0 {
+        return Ok(None);
+    }
+    let duration = std::time::Duration::try_from_secs_f64(milliseconds / 1e3)
+        .context("replay pace must be a finite, non-negative duration in milliseconds")?;
+    Ok(Some(duration))
+}
+
 /// Any placed resource to any other: waits for all writes.
 fn alias() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
@@ -3540,6 +3553,27 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_pacing_rejects_invalid_or_unrepresentable_intervals() {
+        assert_eq!(pace_duration(0.0).unwrap(), None);
+        assert_eq!(
+            pace_duration(12.5).unwrap(),
+            Some(std::time::Duration::from_micros(12_500))
+        );
+        for pace in [
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ] {
+            assert!(
+                pace_duration(pace).is_err(),
+                "invalid pace {pace:?} must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn captures_are_found() {
