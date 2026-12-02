@@ -6488,6 +6488,29 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
                 (r, None)
             }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // Select one 16-bit half from each source and pack them into
+                // the low and high halves of the destination respectively.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (a_high, b_high) = match name {
+                    "s_pack_ll_b32_b16" => (false, false),
+                    "s_pack_lh_b32_b16" => (false, true),
+                    _ => (true, true),
+                };
+                let (k16, mask) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                let half = |l: &mut Self, value: V, high: bool| {
+                    let value = if high {
+                        l.s.m.bin(c, Bin::LShr, value, k16)
+                    } else {
+                        value
+                    };
+                    l.s.m.bin(c, Bin::And, value, mask)
+                };
+                let low = half(self, a, a_high);
+                let high = half(self, b, b_high);
+                let high = self.s.m.bin(c, Bin::Shl, high, k16);
+                (self.s.m.bin(c, Bin::Or, low, high), None)
+            }
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
