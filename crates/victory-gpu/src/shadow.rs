@@ -4031,15 +4031,6 @@ impl Shadow {
         (from - start, (address + len).clamp(from, end) - start)
     }
 
-    /// Shaders of `list` may write `[address, address + len)` of the copy
-    /// (unordered access): after the list's submission has run, the range
-    /// is copied back into title memory, where the title reads it; until
-    /// then no refresh copies title memory over it. Call after the
-    /// [`Shadow::refresh`] that gives the shaders the title's data.
-    ///
-    /// shortcut: what shaders wrote is found by keeping the range's bytes
-    /// before the submission (a copy per declared range and submission);
-    /// a GPU-side dirty mask would save that if big ranges make it slow.
 }
 
 /// Title memory ranges whose CPU writes are write-combined (the CPU does not
@@ -4159,10 +4150,7 @@ fn non_wc_ranges(
 /// from shader write-back (VICTORY_WC_SUBRANGE_NO_BACK=1; off by default).
 fn wc_subrange_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !crate::hwrt::requested()
-            && std::env::var_os("VICTORY_WC_SUBRANGE_NO_BACK").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_SUBRANGE_NO_BACK").is_some_and(|v| v == "1"))
 }
 
 fn non_wc_subranges(start: u64, len: u64, min_region_bytes: u64) -> Option<Vec<(u64, u64)>> {
@@ -4174,6 +4162,15 @@ fn non_wc_subranges(start: u64, len: u64, min_region_bytes: u64) -> Option<Vec<(
 }
 
 impl Shadow {
+    /// Shaders of `list` may write `[address, address + len)` of the copy
+    /// (unordered access): after the list's submission has run, the range
+    /// is copied back into title memory, where the title reads it; until
+    /// then no refresh copies title memory over it. Call after the
+    /// [`Shadow::refresh`] that gives the shaders the title's data.
+    ///
+    /// shortcut: what shaders wrote is found by keeping the range's bytes
+    /// before the submission (a copy per declared range and submission);
+    /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
