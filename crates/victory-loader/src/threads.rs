@@ -171,13 +171,15 @@ fn end_process() {
 /// process fails fast) and which run no title code (no title image uses
 /// that pool).
 fn end_other_threads(keep: &[u32]) {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenThread, THREAD_QUERY_INFORMATION,
+        THREAD_SYNCHRONIZE, THREAD_TERMINATE, TerminateThread, WaitForSingleObject,
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
@@ -212,15 +214,34 @@ fn end_other_threads(keep: &[u32]) {
             break;
         }
         for id in new {
-            // SAFETY: a thread of this process, which is exiting.
+            // SAFETY: a thread of this process, which is exiting. Keep
+            // SYNCHRONIZE so we can wait until a queued termination really
+            // completes before running any image's process-detach callbacks.
             unsafe {
-                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
-                if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
-                        TerminateThread(thread, 0);
+                let thread = OpenThread(
+                    THREAD_TERMINATE | THREAD_QUERY_INFORMATION | THREAD_SYNCHRONIZE,
+                    0,
+                    id,
+                );
+                if thread.is_null() {
+                    // The thread may have exited after the snapshot. That is
+                    // safe; any other open failure means it may still execute
+                    // title code, so skip detach and end the process instead.
+                    if GetLastError() != ERROR_INVALID_PARAMETER {
+                        end_process();
                     }
-                    CloseHandle(thread);
+                    continue;
                 }
+                if !starts_in(thread, c"ntdll.dll") {
+                    // TerminateThread only queues termination; it does not
+                    // wait for the target to stop executing.
+                    TerminateThread(thread, 0);
+                    if WaitForSingleObject(thread, INFINITE) != 0 {
+                        CloseHandle(thread);
+                        end_process();
+                    }
+                }
+                CloseHandle(thread);
             }
         }
     }
