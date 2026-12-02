@@ -2038,7 +2038,7 @@ mod tests {
             false,
         );
         let insts = &shift_add.blocks[0].insts;
-        let scc = insts[3].write(Reg::Scc).unwrap();
+        let scc = insts[2].write(Reg::Scc).unwrap();
         let (_, uni) = simulate(insts, 32, Value(u32::MAX));
         assert_eq!(uni.get(&scc), Some(&Sym::K(1)));
     }
@@ -2095,7 +2095,7 @@ mod tests {
             false,
         );
         let insts = &p.blocks[0].insts;
-        let scc = insts[3].write(Reg::Scc).unwrap();
+        let scc = insts[2].write(Reg::Scc).unwrap();
         let (_, uni) = simulate(insts, 32, Value(u32::MAX));
         assert_eq!(uni.get(&scc), Some(&Sym::K(1)));
     }
@@ -2517,7 +2517,7 @@ mod tests {
         let p = build(&w, false);
         let insts = &p.blocks[0].insts;
         let v2_val = insts[3].write(Reg::V(2)).unwrap();
-        let v3_val = insts[5].write(Reg::V(3)).unwrap();
+        let v3_val = insts[6].write(Reg::V(3)).unwrap();
         let sec = &sections(&p, 0)[&0];
         assert_eq!(sec.shapes.get(&v2_val), Some(&Shape::K(7)));
         assert_eq!(sec.shapes.get(&v3_val), Some(&Shape::K(7)));
