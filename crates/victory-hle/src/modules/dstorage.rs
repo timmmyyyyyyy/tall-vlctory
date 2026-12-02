@@ -1530,7 +1530,10 @@ fn execute(request: &Request, source_name: &mut Option<String>) -> Result<(), HR
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            .map_err(|e| {
+                let hr = if e.is_out_of_memory() { E_OUTOFMEMORY } else { INVALID_DATA };
+                fail(hr, &e.to_string())
+            }),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
