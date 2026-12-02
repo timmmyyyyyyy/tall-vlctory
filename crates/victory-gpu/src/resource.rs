@@ -1685,7 +1685,43 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
     if crate::host::read_there(r.data().cast_const(), &mut smaller) != len {
         return None;
     }
-    crate::texstore::find(r.desc.shape(), level, &smaller).map(|bytes| (level, bytes))
+
+    // The store contains the host-layout prefix before the requested mip.
+    // Derive its exact size from D3D12 rather than trusting the cache file's
+    // length; this lets the reader reject corrupt/oversized files before
+    // allocating their contents.
+    let host = crate::host::host()?;
+    let subresources = level.checked_add(1)?;
+    let count = usize::try_from(subresources).ok()?;
+    let index = usize::try_from(level).ok()?;
+    let mut desc = r.desc.host_desc();
+    desc.MipLevels = u16::try_from(mip_count(&r.desc)).ok()?;
+    let mut footprints = Vec::new();
+    footprints.try_reserve_exact(count).ok()?;
+    footprints.resize(
+        count,
+        windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+    );
+    let mut total = 0;
+    // SAFETY: outputs cover every subresource through the requested mip.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            &desc,
+            0,
+            subresources,
+            0,
+            Some(footprints.as_mut_ptr()),
+            None,
+            None,
+            Some(&mut total),
+        );
+    }
+    let expected_bytes = footprints.get(index)?.Offset;
+    if expected_bytes == 0 || expected_bytes > total {
+        return None;
+    }
+    crate::texstore::find(r.desc.shape(), level, &smaller, expected_bytes)
+        .map(|bytes| (level, bytes))
 }
 
 /// Since the start: host copies made with a first level other than the
