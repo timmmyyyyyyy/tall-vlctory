@@ -482,14 +482,11 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         .collect();
     if !missing.is_empty() {
         println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
+        let mut scan =
+            crate::shader::scan::FileScan::new(crate::shader::MAX_FILE, false);
         for root in crate::default_paths(Vec::new())? {
-            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
-                let size = entry.metadata().map_or(0, |m| m.len());
-                if missing.is_empty() || !entry.file_type().is_file() || size > crate::shader::MAX_FILE {
-                    continue;
-                }
-                let Ok(data) = std::fs::read(entry.path()) else { continue };
-                for source in crate::shader::sources(&data) {
+            for (_, data) in scan.files(&root) {
+                for source in crate::shader::sources(&data)? {
                     let Some(bytes) = source.bytes() else { continue };
                     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
                     if missing.remove(hash.as_str()) {
@@ -498,6 +495,12 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
                 }
             }
         }
+        let report = scan.to_string();
+        anyhow::ensure!(
+            !report.contains("incomplete (I/O errors"),
+            "shader container scan {report}"
+        );
+        println!("{report}");
     }
     println!("{} containers not found", missing.len());
     victory_shader::emit::set_host_max_wave(64);
