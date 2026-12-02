@@ -1720,6 +1720,92 @@ mod state {
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
+
+    /// Console slot 0x1a8: ClearUnorderedAccessViewUint.
+    pub(super) extern "system" fn clear_uav_uint(
+        this: This,
+        gpu_handle: u64,
+        cpu_handle: u64,
+        resource: This,
+        values: *const [u32; 4],
+        count: u32,
+        rects: *const super::Rect,
+    ) {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+
+        let Some(values) = (unsafe { values.as_ref() }) else { return };
+        let rects = (count > 0 && !rects.is_null()).then(|| {
+            // SAFETY: the title passes count rectangles matching D3D12_RECT.
+            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+        });
+
+        with_state(this, |list, state| {
+            if resource.is_null() { return; }
+            let Some((title_heap, index)) = state.descriptor_heap_for_handles(gpu_handle, cpu_handle) else {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("ClearUnorderedAccessViewUint handles are outside the bound view heap"));
+                return;
+            };
+            let Some(host_heap) = title_heap.host_owner() else { return };
+            let Some(view) = host_heap.mirror(index, cpu_handle, true) else { return };
+            if !matches!(view, crate::descriptor::View::Unordered(view_resource, _, _) if view_resource == resource as usize) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("ClearUnorderedAccessViewUint descriptor is not a UAV for its resource"));
+                return;
+            }
+            let host_gpu = host_heap.gpu_handle(index);
+            list.keep_owner(host_heap.clone());
+            list.keep_resource(resource);
+
+            let cleared = host_heap.with_cpu_uav_handle(index, cpu_handle, |host_cpu, host_resource| {
+                if let Some((data, len)) = crate::resource::buffer_bytes(resource) {
+                    let Some(shadow) = crate::shadow::find_buffer(data as u64, len) else { return };
+                    if shadow.buffer.as_raw() != host_resource.as_raw() {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!("ClearUnorderedAccessViewUint buffer does not match its tracked shadow"));
+                        return;
+                    }
+                    // Keep the host shadow synchronized before a partial clear;
+                    // capture the resulting GPU writes for copyback to title memory.
+                    shadow.refresh(list, data as u64, len);
+                    list.keep_owner(shadow.clone());
+                    let uav_barrier: D3D12_RESOURCE_BARRIER = unsafe {
+                        std::mem::transmute::<super::Barrier, D3D12_RESOURCE_BARRIER>(super::UAV_BARRIER)
+                    };
+                    // Buffers may be implicitly promoted from COMMON to UAV.
+                    // Avoid inventing a COMMON before-state: this list may
+                    // already have promoted the same buffer earlier.
+                    // SAFETY: the shadow and its reservation are retained by the list.
+                    unsafe {
+                        list.list.ResourceBarrier(&[uav_barrier]);
+                        list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, Some(&host_resource), values, rects.as_deref().unwrap_or(&[]));
+                        list.list.ResourceBarrier(&[uav_barrier]);
+                    }
+                    shadow.gpu_writes(list, data as u64, len);
+                } else {
+                    let has_twin = list.twin_use(resource, true, true);
+                    if !has_twin { super::ensure_state(list, resource, 0x8); }
+                    let uav_barrier: D3D12_RESOURCE_BARRIER = unsafe {
+                        std::mem::transmute::<super::Barrier, D3D12_RESOURCE_BARRIER>(super::UAV_BARRIER)
+                    };
+                    // SAFETY: both descriptors and the host resource remain alive.
+                    unsafe {
+                        list.list.ResourceBarrier(&[uav_barrier]);
+                        list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, Some(&host_resource), values, rects.as_deref().unwrap_or(&[]));
+                        list.list.ResourceBarrier(&[uav_barrier]);
+                    }
+                    list.texture_written(resource);
+                    list.twins_written();
+                }
+            });
+            if cleared.is_none() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("ClearUnorderedAccessViewUint could not produce a stable CPU-only UAV descriptor"));
+            }
+        });
+    }
+
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
@@ -2334,6 +2420,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, state::clear_uav_uint as *const ()),     // 0x1a8
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
@@ -2418,6 +2505,14 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn console_clear_uav_uint_uses_slot_0x1a8() {
+        let method = state::clear_uav_uint as *const ();
+        assert_eq!(LIST_FUNCTIONS.0[53], method);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[53], method);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
