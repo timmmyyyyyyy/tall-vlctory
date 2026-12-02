@@ -772,6 +772,11 @@ static VIDEO_MEMORY_BUDGET_CHANGED: AtomicBool = AtomicBool::new(false);
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // These are owned, unreferenced bookkeeping/resources rather than idle
+    // optional caches. Retire them even when VICTORY_SWEEP=0 disables the
+    // pressure-driven texture/window sweep below.
+    #[cfg(windows)]
+    crate::resource::reclaim_unreferenced_records();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
