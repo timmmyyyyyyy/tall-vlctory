@@ -9,7 +9,7 @@ use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob, ID3DInclude};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
@@ -404,6 +404,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// A diagnostic no-op replacement for a shader that did not translate.
+    pub(crate) stub: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -476,14 +478,29 @@ impl HostPipeline {
             note_failure("the host D3D12 device is unavailable");
             return None;
         };
+        let missing = {
+            let _shaders = crate::timeline::span("pipeline: get translated shaders");
+            stages.iter().any(|(shader, _)| shader.translated().is_none())
+        };
+        if missing {
+            if super::stub_pipelines_enabled() {
+                return match stub_pipeline(&host.device, shaders, compute.is_some(), mesh.is_some(), g) {
+                    Ok(pipeline) => {
+                        note_stub_pipeline(shaders);
+                        Some(pipeline)
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, ?shaders, "VICTORY_STUB_PIPELINES could not create the no-op fallback");
+                        #[cfg(feature = "diagnostics")]
+                        note_failure(format!("no-op shader fallback failed: {error}"));
+                        None
+                    }
+                };
+            }
+            return None;
+        }
         if mesh.is_some() && !host.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
-        {
-            let _shaders = crate::timeline::span("pipeline: get translated shaders");
-            for (s, _) in &stages {
-                s.translated()?;
-            }
         }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.
@@ -671,6 +688,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                stub: false,
                 pso,
                 root,
                 stages: bound,
@@ -727,6 +745,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                stub: false,
                 pso,
                 root,
                 stages: bound,
@@ -846,6 +865,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            stub: false,
             pso,
             root,
             stages: bound,
@@ -1102,6 +1122,169 @@ pub(crate) fn runtime_refuses(flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Option<Strin
     }
 }
 
+// Credit: ProjectLeonida/mandy, runtime/src/stub_pipeline.h and
+// LEONIDA_STUB_PIPELINES (GPL-3.0). This is the host-D3D12 adaptation:
+// graphics draws use an off-screen vertex shader; compute and mesh work
+// is not dispatched. Stubs are diagnostic only and never run title code.
+fn compile_stub_shader(source: &'static str, target: &'static [u8]) -> Result<Vec<u8>, String> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: source and NUL-terminated entry/profile strings stay live
+    // through compilation; returned blobs are owned by this function.
+    let result = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None::<&ID3DInclude>,
+            PCSTR(b"main\\0".as_ptr()),
+            PCSTR(target.as_ptr()),
+            windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_ENABLE_STRICTNESS,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(error) = result {
+        return Err(errors.as_ref().map_or_else(|| error.to_string(), blob_text));
+    }
+    let code = code.ok_or_else(|| "D3DCompile returned no stub shader bytecode".to_owned())?;
+    // SAFETY: the blob owns this byte range until it is dropped below.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+    };
+    Ok(bytes.to_vec())
+}
+
+fn stub_vertex_shader() -> Result<&'static [u8], String> {
+    static CODE: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
+    match CODE.get_or_init(|| {
+        compile_stub_shader(
+            "float4 main(uint vertex_id : SV_VertexID) : SV_Position { return float4(2.0, 2.0, 2.0, 1.0); }",
+            b"vs_5_0\\0",
+        )
+    }) {
+        Ok(code) => Ok(code),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+fn stub_compute_shader() -> Result<&'static [u8], String> {
+    static CODE: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
+    match CODE.get_or_init(|| {
+        compile_stub_shader(
+            "[numthreads(1, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {}",
+            b"cs_5_0\\0",
+        )
+    }) {
+        Ok(code) => Ok(code),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+fn note_stub_pipeline(shaders: &[Arc<Shader>]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let count = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        tracing::warn!(
+            count,
+            ?shaders,
+            "VICTORY_STUB_PIPELINES: created a no-op host pipeline; its game shader will not execute"
+        );
+    }
+}
+
+fn stub_pipeline(
+    device: &ID3D12Device,
+    shaders: &[Arc<Shader>],
+    compute: bool,
+    mesh: bool,
+    graphics: Option<&GraphicsState>,
+) -> Result<HostPipeline, String> {
+    let placeholder_compute = compute || mesh;
+    let flags = if placeholder_compute {
+        D3D12_ROOT_SIGNATURE_FLAG_NONE
+    } else {
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    };
+    // The stub shaders consume no title bindings: this is deliberately an
+    // empty root signature, unlike the translated pipelines' resource map.
+    let (root, _) = root_signature_flags(device, &[], &[], flags)
+        .map_err(|error| format!("empty stub root signature refused: {error}"))?;
+
+    let pso = if placeholder_compute {
+        let code = stub_compute_shader()?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: the borrowed root signature and shader bytes outlive
+            // the CreateComputePipelineState call.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        // Compute and mesh stubs are never bound or dispatched. The small
+        // compute PSO only gives the shared HostPipeline record an owned PSO.
+        unsafe { device.CreateComputePipelineState(&desc) }
+            .map_err(|error| format!("no-op compute PSO refused: {error}"))?
+    } else {
+        let graphics = graphics.ok_or_else(|| "graphics state was not kept".to_owned())?;
+        let code = stub_vertex_shader()?;
+        let mut depth = graphics.depth;
+        depth.DepthEnable = false.into();
+        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        depth.StencilEnable = false.into();
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: the borrowed root signature and shader bytes outlive
+            // the CreateGraphicsPipelineState call.
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            // No pixel shader or input layout: all generated vertices are
+            // outside clip space, so this PSO cannot write a render target.
+            BlendState: host_blend(&graphics.blend, &graphics.targets),
+            SampleMask: graphics.sample_mask,
+            RasterizerState: graphics.rasterizer,
+            DepthStencilState: depth,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC::default(),
+            IBStripCutValue: graphics.strip_cut,
+            PrimitiveTopologyType: match graphics.topology.0 {
+                RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                _ => graphics.topology,
+            },
+            NumRenderTargets: graphics.targets.NumRenderTargets,
+            RTVFormats: graphics.targets.RTFormats,
+            DSVFormat: graphics.depth_format,
+            SampleDesc: graphics.samples,
+            ..Default::default()
+        };
+        unsafe { device.CreateGraphicsPipelineState(&desc) }
+            .map_err(|error| format!("no-op graphics PSO refused: {error}"))?
+    };
+
+    let kind = if compute { "compute" } else if mesh { "mesh" } else { "graphics" };
+    let name = format!("VICTORY_STUB_{kind} {shaders:?}");
+    crate::host::name(&pso, || name.clone());
+    Ok(HostPipeline {
+        compute,
+        mesh,
+        stub: true,
+        pso,
+        root,
+        stages: Vec::new(),
+        slots: 0,
+        inputs: Vec::new(),
+        rects: false,
+        name,
+        state: "no-op diagnostic fallback".to_owned(),
+    })
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1113,6 +1296,15 @@ fn root_signature(
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    root_signature_flags(device, params, samplers, input | DIRECTLY_INDEXED)
+}
+
+fn root_signature_flags(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1121,7 +1313,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input | DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
