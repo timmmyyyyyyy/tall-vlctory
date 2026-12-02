@@ -88,13 +88,10 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
         patched += patch(code, start, thunks);
-        // A call site now targets this page. Retain it immediately, before
-        // any later protection/flush operation can fail and unwind the guard.
-        if patched != 0
-            && let Some(page) = thunk_page.take()
-        {
-            std::mem::forget(page);
-        }
+        // Keep the allocation guarded until every executable section has
+        // been restored and its instruction cache flushed. If a later
+        // operation fails, load() unloads this not-yet-run image, so the
+        // partially patched call sites disappear and the page can be freed.
         // SAFETY: restoring the protection we changed, then flushing the patched code.
         if unsafe { VirtualProtect(start as _, len, old, &mut old) } == 0 {
             bail!(
@@ -115,8 +112,15 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if patched != 0 {
         // SAFETY: see `index_at`; `.data` is writable.
         unsafe { index_at.write(0) };
+        // Every patched call site is now live, restored, and flushed. Keep
+        // the thunk page for the process lifetime, as those calls may run
+        // on any title thread from now on.
+        if let Some(page) = thunk_page.take() {
+            std::mem::forget(page);
+        }
     }
-    // If no call site matched, the remaining guard releases the unused page.
+    // If no call site matched, or setup failed above, the guard releases
+    // the unused thunk page.
     tracing::info!(index, patched, "static TLS redirected");
     Ok(patched)
 }
