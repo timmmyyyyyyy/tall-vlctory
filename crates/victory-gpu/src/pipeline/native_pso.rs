@@ -547,12 +547,16 @@ pub(crate) extern "system" fn deserialize_graphics_x(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    if out.is_null() || desc.is_null() {
+    if out.is_null() {
         return E_INVALIDARG;
     }
-    // Clear the caller's output before any validation or allocation.
+    // Clear the caller's output before validating the description. COM
+    // callers must not observe a stale interface pointer after any failure.
     // SAFETY: COM callers supply a writable output pointer.
     unsafe { *out = std::ptr::null() };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
 
     let mut copied = std::mem::MaybeUninit::<GraphicsDesc>::uninit();
     crate::safecopy::on();
