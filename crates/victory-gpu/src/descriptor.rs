@@ -1780,8 +1780,8 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 /// A title descriptor heap whose address remains in a recorded draw
-/// state. The host-side Arc is not enough: State::heap_of and dynamic-slot
-/// reclamation still consult the title Heap wrapper after a command-list cut.
+/// state. The host-side Arc is not enough: State::heap_of still consults the
+/// title Heap wrapper when a command-list recording is replayed after a cut.
 #[cfg(windows)]
 pub(crate) struct RetainedHeap(usize);
 
