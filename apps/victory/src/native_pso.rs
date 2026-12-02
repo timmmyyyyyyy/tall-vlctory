@@ -965,12 +965,130 @@ mod tests {
     }
 
     #[test]
-    fn printable_name_scan_matches_the_200_byte_rpf_carver_window() {
-        let mut bytes = b"prefix-too-long-".to_vec();
+    fn printable_name_scan_matches_mandys_complete_200_byte_name_limit() {
+        let mut bytes = vec![0];
         bytes.extend(std::iter::repeat_n(b'A', 200));
         bytes.push(0);
         let (start, name) = previous_printable_run(&bytes, bytes.len() - 1).unwrap();
         assert_eq!(name.len(), 200);
         assert_eq!(&bytes[start..start + 3], b"AAA");
+
+        let mut too_long = vec![0];
+        too_long.extend(std::iter::repeat_n(b'A', 201));
+        too_long.push(0);
+        assert!(previous_printable_run(&too_long, too_long.len() - 1).is_none());
+    }
+
+    #[test]
+    fn dxil_stage_kind_is_read_from_the_program_version_word() {
+        let mut dxil = [0u8; 16];
+        dxil[..4].copy_from_slice(&13u32.to_le_bytes());
+        assert_eq!(dxil_stage_name(&dxil), Some("ms"));
+        dxil[..4].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(dxil_stage_name(&dxil), Some("cs"));
+    }
+
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn pipeline_library_fixture(digests: &[[u8; 16]]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let graphics = digests.len();
+        let blobs = digests.len();
+        let programs = digests.len();
+        let stage_blob_size = 36usize;
+        let program_size = 40usize;
+        let graphics_table = PIPELINE_LIBRARY_HEADER;
+        let compute_table = graphics_table + graphics * PIPELINE_GRAPHICS_RECORD;
+        let blob_table = compute_table;
+        let program_table = blob_table + blobs * 8;
+        let blob_data = program_table + programs * 8;
+        let code_data = blob_data + blobs * stage_blob_size;
+        let total = code_data + programs * program_size;
+        let mut library = vec![0u8; total];
+        library[..4].copy_from_slice(PIPELINE_LIBRARY_MAGIC);
+        put_u32(&mut library, 0x50, graphics as u32);
+        put_u32(&mut library, 0x54, 0);
+        put_u32(&mut library, 0x58, blobs as u32);
+        put_u32(&mut library, 0x5c, programs as u32);
+        put_u32(&mut library, 0x60, (blobs * stage_blob_size) as u32);
+        put_u32(&mut library, 0x64, (programs * program_size) as u32);
+
+        let mut code_payloads = Vec::new();
+        for (index, digest) in digests.iter().enumerate() {
+            let graphics_record = graphics_table + index * PIPELINE_GRAPHICS_RECORD;
+            let stage_pair = graphics_record + 56; // slot 0 = pixel
+            put_u32(&mut library, stage_pair, index as u32);
+            put_u32(&mut library, stage_pair + 4, index as u32);
+
+            let blob_entry = blob_table + index * 8;
+            put_u32(&mut library, blob_entry, (index * stage_blob_size) as u32);
+            put_u32(&mut library, blob_entry + 4, stage_blob_size as u32);
+
+            let program_entry = program_table + index * 8;
+            put_u32(&mut library, program_entry, (index * program_size) as u32);
+            put_u32(&mut library, program_entry + 4, program_size as u32);
+
+            let blob_at = blob_data + index * stage_blob_size;
+            library[blob_at] = 2; // graphics stage resource-layout blob
+            put_u32(&mut library, blob_at + 12, 0x40);
+            put_u32(&mut library, blob_at + 16, 0x43);
+            library[blob_at + 20..blob_at + 36].copy_from_slice(digest);
+
+            let mut code = vec![0u8; program_size];
+            code[..4].copy_from_slice(b"FSPX");
+            code[4..].fill(index as u8 + 1);
+            let code_at = code_data + index * program_size;
+            library[code_at..code_at + program_size].copy_from_slice(&code);
+            code_payloads.push(code);
+        }
+        (library, code_payloads)
+    }
+
+    #[test]
+    fn appended_fspx_graphics_library_resolves_stage_code_to_source_hash() {
+        use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
+        let digest = [0x5au8; 16];
+        let (library, code) = pipeline_library_fixture(&[digest]);
+        let mut compressed = vec![0u8; compress_bound(library.len())];
+        let (compressed, result) = compress_slice(
+            &mut compressed,
+            &library,
+            DeflateConfig::new(6),
+        );
+        assert_eq!(result, ReturnCode::Ok);
+
+        let carved = find_pipeline_library(&compressed).expect("appended zlib pipeline library");
+        assert_eq!(carved, library);
+        let index = parse_pipeline_library(&carved).expect("valid FSPX pipeline index");
+        assert_eq!(index.programs, 1);
+        assert!(index.ambiguous.is_empty());
+        let hash = *blake3::hash(&code[0]).as_bytes();
+        assert_eq!(
+            index.codes.get(&hash),
+            Some(&PipelineCodeRef { digest, stage: "ps" })
+        );
+    }
+
+    #[test]
+    fn appended_fspx_library_rejects_conflicting_stage_hashes_as_ambiguous() {
+        let first = [0x11u8; 16];
+        let second = [0x22u8; 16];
+        let (library, code) = pipeline_library_fixture(&[first, second]);
+        // Force both pipeline entries to refer to identical FSPX code.
+        let layout = pipeline_layout(&library).unwrap();
+        let (first_offset, first_size) = pipeline_table_entry(&library, layout.program_table, 0).unwrap();
+        let (second_offset, second_size) = pipeline_table_entry(&library, layout.program_table, 1).unwrap();
+        assert_eq!(first_size, second_size);
+        let mut conflicting = library;
+        let first_start = layout.code_data + first_offset;
+        let second_start = layout.code_data + second_offset;
+        let duplicate = conflicting[first_start..first_start + first_size].to_vec();
+        conflicting[second_start..second_start + second_size].copy_from_slice(&duplicate);
+
+        let index = parse_pipeline_library(&conflicting).expect("valid pipeline library");
+        let hash = *blake3::hash(&code[0]).as_bytes();
+        assert!(!index.codes.contains_key(&hash));
+        assert!(index.ambiguous.contains(&hash));
     }
 }
