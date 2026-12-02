@@ -595,6 +595,16 @@ pub(crate) fn key_levels(layout: &victory_formats::texture::Layout, mips: u32) -
         .collect()
 }
 
+/// The highest mip level eligible for a persistent prefix key, if any.
+fn top_cacheable_level(
+    layout: &victory_formats::texture::Layout,
+    mips: u32,
+) -> Option<(u32, u64)> {
+    key_levels(layout, mips)
+        .into_iter()
+        .max_by_key(|(level, _)| *level)
+}
+
 /// A texture of `shape` was read whole: `tiled` is its memory (all levels),
 /// `parts` where the host lays out each of its levels (offset, row pitch,
 /// rows). Detiled and kept on the store's thread, unless that content is
@@ -604,22 +614,11 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
         return;
     };
     let blob = blob_id(shape, tiled);
-    {
-        let mut seen = store.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.contains(&blob) {
-            return;
-        }
-        if seen.len() >= INDEX_MAX_ENTRIES {
-            JOBS_SKIPPED.fetch_add(1, Relaxed);
-            return;
-        }
-        seen.insert(blob);
-    }
-    // The worker holds both a private copy of the tiled input and the
-    // detiled prefix at once. The latter is sized by the D3D12 footprint
-    // offset of the largest eligible mip, not by the console tiled size:
-    // row-pitch alignment can make it substantially larger than the input.
-    let Some((top, _)) = key_levels(layout, shape.mips).into_iter().max_by_key(|(level, _)| *level) else {
+    // Do not consume a deduplication slot for textures that cannot produce
+    // any prefix key (for example, single-mip textures). The seen set is
+    // bounded, so recording ineligible textures could otherwise fill it and
+    // prevent useful textures later in the run from being queued.
+    let Some((top, _)) = top_cacheable_level(layout, shape.mips) else {
         return;
     };
     let Some(detiled_bytes) = parts.get(top as usize).map(|(offset, _, _)| *offset) else {
@@ -639,8 +638,20 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     // Keep the reservation alive across the private copy: if allocation
     // fails, this optional cache job is skipped and its RAM budget is released.
     let budget = JobBudget(requested);
+    {
+        let mut seen = store.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&blob) {
+            return;
+        }
+        if seen.len() >= INDEX_MAX_ENTRIES {
+            JOBS_SKIPPED.fetch_add(1, Relaxed);
+            return;
+        }
+        seen.insert(blob);
+    }
     let mut tiled_copy = Vec::new();
     if tiled_copy.try_reserve_exact(tiled.len()).is_err() {
+        store.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(&blob);
         JOBS_SKIPPED.fetch_add(1, Relaxed);
         return;
     }
@@ -656,6 +667,7 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     match store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job) {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(_job) | mpsc::TrySendError::Disconnected(_job)) => {
+            store.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(&blob);
             JOBS_SKIPPED.fetch_add(1, Relaxed);
         }
     }
@@ -791,6 +803,26 @@ mod tests {
         assert_eq!(line, b"next row");
         assert_eq!(next_bounded_index_line(&mut reader, &mut line).unwrap(), None);
         assert!(line.len() <= MAX_INDEX_LINE_BYTES);
+    }
+
+    #[test]
+    fn textures_without_cacheable_mips_have_no_deduplication_candidate() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap();
+
+        assert!(top_cacheable_level(&layout, 1).is_none());
     }
 
     #[test]
