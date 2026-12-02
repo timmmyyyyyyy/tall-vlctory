@@ -137,15 +137,7 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let address = this as usize;
-            let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
-            {
-                let mut data = private_data();
-                // An object's IDs are contiguous in key order. Seek directly to
-                // them so releases don't visit private data held by other objects.
-                while let Some((&key, _)) = data.range(keys.clone()).next() {
-                    data.remove(&key);
-                }
-            }
+            private_data().remove(&address);
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             0
@@ -155,11 +147,58 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
     }
 }
 
-/// Private data of every object, by object address and id.
-static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+/// Private data of every object, grouped by object address and id. The
+/// per-object maps let writes reserve storage fallibly and let final release
+/// discard all of an object's entries without scanning unrelated objects.
+type PrivateData = std::collections::HashMap<usize, std::collections::HashMap<Iid, Vec<u8>>>;
 
-fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
+static PRIVATE: Mutex<PrivateData> = Mutex::new(std::collections::HashMap::new());
+
+fn private_data() -> std::sync::MutexGuard<'static, PrivateData> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Copies bytes supplied by the title without an infallible allocation.
+fn copy_private_data(source: &[u8]) -> Result<Vec<u8>, std::collections::TryReserveError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(source.len())?;
+    copy.extend_from_slice(source);
+    Ok(copy)
+}
+
+/// Inserts or removes one entry, reserving both hash tables before mutation.
+fn put_private_data(
+    map: &mut PrivateData,
+    object: usize,
+    id: Iid,
+    value: Option<Vec<u8>>,
+) -> Result<(), std::collections::TryReserveError> {
+    let Some(value) = value else {
+        let empty = map
+            .get_mut(&object)
+            .is_some_and(|entries| {
+                entries.remove(&id);
+                entries.is_empty()
+            });
+        if empty {
+            map.remove(&object);
+        }
+        return Ok(());
+    };
+
+    if let Some(entries) = map.get_mut(&object) {
+        if !entries.contains_key(&id) {
+            entries.try_reserve(1)?;
+        }
+        entries.insert(id, value);
+    } else {
+        let mut entries = std::collections::HashMap::new();
+        entries.try_reserve(1)?;
+        entries.insert(id, value);
+        map.try_reserve(1)?;
+        map.insert(object, entries);
+    }
+    Ok(())
 }
 
 extern "system" fn get_private_data(
@@ -173,7 +212,7 @@ extern "system" fn get_private_data(
         return E_INVALIDARG;
     };
     let map = private_data();
-    let Some(value) = map.get(&(this as usize, *id)) else {
+    let Some(value) = map.get(&(this as usize)).and_then(|entries| entries.get(id)) else {
         *size = 0;
         return NOT_FOUND;
     };
@@ -201,13 +240,24 @@ extern "system" fn set_private_data(
     let Some(&id) = (unsafe { id.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let mut map = private_data();
     if data.is_null() {
-        map.remove(&(this as usize, id));
-    } else {
-        // SAFETY: the title passes `size` bytes.
-        let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
-        map.insert((this as usize, id), value.to_vec());
+        return if put_private_data(&mut private_data(), this as usize, id, None).is_ok() {
+            S_OK
+        } else {
+            E_OUTOFMEMORY
+        };
+    }
+
+    // Copy before taking the global map lock: a large title payload should
+    // not block unrelated objects while memory is reserved and copied.
+    // SAFETY: the title passes `size` readable bytes.
+    let source = unsafe { std::slice::from_raw_parts(data, size as usize) };
+    let value = match copy_private_data(source) {
+        Ok(value) => value,
+        Err(_) => return E_OUTOFMEMORY,
+    };
+    if put_private_data(&mut private_data(), this as usize, id, Some(value)).is_err() {
+        return E_OUTOFMEMORY;
     }
     S_OK
 }
@@ -380,6 +430,40 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn private_data_is_grouped_replaced_and_removed_by_object() {
+        let (first, second) = (0x1000usize, 0x2000usize);
+        let id = guid(1, 2, 3, [4; 8]);
+        let other_id = guid(5, 6, 7, [8; 8]);
+        let mut map = PrivateData::new();
+
+        put_private_data(&mut map, first, id, Some(b"first".to_vec())).unwrap();
+        put_private_data(&mut map, first, other_id, Some(b"other".to_vec())).unwrap();
+        put_private_data(&mut map, second, id, Some(b"second".to_vec())).unwrap();
+        put_private_data(&mut map, first, id, Some(b"replacement".to_vec())).unwrap();
+
+        assert_eq!(map[&first][&id], b"replacement");
+        assert_eq!(map[&first][&other_id], b"other");
+        assert_eq!(map[&second][&id], b"second");
+
+        put_private_data(&mut map, first, id, None).unwrap();
+        assert_eq!(map[&first][&other_id], b"other");
+        put_private_data(&mut map, first, other_id, None).unwrap();
+        assert!(!map.contains_key(&first));
+        assert_eq!(map[&second][&id], b"second");
+    }
+
+    #[test]
+    fn private_data_copy_and_hash_reservation_report_capacity_errors() {
+        assert_eq!(copy_private_data(b"private bytes").unwrap(), b"private bytes");
+        assert!(copy_private_data(&[]).is_ok());
+        assert!(std::collections::HashMap::<usize, usize>::new()
+            .try_reserve(usize::MAX)
+            .is_err());
+    }
+
     use super::*;
 
     const TAG: Iid = [1; 16];
