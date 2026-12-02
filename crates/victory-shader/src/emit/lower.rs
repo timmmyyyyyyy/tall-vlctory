@@ -67,6 +67,10 @@ pub(crate) struct Lowered {
     pub entry_handles: usize,
     #[cfg(test)]
     pub join_handles: usize,
+    #[cfg(test)]
+    pub size_handles: usize,
+    #[cfg(test)]
+    pub size_entry_handles: usize,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -310,6 +314,9 @@ struct Lower<'a> {
     entry_handles: HashMap<((usize, u32), u8, bool, (u32, u32)), V>,
     /// One heap handle for each uniform descriptor value at a control-flow join.
     join_handles: HashMap<(String, bool, (u32, u32)), V>,
+    /// Buffer size-query handles are separate from access handles on AMD RDNA 4.
+    size_handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    size_entry_handles: HashMap<((usize, u32), u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2099,6 +2106,8 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             entry_handles: HashMap::new(),
             join_handles: HashMap::new(),
+            size_handles: HashMap::new(),
+            size_entry_handles: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -2879,6 +2888,10 @@ impl<'a> Lower<'a> {
             entry_handles: self.entry_handles.len(),
             #[cfg(test)]
             join_handles: self.join_handles.len(),
+            #[cfg(test)]
+            size_handles: self.size_handles.len(),
+            #[cfg(test)]
+            size_entry_handles: self.size_entry_handles.len(),
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             dxil: self.s.finish(),
@@ -6944,6 +6957,14 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Trades the access-handle caches for the buffer size-query caches.
+    /// A size query needs its own handle; swapping preserves the same cache
+    /// policy for fixed descriptors and for per-block dynamic descriptors.
+    fn swap_size_caches(&mut self) {
+        std::mem::swap(&mut self.handles, &mut self.size_handles);
+        std::mem::swap(&mut self.entry_handles, &mut self.size_entry_handles);
+    }
+
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
     /// the code also reads as numbers: the console compiler computes sizes
     /// from descriptor bits (an image's width, height, depth, levels; a
@@ -7178,7 +7199,20 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        // Keep buffer size-query handles separate from handles used for
+        // loads and stores. On RDNA 4 (RX 9070 XT, driver 32.0.32029.2010),
+        // AMD's compiler can fault during pipeline creation when one raw
+        // buffer handle feeds both a used size query and an access. Image
+        // size queries continue to share their access handle.
+        let access = self.handle(site, &src, false, props)?;
+        let h = if image.is_some() {
+            access
+        } else {
+            self.swap_size_caches();
+            let size = self.handle(site, &src, false, props);
+            self.swap_size_caches();
+            size?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -13538,6 +13572,8 @@ mod tests {
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
+
+    mod size_handles;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
