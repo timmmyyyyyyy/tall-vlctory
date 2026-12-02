@@ -375,7 +375,6 @@ struct Voice {
     ended: bool,
     /// A complete cached stream bypasses the live XMA decoder entirely.
     cached: bool,
-    cached_reader: Option<audio_cache::WavReader>,
     cache_key: Option<String>,
     cache_dir: Option<std::path::PathBuf>,
     cache_channels: usize,
@@ -496,15 +495,14 @@ impl Xma {
         let channels = context.channels();
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         let rate = RATES[context.field(1, 27, 2) as usize];
-        let (cache_dir, cache_key, cached_reader, cached) = cached_audio(context, channels, rate);
+        let (cache_dir, cache_key, cached_pcm, cached) = cached_audio(context, channels, rate);
         *slot = Some(Voice {
             decoder: None,
             scratch,
-            pcm: VecDeque::new(),
+            pcm: cached_pcm,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             cached,
-            cached_reader,
             cache_key,
             cache_dir,
             cache_channels: channels,
@@ -670,25 +668,13 @@ fn xma_refill() -> bool {
 
 fn decode(context: Context, voice: &mut Voice) -> bool {
     if voice.cached {
-        let Some(reader) = voice.cached_reader.as_mut() else { return false };
-        let needed = SAMPLES_PER_BLOCK.saturating_sub(voice.pcm.len());
-        match reader.read_samples(needed) {
-            Ok(samples) => voice.pcm.extend(samples),
-            Err(error) => {
-                tracing::warn!(%error, "could not read cached XMA PCM");
-                context.set_field(0, 20, 2, 0);
-                context.set_field(2, 26, 5, INPUT_INVALID);
-                context.set_field(2, 31, 1, 1);
-                return false;
-            }
-        }
         if voice.pcm.is_empty() {
             context.set_field(0, 20, 2, 0);
             context.set_field(2, 26, 5, INPUT_INVALID);
             context.set_field(2, 31, 1, 1);
             return false;
         }
-        voice.ended = voice.pcm.len() < SAMPLES_PER_BLOCK;
+        voice.ended = true;
         return true;
     }
     if voice.ended {
@@ -815,10 +801,10 @@ fn cached_audio(
     context: Context,
     channels: usize,
     rate: u32,
-) -> (Option<std::path::PathBuf>, Option<String>, Option<audio_cache::WavReader>, bool) {
+) -> (Option<std::path::PathBuf>, Option<String>, VecDeque<i16>, bool) {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let dir = DIR.get_or_init(|| Config::load().ok().and_then(|cfg| cfg.audio_cache_dir().ok())).clone();
-    let Some(dir) = dir else { return (None, None, None, false) };
+    let Some(dir) = dir else { return (None, None, VecDeque::new(), false) };
     let can_cache_hit = context.field(0, 12, 8) == 0 && context.field(4, 0, 26) == 0;
     let valid = context.field(0, 20, 2);
     let current = context.field(4, 31, 1) as usize;
@@ -831,24 +817,24 @@ fn cached_audio(
             (context.get(6), context.field(1, 0, 12))
         };
         let Some(bytes) = heap_bytes(address & !0x7ff, (packets as usize).saturating_mul(xma::PACKET_BYTES)) else {
-            return (Some(dir), None, None, false);
+            return (Some(dir), None, VecDeque::new(), false);
         };
         compressed.extend_from_slice(&bytes);
     }
-    if compressed.is_empty() { return (Some(dir), None, None, false); }
+    if compressed.is_empty() { return (Some(dir), None, VecDeque::new(), false); }
     let hash = audio_cache::stream_hash(&compressed, channels, rate);
     let path = audio_cache::wav_path(&dir, &hash);
-    if can_cache_hit && let Ok(mut reader) = audio_cache::WavReader::open(&path)
-        && reader.channels() == channels && reader.sample_rate() == rate
+    if can_cache_hit && let Ok((cached_channels, cached_rate, mut samples)) = audio_cache::load_wav(&path)
+        && cached_channels == channels && cached_rate == rate
     {
         let skip = context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES * channels;
-        if reader.skip_samples(skip).is_ok() {
-            tracing::debug!(%hash, "XMA PCM cache hit; streaming from WAV");
-            return (Some(dir), Some(hash), Some(reader), true);
-        }
+        let remove = skip.min(samples.len());
+        samples.drain(..remove);
+        tracing::debug!(%hash, samples = samples.len() / channels, "XMA PCM cache hit");
+        return (Some(dir), Some(hash), VecDeque::from(samples), true);
     }
     tracing::debug!(%hash, "XMA PCM cache miss; enabling live decoder fallback");
-    (Some(dir), Some(hash), None, false)
+    (Some(dir), Some(hash), VecDeque::new(), false)
 }
 
 fn append_cache_pcm(key: &mut Option<String>, cache: &mut Vec<i16>, samples: &[i16]) {
@@ -1630,13 +1616,6 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
-            cached: false,
-            cached_reader: None,
-            cache_key: None,
-            cache_dir: None,
-            cache_channels: 2,
-            cache_rate: 48_000,
-            cache_pcm: Vec::new(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,

@@ -53,7 +53,16 @@ fn process_stream(data: &[u8], root: &Path, origin: &Path, verbose: bool) -> Res
     }
     let hash = audio_cache::stream_hash(payload, channels, rate);
     let output = audio_cache::wav_path(root, &hash);
-    if output.is_file() { return Ok(true); }
+    if output.is_file() {
+        if let Ok(reader) = audio_cache::WavReader::open(&output)
+            && reader.channels() == channels && reader.sample_rate() == rate
+        {
+            return Ok(true);
+        }
+        // Do not let a truncated/corrupt cache file suppress a fresh decode.
+        std::fs::remove_file(&output)
+            .with_context(|| format!("removing invalid cached audio {}", output.display()))?;
+    }
     let pcm = audio_cache::decode_xma_stream(payload, channels, rate)
         .with_context(|| format!("decoding XMA2 in {}", origin.display()))?;
     audio_cache::save_wav(root, &hash, channels, rate, &pcm)?;
