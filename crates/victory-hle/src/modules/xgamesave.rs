@@ -217,8 +217,23 @@ fn version_number(file: &str) -> Option<u64> {
 
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
+/// Reads a save-owned regular file without following a symbolic link or
+/// another reparse point out of its containing directory.
+fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("save file is not a regular file: {}", path.display()),
+        ));
+    }
+    std::fs::read(path)
+}
+
+/// The names in version folder `dir`: container, display, blobs; `None` if
+/// its manifest is missing or does not parse.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
+    let bytes = match read_regular_file(&dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -401,21 +416,24 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
     // old directory. Preserve that idempotent recovery path.
     let done = current_named(&dir, name)?.is_some();
     if !done {
-        let display = match std::fs::read_to_string(old.join(".display")) {
-            Ok(display) => display,
+        let display = match read_regular_file(&old.join(".display")) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
         let mut blobs = Vec::new();
         for entry in std::fs::read_dir(old)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
                 continue;
             }
             let Some(blob) = entry.file_name().to_str().and_then(decode) else {
                 continue;
             };
-            blobs.push((blob, std::fs::read(entry.path())?));
+            blobs.push((blob, read_regular_file(&path)?));
         }
         blobs.sort();
         let sources: Vec<_> = blobs
@@ -1778,6 +1796,58 @@ mod tests {
         for stray in ["v01", "v001", "v+1", "v0", "v02"] {
             assert!(slot.join(stray).exists(), "{stray} was removed");
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn manifests_and_legacy_files_must_be_regular_files() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("manifest"),
+            manifest("Slot", "outside", &[]),
+        )
+        .unwrap();
+        std::fs::write(outside.path().join("display"), b"outside display").unwrap();
+        std::fs::write(outside.path().join("blob"), b"outside blob").unwrap();
+
+        let version = root.path().join("container").join("v1");
+        std::fs::create_dir_all(&version).unwrap();
+        if let Err(error) = symlink_file(outside.path().join("manifest"), version.join(MANIFEST)) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked manifest fixture: {error}");
+        }
+        assert_eq!(
+            load(&version).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let legacy = root.path().join("Legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        symlink_file(outside.path().join("display"), legacy.join(".display")).unwrap();
+        symlink_file(outside.path().join("blob"), legacy.join("Save%20Game%20Data")).unwrap();
+        assert_eq!(
+            migrate(root.path(), "Legacy", &legacy).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(legacy.join(".display").exists());
+        assert!(legacy.join("Save%20Game%20Data").exists());
+        assert_eq!(
+            std::fs::read(outside.path().join("display")).unwrap(),
+            b"outside display"
+        );
+        assert_eq!(
+            std::fs::read(outside.path().join("blob")).unwrap(),
+            b"outside blob"
+        );
     }
 
     #[cfg(any(unix, windows))]
