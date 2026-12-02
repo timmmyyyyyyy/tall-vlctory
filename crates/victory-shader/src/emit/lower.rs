@@ -542,7 +542,9 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
-    what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
+    what.ends_with("where not every lane runs")
+        || what == MASK_ELSEWHERE
+        || what == "a whole-wave section step the simulation does not follow"
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
