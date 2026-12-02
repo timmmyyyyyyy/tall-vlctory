@@ -1778,9 +1778,9 @@ mod state {
                     // already have promoted the same buffer earlier.
                     // SAFETY: the shadow and its reservation are retained by the list.
                     unsafe {
-                        list.list.ResourceBarrier(&[uav_barrier]);
+                        list.list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                         list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, Some(&host_resource), values, rects.as_deref().unwrap_or(&[]));
-                        list.list.ResourceBarrier(&[uav_barrier]);
+                        list.list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     }
                     shadow.gpu_writes(list, data as u64, len);
                 } else {
@@ -1791,9 +1791,9 @@ mod state {
                     };
                     // SAFETY: both descriptors and the host resource remain alive.
                     unsafe {
-                        list.list.ResourceBarrier(&[uav_barrier]);
+                        list.list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                         list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, Some(&host_resource), values, rects.as_deref().unwrap_or(&[]));
-                        list.list.ResourceBarrier(&[uav_barrier]);
+                        list.list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     }
                     list.texture_written(resource);
                     list.twins_written();
@@ -2379,7 +2379,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 53] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
