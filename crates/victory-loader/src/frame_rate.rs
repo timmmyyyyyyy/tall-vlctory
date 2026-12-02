@@ -172,7 +172,25 @@ pub enum Patched {
     Done,
     /// Its bytes are not the ones expected: left alone.
     Differs,
+    /// The replacement bytes were written, but protection/cache finalization failed.
+    InstalledWithWarning(&'static str),
     Failed(&'static str),
+}
+
+/// Reports whether a written patch was fully finalized for execution.
+fn finalized(restored: bool, flushed: bool) -> Patched {
+    match (restored, flushed) {
+        (true, true) => Patched::Done,
+        (false, false) => Patched::InstalledWithWarning(
+            "the bytes were written, but page protection restore and instruction-cache flush failed",
+        ),
+        (false, true) => Patched::InstalledWithWarning(
+            "the bytes were written, but page protection restore failed",
+        ),
+        (true, false) => Patched::InstalledWithWarning(
+            "the bytes were written, but instruction-cache flush failed",
+        ),
+    }
 }
 
 /// Makes each site of `sites` in the image of `size` bytes at `base` load
@@ -208,14 +226,25 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
                         return Patched::Failed("Windows would not make it writable");
                     }
                     std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
-                    VirtualProtect(at as *const _, len, old, &mut old);
-                    FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
                 }
-                Patched::Done
+                // A failed restore can leave title code writable, and a failed
+                // cache flush can leave the processor executing stale bytes.
+                // Neither result may be reported as a fully installed patch.
+                let mut restored = 0;
+                // SAFETY: restore the protection captured before making this site writable.
+                let protection_restored = unsafe {
+                    VirtualProtect(at as *const _, len, old, &mut restored) != 0
+                };
+                // SAFETY: the mapped image range was checked above and has just been patched.
+                let cache_flushed = unsafe {
+                    FlushInstructionCache(GetCurrentProcess(), at as *const _, len) != 0
+                };
+                finalized(protection_restored, cache_flushed)
             })();
             let offset = format_args!("{:#x}", site.at);
             match done {
                 Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: the title's read of its frame rate setting patched (VICTORY_FRAME_INTERVAL_MS)"),
+                Patched::InstalledWithWarning(why) => tracing::warn!(site = %offset, why, "frame rate: replacement installed, but finalization was incomplete"),
                 Patched::Differs => tracing::warn!(site = %offset, "frame rate: not patched, the title's bytes there are not the ones expected (another build?)"),
                 Patched::Failed(why) => tracing::warn!(site = %offset, why, "frame rate: not patched"),
             }
@@ -227,6 +256,25 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_finalization_requires_both_protection_restore_and_cache_flush() {
+        assert_eq!(finalized(true, true), Patched::Done);
+        assert!(matches!(
+            finalized(false, true),
+            Patched::InstalledWithWarning("the bytes were written, but page protection restore failed")
+        ));
+        assert!(matches!(
+            finalized(true, false),
+            Patched::InstalledWithWarning("the bytes were written, but instruction-cache flush failed")
+        ));
+        assert!(matches!(
+            finalized(false, false),
+            Patched::InstalledWithWarning(
+                "the bytes were written, but page protection restore and instruction-cache flush failed"
+            )
+        ));
+    }
 
     #[test]
     fn intervals_and_rates() {
