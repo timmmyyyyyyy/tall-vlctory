@@ -368,11 +368,14 @@ fn containers(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
-        // Do not follow symbolic links out of the save root.
-        if !entry.file_type()?.is_dir() {
+        let path = entry.path();
+        // Junctions and other reparse points can carry the directory
+        // attribute on Windows. Check the entry itself before either
+        // traversing a legacy container or cleaning a leftover `.gone`.
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if !metadata.is_dir() || is_reparse_point(&metadata) {
             continue;
         }
-        let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
         if file.ends_with(".gone") {
             std::fs::remove_dir_all(&path)?;
@@ -1775,6 +1778,44 @@ mod tests {
         for stray in ["v01", "v001", "v+1", "v0", "v02"] {
             assert!(slot.join(stray).exists(), "{stray} was removed");
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn container_scan_never_traverses_or_removes_reparse_directories() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("Save%20Game%20Data"), b"external save").unwrap();
+        std::fs::write(outside.path().join(".display"), b"external display").unwrap();
+
+        for name in ["Legacy", "abandoned.gone"] {
+            let link = root.path().join(name);
+            if let Err(error) = symlink_dir(outside.path(), &link) {
+                #[cfg(windows)]
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    return;
+                }
+                panic!("could not create linked save directory: {error}");
+            }
+        }
+
+        assert!(containers(root.path()).unwrap().is_empty());
+        assert!(root.path().join("Legacy").exists());
+        assert!(root.path().join("abandoned.gone").exists());
+        assert_eq!(
+            std::fs::read(outside.path().join("Save%20Game%20Data")).unwrap(),
+            b"external save"
+        );
+        assert_eq!(
+            std::fs::read(outside.path().join(".display")).unwrap(),
+            b"external display"
+        );
+        assert!(!container_dir(root.path(), "Legacy").exists());
     }
 
     #[cfg(any(unix, windows))]
