@@ -6,6 +6,28 @@
 
 This is a source-level audit of the shader translator and runtime GPU path. No code was copied from Mandy in this audit. Later target commits may have advanced beyond the recorded snapshot.
 
+## Follow-up after the audit: native graphics PSO slot 0x1c8
+
+After this source-audit snapshot, Tall added a Rust adaptation of the native
+graphics pipeline deserializer documented by ProjectLeonida/mandy PR #1592
+(source commit `817b4be0b9dbea4045a0a07470bd01f109fe3d67`). It is in
+`crates/victory-gpu/src/pipeline/native_pso.rs` and uses the existing Tall
+shader translation and D3D12 host-pipeline path.
+
+The implementation now maps the 0x108-byte Xbox descriptor, decodes the
+measured state-B/input-layout format, examines all seven stage blocks, resolves
+the embedded 0x43/HASH identities, and supports an additional exact-native-code
+identity fallback. `apps/victory/src/native_pso.rs` prepares the source catalog
+from the user's local `shaders.rpf`; the DXBC containers and both catalog
+sidecars are kept under the configured cache directory. This follow-up changes
+the original audit's earlier “not ported” status for this one feature only.
+It does not port Mandy's Vulkan backend or bundle game data. State blob A and
+unsupported graphics shader stages remain conservative/unsupported.
+
+See [graphics-pso-native.md](graphics-pso-native.md) and
+[mandy-attribution.md](mandy-attribution.md) for the implementation boundary
+and provenance.
+
 ## Executive findings
 
 Tall VIctory already has a substantial console-GFX10-to-host-DXIL implementation: container discovery, instruction decode, IR and control-flow analysis, IO raising, resource tracking, shader lowering, translation caching, descriptor binding, and D3D12 graphics/compute/mesh pipeline creation. It also has sophisticated Wave64-on-Wave32 handling, split-LDS synchronization, asynchronous PSO workers, pipeline reuse and warming.
