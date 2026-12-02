@@ -857,11 +857,13 @@ mod recent_texture_registry_tests {
             (0x3000usize, 1_000u64),
             (0x4000usize, 1_001u64),
         ]);
-        assert_eq!(prune_recent_entries(&mut recent, 2_001), 2);
-        assert_eq!(recent, VecDeque::from([(0x3000, 1_000), (0x4000, 1_001)]));
+        // At 2,001 ms, timestamps below 1,001 ms are older than the
+        // one-second retention window; the 1,001 ms entry is still fresh.
+        assert_eq!(prune_recent_entries(&mut recent, 2_001), 3);
+        assert_eq!(recent, VecDeque::from([(0x4000, 1_001)]));
         assert_eq!(prune_recent_entries(&mut recent, 2_001), 0);
         assert_eq!(prune_recent_entries(&mut recent, 2_002), 1);
-        assert_eq!(recent, VecDeque::from([(0x4000, 1_001)]));
+        assert!(recent.is_empty());
     }
 }
 
