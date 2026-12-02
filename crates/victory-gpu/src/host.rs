@@ -842,6 +842,16 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::pipeline::trim_library();
+    let released_shaders = crate::pipeline::trim_unused_shaders();
+    if released_shaders[0] != 0 {
+        tracing::debug!(
+            containers = released_shaders[0],
+            container_mib = released_shaders[1] >> 20,
+            translations = released_shaders[2],
+            translated_mib = released_shaders[3] >> 20,
+            "released unused process-wide shader cache entries"
+        );
+    }
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
