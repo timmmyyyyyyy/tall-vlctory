@@ -425,15 +425,27 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
+        // Avoid boxing an iterator for every planned GPU step. This is
+        // the per-item hot loop of the submission planner; both iterator
+        // forms are traversed directly without a heap allocation.
+        {
+            let mut consider = |k: usize| {
+                let (j, at): (usize, u32) = out[k];
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    return;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
             };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
+            if writes {
+                for k in 0..out.len() {
+                    consider(k);
+                }
+            } else {
+                for k in copies.iter().copied() {
+                    consider(k);
+                }
             }
         }
         if writes {

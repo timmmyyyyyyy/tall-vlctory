@@ -123,6 +123,13 @@ impl CodeViewInfo {
 /// Upper bound on TLS callbacks we are willing to walk (defends against garbage).
 const MAX_TLS_CALLBACKS: usize = 1024;
 
+/// Reserve vector capacity before accepting entries derived from an untrusted
+/// PE table. A malformed or unusually large image must return an error rather
+/// than aborting the process on allocation failure.
+fn reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<(), PeError> {
+    values.try_reserve(additional).map_err(|_| PeError::OutOfMemory)
+}
+
 impl ImageInfo {
     /// Parses a complete PE32+ x86-64 image from its file bytes.
     pub fn parse(data: &[u8]) -> Result<Self, PeError> {
@@ -144,18 +151,19 @@ impl ImageInfo {
             )));
         }
 
-        let sections: Vec<SectionInfo> = file
-            .section_table()
-            .iter()
-            .map(|s| SectionInfo {
+        let section_table = file.section_table();
+        let mut sections = Vec::new();
+        reserve(&mut sections, section_table.len())?;
+        for s in section_table.iter() {
+            sections.push(SectionInfo {
                 name: String::from_utf8_lossy(s.raw_name()).into_owned(),
                 rva: s.virtual_address.get(LE),
                 virtual_size: s.virtual_size.get(LE),
                 file_offset: s.pointer_to_raw_data.get(LE),
                 file_size: s.size_of_raw_data.get(LE),
                 characteristics: s.characteristics.get(LE).0,
-            })
-            .collect();
+            });
+        }
 
         // Validate both the mapped image ranges and their raw file backing
         // before any loader code forms pointers from section RVAs.
@@ -226,17 +234,22 @@ impl ImageInfo {
         }
 
         let imports = match file.import_table()? {
-            Some(table) => parse_imports(&table, opt.size_of_image())?,
+            Some(table) => parse_imports(&table, opt.size_of_image(), &sections)?,
             None => Vec::new(),
         };
-        let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
+        let delay_imports = parse_delay_imports(&file, opt.size_of_image(), &sections)?;
         let exports = parse_exports(&file, opt.image_base(), opt.size_of_image())?;
         let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image(), &sections)?;
-        let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
-            pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
-            guid: cv.guid(),
-            age: cv.age(),
-        });
+        let codeview = file
+            .pdb_info()?
+            .map(|cv| -> Result<CodeViewInfo, PeError> {
+                Ok(CodeViewInfo {
+                    pdb_path: utf8(cv.path())?,
+                    guid: cv.guid(),
+                    age: cv.age(),
+                })
+            })
+            .transpose()?;
 
         Ok(ImageInfo {
             machine,
@@ -304,23 +317,65 @@ fn has_flag(value: u16, flag: u16) -> bool {
     value & flag != 0
 }
 
-fn utf8(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+pub(crate) fn utf8(bytes: &[u8]) -> Result<String, PeError> {
+    // Match String::from_utf8_lossy, but make each growth fallible so a PE
+    // containing large names cannot abort the host on allocation failure.
+    let mut output = String::new();
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                output.try_reserve(valid.len()).map_err(|_| PeError::OutOfMemory)?;
+                output.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid_len = error.valid_up_to();
+                let valid = std::str::from_utf8(&remaining[..valid_len])
+                    .expect("UTF-8 validator returned a valid prefix");
+                output.try_reserve(valid.len()).map_err(|_| PeError::OutOfMemory)?;
+                output.push_str(valid);
+                output.try_reserve('\u{FFFD}'.len_utf8()).map_err(|_| PeError::OutOfMemory)?;
+                output.push('\u{FFFD}');
+                let invalid_len = error
+                    .error_len()
+                    .unwrap_or(remaining.len() - valid_len);
+                remaining = &remaining[valid_len + invalid_len..];
+            }
+        }
+    }
+    Ok(output)
 }
 
-fn convert_import(import: Import<'_>) -> ImportSymbol {
-    match import {
+fn convert_import(import: Import<'_>) -> Result<ImportSymbol, PeError> {
+    Ok(match import {
         Import::Ordinal(o) => ImportSymbol::Ordinal(o),
         Import::Name(hint, name) => ImportSymbol::Name {
             hint,
-            name: utf8(name),
+            name: utf8(name)?,
         },
-    }
+    })
+}
+
+fn forwarder(library: &[u8], symbol: String) -> Result<String, PeError> {
+    let library = utf8(library)?;
+    let mut result = String::new();
+    let capacity = library
+        .len()
+        .checked_add(1)
+        .and_then(|len| len.checked_add(symbol.len()))
+        .ok_or(PeError::OutOfMemory)?;
+    result.try_reserve_exact(capacity).map_err(|_| PeError::OutOfMemory)?;
+    result.push_str(&library);
+    result.push('.');
+    result.push_str(&symbol);
+    Ok(result)
 }
 
 fn parse_imports(
     table: &ImportTable<'_>,
     size_of_image: u32,
+    sections: &[SectionInfo],
 ) -> Result<Vec<ImportModule>, PeError> {
     let mut modules = Vec::new();
     let mut descriptors = table.descriptors()?;
@@ -331,12 +386,18 @@ fn parse_imports(
             0 => iat_rva,
             rva => rva,
         };
-        modules.push(ImportModule {
-            dll: utf8(table.name(desc.name.get(LE))?),
-            entries: entries(table.thunks(int_rva)?, iat_rva, size_of_image, |t| {
-                table.import::<ImageNtHeaders64>(t)
-            })?,
-        });
+        let module = ImportModule {
+            dll: utf8(table.name(desc.name.get(LE))?)?,
+            entries: entries(
+                table.thunks(int_rva)?,
+                iat_rva,
+                size_of_image,
+                sections,
+                |t| table.import::<ImageNtHeaders64>(t),
+            )?,
+        };
+        reserve(&mut modules, 1)?;
+        modules.push(module);
     }
     Ok(modules)
 }
@@ -344,6 +405,7 @@ fn parse_imports(
 fn parse_delay_imports(
     file: &PeFile64<'_>,
     size_of_image: u32,
+    sections: &[SectionInfo],
 ) -> Result<Vec<ImportModule>, PeError> {
     let Some(table) = file.delay_load_import_table()? else {
         return Ok(Vec::new());
@@ -351,40 +413,72 @@ fn parse_delay_imports(
     let mut modules = Vec::new();
     let mut descriptors = table.descriptors()?;
     while let Some(desc) = descriptors.next()? {
-        modules.push(ImportModule {
-            dll: utf8(table.name(desc.dll_name_rva.get(LE))?),
+        let module = ImportModule {
+            dll: utf8(table.name(desc.dll_name_rva.get(LE))?)?,
             entries: entries(
                 table.thunks(desc.import_name_table_rva.get(LE))?,
                 desc.import_address_table_rva.get(LE),
                 size_of_image,
+                sections,
                 |t| table.import::<ImageNtHeaders64>(t),
             )?,
-        });
+        };
+        reserve(&mut modules, 1)?;
+        modules.push(module);
     }
     Ok(modules)
 }
 
+/// Checks that one 8-byte IAT slot is aligned and wholly backed by a
+/// mapped section. The loader later writes a `u64` through this address;
+/// checking only SizeOfImage would also accept DOS/NT headers and gaps.
+fn checked_iat_slot_rva(
+    iat_rva: u32,
+    index: usize,
+    size_of_image: u32,
+    sections: &[SectionInfo],
+) -> Option<u32> {
+    if iat_rva == 0 || !iat_rva.is_multiple_of(8) {
+        return None;
+    }
+    let offset = u32::try_from(index).ok()?.checked_mul(8)?;
+    let rva = iat_rva.checked_add(offset)?;
+    if !image_range_fits(rva, 8, size_of_image) {
+        return None;
+    }
+    sections.iter().any(|section| {
+        let span = section.virtual_size.max(section.file_size);
+        rva.checked_sub(section.rva)
+            .and_then(|within| within.checked_add(8))
+            .is_some_and(|end| end <= span)
+    }).then_some(rva)
+}
+
 /// Pairs each name-table entry with its IAT slot. The IAT RVA is not checked
-/// by `object`, so every slot is checked to lie inside the image here.
+/// by `object`, so every slot is checked to be an aligned, mapped 8-byte range.
 fn entries<'data>(
     mut thunks: ImportThunkList<'data>,
     iat_rva: u32,
     size_of_image: u32,
+    sections: &[SectionInfo],
     import: impl Fn(pe::ImageThunkData64) -> object::read::Result<Import<'data>>,
 ) -> Result<Vec<ImportEntry>, PeError> {
     let mut entries = Vec::new();
     while let Some(thunk) = thunks.next::<ImageNtHeaders64>()? {
-        let iat_slot_rva = u32::try_from(entries.len() * 8)
-            .ok()
-            .and_then(|offset| iat_rva.checked_add(offset))
-            .filter(|&rva| rva.checked_add(8).is_some_and(|end| end <= size_of_image))
-            .ok_or_else(|| {
-                PeError::Malformed(format!("IAT at {iat_rva:#x} runs outside the image"))
-            })?;
-        entries.push(ImportEntry {
-            symbol: convert_import(import(thunk)?),
-            iat_slot_rva,
-        });
+        let iat_slot_rva = checked_iat_slot_rva(
+            iat_rva,
+            entries.len(),
+            size_of_image,
+            sections,
+        )
+        .ok_or_else(|| {
+            PeError::Malformed(format!(
+                "IAT at {iat_rva:#x} has an unaligned or unmapped slot"
+            ))
+        })?;
+        let symbol = convert_import(import(thunk)?)?;
+        reserve(&mut entries, 1)?;
+        entries.push(ImportEntry { symbol, iat_slot_rva });
     }
     Ok(entries)
 }
@@ -415,41 +509,39 @@ fn parse_exports(
     // The PE-specific table keeps one name per address-table slot, so two
     // names sharing an ordinal lose all but the last one. The generic
     // iterator yields every name, then the ordinal-only entries.
-    file.exports()
+    let mut exports = Vec::new();
+    for entry in file
+        .exports()
         .map_err(|e| PeError::Malformed(format!("export table: {e}")))?
-        .map(|e| {
-            let e = e.map_err(|e| PeError::Malformed(format!("export: {e}")))?;
-            let ordinal = match e.flags() {
-                ExportFlags::Pe { ordinal } => ordinal.0,
-                _ => 0,
-            };
-            let name = match e.name() {
-                NameOrOrdinal::Name(name) => Some(utf8(name)),
-                NameOrOrdinal::Ordinal(_) => None,
-            };
-            let (rva, forward) = match e.target() {
-                // The generic iterator adds the image base to an address.
-                ReadTarget::Address { address } => {
-                    let rva = export_address_to_rva(address, image_base, size_of_image)?;
-                    (Some(rva), None)
-                }
-                ReadTarget::Reexport { library, name } => {
-                    let symbol = match name {
-                        NameOrOrdinal::Name(name) => utf8(name),
-                        NameOrOrdinal::Ordinal(ordinal) => format!("#{ordinal}"),
-                    };
-                    (None, Some(format!("{}.{}", utf8(library), symbol)))
-                }
-                _ => (None, None),
-            };
-            Ok(ExportInfo {
-                name,
-                ordinal,
-                rva,
-                forward,
-            })
-        })
-        .collect()
+    {
+        let e = entry.map_err(|e| PeError::Malformed(format!("export: {e}")))?;
+        let ordinal = match e.flags() {
+            ExportFlags::Pe { ordinal } => ordinal.0,
+            _ => 0,
+        };
+        let name = match e.name() {
+            NameOrOrdinal::Name(name) => Some(utf8(name)?),
+            NameOrOrdinal::Ordinal(_) => None,
+        };
+        let (rva, forward) = match e.target() {
+            // The generic iterator adds the image base to an address.
+            ReadTarget::Address { address } => {
+                let rva = export_address_to_rva(address, image_base, size_of_image)?;
+                (Some(rva), None)
+            }
+            ReadTarget::Reexport { library, name } => {
+                let symbol = match name {
+                    NameOrOrdinal::Name(name) => utf8(name)?,
+                    NameOrOrdinal::Ordinal(ordinal) => format!("#{ordinal}"),
+                };
+                (None, Some(forwarder(library, symbol)?))
+            }
+            _ => (None, None),
+        };
+        reserve(&mut exports, 1)?;
+        exports.push(ExportInfo { name, ordinal, rva, forward });
+    }
+    Ok(exports)
 }
 
 fn image_range_fits(rva: u32, len: u32, size_of_image: u32) -> bool {
@@ -613,6 +705,7 @@ fn parse_tls_callbacks(
                 "TLS callback RVA {callback_rva:#x} is not in an executable section"
             )));
         }
+        reserve(&mut callbacks, 1)?;
         callbacks.push(callback_rva);
     }
     Err(PeError::Malformed(
@@ -645,6 +738,21 @@ fn va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Result<u32, PeErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_conversion_preserves_lossy_replacement_without_infallible_growth() {
+        assert_eq!(utf8(b"ascii").unwrap(), "ascii");
+        assert_eq!(utf8("héllo".as_bytes()).unwrap(), "héllo");
+        assert_eq!(utf8(&[b'a', 0xff, b'b']).unwrap(), "a\u{FFFD}b");
+        assert_eq!(utf8(&[0xf0, 0x9f]).unwrap(), "\u{FFFD}");
+    }
+
+    #[test]
+    fn vector_reservations_fail_gracefully_for_unrepresentable_capacity() {
+        let mut values = Vec::<u8>::new();
+        assert!(matches!(reserve(&mut values, usize::MAX), Err(PeError::OutOfMemory)));
+        assert!(values.is_empty());
+    }
 
     /// The test binary itself is a real MSVC-linked PE32+ image.
     fn own_image() -> Vec<u8> {
@@ -812,20 +920,47 @@ mod tests {
     }
 
     #[test]
-    fn rejects_iat_outside_image() {
-        let mut data = own_image();
-        let dd = layout::data_directory_offset(&data, dir::IMPORT).unwrap();
-        let import_rva = layout::read_u32(&data, dd).unwrap();
-        let desc = ImageInfo::parse(&data)
+    fn iat_slots_must_be_aligned_and_backed_by_a_mapped_section() {
+        let sections = [
+            SectionInfo {
+                name: ".text".into(),
+                rva: 0x1000,
+                virtual_size: 0x200,
+                file_offset: 0x200,
+                file_size: 0x800,
+                characteristics: 0x6000_0020,
+            },
+        ];
+        assert_eq!(checked_iat_slot_rva(0x1010, 0, 0x3000, &sections), Some(0x1010));
+        assert_eq!(checked_iat_slot_rva(0x1010, 1, 0x3000, &sections), Some(0x1018));
+        assert_eq!(checked_iat_slot_rva(0, 0, 0x3000, &sections), None);
+        assert_eq!(checked_iat_slot_rva(0x1011, 0, 0x3000, &sections), None);
+        assert_eq!(checked_iat_slot_rva(0x0800, 0, 0x3000, &sections), None);
+        assert_eq!(checked_iat_slot_rva(0x1ff8, 0, 0x3000, &sections), None);
+        assert_eq!(checked_iat_slot_rva(0x1010, usize::MAX, 0x3000, &sections), None);
+    }
+
+    #[test]
+    fn rejects_iat_outside_image_headers_and_unaligned_ranges() {
+        let original = own_image();
+        let dd = layout::data_directory_offset(&original, dir::IMPORT).unwrap();
+        let import_rva = layout::read_u32(&original, dd).unwrap();
+        let desc = ImageInfo::parse(&original)
             .unwrap()
             .rva_to_file_offset(import_rva)
             .unwrap() as usize;
-        // First descriptor's FirstThunk, at the 4 GiB limit: used to overflow.
-        data[desc + 16..desc + 20].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
-        assert!(matches!(
-            ImageInfo::parse(&data),
-            Err(PeError::Malformed(_))
-        ));
+        let first_thunk = layout::read_u32(&original, desc + 16).unwrap();
+
+        // The IAT cannot be placed in the DOS/NT headers, outside the image,
+        // or at a byte address where write_volatile::<u64> would be unaligned.
+        for invalid in [0, 0x800, 0xFFFF_FFF8, first_thunk + 1] {
+            let mut data = original.clone();
+            data[desc + 16..desc + 20].copy_from_slice(&invalid.to_le_bytes());
+            assert!(
+                matches!(ImageInfo::parse(&data), Err(PeError::Malformed(_))),
+                "IAT RVA {invalid:#x} was accepted"
+            );
+        }
     }
     /// A minimal PE32+ image: one section at RVA 0x1000 holding `body`, with
     /// the export directory (RVA 0x1000, 0x80 bytes) pointing at it.

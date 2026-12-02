@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
@@ -63,10 +63,19 @@ impl FileScan {
             self.detail(format_args!("skipping large file {} ({size} bytes)", path.display()));
             return None;
         }
-        match fs::read(path) {
-            Ok(data) => {
+        match fs::File::open(path).and_then(|file| read_bounded(file, self.limit)) {
+            Ok(Some(data)) => {
                 self.files_read += 1;
                 Some(data)
+            }
+            Ok(None) => {
+                self.over_limit += 1;
+                self.detail(format_args!(
+                    "skipping file that grew beyond the {} byte limit while reading {}",
+                    self.limit,
+                    path.display()
+                ));
+                None
             }
             Err(error) => {
                 self.read_errors += 1;
@@ -83,6 +92,14 @@ impl FileScan {
             tracing::debug!("{message}");
         }
     }
+}
+
+/// Reads at most one byte beyond the configured limit. Metadata is only
+/// a preflight: the file can grow between the metadata query and this read.
+fn read_bounded(mut file: impl Read, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    file.by_ref().take(limit.saturating_add(1)).read_to_end(&mut data)?;
+    Ok((u64::try_from(data.len()).unwrap_or(u64::MAX) <= limit).then_some(data))
 }
 
 impl fmt::Display for FileScan {
@@ -113,6 +130,15 @@ mod tests {
         let text = scan.to_string();
         println!("{text}");
         text
+    }
+
+    #[test]
+    fn a_file_that_grows_after_metadata_is_still_bounded() {
+        let exact = read_bounded(std::io::Cursor::new(b"1234"), 4).unwrap();
+        assert_eq!(exact.as_deref(), Some(&b"1234"[..]));
+
+        let grown = read_bounded(std::io::Cursor::new(b"123456789"), 4).unwrap();
+        assert!(grown.is_none());
     }
 
     #[test]
