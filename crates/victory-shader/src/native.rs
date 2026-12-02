@@ -602,6 +602,17 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
+/// Grows a decompression buffer without turning an untrusted package's
+/// declared output size into a process-aborting allocation failure.
+fn grow_zeroed(out: &mut Vec<u8>, len: usize) -> Option<()> {
+    if len < out.len() {
+        return None;
+    }
+    out.try_reserve_exact(len - out.len()).ok()?;
+    out.resize(len, 0);
+    Some(())
+}
+
 /// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
 /// truncated, corrupt, under-filled, or oversized streams without eagerly
 /// allocating the full declared size up front.
@@ -629,7 +640,7 @@ fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
             } else {
                 out.len().saturating_mul(2).min(expected)
             };
-            out.resize(next_len, 0);
+            grow_zeroed(&mut out, next_len)?;
         }
         let status = state
             .decompress(
@@ -1284,6 +1295,15 @@ mod tests {
         let at = FSSM_HEADER + slot(HwStage::Ls);
         bad_record[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&bad_record))])).is_err());
+    }
+
+    #[test]
+    fn decompression_growth_is_zeroed_and_fails_fallibly() {
+        let mut output = Vec::new();
+        assert_eq!(grow_zeroed(&mut output, 4), Some(()));
+        assert_eq!(output, [0; 4]);
+        assert_eq!(grow_zeroed(&mut output, 2), None);
+        assert_eq!(grow_zeroed(&mut output, usize::MAX), None);
     }
 
     #[test]
