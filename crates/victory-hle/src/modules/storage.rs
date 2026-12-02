@@ -97,23 +97,65 @@ fn add_used_bytes(used: u64, bytes: u64, path: &Path) -> Result<u64, (PathBuf, i
     })
 }
 
+/// Whether an entry is a reparse point (Windows) or symbolic link
+/// (other hosts). Quota scans count the link itself but never walk its
+/// target, which may be outside the storage root or form a directory cycle.
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Recursively totals storage without following links/reparse points.
+/// An explicit worklist avoids consuming the call stack for deep trees.
 fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
-    let at_dir = |error| (dir.to_owned(), error);
+    // read_dir follows its root even though the traversal below rejects
+    // linked descendants. Validate the root itself before opening it.
+    let metadata =
+        std::fs::symlink_metadata(dir).map_err(|error| (dir.to_owned(), error))?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return Err((
+            dir.to_owned(),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "persistent storage root is not a real directory",
+            ),
+        ));
+    }
+
+    let mut pending = Vec::new();
+    pending
+        .try_reserve_exact(1)
+        .map_err(|error| (dir.to_owned(), io::Error::other(error)))?;
+    pending.push(dir.to_owned());
     let mut used = 0;
-    for entry in std::fs::read_dir(dir).map_err(at_dir)? {
-        let entry = entry.map_err(at_dir)?;
-        let path = entry.path();
-        // Do not follow directory symlinks: a title can otherwise make the
-        // quota walk escape this storage root or recurse through a cycle.
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| (path.clone(), error))?;
-        let bytes = if metadata.file_type().is_symlink() {
-            metadata.len()
-        } else if metadata.is_dir() {
-            used_bytes(&path)?
-        } else {
-            metadata.len()
-        };
-        used = add_used_bytes(used, bytes, &path)?;
+    while let Some(directory) = pending.pop() {
+        let at_dir = |error| (directory.clone(), error);
+        for entry in std::fs::read_dir(&directory).map_err(at_dir)? {
+            let entry = entry.map_err(at_dir)?;
+            let path = entry.path();
+            // DirEntry::metadata follows symlinks. Inspect the entry itself
+            // before deciding whether it is safe to descend into it.
+            let metadata =
+                std::fs::symlink_metadata(&path).map_err(|error| (path.clone(), error))?;
+            if metadata.is_dir() && !is_reparse_point(&metadata) {
+                pending
+                    .try_reserve(1)
+                    .map_err(|error| (directory.clone(), io::Error::other(error)))?;
+                used = add_used_bytes(used, 0, &path)?;
+                pending.push(path);
+            } else {
+                used = add_used_bytes(used, metadata.len(), &path)?;
+            }
+        }
     }
     Ok(used)
 }
@@ -172,10 +214,16 @@ extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: granted when the quota has room, else declined.
+/// A prompt can be granted only for bytes the title can write now, after
+/// both the storage quota and the host volume's free space are accounted for.
+fn has_writable_space(info: SpaceInfo, bytes: u64) -> bool {
+    bytes <= info.available_free
+}
+
+/// There is nobody to ask: grant only when the requested bytes are writable now.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
     let hr = match space() {
-        Ok(info) if bytes <= info.total_free => S_OK,
+        Ok(info) if has_writable_space(info, bytes) => S_OK,
         Ok(_) => E_ABORT,
         Err(hr) => hr,
     };
@@ -212,6 +260,19 @@ mod tests {
     }
 
     #[test]
+    fn prompt_requires_host_disk_space_as_well_as_quota_space() {
+        let info = SpaceInfo {
+            available_free: 128,
+            total_free: 1024,
+            used: 0,
+            total: 1024,
+        };
+        assert!(has_writable_space(info, 128));
+        assert!(!has_writable_space(info, 129));
+        assert!(!has_writable_space(info, 1024));
+    }
+
+    #[test]
     fn empty_storage_uses_zero_bytes() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(used_bytes(dir.path()).unwrap(), 0);
@@ -227,22 +288,67 @@ mod tests {
         assert_eq!(used_bytes(dir.path()).unwrap(), 8);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn does_not_follow_directory_symlinks_outside_storage() {
+    fn storage_quota_does_not_follow_a_linked_root_directory() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
         use std::os::windows::fs::symlink_dir;
 
-        let storage = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("outside.dat"), [0u8; 4096]).unwrap();
-        let link = storage.path().join("external");
-        if let Err(error) = symlink_dir(outside.path(), &link) {
-            eprintln!("skipping symlink assertion; directory symlink unavailable: {error}");
-            return;
+        std::fs::write(outside.path().join("external.dat"), [0u8; 4096]).unwrap();
+        let linked = root.path().join("storage");
+        if let Err(error) = symlink_dir(outside.path(), &linked) {
+            #[cfg(windows)]
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked storage root fixture: {error}");
         }
 
-        let link_size = std::fs::symlink_metadata(&link).unwrap().len();
-        assert_eq!(used_bytes(storage.path()).unwrap(), link_size);
+        let (path, error) = used_bytes(&linked).unwrap_err();
+        assert_eq!(path, linked);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn storage_quota_does_not_follow_directory_links_or_cycles() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("local.dat"), b"1234567").unwrap();
+        std::fs::write(outside.path().join("external.dat"), [0u8; 4096]).unwrap();
+
+        let external_link = root.path().join("external");
+        if let Err(error) = symlink_dir(outside.path(), &external_link) {
+            // Windows runners without symbolic-link privilege cannot create
+            // this fixture; metadata handling remains covered by Windows CI.
+            #[cfg(windows)]
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create external directory-link fixture: {error}");
+        }
+
+        let cycle_link = root.path().join("cycle");
+        if let Err(error) = symlink_dir(root.path(), &cycle_link) {
+            #[cfg(windows)]
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create directory-cycle fixture: {error}");
+        }
+
+        let link_bytes = std::fs::symlink_metadata(&external_link).unwrap().len()
+            + std::fs::symlink_metadata(&cycle_link).unwrap().len();
+        assert_eq!(used_bytes(root.path()).unwrap(), 7 + link_bytes);
     }
 
     #[test]

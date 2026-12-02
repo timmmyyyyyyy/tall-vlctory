@@ -101,6 +101,8 @@ pub enum Error {
     Unsupported,
     /// A buffer is smaller than the layout or the rows need.
     TooSmall,
+    /// The host could not allocate the temporary copy-run table.
+    OutOfMemory,
 }
 
 /// One plane of a texture.
@@ -726,11 +728,13 @@ impl Layout {
                 let offset = self.column(m, x) as usize;
                 let at = x as usize * n;
                 if offset != first_tiled + (at - first_linear) {
+                    reserve_runs(&mut runs, 1)?;
                     runs.push((first_tiled, first_linear, at - first_linear));
                     first_tiled = offset;
                     first_linear = at;
                 }
             }
+            reserve_runs(&mut runs, 1)?;
             runs.push((first_tiled, first_linear, bytes - first_linear));
         }
         // A mip can end partway through the last run. Check the other runs
@@ -768,6 +772,14 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+/// Reserve run metadata before pushing entries derived from texture extents.
+fn reserve_runs(
+    runs: &mut Vec<(usize, usize, usize)>,
+    additional: usize,
+) -> Result<(), Error> {
+    runs.try_reserve(additional).map_err(|_| Error::OutOfMemory)
 }
 
 fn copy_run<const DETILE: bool>(
@@ -954,6 +966,13 @@ mod tests {
             samples: 1,
             swizzle,
         }
+    }
+
+    #[test]
+    fn run_metadata_allocation_failure_is_reported() {
+        let mut runs = Vec::<(usize, usize, usize)>::new();
+        assert_eq!(reserve_runs(&mut runs, usize::MAX), Err(Error::OutOfMemory));
+        assert!(runs.is_empty());
     }
 
     #[test]

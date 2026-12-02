@@ -94,7 +94,18 @@ fn root_wide(root: &Path) -> Vec<u16> {
     };
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
     let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
+    // Keep an extended-length drive root's trailing separator. Unlike a
+    // normal drive root (three UTF-16 units), its "\\\\?\\C:\\" spelling
+    // is longer than three units and must not collapse to "\\\\?\\C:".
+    let extended_drive_root = wide.starts_with(&VERBATIM)
+        && wide.len() == VERBATIM.len() + 3
+        && u8::try_from(wide[VERBATIM.len()]).is_ok_and(|letter| letter.is_ascii_alphabetic())
+        && wide[VERBATIM.len() + 1] == u16::from(b':')
+        && SEPARATORS.contains(&wide[VERBATIM.len() + 2]);
+    while wide.len() > 3
+        && !extended_drive_root
+        && wide.last().is_some_and(|c| SEPARATORS.contains(c))
+    {
         wide.pop();
     }
     wide
@@ -102,16 +113,38 @@ fn root_wide(root: &Path) -> Vec<u16> {
 
 const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
 const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
-const VERBATIM_UNC: [u16; 8] = [
-    b'\\' as u16,
-    b'\\' as u16,
-    b'?' as u16,
-    b'\\' as u16,
-    b'U' as u16,
-    b'N' as u16,
-    b'C' as u16,
-    b'\\' as u16,
-];
+
+/// Normalize the title's path components without allowing `..` to
+/// escape the mounted drive. Keep the caller's separator style for ordinary
+/// paths; verbatim paths always use backslashes.
+fn normalized_tail(tail: &[u16], separator: u16) -> Vec<u16> {
+    let rooted = tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    let trailing = tail.last().is_some_and(|c| SEPARATORS.contains(c));
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    let mut out = Vec::new();
+    if rooted {
+        out.push(separator);
+    }
+    for part in parts {
+        if !out.is_empty() && out.last() != Some(&separator) {
+            out.push(separator);
+        }
+        out.extend_from_slice(part);
+    }
+    if trailing && !out.is_empty() && out.last() != Some(&separator) {
+        out.push(separator);
+    }
+    out
+}
 
 /// Host paths from this length on take the `\\?\` form, which lifts the
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
@@ -132,23 +165,21 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     } else {
         [&VERBATIM[..], root].concat()
     };
+    let drive_root = out.starts_with(&VERBATIM)
+        && out.len() == VERBATIM.len() + 3
+        && u8::try_from(out[VERBATIM.len()]).is_ok_and(|letter| letter.is_ascii_alphabetic())
+        && out[VERBATIM.len() + 1] == u16::from(b':')
+        && out[VERBATIM.len() + 2] == backslash;
     while out.last() == Some(&backslash) {
         out.pop();
     }
-    let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
-        match part {
-            [] => {}
-            [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
-        }
-    }
-    for part in parts {
+    let mut tail = normalized_tail(tail, backslash);
+    if tail.is_empty() && drive_root {
         out.push(backslash);
-        out.extend_from_slice(part);
+    } else if !tail.is_empty() && tail[0] != backslash {
+        tail.insert(0, backslash);
     }
+    out.extend(tail);
     out
 }
 
@@ -170,26 +201,30 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
-    // Normalize every mounted-drive path, not just extended-length paths.
-    // Otherwise a short `X:\\..\\outside` path is handed to Win32 as
-    // `root\\..\\outside`, allowing it to escape the virtual drive.
-    let long = prefix.is_empty() && root.len().saturating_add(tail.len()) >= LONG;
-    let mut out = verbatim(root, tail);
-    if prefix.is_empty() && !long && !root.starts_with(&VERBATIM) {
-        // `verbatim` adds `\\?\\` for normalization. Remove that prefix
-        // again for short ordinary paths, preserving UNC roots as `\\\\server`.
-        if out.starts_with(&VERBATIM_UNC) {
-            let mut normal = vec![b'\\' as u16; 2];
-            normal.extend_from_slice(&out[VERBATIM_UNC.len()..]);
-            out = normal;
-        } else if out.starts_with(&VERBATIM) {
-            out.drain(..VERBATIM.len());
-        }
-        // A configured drive root can itself be a volume root.
-        if out.last() == Some(&(b':' as u16)) {
-            out.push(b'\\' as u16);
-        }
+    // An already-verbatim input or root must be assembled as a single
+    // verbatim path. Concatenating the input prefix with a root that is
+    // itself verbatim produces "\\\\?\\\\?\\..." (and an already-verbatim
+    // input with a UNC root needs the "\\\\?\\UNC\\..." conversion).
+    if !prefix.is_empty() || root.starts_with(&VERBATIM) || root.len() + tail.len() >= LONG {
+        let mut out = verbatim(root, tail);
+        out.push(0);
+        return Some(out);
     }
+    let separator = tail
+        .iter()
+        .find(|c| SEPARATORS.contains(c))
+        .copied()
+        .unwrap_or(u16::from(b'\\'));
+    let normalized = normalized_tail(tail, separator);
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(root);
+    // `X:` and `X:name` are relative to the root. Normalize even short
+    // paths: otherwise Windows resolves `..` against the host's parent of
+    // the mounted folder, allowing a title to escape its virtual drive.
+    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
+        out.push(b'\\'.into());
+    }
+    out.extend(normalized);
     out.push(0);
     Some(out)
 }
@@ -849,16 +884,59 @@ mod tests {
             tr(format!("{letter}:/a/b.txt")),
             Some(format!("{root}/a/b.txt"))
         );
-        // Dot segments are resolved inside the virtual root for short paths
-        // too; a title cannot climb into the host folder's parent.
+        // Parent components must stop at the mounted root for ordinary and
+        // already-verbatim paths, not escape into the host's parent.
         assert_eq!(
-            tr(format!(r"{letter}:\one\..\..\outside.txt")),
-            Some(format!(r"{root}\outside.txt"))
+            tr(format!("{letter}:\\..\\outside")),
+            Some(format!("{root}\\outside"))
         );
         assert_eq!(
-            tr(format!(r"{letter}:..\..\outside.txt")),
-            Some(format!(r"{root}\outside.txt"))
+            tr(format!("{letter}:\\a\\..\\..\\outside")),
+            Some(format!("{root}\\outside"))
         );
+        assert_eq!(
+            tr(format!(r"\\?\{letter}:\..\outside")),
+            Some(format!(r"\\?\{root}\outside"))
+        );
+        assert_eq!(
+            tr(format!("{letter}:/../outside")),
+            Some(format!("{root}/outside"))
+        );
+        // An extended-length drive root must retain its trailing slash
+        // even when the title names the drive itself or normalizes back to it.
+        let drive_root = Path::new(r"\\?\C:\");
+        let drive_letter = mount(drive_root).unwrap();
+        assert_eq!(
+            tr(format!("{drive_letter}:")),
+            Some(r"\\?\C:\".to_owned())
+        );
+        assert_eq!(
+            tr(format!(r"\\?\{drive_letter}:")),
+            Some(r"\\?\C:\".to_owned())
+        );
+        assert_eq!(
+            tr(format!(r"\\?\{drive_letter}:\..")),
+            Some(r"\\?\C:\".to_owned())
+        );
+
+        // A verbatim title path must not duplicate a root that is already
+        // verbatim, and a verbatim path over a UNC mount must use UNC syntax.
+        let extended_root = Path::new(r"\\?\C:\virtual-root");
+        let extended_letter = mount(extended_root).unwrap();
+        let extended = format!(r"\\?\{extended_letter}:\a\b");
+        assert_eq!(
+            tr(extended),
+            Some(r"\\?\C:\virtual-root\a\b".to_owned())
+        );
+
+        let unc_root = Path::new(r"\\server\share\virtual-root");
+        let unc_letter = mount(unc_root).unwrap();
+        let unc = format!(r"\\?\{unc_letter}:\a\b");
+        assert_eq!(
+            tr(unc),
+            Some(r"\\?\UNC\server\share\virtual-root\a\b".to_owned())
+        );
+
         let lower = letter.to_ascii_lowercase();
         assert_eq!(tr(format!("{lower}:\\a")), Some(format!("{root}\\a")));
         assert_eq!(tr(format!("{letter}:")), Some(format!("{root}\\")));
