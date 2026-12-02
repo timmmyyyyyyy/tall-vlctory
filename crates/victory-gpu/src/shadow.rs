@@ -6809,9 +6809,12 @@ fn forget_loose_range(start: u64, len: u64) {
     if start >= end {
         return;
     }
-    let first = start.saturating_sub(LOOSE_MOST.load(Ordering::Relaxed));
     let gone = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        // Read the maximum while holding the same lock used by insertions:
+        // otherwise a concurrent long-window insert could publish a larger
+        // key span after this bound was sampled but before the map is locked.
+        let first = start.saturating_sub(LOOSE_MOST.load(Ordering::Relaxed));
         let range = (first, 0)..(end, 0);
         let count = map.range(range.clone()).count();
         let mut keys = Vec::new();
