@@ -1561,6 +1561,38 @@ mod pool_spawn_tests {
     }
 
     #[test]
+    fn pending_worker_creation_failure_is_returned_without_running_work() {
+        extern "system" fn provider(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let call = Arc::new(Call {
+            provider,
+            context: 0,
+            identity: 0,
+            done: Mutex::new(false),
+            finished: Condvar::new(),
+            _keepalive: None,
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let observed = ran.clone();
+        let error = spawn_pending_work(
+            call,
+            0,
+            0,
+            Some(Box::new(move || {
+                observed.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            })),
+            |_| Err(std::io::Error::other("simulated worker creation failure")),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn a_failed_worker_spawn_returns_the_task_for_inline_execution() {
         let pool = Pool {
             state: Mutex::new((VecDeque::new(), 0)),
