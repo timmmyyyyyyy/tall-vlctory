@@ -1290,8 +1290,9 @@ mod trace {
     fn note_asked(
         asked: &mut Vec<(u64, u64, u64, u64)>,
         item: (u64, u64, u64, u64),
+        most: usize,
     ) -> bool {
-        if asked.len() >= TRACE_ASKED_MOST || asked.try_reserve(1).is_err() {
+        if asked.len() >= most || asked.try_reserve(1).is_err() {
             return false;
         }
         asked.push(item);
@@ -1325,12 +1326,12 @@ mod trace {
         #[test]
         fn pending_size_observations_have_a_hard_limit() {
             let mut asked = Vec::new();
-            assert!(note_asked(&mut asked, (1, 2, 3, 4)));
-            assert!(note_asked(&mut asked, (2, 3, 4, 5)));
+            assert!(note_asked(&mut asked, (1, 2, 3, 4), 2));
+            assert!(note_asked(&mut asked, (2, 3, 4, 5), 2));
             assert_eq!(asked.len(), 2);
             // The production bound is large; exercise the fallible helper
             // with the same invariant by filling only up to the fixed cap.
-            assert!(!note_asked(&mut asked, (3, 4, 5, 6)));
+            assert!(!note_asked(&mut asked, (3, 4, 5, 6), 2));
         }
     }
 
@@ -1390,7 +1391,7 @@ mod trace {
                 let structure = u64::from(lo) | u64::from(hi) << 32;
                 let was = value(at);
                 self.say(format!("frame {frame} list {list:x}: asks mode {mode} of {structure:#x} to {at:#x}, there {was:#x}"));
-                if mode == 1 && !note_asked(&mut self.asked, (frame, at, structure, was)) {
+                if mode == 1 && !note_asked(&mut self.asked, (frame, at, structure, was), TRACE_ASKED_MOST) {
                     static WARNED: std::sync::Once = std::sync::Once::new();
                     WARNED.call_once(|| tracing::warn!("BVH trace: pending size observations reached their bounded capacity"));
                 }
