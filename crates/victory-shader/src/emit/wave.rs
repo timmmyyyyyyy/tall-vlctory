@@ -530,7 +530,7 @@ fn scalar_compare(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
                 };
                 Sym::K(u32::from(yes))
             }
-            (a, _) if a == Sym::Unknown => Sym::Unknown,
+            (Sym::Unknown, _) => Sym::Unknown,
             (a, _) => match op { "eq" | "ge" | "le" if a == Sym::K(0) => Sym::Unknown, _ => Sym::Unknown },
         };
     };
