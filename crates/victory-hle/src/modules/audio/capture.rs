@@ -8,7 +8,7 @@
 //! changes how the title's own waits behave.
 
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,29 @@ use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 
 const RATE: u32 = 48_000;
 const FRAME_BYTES: usize = 4;
+
+/// Convert a loopback QPC timestamp (100 ns units) to audio frames.
+/// A discontinuity that moves backwards is treated as the beginning of the
+/// recording rather than wrapping into an enormous silence interval.
+fn frames_at(qpc: u64, first: u64) -> u64 {
+    let ticks = u128::from(qpc.saturating_sub(first));
+    (ticks * u128::from(RATE) / 10_000_000).min(u128::from(u64::MAX)) as u64
+}
+
+/// Write silence with bounded temporary memory, even after a long suspend
+/// or capture discontinuity. The WAV header is patched separately.
+fn write_silence(file: &mut impl Write, frames: u64) -> io::Result<()> {
+    const ZEROES: [u8; 4096] = [0; 4096];
+    let mut bytes = frames
+        .checked_mul(FRAME_BYTES as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "silence interval is too large"))?;
+    while bytes != 0 {
+        let chunk = bytes.min(ZEROES.len() as u64) as usize;
+        file.write_all(&ZEROES[..chunk])?;
+        bytes -= chunk as u64;
+    }
+    Ok(())
+}
 
 /// Activation completes asynchronously; the recording thread polls for it.
 #[implement(IActivateAudioInterfaceCompletionHandler)]
@@ -93,7 +116,7 @@ pub fn child() -> bool {
 }
 
 fn header(frames: u64) -> [u8; 44] {
-    let data = u32::try_from(frames * FRAME_BYTES as u64).unwrap_or(u32::MAX - 36);
+    let data = u32::try_from(frames.saturating_mul(FRAME_BYTES as u64)).unwrap_or(u32::MAX - 36);
     let mut h = [0u8; 44];
     let fields: [(&[u8], usize); 11] = [
         (b"RIFF", 0),
@@ -113,6 +136,50 @@ fn header(frames: u64) -> [u8; 44] {
     }
     h[40..].copy_from_slice(&data.to_le_bytes());
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{frames_at, write_silence};
+    use std::io::{self, Write};
+
+    #[derive(Default)]
+    struct CountingWriter {
+        bytes: u64,
+        largest_write: usize,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(bytes.iter().all(|byte| *byte == 0));
+            self.bytes += bytes.len() as u64;
+            self.largest_write = self.largest_write.max(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn silence_is_streamed_in_fixed_size_chunks() {
+        let mut output = CountingWriter::default();
+        write_silence(&mut output, 1_000_000).unwrap();
+        assert_eq!(output.bytes, 4_000_000);
+        assert!(output.largest_write <= 4096);
+        assert!(write_silence(&mut output, 0).is_ok());
+    }
+
+    #[test]
+    fn timestamp_conversion_handles_backward_and_large_qpc_values() {
+        assert_eq!(frames_at(10_000_000, 0), 48_000);
+        assert_eq!(frames_at(50, 100), 0);
+        assert_eq!(
+            frames_at(u64::MAX, 0),
+            (u128::from(u64::MAX) * 48_000 / 10_000_000) as u64
+        );
+    }
 }
 
 fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -192,26 +259,28 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
                 // Where this packet belongs, from its time stamp (100 ns).
-                let at = (qpc - *first.get_or_insert(qpc)) * u64::from(RATE) / 10_000_000;
-                if at > written + u64::from(RATE / 500) {
+                let at = frames_at(qpc, *first.get_or_insert(qpc));
+                if at > written.saturating_add(u64::from(RATE / 500)) {
                     tracing::debug!(
-                        ms = (at - written) * 1000 / u64::from(RATE),
+                        ms = (at - written).saturating_mul(1000) / u64::from(RATE),
                         "audio capture: nothing played"
                     );
-                    let silence = vec![0u8; (at - written) as usize * FRAME_BYTES];
-                    file.write_all(&silence)?;
+                    write_silence(&mut file, at - written)?;
                     written = at;
                 }
-                let bytes = frames as usize * FRAME_BYTES;
+                let bytes = usize::try_from(frames)
+                    .ok()
+                    .and_then(|frames| frames.checked_mul(FRAME_BYTES))
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "capture packet is too large"))?;
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    file.write_all(&vec![0u8; bytes])?;
-                } else {
+                    write_silence(&mut file, u64::from(frames))?;
+                } else if bytes != 0 {
                     file.write_all(std::slice::from_raw_parts(data, bytes))?;
                 }
                 if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && written > 0 {
                     tracing::debug!("audio capture: discontinuity");
                 }
-                written += u64::from(frames);
+                written = written.saturating_add(u64::from(frames));
                 capture.ReleaseBuffer(frames)?;
             }
             if ended || patched.elapsed() >= Duration::from_secs(1) {
