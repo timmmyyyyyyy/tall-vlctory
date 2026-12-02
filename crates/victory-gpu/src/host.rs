@@ -41,6 +41,10 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    /// Device5 is required for native DXR acceleration-structure builds.
+    pub(crate) dxr_device: Option<ID3D12Device5>,
+    /// Numeric D3D12_RAYTRACING_TIER value reported by OPTIONS5 (0 if unavailable).
+    pub(crate) raytracing_tier: u32,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -1422,6 +1426,25 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // DXR is optional. Keep ordinary D3D12 operation available when the
+        // runtime or adapter does not expose Device5 / OPTIONS5.
+        let dxr_device = device.cast::<ID3D12Device5>().ok();
+        let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let options5_ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut options5).cast(),
+                size_of_val(&options5) as u32,
+            ).is_ok()
+        };
+        let raytracing_tier = if options5_ok { options5.RaytracingTier.0 } else { 0 };
+        let dxr_11 = dxr_device.is_some() && raytracing_tier >= D3D12_RAYTRACING_TIER_1_1.0;
+        tracing::info!(
+            tier = raytracing_tier,
+            device5 = dxr_device.is_some(),
+            dxr_1_1 = dxr_11,
+            "host D3D12 ray-tracing capability"
+        );
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -1623,6 +1646,8 @@ fn create() -> windows::core::Result<Host> {
         }
         let host = Host {
             device,
+            dxr_device,
+            raytracing_tier,
             queue,
             fence,
             submitted: Mutex::new(0),
@@ -1651,6 +1676,12 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// Whether the host supports the DXR 1.1 interfaces required by this fork.
+    pub(crate) fn native_dxr_11(&self) -> bool {
+        self.dxr_device.is_some()
+            && self.raytracing_tier >= D3D12_RAYTRACING_TIER_1_1.0
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
