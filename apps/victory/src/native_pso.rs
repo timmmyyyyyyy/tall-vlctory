@@ -161,6 +161,9 @@ fn stage_name(stage: HwStage) -> &'static str {
 
 /// DXIL program-kind values from the DXBC DXIL part header.
 fn dxil_stage_name(dxil: &[u8]) -> Option<&'static str> {
+    if dxil.get(8..12)? != b"DXIL" {
+        return None;
+    }
     let version = u32::from_le_bytes(dxil.get(..4)?.try_into().ok()?);
     let kind = (version >> 16) as u16;
     Some(match kind {
@@ -998,6 +1001,7 @@ mod tests {
     #[test]
     fn dxil_stage_kind_is_read_from_the_program_version_word() {
         let mut dxil = [0u8; 16];
+        dxil[8..12].copy_from_slice(b"DXIL");
         dxil[..4].copy_from_slice(&(13u32 << 16).to_le_bytes());
         assert_eq!(dxil_stage_name(&dxil), Some("ms"));
         dxil[..4].copy_from_slice(&(5u32 << 16).to_le_bytes());
