@@ -2192,16 +2192,18 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// Removes waits recorded by a list that was released without being reset
 /// or submitted. Keep this separate from the list COM release path so the
 /// final List::drop is the only place that invalidates its address key.
+fn forget_waits_from(waits: &mut Vec<(usize, ValueWait)>, who: usize) {
+    waits.retain(|&(list, _)| list != who);
+}
+
 fn forget_waits_for(who: usize) {
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != who);
+    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    forget_waits_from(&mut waits, who);
 }
 
 #[cfg(test)]
 mod released_list_wait_tests {
-    use super::{ValueWait, forget_waits_for};
+    use super::{ValueWait, forget_waits_from};
 
     #[test]
     fn releasing_a_list_removes_its_unsubmitted_wait_records() {
@@ -2210,10 +2212,10 @@ mod released_list_wait_tests {
             (0x2000, ValueWait { address: 4, comparison: 5, reference: 6, wide: true }),
             (0x1000, ValueWait { address: 7, comparison: 1, reference: 9, wide: false }),
         ];
-        waits.retain(|&(list, _)| list != 0x1000);
+        forget_waits_from(&mut waits, 0x1000);
+        assert_eq!(waits, [(0x2000, ValueWait { address: 4, comparison: 5, reference: 6, wide: true })]);
+        forget_waits_from(&mut waits, 0x1000);
         assert_eq!(waits.len(), 1);
-        assert_eq!(waits[0].0, 0x2000);
-        let _ = forget_waits_for;
     }
 }
 
