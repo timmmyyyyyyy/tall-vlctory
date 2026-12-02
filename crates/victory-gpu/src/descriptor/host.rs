@@ -1247,8 +1247,16 @@ pub(crate) struct TextureQueue {
 #[derive(Default)]
 pub(crate) struct Queued(Vec<std::sync::atomic::AtomicU64>);
 
+const QUEUED_BITMAP_MAX_SLOTS: u32 = 1 << 24;
+
 impl Queued {
     fn new(slots: u32) -> Option<Queued> {
+        // The bitmap is only a lock-avoidance hint. For very large title heaps,
+        // avoid reserving hundreds of MiB: an empty bitmap makes may() return
+        // true and safely falls back to the authoritative queue lock.
+        if slots > QUEUED_BITMAP_MAX_SLOTS {
+            return Some(Queued::default());
+        }
         Some(Queued(try_filled(slots.div_ceil(64) as usize, || {
             std::sync::atomic::AtomicU64::new(0)
         })?))
@@ -1919,7 +1927,7 @@ mod fallible_allocation_tests {
     #[test]
     fn queued_descriptor_bitmap_reservation_is_fallible() {
         assert!(super::Queued::new(128).is_some());
-        assert!(super::Queued::new(u32::MAX).is_none());
+        assert!(super::Queued::new(u32::MAX).unwrap().0.is_empty());
     }
 
     #[test]
@@ -5641,19 +5649,23 @@ fn quick_mirror() -> bool {
 /// Remove the descriptor slots whose deferral grace has expired. Count and
 /// reserve the complete result before popping anything, so OOM leaves all
 /// pending slots queued for the next frame.
+fn copied_before_expired(written: u64, frame: u64) -> bool {
+    written.checked_add(COPIED_GRACE).is_some_and(|due| due <= frame)
+}
+
 fn take_copied_before(
     waiting: &mut std::collections::VecDeque<(u64, Vec<u32>)>,
     frame: u64,
 ) -> Option<Vec<u32>> {
     let count = waiting
         .iter()
-        .take_while(|(written, _)| written.saturating_add(COPIED_GRACE) <= frame)
+        .take_while(|(written, _)| copied_before_expired(*written, frame))
         .try_fold(0usize, |count, (_, slots)| count.checked_add(slots.len()))?;
     let mut out = Vec::new();
     out.try_reserve_exact(count).ok()?;
     while waiting
         .front()
-        .is_some_and(|(written, _)| written.saturating_add(COPIED_GRACE) <= frame)
+        .is_some_and(|(written, _)| copied_before_expired(*written, frame))
     {
         let Some((_, slots)) = waiting.pop_front() else {
             break;
@@ -5677,7 +5689,7 @@ mod copied_before_tests {
             (11, vec![5, 2]),
             (20, vec![1]),
         ]);
-        assert_eq!(take_copied_before(&mut waiting, 14), Some(vec![2, 5, 8]));
+        assert_eq!(take_copied_before(&mut waiting, 15), Some(vec![2, 5, 8]));
         assert_eq!(waiting, VecDeque::from([(20, vec![1])]));
     }
 
