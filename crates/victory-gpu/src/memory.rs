@@ -109,16 +109,23 @@ const FAULTS: usize = 128;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
-/// Takes at most `limit` queued fault pages, preserving the remainder.
-fn take_fault_batch(pending: &mut VecDeque<u64>, limit: usize) -> Vec<u64> {
-    let mut batch = Vec::with_capacity(limit.min(pending.len()));
-    while batch.len() < limit {
+/// Takes at most `limit` queued fault pages without allocating. Faults are
+/// processed while memory may already be under pressure, so use a fixed-size
+/// stack batch and preserve every page that does not fit in this frame.
+fn take_fault_batch(
+    pending: &mut VecDeque<u64>,
+    limit: usize,
+) -> ([u64; FAULTS], usize) {
+    let mut batch = [0; FAULTS];
+    let mut count = 0;
+    while count < limit.min(FAULTS) {
         let Some(page) = pending.pop_front() else {
             break;
         };
-        batch.push(page);
+        batch[count] = page;
+        count += 1;
     }
-    batch
+    (batch, count)
 }
 
 /// What a draw or dispatch does with title memory by address.
@@ -327,7 +334,11 @@ impl Memory {
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
-            self.refused.insert(page);
+            // If the refusal cache cannot grow, leave the page uncached and
+            // retry later rather than aborting the renderer on host OOM.
+            if self.refused.try_reserve(1).is_ok() {
+                self.refused.insert(page);
+            }
             self.stats.unknown += 1;
         }
         ours
@@ -347,6 +358,13 @@ impl Memory {
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            return None;
+        }
+        // Keep the copy directory and its reverse lookup consistent if the
+        // title exhausts host memory while a new arena/view is registered.
+        if self.copies.try_reserve(1).is_err() || self.numbers.try_reserve(1).is_err() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("title memory by address: could not reserve copy bookkeeping; pages remain unavailable"));
             return None;
         }
         self.copies.push(shadow);
@@ -412,8 +430,12 @@ impl Memory {
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
-            self.hold(page, at, copy);
-            return true;
+            if self.hold(page, at, copy) {
+                return true;
+            }
+            // The slot still belongs to the pool; `pop` left its capacity.
+            self.free.push((copy, at));
+            return false;
         }
         if !self.another() {
             return false;
@@ -421,12 +443,22 @@ impl Memory {
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
-        true
+        if self.hold(page, at, copy) {
+            true
+        } else {
+            self.free.push((copy, at));
+            false
+        }
     }
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
+        let page_count = (ARENA / PAGE) as usize;
+        if !reserve_arena_bookkeeping(&mut self.arenas, &mut self.free, page_count) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("title memory by address: could not reserve arena bookkeeping; arena growth deferred"));
+            return false;
+        }
         // Until a shadow is registered, this arena is temporary. Any
         // failure drops its D3D12 shadow first and then releases the
         // committed CPU address range through the reservation guard.
@@ -450,10 +482,16 @@ impl Memory {
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
+    fn hold(&mut self, page: u64, at: usize, copy: usize) -> bool {
+        if self.pages.try_reserve(1).is_err() || self.order.try_reserve(1).is_err() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("title memory by address: could not reserve page bookkeeping; page remains available for retry"));
+            return false;
+        }
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        true
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -640,6 +678,13 @@ impl Memory {
         }
         let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
+            // The tracking entry and sweep order must both exist before any
+            // page owner is attached to this packed structure.
+            if self.packed.try_reserve(1).is_err() || self.packed_order.try_reserve(1).is_err() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("title memory by address: could not reserve packed-structure bookkeeping; tracking deferred"));
+                return;
+            }
             self.packed.insert(address, Packed { frame: self.frame, len, header });
             self.packed_order.push(address);
             for page in page..=last {
@@ -676,7 +721,10 @@ impl Memory {
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
+        if !self.hold(page, at, copy) {
+            self.free.push((copy, at));
+            return false;
+        }
         crate::watch::wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
@@ -758,9 +806,9 @@ impl Memory {
             unsafe { self.faults.1.add(slot).write_volatile(0) };
         }
 
-        let batch = take_fault_batch(&mut self.pending_faults, FAULTS);
+        let (batch, batch_len) = take_fault_batch(&mut self.pending_faults, FAULTS);
         let mut made = 0;
-        for page in batch {
+        for page in batch.into_iter().take(batch_len) {
             self.pending.remove(&page);
             if self.copy_of(page).is_some() {
                 continue;
@@ -814,6 +862,9 @@ impl Memory {
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         let mut seen = std::collections::HashSet::new();
+        if seen.try_reserve(words.len()).is_err() {
+            return;
+        }
         for &word in words {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
                 let page = word / PAGE;
@@ -891,6 +942,16 @@ impl Memory {
         );
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// Reserve all vector storage needed to publish an arena before transferring
+/// ownership of its guarded virtual-address reservation.
+fn reserve_arena_bookkeeping(
+    arenas: &mut Vec<(usize, usize)>,
+    free: &mut Vec<(usize, usize)>,
+    pages: usize,
+) -> bool {
+    arenas.try_reserve(1).is_ok() && free.try_reserve(pages).is_ok()
 }
 
 /// Exclusive page range covering a title-memory byte span.
@@ -1423,6 +1484,18 @@ mod tests {
     }
 
     #[test]
+    fn arena_bookkeeping_is_reserved_before_the_address_guard_is_transferred() {
+        let mut arenas = Vec::new();
+        let mut free = Vec::new();
+        assert!(reserve_arena_bookkeeping(&mut arenas, &mut free, 4));
+        assert!(arenas.is_empty());
+        assert!(free.is_empty());
+        assert!(!reserve_arena_bookkeeping(&mut arenas, &mut free, usize::MAX));
+        assert!(arenas.is_empty());
+        assert!(free.is_empty());
+    }
+
+    #[test]
     fn page_ranges_are_aligned_and_reject_unrepresentable_ends() {
         assert_eq!(checked_page_range(0x1001, 1), Some((1, 2)));
         assert_eq!(checked_page_range(0x1001, 0), Some((1, 1)));
@@ -1433,14 +1506,26 @@ mod tests {
     }
 
     #[test]
-    fn fault_batch_limit_preserves_unprocessed_pages() {
+    fn fault_batch_limit_preserves_unprocessed_pages_without_allocating() {
         let mut pending: VecDeque<u64> = (1..=FAULTS as u64 + 3).collect();
-        let first = take_fault_batch(&mut pending, FAULTS);
-        assert_eq!(first, (1..=FAULTS as u64).collect::<Vec<_>>());
+        let (first, first_len) = take_fault_batch(&mut pending, FAULTS);
+        assert_eq!(first_len, FAULTS);
+        assert_eq!(&first[..first_len], (1..=FAULTS as u64).collect::<Vec<_>>());
         assert_eq!(pending.iter().copied().collect::<Vec<_>>(), vec![129, 130, 131]);
-        let second = take_fault_batch(&mut pending, FAULTS);
-        assert_eq!(second, vec![129, 130, 131]);
+
+        let (second, second_len) = take_fault_batch(&mut pending, FAULTS);
+        assert_eq!(&second[..second_len], &[129, 130, 131]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn fault_batch_never_exceeds_its_fixed_stack_capacity() {
+        let mut pending: VecDeque<u64> = (1..=FAULTS as u64 + 1).collect();
+        let (batch, count) = take_fault_batch(&mut pending, usize::MAX);
+        assert_eq!(count, FAULTS);
+        assert_eq!(pending.front(), Some(&(FAULTS as u64 + 1)));
+        assert_eq!(batch[0], 1);
+        assert_eq!(batch[count - 1], FAULTS as u64);
     }
 }
 
