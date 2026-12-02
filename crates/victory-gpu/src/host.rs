@@ -1404,7 +1404,7 @@ fn create() -> windows::core::Result<Host> {
             && let Some(adapter) = adapter.as_ref()
         {
             // The physical/reservation target is bounded by the adapter's
-            // dedicated capacity (minus 512 MiB, capped at 15.5 GiB). This is
+            // dedicated capacity (minus 512 MiB, capped at 15,000 MiB for this budget test). This is
             // only a working-set hint. Allocation admission for supported
             // 16 GiB-class adapters uses the separate 95% physical-capacity
             // ceiling; the OS's live DXGI Budget remains diagnostic telemetry.
@@ -11402,12 +11402,12 @@ impl Drop for NonLocalAdmission {
 }
 
 /// DXGI working-set reservation target for the supported 15-17 GiB
-/// adapter band. This hint is capped at 15.5 GiB and is separate from the
+/// adapter band. This diagnostic test caps the hint at 15,000 MiB, separate from the
 /// 95%-of-physical-capacity allocation-admission ceiling.
 fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
     const DRIVER_RESERVE: u64 = 512 << 20;
-    const TARGET: u64 = 15 * GIB + (512 << 20);
+    const TARGET: u64 = 15_000 * (1 << 20);
     (15 * GIB..17 * GIB)
         .contains(&dedicated_vram)
         .then(|| dedicated_vram.saturating_sub(DRIVER_RESERVE).min(TARGET))
@@ -13209,9 +13209,9 @@ mod local_vram_budget_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        assert_eq!(super::local_vram_physical_ceiling(16 * GIB), Some(15 * GIB + 512 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(16 * GIB), Some(15_000 * MIB));
         assert_eq!(super::local_vram_physical_ceiling(15 * GIB + 256 * MIB), Some(14 * GIB + 768 * MIB));
-        assert_eq!(super::local_vram_physical_ceiling(16 * GIB + 512 * MIB), Some(15 * GIB + 512 * MIB));
+        assert_eq!(super::local_vram_physical_ceiling(16 * GIB + 512 * MIB), Some(15_000 * MIB));
         assert_eq!(super::local_vram_physical_ceiling(14 * GIB), None);
         assert_eq!(super::local_vram_physical_ceiling(17 * GIB), None);
 
