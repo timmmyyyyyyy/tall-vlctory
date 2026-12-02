@@ -279,6 +279,29 @@ fn register_shader_heap_range(
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Every title CBV/SRV/UAV heap, including CPU-only heaps. ClearUAV's CPU
+/// descriptor may come from a different heap than its GPU descriptor.
+#[cfg(windows)]
+static VIEW_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Run while the title view heap containing a CPU descriptor handle is kept
+/// alive. The closure must finish all reads of the descriptor before returning.
+#[cfg(windows)]
+pub(crate) fn with_view_descriptor_handle<T>(
+    handle: u64,
+    f: impl FnOnce(&Heap, u32) -> T,
+) -> Option<T> {
+    let heaps = VIEW_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let &(start, end, at) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    // SAFETY: Heap::drop removes the range under VIEW_HEAPS's write lock.
+    let heap = unsafe { &*(at as *const Heap) };
+    let index = heap.index(handle)?;
+    (heap.desc.kind == VIEWS_KIND).then(|| f(heap, index))
+}
+
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -1071,8 +1094,14 @@ pub(crate) fn constant_slot(
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|&(_, _, h)| h != at);
+        }
+        {
+            let mut heaps = VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|&(_, _, h)| h != at);
+        }
         crate::port_descriptors::let_go(self.start);
     }
 }
@@ -1941,6 +1970,16 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
+    #[cfg(windows)]
+    if desc.kind == VIEWS_KIND {
+        let at = std::ptr::from_ref::<Heap>(&heap) as usize;
+        let mut heaps = VIEW_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = register_shader_heap_range(&mut heaps, start, size, at) {
+            drop(heaps);
+            drop(heap);
+            return error;
+        }
+    }
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;

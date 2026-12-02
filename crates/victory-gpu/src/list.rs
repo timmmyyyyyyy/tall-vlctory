@@ -1742,16 +1742,23 @@ mod state {
 
         with_state(this, |list, state| {
             if resource.is_null() { return; }
-            let Some((title_heap, index)) = state.descriptor_heap_for_handles(gpu_handle, cpu_handle) else {
+            let Some((title_heap, index)) = state.descriptor_heap_for_gpu_handle(gpu_handle) else {
                 static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!("ClearUnorderedAccessViewUint handles are outside the bound view heap"));
+                ONCE.call_once(|| tracing::warn!("ClearUnorderedAccessViewUint GPU handle is outside the bound view heaps"));
                 return;
             };
             let Some(host_heap) = title_heap.host_owner() else { return };
             // ClearUAV requires the GPU handle's shader-visible heap to be
             // bound on this native command list, even without a preceding draw.
             state.bind_heaps(list);
-            let Some(view) = host_heap.mirror(index, cpu_handle, true) else { return };
+            let Some(view) = crate::descriptor::with_view_descriptor_handle(
+                cpu_handle,
+                |_, _| host_heap.mirror(index, cpu_handle, true),
+            ).flatten() else {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("ClearUnorderedAccessViewUint CPU handle is outside a title view heap or has no live descriptor"));
+                return;
+            };
             if !matches!(view, crate::descriptor::View::Unordered(view_resource, _, _) if view_resource == resource as usize) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!("ClearUnorderedAccessViewUint descriptor is not a UAV for its resource"));
