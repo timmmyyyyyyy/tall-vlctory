@@ -164,6 +164,25 @@ fn unload_unattached(loaded: &mut Vec<(String, LoadedImage)>) {
     }
 }
 
+/// Attaches title DLLs in dependency order. If one fails, detach every DLL
+/// whose attach was attempted, including the failing DLL, in reverse order.
+/// This mirrors the cleanup performed for a late LoadLibrary failure.
+fn attach_dependencies<T>(
+    dependencies: &[(String, T)],
+    mut attach: impl FnMut(&T) -> Result<()>,
+    mut detach: impl FnMut(&T),
+) -> Result<()> {
+    for (i, (name, dependency)) in dependencies.iter().enumerate() {
+        if let Err(error) = attach(dependency) {
+            for (_, attempted) in dependencies[..=i].iter().rev() {
+                detach(attempted);
+            }
+            return Err(error).with_context(|| format!("attaching {name}"));
+        }
+    }
+    Ok(())
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -434,10 +453,14 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
-                for (name, dll) in &dlls {
-                    // SAFETY: forwarded from the caller of `spawn_main`.
-                    unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
-                }
+                // SAFETY: forwarded from the caller of `spawn_main`.
+                // A failed attach rolls back the attempted prefix in reverse
+                // dependency order, just like the late-DLL loader.
+                attach_dependencies(
+                    &dlls,
+                    |dll| unsafe { dll.attach() },
+                    |dll| unsafe { dll.detach() },
+                )?;
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
@@ -460,5 +483,61 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod dependency_attach_tests {
+    use super::attach_dependencies;
+    use std::cell::RefCell;
+
+    #[test]
+    fn failed_attach_detaches_attempted_dependencies_in_reverse_order() {
+        let dependencies = [
+            ("first.dll".to_string(), 1usize),
+            ("second.dll".to_string(), 2usize),
+            ("third.dll".to_string(), 3usize),
+        ];
+        let events = RefCell::new(Vec::new());
+
+        let error = attach_dependencies(
+            &dependencies,
+            |id| {
+                events.borrow_mut().push(format!("attach-{id}"));
+                if *id == 2 {
+                    anyhow::bail!("simulated DllMain failure");
+                }
+                Ok(())
+            },
+            |id| events.borrow_mut().push(format!("detach-{id}")),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("attaching second.dll"));
+        assert_eq!(
+            *events.borrow(),
+            ["attach-1", "attach-2", "detach-2", "detach-1"]
+        );
+    }
+
+    #[test]
+    fn successful_attach_does_not_detach_dependencies() {
+        let dependencies = [
+            ("first.dll".to_string(), 1usize),
+            ("second.dll".to_string(), 2usize),
+        ];
+        let events = RefCell::new(Vec::new());
+
+        attach_dependencies(
+            &dependencies,
+            |id| {
+                events.borrow_mut().push(format!("attach-{id}"));
+                Ok(())
+            },
+            |id| events.borrow_mut().push(format!("detach-{id}")),
+        )
+        .unwrap();
+
+        assert_eq!(*events.borrow(), ["attach-1", "attach-2"]);
     }
 }
