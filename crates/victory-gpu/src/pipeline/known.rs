@@ -287,6 +287,17 @@ pub fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
 /// fingerprint matches `fingerprint`, so a driver or translator update
 /// automatically retries them. Legacy or manually added bare-key lines
 /// (`<key> ...`) continue to apply regardless of fingerprint.
+/// Bound compiler-quarantine history so a damaged or long-running
+/// warm-bad.txt cannot become an unbounded process-lifetime HashSet.
+const MAX_BAD_KEYS: usize = 4096;
+const MAX_BAD_KEY_BYTES: usize = 128;
+
+fn insert_bad_key(keys: &mut HashSet<String>, key: &str) {
+    if key.len() <= MAX_BAD_KEY_BYTES && (keys.len() < MAX_BAD_KEYS || keys.contains(key)) {
+        keys.insert(key.to_owned());
+    }
+}
+
 pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     let mut keys = HashSet::new();
     for line in text.lines() {
@@ -303,7 +314,7 @@ pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
                 && is_hex(fp, 16)
             {
                 if fp == fingerprint {
-                    keys.insert(first.to_owned());
+                    insert_bad_key(&mut keys, first);
                 }
                 continue;
             }
@@ -633,6 +644,21 @@ mod tests {
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_key_history_has_a_hard_entry_and_key_length_limit() {
+        let entries = (0..MAX_BAD_KEYS + 32)
+            .map(|n| format!("{n:032x} reason"))
+            .collect::<Vec<_>>()
+            .join("\\n");
+        let keys = parse_bad_keys(&entries, "0000000000000000");
+        assert_eq!(keys.len(), MAX_BAD_KEYS);
+        assert!(keys.contains(&format!("{:032x}", 0)));
+        assert!(!keys.contains(&format!("{:032x}", MAX_BAD_KEYS + 31)));
+
+        let huge = "k".repeat(MAX_BAD_KEY_BYTES + 1);
+        assert!(parse_bad_keys(&format!("{huge} reason"), "0000000000000000").is_empty());
     }
 
     #[test]
