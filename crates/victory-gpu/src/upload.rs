@@ -170,18 +170,54 @@ pub(crate) fn reserve_aligned(len: usize, alignment: usize) -> Option<usize> {
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // SAFETY: a fresh allocation; the parameter points at `requirements`,
     // which outlives the call.
+    let size = len.max(1);
     let at = unsafe {
         VirtualAlloc2(
             std::ptr::null_mut(),
             std::ptr::null(),
-            len.max(1),
+            size,
             MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
             PAGE_READWRITE,
             &mut parameter,
             1,
         )
     } as usize;
-    (at != 0).then_some(at)
+    if at == 0 {
+        return None;
+    }
+
+    // Address requirements constrain the allocation request, but validate
+    // the returned range as well before exposing it as a shader-visible GPU
+    // address. A valid start alone is insufficient if the allocation crosses
+    // the directory's exclusive upper bound.
+    if !console_address_range(at, size, alignment) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: at is the exact base returned by VirtualAlloc2.
+        if unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) } == 0 {
+            tracing::error!(
+                at = format_args!("{at:#x}"),
+                error = unsafe { windows_sys::Win32::Foundation::GetLastError() },
+                "failed to release an out-of-range console-address allocation"
+            );
+        }
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            size,
+            alignment,
+            "VirtualAlloc2 returned memory outside the console GPU-address directory"
+        );
+        return None;
+    }
+    Some(at)
+}
+
+fn console_address_range(address: usize, size: usize, alignment: usize) -> bool {
+    const FIRST: usize = 1 << 32;
+    const END: usize = 1 << 37;
+    address >= FIRST
+        && address.checked_add(size).is_some_and(|end| end <= END)
+        && alignment.is_power_of_two()
+        && address.is_multiple_of(alignment)
 }
 
 impl Upload {
@@ -356,6 +392,22 @@ mod tests {
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
         drop(b);
+    }
+
+    #[test]
+    fn console_address_range_checks_the_entire_allocation() {
+        const FIRST: usize = 1 << 32;
+        const END: usize = 1 << 37;
+        const ALIGN: usize = 64 << 10;
+
+        assert!(console_address_range(FIRST, ALIGN, ALIGN));
+        assert!(console_address_range(END - ALIGN, ALIGN, ALIGN));
+        assert!(!console_address_range(FIRST - ALIGN, ALIGN, ALIGN));
+        assert!(!console_address_range(END - ALIGN + 1, ALIGN, ALIGN));
+        assert!(!console_address_range(END - ALIGN, ALIGN + 1, ALIGN));
+        assert!(!console_address_range(FIRST + 1, ALIGN, ALIGN));
+        assert!(!console_address_range(FIRST, ALIGN, 3));
+        assert!(!console_address_range(usize::MAX - 7, 16, ALIGN));
     }
 
     #[test]
