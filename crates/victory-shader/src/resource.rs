@@ -241,7 +241,46 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, site).map_err(fail)?;
+                let source = match t.descriptor(inst, op, site) {
+                    Ok(source) => source,
+                    Err(why) => {
+                        if std::env::var_os("VICTORY_RESOURCE_WHY").is_some() {
+                            let words = match *op {
+                                Operand::Scalar { code, dwords } => (0..dwords)
+                                    .map(|k| {
+                                        let reg = Reg::S(code + k);
+                                        match inst.read(reg) {
+                                            Some(v) => {
+                                                let definition = t.def(v).map(|d| {
+                                                    format!(
+                                                        "{:#x} {} {:?}",
+                                                        d.machine.offset,
+                                                        d.name(),
+                                                        d.fields
+                                                    )
+                                                });
+                                                format!(
+                                                    "{reg:?}={v:?} origin={:?} definition={definition:?}",
+                                                    t.origin(v)
+                                                )
+                                            }
+                                            None => format!("{reg:?}=<unavailable>"),
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                _ => format!("non-scalar operand {op:?}"),
+                            };
+                            eprintln!(
+                                "RESOURCE-WHY pc={:#x} opcode={} site={site:?} operand={op:?} reason={why} fields={:?} words=[{words}]",
+                                inst.machine.offset,
+                                inst.name(),
+                                inst.fields
+                            );
+                        }
+                        return Err(fail(why));
+                    }
+                };
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
                 // is the same in every lane: its loop is lowered as it stands
                 // and needs no proof.
