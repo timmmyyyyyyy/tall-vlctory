@@ -267,10 +267,9 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The subset of card buffer bytes backed by the adapter-local segment.
 static LOCAL_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Default hard ceiling for new adapter-local allocations. The host raises
-/// this to 100% of its effective budget on supported 16 GiB adapters; that
-/// budget already reserves 512 MiB for the driver and display. Other adapters
-/// retain the conservative 85% watermark.
+/// Default hard ceiling for new adapter-local allocations. The host uses
+/// 95% of physical dedicated capacity on supported 16 GiB adapters; other
+/// adapters retain this conservative 85% watermark.
 pub(crate) const LOCAL_VRAM_ADMISSION_PERCENT: u64 = 85;
 
 /// Device-local bytes admitted by this layer, before DXGI's process-usage sample catches up.
@@ -557,6 +556,32 @@ mod by_address_card_budget_tests {
         // target allowance. A further byte would consume that allowance.
         assert!(!ledger.reserve_with_headroom(Some([100, 40, 0, 0]), 1, 100, true, 10));
         assert_eq!(ledger.reserved, 49);
+    }
+
+    #[test]
+    fn ninety_five_percent_physical_limit_includes_protected_target_headroom() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let mut ledger = LocalVramLedger::default();
+        let ceiling = (16 * GIB) * 95 / 100;
+        let protected = 700 * MIB;
+        let admitted = ceiling - protected;
+        assert!(ledger.reserve_with_headroom(
+            Some([16 * GIB, 0, 0, 0]),
+            admitted - 1,
+            95,
+            true,
+            protected,
+        ));
+        assert!(!ledger.reserve_with_headroom(
+            Some([16 * GIB, 0, 0, 0]),
+            1,
+            95,
+            true,
+            protected,
+        ));
+        assert_eq!(ledger.reserved, admitted - 1);
+        assert_eq!(ceiling / MIB, 15_564);
     }
 
     #[test]
@@ -998,7 +1023,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     let memory = host.video_memory();
     // GPU_UPLOAD is adapter-local memory on the supported discrete-GPU path.
     // Stop at the adapter-specific local-VRAM admission watermark (85% on
-    // ordinary adapters, 100% of the reduced effective budget on 16 GiB cards).
+    // ordinary adapters, 95% of physical dedicated capacity on 16 GiB cards).
     // If these resources push the local segment over budget, WDDM may migrate
     // them to system memory and turn every GPU access into a high-latency transfer.
     let admission_percent = crate::host::local_vram_admission_percent();
