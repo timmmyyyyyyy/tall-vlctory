@@ -360,7 +360,7 @@ fn copy_args(
         .checked_mul(row as usize)?
         .checked_add(bytes)?;
     let depths = usize::try_from(l.subresource_depth(mip)).ok()?;
-    if row as usize < bytes || depths == 0 || (depths > 1 && depth as usize < slice_bytes) {
+    if (row as usize) < bytes || depths == 0 || (depths > 1 && (depth as usize) < slice_bytes) {
         return None;
     }
     // Match Layout::walk's exact footprint, and reject it before creating
