@@ -776,7 +776,10 @@ fn sweep() {
     // optional caches. Retire them even when VICTORY_SWEEP=0 disables the
     // pressure-driven texture/window sweep below.
     #[cfg(windows)]
-    crate::resource::reclaim_unreferenced_records();
+    {
+        crate::resource::reclaim_unreferenced_records();
+        crate::pool::sweep_unseen();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
