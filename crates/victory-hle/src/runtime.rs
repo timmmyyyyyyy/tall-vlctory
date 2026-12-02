@@ -114,7 +114,7 @@ impl Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            storage_bytes: storage_mb.and_then(|mb: u64| mb.checked_mul(1 << 20)).unwrap_or(0),
         }
     }
 
@@ -314,6 +314,12 @@ mod tests {
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 1024 << 20));
         assert_eq!(t.store_id, "9&C");
         assert_eq!(Title::from_manifest("").storage_bytes, 0);
+    }
+
+    #[test]
+    fn overflowing_storage_quota_is_rejected_without_wrapping_or_panicking() {
+        let text = "<Game><PersistentLocalStorage><SizeMB>18446744073709551615</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(text).storage_bytes, 0);
     }
 
     #[test]
