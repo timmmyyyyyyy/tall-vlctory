@@ -68,7 +68,7 @@ impl Cache {
             // On Windows, rename does not replace an existing destination.
             // Another worker may have published this exact deterministic key
             // after our cache miss, so its complete file is already the result.
-            Err(error) if path.is_file() => {
+            Err(_) if path.is_file() => {
                 let _ = std::fs::remove_file(&tmp);
                 Ok(())
             }
