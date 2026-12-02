@@ -1885,7 +1885,14 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None => once!("a shader picks buffers from a view heap that is not set"),
+                            None => {
+                                once!("a shader picks buffers from a view heap whose stride table is unavailable");
+                                // This is a synthetic root SRV required by
+                                // dynamically indexed buffer loads. Leaving it
+                                // unset makes the shader read an undefined
+                                // address/stride table, so do not submit it.
+                                return false;
+                            },
                         }
                         continue;
                     }
