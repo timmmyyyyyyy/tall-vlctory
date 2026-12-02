@@ -139,6 +139,13 @@ target\diag\victory.exe shaders <the shader archives>   # every shader translate
 target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
 ```
 
+At runtime, the native graphics-pipeline cache path also builds a local source
+shader catalog from your own `shaders.rpf` under the configured cache directory.
+It is used to resolve Xbox graphics PSOs by their embedded shader HASH records;
+no game shader files are stored in this repository. See
+[docs/graphics-pso-native.md](docs/graphics-pso-native.md). An explicit
+`VICTORY_NATIVE_SHADER_INDEX` can override the generated catalog.
+
 Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
