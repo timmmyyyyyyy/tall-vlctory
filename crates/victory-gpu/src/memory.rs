@@ -202,6 +202,8 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Reusable 64 KiB scratch page: one mapped copy per dirty page, not sixteen 4 KiB copies.
+    bring_buf: Box<[u8; PAGE as usize]>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -326,6 +328,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            bring_buf: Box::new([0u8; PAGE as usize]),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -648,14 +651,21 @@ impl Memory {
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
-            let mut title = [0u8; PIECE];
+            // Read the whole 64 KiB page in one mapped-copy operation rather
+            // than sixteen 4 KiB operations. This cuts soft-page/SEH lookups
+            // by 16x on the hot title-memory refresh path.
+            crate::host::copy_mapped(
+                self.bring_buf.as_mut_ptr(),
+                (page * PAGE) as *const u8,
+                PAGE as usize,
+                false,
+            );
             for piece in (0..PAGE as usize).step_by(PIECE) {
-                let from = (page * PAGE) as usize + piece;
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                let from = &self.bring_buf[piece..piece + PIECE];
+                let title: &[u8; PIECE] = from.try_into().expect("fixed-size page piece");
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                self.stats.changed += merge(title, ours, never) as u64 * 4;
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
