@@ -1086,7 +1086,7 @@ mod tests {
     fn a_replaced_library_file_still_reads_from_the_disk() {
         const LEN: usize = 8 << 20;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
+        let path = partitioned_library_files(dir.path()).0;
         if !write_uncached(&path, LEN) {
             return; // no uncached writes here: nothing to show
         }
