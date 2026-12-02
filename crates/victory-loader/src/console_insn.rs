@@ -124,6 +124,13 @@ pub(crate) fn near(at: usize) -> Option<usize> {
     })
 }
 
+/// The end of a stub after reserving its 16-byte alignment padding.
+fn checked_stub_end(used: usize, body_len: usize, capacity: usize) -> Option<usize> {
+    let padded = body_len.checked_next_multiple_of(16)?;
+    let end = used.checked_add(padded)?;
+    (end <= capacity).then_some(end)
+}
+
 /// Replaces the `clzero` loop at `at`, whose 12 bytes are `code`: whether it did.
 ///
 /// No thread is ever inside the loop's other instructions (the emulation does the whole loop
@@ -146,14 +153,30 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
         return false;
     };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
+    let Some(next_used) = checked_stub_end(*used, body.len(), STUBS_LEN) else {
+        return false;
+    };
+    if (at & 15) + 5 > 16 {
         return false;
     }
     // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
     unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
         std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
-        patch(at, [a, b, c, d, e], jump)
+        // Do not publish a jump to generated code until instruction fetch is flushed.
+        if FlushInstructionCache(GetCurrentProcess(), stub as *const _, body.len()) == 0 {
+            tracing::warn!(
+                address = format_args!("{at:#x}"),
+                "generated clzero stub was not flushed; site left unchanged"
+            );
+            return false;
+        }
+        let installed = patch(at, [a, b, c, d, e], jump);
+        if installed {
+            *used = next_used;
+        }
+        installed
     }
 }
 
@@ -641,6 +664,13 @@ mod tests {
 
     /// `clzero` loops run as plain stores: the lines they name are zero and no other byte,
     /// and the pointer, the scratch register and the flags come out as from the loop.
+    #[test]
+    fn clzero_stub_capacity_includes_alignment_padding() {
+        assert_eq!(checked_stub_end(16, 8, 32), Some(32));
+        assert_eq!(checked_stub_end(16, 8, 31), None);
+        assert_eq!(checked_stub_end(usize::MAX - 15, 8, usize::MAX), None);
+    }
+
     #[test]
     fn a_clzero_loop_becomes_plain_stores() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};

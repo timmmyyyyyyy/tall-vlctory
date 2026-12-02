@@ -101,6 +101,8 @@ pub enum Error {
     Unsupported,
     /// A buffer is smaller than the layout or the rows need.
     TooSmall,
+    /// The host could not allocate the temporary copy-run table.
+    OutOfMemory,
 }
 
 /// One plane of a texture.
@@ -726,11 +728,13 @@ impl Layout {
                 let offset = self.column(m, x) as usize;
                 let at = x as usize * n;
                 if offset != first_tiled + (at - first_linear) {
+                    reserve_runs(&mut runs, 1)?;
                     runs.push((first_tiled, first_linear, at - first_linear));
                     first_tiled = offset;
                     first_linear = at;
                 }
             }
+            reserve_runs(&mut runs, 1)?;
             runs.push((first_tiled, first_linear, bytes - first_linear));
         }
         // A mip can end partway through the last run. Check the other runs
@@ -768,6 +772,14 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+/// Reserve run metadata before pushing entries derived from texture extents.
+fn reserve_runs(
+    runs: &mut Vec<(usize, usize, usize)>,
+    additional: usize,
+) -> Result<(), Error> {
+    runs.try_reserve(additional).map_err(|_| Error::OutOfMemory)
 }
 
 fn copy_run<const DETILE: bool>(
@@ -836,7 +848,9 @@ pub fn format(dxgi: u32) -> Option<Format> {
         19..=22 | 44..=47 => (4, 1, true),
         23..=43 | 67 | 87..=93 | 116 | 117 => (4, 1, false),
         48..=59 | 85 | 86 | 115 => (2, 1, false),
-        118..=120 => (2, 1, true),
+        118 => (2, 1, true),  // Xbox D16_UNORM_S8_UINT: depth + stencil planes
+        119 => (2, 1, false), // Xbox R16_UNORM_X8_TYPELESS: depth plane view
+        120 => (1, 1, false), // Xbox X16_TYPELESS_G8_UINT: stencil plane view
         60..=65 => (1, 1, false),
         70..=72 | 79..=81 => (8, 4, false),
         73..=78 | 82..=84 | 94..=99 => (16, 4, false),
@@ -954,6 +968,13 @@ mod tests {
             samples: 1,
             swizzle,
         }
+    }
+
+    #[test]
+    fn run_metadata_allocation_failure_is_reported() {
+        let mut runs = Vec::<(usize, usize, usize)>::new();
+        assert_eq!(reserve_runs(&mut runs, usize::MAX), Err(Error::OutOfMemory));
+        assert!(runs.is_empty());
     }
 
     #[test]
@@ -1380,6 +1401,38 @@ mod tests {
         // Slices each hold their chain: the whole texture.
         let l = Layout::new(&Desc { depth: 2, block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
         assert_eq!(l.bytes_from(4), l.size);
+    }
+
+    #[test]
+    fn xbox_depth_stencil_resource_and_plane_view_formats_have_distinct_layouts() {
+        assert_eq!(
+            format(118),
+            Some(Format { bytes: 2, block: 1, stencil: true })
+        );
+        assert_eq!(
+            format(119),
+            Some(Format { bytes: 2, block: 1, stencil: false })
+        );
+        assert_eq!(
+            format(120),
+            Some(Format { bytes: 1, block: 1, stencil: false })
+        );
+
+        let texture = |format| Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 32,
+            height: 32,
+            depth_or_array: 1,
+            mips: 1,
+            format,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_Z_X,
+        })
+        .unwrap();
+
+        assert_eq!(texture(118).planes.len(), 2);
+        assert_eq!(texture(119).planes.len(), 1);
+        assert_eq!(texture(120).planes.len(), 1);
     }
 
     #[test]
