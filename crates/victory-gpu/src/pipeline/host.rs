@@ -439,7 +439,7 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, driver_oom: &mut bool) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -658,6 +658,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    *driver_oom |= e.code().0 == 0x8007_000Eu32 as i32;
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     #[cfg(feature = "diagnostics")]
                     note_failure(format!("compute pipeline-state creation failed: {e}"));
@@ -713,6 +714,7 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
+                    *driver_oom |= e.code().0 == 0x8007_000Eu32 as i32;
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     #[cfg(feature = "diagnostics")]
                     note_failure(format!("mesh pipeline-state creation failed: {e}"));
@@ -821,6 +823,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                *driver_oom |= e.code().0 == 0x8007_000Eu32 as i32;
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 #[cfg(feature = "diagnostics")]
                 note_failure(format!("graphics pipeline-state creation failed: {e}"));
