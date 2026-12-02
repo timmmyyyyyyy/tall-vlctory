@@ -762,6 +762,7 @@ pub fn XTaskQueueTerminate(
         (None, None)
     };
 
+    let context = context as usize;
     let schedule = move |queue: Arc<Queue>, callback: TerminatedCallback, context: usize,
                          done: Option<std::sync::mpsc::Sender<()>>| {
         let termination = Box::new(Termination {
@@ -793,7 +794,7 @@ pub fn XTaskQueueTerminate(
         let _ = finished.expect("wait=true has a completion receiver").recv();
     } else {
         queue.activity.when_idle(Box::new(move || {
-            schedule(queue, callback, context as usize, done);
+            schedule(queue, callback, context, done);
         }));
     }
     S_OK
