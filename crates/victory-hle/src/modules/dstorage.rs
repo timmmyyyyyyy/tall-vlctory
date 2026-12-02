@@ -101,25 +101,6 @@ extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
     left
 }
 
-fn forget_wall_file(address: usize) {
-    WALLS_FILES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(file, _)| *file != address);
-}
-
-/// A file object's trace entry follows the object's COM lifetime.
-extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
-    // SAFETY: an instance we created and the title still holds.
-    let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
-    if left == 0 {
-        forget_wall_file(this as usize);
-        // SAFETY: the last reference; created by `Instance::create`.
-        drop(unsafe { Box::from_raw(this) });
-    }
-    left
-}
-
 fn iid_text(iid: *const Guid) -> String {
     // SAFETY: the title passes a GUID (null tolerated).
     unsafe { iid.as_ref() }.map_or_else(|| "null".into(), Guid::to_string)
@@ -164,16 +145,17 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::info!(path = %name, iid = iid_text(iid), "dstorage: file opened");
+    tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let trace_name = (walls_trace() != 0).then(|| name.clone());
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, trace_name },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
-    }
-    if walls_trace() != 0 {
-        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, name));
     }
     put(out, file)
 }
@@ -269,11 +251,28 @@ extern "system" fn create_queue(
 /// `VICTORY_DSTORAGE_STAGING_MB=<n>`: at least that much (codec-d/cool_fox
 /// 641835a4, which makes it 256 MiB by default, so multi-MB RPF chunks do
 /// not starve the other cores); unset: what the title asks for.
+/// Parse the optional MiB staging floor without allowing the byte
+/// conversion to wrap and silently lower the configured limit.
+fn staging_floor_bytes(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
+}
+
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-    }) << 20;
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| {
+        let setting = std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok();
+        match staging_floor_bytes(setting.as_deref()) {
+            Some(bytes) => bytes,
+            None => {
+                if setting.is_some() {
+                    tracing::warn!(
+                        "ignoring invalid or overflowing VICTORY_DSTORAGE_STAGING_MB"
+                    );
+                }
+                0
+            }
+        }
+    });
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
@@ -314,6 +313,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Kept only for the optional walls trace; released with the COM file object.
+    trace_name: Option<String>,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -496,7 +497,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
-    release_file as *const (),
+    release::<File> as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     missing::<5> as *const (),
@@ -631,6 +632,8 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    /// Dropped before the scheduler marks this request complete.
+    file: Option<FileRef>,
 }
 
 // SAFETY: as for `Lane`.
@@ -701,23 +704,28 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// The files opened, by the address of our file object, with their paths
-/// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+/// A file name for the optional walls trace. Only the read path supplies one;
+/// requests that never reached a file read are labelled unknown.
+fn walls_file_name<'a>(request: &Request, source_name: Option<&'a str>) -> &'a str {
+    if request.options & MEMORY_SOURCE != 0 {
+        "memory"
+    } else {
+        source_name.unwrap_or("?")
+    }
+}
 
 /// The walls trace's line for a request that is done.
-fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
+fn walls_request(
+    request: &Request,
+    result: &Result<(), HRESULT>,
+    started: std::time::Instant,
+    source_name: Option<&str>,
+) {
     let level = walls_trace();
     if level == 0 || (level == 1 && result.is_ok()) {
         return;
     }
-    let file = if request.options & MEMORY_SOURCE != 0 {
-        "memory".to_string()
-    } else {
-        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
-    };
+    let file = walls_file_name(request, source_name);
     let hr = match result {
         Ok(()) => 0,
         Err(hr) => *hr as u32,
@@ -817,7 +825,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -825,13 +833,18 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let mut source_name = None;
+        let result = execute(&job.request, &mut source_name);
         reading.end();
-        walls_request(&job.request, &result, started);
+        walls_request(&job.request, &result, started, source_name.as_deref());
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Release the request's file reference before publishing completion:
+        // Close/queue shutdown must not observe a finished request whose file
+        // object is still being held by its worker.
+        drop(job.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -887,14 +900,16 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let (seq, request, note, staging) = {
+            let (seq, read) = lane.reads.front()?;
+            (*seq, read.request, read.note, staging_bytes(&read.request))
+        };
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (_, read) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -908,6 +923,7 @@ impl Lanes {
             request,
             note,
             staging,
+            file: read.file,
         })
     }
 
@@ -1005,16 +1021,32 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Upper bound on temporary heap storage a request can hold while it
+/// runs. File-backed compressed reads keep their source buffer; zlib followed
+/// by BCPack also keeps the intermediate output; page destinations may need
+/// a full destination staging buffer when their physical pages are not one
+/// writable window. Raw page reads use that same source-sized staging buffer
+/// directly, including for memory sources.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
+    let options = request.options;
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let mut bytes = 0u64;
+
+    if compressed && options & MEMORY_SOURCE == 0 {
+        bytes += u64::from(request.source_size);
     }
+    if options & (ZLIB | BCPACK) == (ZLIB | BCPACK) {
+        bytes += u64::from(request.intermediate_size);
+    }
+    if options & PAGE_DESTINATION != 0 {
+        let staging = if compressed {
+            request.destination_size
+        } else {
+            request.source_size
+        };
+        bytes += u64::from(staging);
+    }
+    bytes
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1082,10 +1114,37 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    /// Holds a file object from enqueue until its request is canceled or done.
+    file: Option<FileRef>,
+}
+
+/// A DirectStorage request's internal COM reference to its source file.
+/// Stored as an integer because requests cross worker threads alongside
+/// title pointers, whose thread-safety is upheld by the request contract.
+struct FileRef(usize);
+
+impl FileRef {
+    fn for_request(request: &Request) -> Option<Self> {
+        const SUPPORTED: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
+        if request.source.is_null()
+            || request.options & MEMORY_SOURCE != 0
+            || request.options & !SUPPORTED != 0
+        {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>();
+        add_ref_instance(file);
+        Some(FileRef(file as usize))
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        release(self.0 as *mut Instance<File>);
+    }
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1146,10 +1205,11 @@ fn list_hash(request: &Request) -> u64 {
 
 /// The page numbers a request's list holds now.
 fn list_of(request: &Request) -> Option<Vec<usize>> {
-    (request.options & PAGE_DESTINATION != 0 && !request.destination.is_null()).then(|| {
-        let (offset, len) = Traced::bytes(request);
-        read_list(request.destination.cast(), offset, len)
-    })
+    if request.options & PAGE_DESTINATION == 0 || request.destination.is_null() {
+        return None;
+    }
+    let (offset, len) = Traced::bytes(request);
+    read_list(request.destination.cast(), offset, len).ok()
 }
 
 /// The trace's line for a batch: how much of it goes to pages, and how many
@@ -1312,7 +1372,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    // A file can be released by the title as soon as this enqueue returns.
+    // Retain it before the request enters any queue so both queued and
+    // running work keep the COM object (and its file handle) alive.
+    let file = FileRef::for_request(&request);
+    queue(this, Command::Read(Read { request, note, file }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1415,7 +1479,7 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, source_name: &mut Option<String>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1444,11 +1508,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, |out| read_into(request, out, source_name).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = read_source(request, source_name).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Vec::new();
@@ -1466,7 +1530,10 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            .map_err(|e| {
+                let hr = if e.is_out_of_memory() { E_OUTOFMEMORY } else { INVALID_DATA };
+                fail(hr, &e.to_string())
+            }),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1567,7 +1634,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(
+    request: &'a Request,
+    source_name: &mut Option<String>,
+) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -1579,7 +1649,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         return Err(E_OUTOFMEMORY);
     }
     bytes.resize(size, 0);
-    read_into(request, &mut bytes)?;
+    read_into(request, &mut bytes, source_name)?;
     Ok(Cow::Owned(bytes))
 }
 
@@ -1598,7 +1668,7 @@ fn file_range_fits(offset: u64, len: usize) -> bool {
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into(request: &Request, out: &mut [u8], source_name: &mut Option<String>) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
@@ -1609,10 +1679,13 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if !file_range_fits(request.offset, out.len()) {
         return Err(E_INVALIDARG);
     }
-    // SAFETY: a file object we created; the title keeps it open.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .files;
+    // SAFETY: this is the file object the DirectStorage title keeps open
+    // while its request is pending.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() };
+    if walls_trace() != 0 {
+        *source_name = file.state.trace_name.clone();
+    }
+    let files = &file.state.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
@@ -1668,27 +1741,28 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        let filled = fill(out);
+        let notified = write_notification_bytes(&filled, len);
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
+            victory_gpu::kernel_will_write(request.destination as usize, notified);
         } else {
-            victory_gpu::title_memory_written(request.destination as usize, len, false);
+            victory_gpu::title_memory_written(request.destination as usize, notified, false);
         }
-        return filled;
+        return filled.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
-    let mut pages = page_list(list, offset, len);
+    let mut pages = page_list(list, offset, len)?;
     // The title sees its destination through the pages its list names: if
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
         into_pages(&pages, offset, len, &mut fill)?;
-        let now = read_list(list, offset, len);
+        let now = read_list(list, offset, len)?;
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
         }
@@ -1785,14 +1859,40 @@ fn into_pages(
     }
 }
 
+/// Number of page-list entries covering a destination range.
+fn page_list_count(offset: usize, len: usize) -> Result<usize, HRESULT> {
+    if len == 0 {
+        return Ok(0);
+    }
+    offset
+        .checked_add(len)
+        .map(|end| end.div_ceil(PAGE))
+        .ok_or(E_INVALIDARG)
+}
+
 /// The page numbers `list` holds now, one per 64 KiB of destination.
-fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
-    (0..(offset + len).div_ceil(PAGE))
-        // SAFETY: the title passes a page number per 64 KiB of
-        // destination, which holds at least `len` bytes from `offset`;
-        // it may be writing them.
-        .map(|i| unsafe { list.add(i).read_volatile() })
-        .collect()
+fn read_list(list: *const usize, offset: usize, len: usize) -> Result<Vec<usize>, HRESULT> {
+    let count = page_list_count(offset, len)?;
+    let bytes = count
+        .checked_mul(std::mem::size_of::<usize>())
+        .ok_or(E_INVALIDARG)?;
+    (list as usize).checked_add(bytes).ok_or(E_INVALIDARG)?;
+    if count != 0 && list.is_null() {
+        return Err(E_INVALIDARG);
+    }
+
+    // The page list size is title-controlled. Reserve fallibly before
+    // dereferencing it so a huge DirectStorage destination reports OOM
+    // instead of aborting the process while collecting page numbers.
+    let mut pages = Vec::new();
+    pages.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+    for index in 0..count {
+        // SAFETY: the title's page-list contract supplies one readable page
+        // number per covered 64 KiB of destination; pointer arithmetic was
+        // checked above and the list remains valid for the request.
+        pages.push(unsafe { list.add(index).read_volatile() });
+    }
+    Ok(pages)
 }
 
 /// The request's page numbers. A list is the part of the title's own page
@@ -1804,10 +1904,10 @@ fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 /// one ([`half_submits`]). Page 0 does (an address never mapped yet): a list
 /// with a page the title does not own is read again for a while, up to
 /// 1.5 s; what it holds then is used as it is.
-fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
-    let mut pages = read_list(list, offset, len);
+fn page_list(list: *const usize, offset: usize, len: usize) -> Result<Vec<usize>, HRESULT> {
+    let mut pages = read_list(list, offset, len)?;
     if super::xmem::pages_known(&pages, offset, len) {
-        return pages;
+        return Ok(pages);
     }
     // Timed from here: what took long before was the lock on the page table
     // (which the title's mapping calls hold), not the list.
@@ -1815,7 +1915,7 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     let mut known = false;
     while !known && started.elapsed().as_millis() < 1500 {
         std::thread::sleep(std::time::Duration::from_millis(1));
-        pages = read_list(list, offset, len);
+        pages = read_list(list, offset, len)?;
         known = super::xmem::pages_known(&pages, offset, len);
     }
     tracing::warn!(
@@ -1823,7 +1923,25 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
         known,
         "dstorage: a destination's page list was not filled in yet"
     );
-    pages
+    Ok(pages)
+}
+
+#[cfg(test)]
+mod page_list_allocation_tests {
+    use super::{E_INVALIDARG, PAGE, page_list_count};
+
+    #[test]
+    fn page_list_count_handles_empty_and_cross_page_ranges() {
+        assert_eq!(page_list_count(0, 0).unwrap(), 0);
+        assert_eq!(page_list_count(0, 1).unwrap(), 1);
+        assert_eq!(page_list_count(1, PAGE - 1).unwrap(), 1);
+        assert_eq!(page_list_count(PAGE - 1, 2).unwrap(), 2);
+    }
+
+    #[test]
+    fn page_list_count_rejects_range_end_overflow() {
+        assert_eq!(page_list_count(usize::MAX, 1), Err(E_INVALIDARG));
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1848,6 +1966,21 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod staging_floor_tests {
+    use super::staging_floor_bytes;
+
+    #[test]
+    fn staging_floor_mib_conversion_is_checked() {
+        assert_eq!(staging_floor_bytes(Some("256")), Some(256 << 20));
+        assert_eq!(staging_floor_bytes(Some("0")), Some(0));
+        assert_eq!(staging_floor_bytes(None), None);
+        assert_eq!(staging_floor_bytes(Some("not-a-number")), None);
+        // 2^44 MiB is one MiB beyond the largest representable byte count.
+        assert_eq!(staging_floor_bytes(Some("17592186044416")), None);
     }
 }
 
@@ -2028,37 +2161,65 @@ mod tests {
     }
 
     #[test]
-    fn object_factories_reject_null_output_pointers() {
-        let desc = QueueDesc {
-            source_type: 0,
-            capacity: 16,
-            priority: 0,
-            name: std::ptr::null(),
-            unknown: 0,
-        };
-        assert_eq!(
-            create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
-            E_INVALIDARG
+    fn queued_file_request_retains_its_source_object_until_released() {
+        let (_dir, source) = file_with(&pattern(16));
+        let instance = source.cast::<Instance<File>>();
+        let req = request(0, std::ptr::null_mut(), 16, source, 0, 16);
+
+        let file = FileRef::for_request(&req).expect("file-backed request");
+        // The title owns one reference and this pending request owns another.
+        assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 2);
+        assert_eq!(release(instance), 1, "the title may release its reference");
+        assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 1);
+        drop(file); // the last request reference closes and frees the object
+
+        let memory_source = pattern(16);
+        let memory_request = request(
+            MEMORY_SOURCE,
+            std::ptr::null_mut(),
+            16,
+            memory_source.as_ptr().cast(),
+            0,
+            memory_source.len(),
         );
-        assert_eq!(
-            create_queue(std::ptr::null(), &desc, std::ptr::null(), std::ptr::null_mut()),
-            E_INVALIDARG
+        assert!(
+            FileRef::for_request(&memory_request).is_none(),
+            "memory-backed sources are not file COM objects"
         );
     }
 
     #[test]
-    fn released_file_trace_entries_are_removed() {
-        const FIRST: usize = usize::MAX - 17;
-        const SECOND: usize = usize::MAX - 19;
-        {
-            let mut files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-            files.push((FIRST, "first".into()));
-            files.push((SECOND, "second".into()));
-        }
-        forget_wall_file(FIRST);
-        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!files.iter().any(|(address, _)| *address == FIRST));
-        assert!(files.iter().any(|(address, path)| *address == SECOND && path == "second"));
+    fn factories_reject_null_outputs_before_opening_or_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bin");
+        let wide: Vec<u16> = missing.as_os_str().encode_wide().chain([0]).collect();
+        assert_eq!(
+            open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                1,
+                c"test".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 16,
+            priority: 0,
+            name: c"test".as_ptr(),
+            unknown: 0,
+        };
+        assert_eq!(
+            create_queue(std::ptr::null(), &desc, std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
     }
 
     #[test]
@@ -2288,7 +2449,8 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        let mut source_name = None;
+        assert_eq!(execute(&r, &mut source_name), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2398,7 +2560,11 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            note,
+            file: None,
+        }));
     }
 
     #[test]
@@ -2423,6 +2589,40 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    #[test]
+    fn staging_accounts_for_every_simultaneous_temporary_buffer() {
+        let mut request = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        request.source_size = 17;
+        request.intermediate_size = 23;
+        request.destination_size = 31;
+
+        assert_eq!(staging_bytes(&request), 0, "raw address reads write in place");
+
+        request.options = PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 17, "raw page writes use one source-sized staging buffer");
+
+        request.options = MEMORY_SOURCE | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 17, "raw memory-to-page writes still need page staging");
+
+        request.options = ZLIB;
+        assert_eq!(staging_bytes(&request), 17, "compressed file source");
+
+        request.options = MEMORY_SOURCE | ZLIB;
+        assert_eq!(staging_bytes(&request), 0, "compressed memory source is borrowed");
+
+        request.options = ZLIB | BCPACK;
+        assert_eq!(staging_bytes(&request), 40, "file source plus zlib intermediate");
+
+        request.options = MEMORY_SOURCE | ZLIB | BCPACK;
+        assert_eq!(staging_bytes(&request), 23, "memory source plus zlib intermediate");
+
+        request.options = ZLIB | BCPACK | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 71, "file source, intermediate, and page output");
+
+        request.options = MEMORY_SOURCE | ZLIB | BCPACK | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 54, "intermediate plus page output, no source copy");
     }
 
     #[test]
@@ -2722,5 +2922,39 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+}
+
+#[cfg(test)]
+mod walls_trace_tests {
+    use super::{MEMORY_SOURCE, Request, walls_file_name};
+
+    fn request(options: u64, source: usize) -> Request {
+        Request {
+            options,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: 0,
+            source: source as *const std::ffi::c_void,
+            offset: 0,
+            source_size: 0,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn requests_that_never_read_a_file_use_the_unknown_label() {
+        assert_eq!(walls_file_name(&request(0, 0), None), "?");
+        assert_eq!(walls_file_name(&request(1 << 30, usize::MAX), None), "?");
+        assert_eq!(walls_file_name(&request(0, usize::MAX), None), "?");
+    }
+
+    #[test]
+    fn memory_and_read_file_requests_use_the_captured_name() {
+        assert_eq!(walls_file_name(&request(MEMORY_SOURCE, usize::MAX), None), "memory");
+        assert_eq!(walls_file_name(&request(0, 1), Some("asset.bin")), "asset.bin");
+        assert_eq!(walls_file_name(&request(0, 1), None), "?");
     }
 }

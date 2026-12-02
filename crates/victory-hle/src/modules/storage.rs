@@ -117,7 +117,25 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
 /// Recursively totals storage without following links/reparse points.
 /// An explicit worklist avoids consuming the call stack for deep trees.
 fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
-    let mut pending = vec![dir.to_owned()];
+    // read_dir follows its root even though the traversal below rejects
+    // linked descendants. Validate the root itself before opening it.
+    let metadata =
+        std::fs::symlink_metadata(dir).map_err(|error| (dir.to_owned(), error))?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return Err((
+            dir.to_owned(),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "persistent storage root is not a real directory",
+            ),
+        ));
+    }
+
+    let mut pending = Vec::new();
+    pending
+        .try_reserve_exact(1)
+        .map_err(|error| (dir.to_owned(), io::Error::other(error)))?;
+    pending.push(dir.to_owned());
     let mut used = 0;
     while let Some(directory) = pending.pop() {
         let at_dir = |error| (directory.clone(), error);
@@ -128,13 +146,15 @@ fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
             // before deciding whether it is safe to descend into it.
             let metadata =
                 std::fs::symlink_metadata(&path).map_err(|error| (path.clone(), error))?;
-            let bytes = if metadata.is_dir() && !is_reparse_point(&metadata) {
-                pending.push(path.clone());
-                0
+            if metadata.is_dir() && !is_reparse_point(&metadata) {
+                pending
+                    .try_reserve(1)
+                    .map_err(|error| (directory.clone(), io::Error::other(error)))?;
+                used = add_used_bytes(used, 0, &path)?;
+                pending.push(path);
             } else {
-                metadata.len()
-            };
-            used = add_used_bytes(used, bytes, &path)?;
+                used = add_used_bytes(used, metadata.len(), &path)?;
+            }
         }
     }
     Ok(used)
@@ -191,17 +211,20 @@ extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
     }
 }
 
-fn prompt_space_result(bytes: u64, info: SpaceInfo) -> HRESULT {
-    if bytes <= info.available_free { S_OK } else { E_ABORT }
-}
-
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: grant only space that is writable now.
+/// A prompt can be granted only for bytes the title can write now, after
+/// both the storage quota and the host volume's free space are accounted for.
+fn has_writable_space(info: SpaceInfo, bytes: u64) -> bool {
+    bytes <= info.available_free
+}
+
+/// There is nobody to ask: grant only when the requested bytes are writable now.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
     let hr = match space() {
-        Ok(info) => prompt_space_result(bytes, info),
+        Ok(info) if has_writable_space(info, bytes) => S_OK,
+        Ok(_) => E_ABORT,
         Err(hr) => hr,
     };
     xasync::finished(block, (&raw const PROMPT).cast(), hr)
@@ -237,6 +260,19 @@ mod tests {
     }
 
     #[test]
+    fn prompt_requires_host_disk_space_as_well_as_quota_space() {
+        let info = SpaceInfo {
+            available_free: 128,
+            total_free: 1024,
+            used: 0,
+            total: 1024,
+        };
+        assert!(has_writable_space(info, 128));
+        assert!(!has_writable_space(info, 129));
+        assert!(!has_writable_space(info, 1024));
+    }
+
+    #[test]
     fn empty_storage_uses_zero_bytes() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(used_bytes(dir.path()).unwrap(), 0);
@@ -250,6 +286,31 @@ mod tests {
         std::fs::write(dir.path().join("index"), b"abc").unwrap();
         std::fs::write(nested.join("data"), b"12345").unwrap();
         assert_eq!(used_bytes(dir.path()).unwrap(), 8);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn storage_quota_does_not_follow_a_linked_root_directory() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("external.dat"), [0u8; 4096]).unwrap();
+        let linked = root.path().join("storage");
+        if let Err(error) = symlink_dir(outside.path(), &linked) {
+            #[cfg(windows)]
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked storage root fixture: {error}");
+        }
+
+        let (path, error) = used_bytes(&linked).unwrap_err();
+        assert_eq!(path, linked);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[cfg(any(unix, windows))]
@@ -288,18 +349,6 @@ mod tests {
         let link_bytes = std::fs::symlink_metadata(&external_link).unwrap().len()
             + std::fs::symlink_metadata(&cycle_link).unwrap().len();
         assert_eq!(used_bytes(root.path()).unwrap(), 7 + link_bytes);
-    }
-
-    #[test]
-    fn prompt_grants_only_space_that_is_writable_now() {
-        let info = SpaceInfo {
-            available_free: 4,
-            total_free: 12,
-            used: 0,
-            total: 12,
-        };
-        assert_eq!(prompt_space_result(4, info), S_OK);
-        assert_eq!(prompt_space_result(5, info), E_ABORT);
     }
 
     #[test]
