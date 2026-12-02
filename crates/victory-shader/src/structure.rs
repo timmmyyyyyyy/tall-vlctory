@@ -57,12 +57,16 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    unique: Unique,
+    memo: IteCache,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
     ids: Map<Atom, u32>,
+    /// [`Self::forced`]'s answers by node: a range of `forced_pool`, or `NONE` for FALSE.
+    forced: Map<Bool, (u32, u32)>,
+    /// The literals of [`Self::forced`], each node's in variable order.
+    forced_pool: Vec<(u32, bool)>,
     overflow: bool,
 }
 
@@ -98,7 +102,186 @@ impl Hasher for Fx {
 }
 
 const TERMINAL: u32 = u32::MAX;
+/// [`Bools::forced`]'s answer for a function no lane satisfies.
+const NONE: (u32, u32) = (u32::MAX, 0);
+/// Literals [`Bools::forced`] keeps; past that, its tables start over.
+const MAX_FORCED: usize = 1 << 24;
 const MAX_NODES: usize = 1 << 21;
+/// Entries in a set of an [`IteCache`]: 16 bytes each, so a set is a cache line.
+const MEMO_WAYS: usize = 4;
+/// Sets an [`IteCache`] starts with, and the most it grows to: an entry for
+/// every node the diagram can have.
+const MEMO_SETS: usize = 1 << 6;
+const MEMO_MAX_SETS: usize = MAX_NODES / MEMO_WAYS;
+
+/// Bits of a [`Unique`] slot that hold a node number: `MAX_NODES` is `1 << 21`.
+const SLOT_NODE_BITS: u32 = 21;
+const SLOT_NODE_MASK: u32 = (1 << SLOT_NODE_BITS) - 1;
+
+/// The node of each (variable, low, high) triple, found by open addressing over node numbers.
+/// A slot is four bytes: the node number in its low 21 bits and 11 bits of its triple's hash
+/// above them, so that a probe past a slot of another triple does not read that node; 0 is an
+/// empty slot (node 0 is a constant, in no triple). Never more than half full. The map this
+/// was, `(u32, Bool, Bool) -> Bool` in a hash table, was 17 bytes a slot at 44 to 87 % full, in
+/// diagrams of a million nodes that every thread of a run reads at random.
+#[derive(Debug, Clone)]
+struct Unique {
+    slots: Vec<u32>,
+    /// One less than the number of slots, a power of two.
+    mask: usize,
+}
+
+const _: () = assert!(MAX_NODES == 1 << SLOT_NODE_BITS);
+
+impl Unique {
+    const START: usize = 1 << 10;
+
+    fn new() -> Self {
+        Unique {
+            slots: vec![0; Self::START],
+            mask: Self::START - 1,
+        }
+    }
+
+    fn hash(v: u32, lo: Bool, hi: Bool) -> u64 {
+        let x = (u64::from(v) | u64::from(lo.0) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let x = (x ^ (x >> 32) ^ u64::from(hi.0)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        x ^ (x >> 32)
+    }
+
+    fn tag(hash: u64) -> u32 {
+        (hash >> 53) as u32
+    }
+
+    /// The node of `triple`, or the slot it goes in.
+    fn find(
+        &self,
+        nodes: &[(u32, Bool, Bool)],
+        triple: (u32, Bool, Bool),
+        hash: u64,
+    ) -> Result<Bool, usize> {
+        let tag = Self::tag(hash);
+        let mut at = hash as usize & self.mask;
+        loop {
+            let slot = self.slots[at];
+            if slot == 0 {
+                return Err(at);
+            }
+            if slot >> SLOT_NODE_BITS == tag {
+                let node = slot & SLOT_NODE_MASK;
+                if nodes[node as usize] == triple {
+                    return Ok(Bool(node));
+                }
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+
+    fn put(&mut self, at: usize, hash: u64, node: Bool) {
+        self.slots[at] = node.0 | Self::tag(hash) << SLOT_NODE_BITS;
+    }
+
+    /// Twice the slots, with every node (but the constants) in one.
+    fn grow(&mut self, nodes: &[(u32, Bool, Bool)]) {
+        let size = self.slots.len() * 2;
+        self.slots = vec![0; size];
+        self.mask = size - 1;
+        for (node, &(v, lo, hi)) in nodes.iter().enumerate().skip(2) {
+            let hash = Self::hash(v, lo, hi);
+            let mut at = hash as usize & self.mask;
+            while self.slots[at] != 0 {
+                at = (at + 1) & self.mask;
+            }
+            self.put(at, hash, Bool(node as u32));
+        }
+    }
+}
+
+/// The results of [`Bools::ite`], in a table that forgets. A result depends
+/// on its triple alone, and the nodes made on the way to it (by it or by the
+/// calls below it) stay in the diagram: asking again after an entry was
+/// pushed out finds those nodes and makes none, so the nodes, and their
+/// numbers, are the same however much is forgotten, and only time is lost
+/// (once the diagram is full `overflow` ends the work, whatever was kept).
+///
+/// A set of `MEMO_WAYS` entries holds the latest results whose triples hash
+/// to it, newest first, in one cache line: a lookup touches one line, where a
+/// hash map touches its control bytes and then the entry, and nothing is
+/// rehashed one entry at a time as the table grows. It doubles, keeping what
+/// it holds, whenever the diagram has more nodes than it has entries: twice
+/// as many entries and half as many both ran slower.
+#[derive(Debug, Clone)]
+struct IteCache {
+    sets: Vec<Set>,
+    /// One less than the number of sets, a power of two.
+    mask: usize,
+    /// The most sets the table grows to.
+    max_sets: usize,
+}
+
+/// An entry is `[f, g, h, result]`; one whose `f` is `Bool::FALSE` is empty,
+/// and no lookup asks for it, as `ite` answers a constant condition at once.
+#[derive(Debug, Clone, Copy)]
+#[repr(C, align(64))]
+struct Set([[u32; 4]; MEMO_WAYS]);
+
+impl IteCache {
+    fn new() -> Self {
+        Self::bounded(MEMO_SETS, MEMO_MAX_SETS)
+    }
+
+    /// A table of `sets` sets (a power of two) that grows to `max_sets`.
+    fn bounded(sets: usize, max_sets: usize) -> Self {
+        assert!(sets.is_power_of_two() && max_sets >= sets);
+        IteCache {
+            sets: vec![Set([[0; 4]; MEMO_WAYS]); sets],
+            mask: sets - 1,
+            max_sets,
+        }
+    }
+
+    fn entries(&self) -> usize {
+        self.sets.len() * MEMO_WAYS
+    }
+
+    fn set_of(&self, f: Bool, g: Bool, h: Bool) -> usize {
+        let x = (u64::from(f.0) | u64::from(g.0) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let x = (x ^ (x >> 32) ^ u64::from(h.0)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        (x >> 32) as usize & self.mask
+    }
+
+    fn get(&self, f: Bool, g: Bool, h: Bool) -> Option<Bool> {
+        self.sets[self.set_of(f, g, h)]
+            .0
+            .iter()
+            .find(|e| e[0] == f.0 && e[1] == g.0 && e[2] == h.0)
+            .map(|e| Bool(e[3]))
+    }
+
+    /// Keeps the result as the newest of its set; the oldest goes.
+    fn put(&mut self, f: Bool, g: Bool, h: Bool, r: Bool) {
+        let at = self.set_of(f, g, h);
+        let set = &mut self.sets[at].0;
+        set.copy_within(..MEMO_WAYS - 1, 1);
+        set[0] = [f.0, g.0, h.0, r.0];
+    }
+
+    /// Twice the sets, with every entry in the set of its triple.
+    fn grow(&mut self) {
+        if self.sets.len() >= self.max_sets {
+            return;
+        }
+        let mut bigger = Self::bounded(self.sets.len() * 2, self.max_sets);
+        for set in &self.sets {
+            // Oldest first, so that the newest end up newest.
+            for &[f, g, h, r] in set.0.iter().rev().filter(|e| e[0] != 0) {
+                bigger.put(Bool(f), Bool(g), Bool(h), Bool(r));
+            }
+        }
+        *self = bigger;
+    }
+}
+
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -119,11 +302,13 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            unique: Unique::new(),
+            memo: IteCache::new(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
+            forced: Map::default(),
+            forced_pool: Vec::new(),
             overflow: false,
         }
     }
@@ -171,18 +356,24 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        let hash = Unique::hash(v, lo, hi);
+        match self.unique.find(&self.nodes, (v, lo, hi), hash) {
+            Ok(found) => found,
+            Err(at) => {
+                if self.nodes.len() >= MAX_NODES {
+                    // The caller fails once it sees `overflow`.
+                    self.overflow = true;
+                    return Bool::FALSE;
+                }
+                let b = Bool(self.nodes.len() as u32);
+                self.nodes.push((v, lo, hi));
+                self.unique.put(at, hash, b);
+                if self.nodes.len() * 2 > self.unique.slots.len() {
+                    self.unique.grow(&self.nodes);
+                }
+                b
+            }
         }
-        if self.nodes.len() >= MAX_NODES {
-            // The caller fails once it sees `overflow`.
-            self.overflow = true;
-            return Bool::FALSE;
-        }
-        let b = Bool(self.nodes.len() as u32);
-        self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
-        b
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -203,7 +394,7 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
+        if let Some(r) = self.memo.get(f, g, h) {
             return r;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -212,7 +403,10 @@ impl Bools {
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
-        self.memo.insert((f, g, h), r);
+        if self.nodes.len() > self.memo.entries() {
+            self.memo.grow();
+        }
+        self.memo.put(f, g, h, r);
         r
     }
 
@@ -358,6 +552,9 @@ impl Bools {
         r
     }
 
+    /// `b` with atom `v` set to `value` (what the reference of the test of [`Bools::given`] does
+    /// one atom at a time).
+    #[cfg(test)]
     fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
@@ -376,18 +573,104 @@ impl Bools {
         r
     }
 
-    /// `b` with each atom that `known` decides replaced by its value.
-    fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
-        for v in self.vars(b) {
-            let x = self.mk(v, Bool::FALSE, Bool::TRUE);
-            let nx = self.not(x);
-            if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
-            } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
-            }
+    /// The literals that hold in every lane satisfying `b`, as the range of `forced_pool`
+    /// (start, length) in variable order: the atoms `b` decides, with their values. [`NONE`]
+    /// when no lane satisfies `b` (it then decides every atom both ways).
+    fn forced(&mut self, b: Bool) -> (u32, u32) {
+        if b == Bool::FALSE {
+            return NONE;
         }
-        b
+        if b == Bool::TRUE {
+            return (0, 0);
+        }
+        if let Some(&r) = self.forced.get(&b) {
+            return r;
+        }
+        let (v, lo, hi) = self.nodes[b.0 as usize];
+        let (l, h) = (self.forced(lo), self.forced(hi));
+        let start = self.forced_pool.len();
+        // The variables below `v` are all larger, so `v` itself sorts first and is on one side only.
+        match (l == NONE, h == NONE) {
+            (true, false) => {
+                self.forced_pool.push((v, true));
+                self.forced_pool.extend_from_within(h.0 as usize..(h.0 + h.1) as usize);
+            }
+            (false, true) => {
+                self.forced_pool.push((v, false));
+                self.forced_pool.extend_from_within(l.0 as usize..(l.0 + l.1) as usize);
+            }
+            (false, false) => {
+                // What both sides force.
+                let (mut i, mut j) = (l.0 as usize, h.0 as usize);
+                let (iend, jend) = (i + l.1 as usize, j + h.1 as usize);
+                while i < iend && j < jend {
+                    let (a, b) = (self.forced_pool[i], self.forced_pool[j]);
+                    match a.0.cmp(&b.0) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            if a.1 == b.1 {
+                                self.forced_pool.push(a);
+                            }
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            (true, true) => return NONE,
+        }
+        let r = (start as u32, (self.forced_pool.len() - start) as u32);
+        self.forced.insert(b, r);
+        r
+    }
+
+    /// `b` with the literals of `forced_pool[start..start + len]` (in variable order) applied.
+    fn restrict_forced(&mut self, b: Bool, start: usize, len: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+        let (bv, lo, hi) = self.nodes[b.0 as usize];
+        if bv == TERMINAL || bv > self.forced_pool[start + len - 1].0 {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = match self.forced_pool[start..start + len].binary_search_by_key(&bv, |l| l.0) {
+            Ok(k) => {
+                let child = if self.forced_pool[start + k].1 { hi } else { lo };
+                self.restrict_forced(child, start, len, memo)
+            }
+            Err(_) => {
+                let l = self.restrict_forced(lo, start, len, memo);
+                let h = self.restrict_forced(hi, start, len, memo);
+                self.mk(bv, l, h)
+            }
+        };
+        memo.insert(b, r);
+        r
+    }
+
+    /// `b` with each atom that `known` decides replaced by its value (every atom `b` has, as
+    /// true, where no lane satisfies `known`).
+    fn given(&mut self, b: Bool, known: Bool) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE {
+            return b;
+        }
+        if self.forced_pool.len() > MAX_FORCED {
+            self.forced.clear();
+            self.forced_pool.clear();
+        }
+        let (start, len) = self.forced(known);
+        if (start, len) == NONE {
+            let mut b = b;
+            while b != Bool::FALSE && b != Bool::TRUE {
+                b = self.nodes[b.0 as usize].2;
+            }
+            return b;
+        }
+        if len == 0 {
+            return b;
+        }
+        self.restrict_forced(b, start as usize, len as usize, &mut Map::default())
     }
 }
 
@@ -437,6 +720,11 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// Those of [`Self::wide`] that each host wave decides for itself, from its own lanes
+    /// ([`structure_wide_host`]): the branches that close or leave a loop. Two host waves of
+    /// one console wave may then go different ways, so their blocks are not ones every lane
+    /// of the console wave runs.
+    pub host_wide: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -469,8 +757,25 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_wide_host(program, wide, &HashSet::new())
+}
+
+/// [`structure_wide`], with the branches of `host` taken together too, but by each host wave
+/// on its own ([`Structured::host_wide`]). For the branches that close or leave a loop a lane
+/// would otherwise leave when its own bit says so: a host whose lanes do not come together
+/// again behind such a loop (NVIDIA: lanes that left early run on in a wave of their own)
+/// would give the cross-lane code behind it a part of the wave.
+/// From trustno1-coder/VIctory-NVIDIA 64d4931 (trustno1-coder, GPL-3.0), which has it from
+/// readmet3xt-lab's foxhound 0.2.0-pre.3; used only with `LEONIDA_LOOPS_WAVE`
+/// (`crate::emit`'s `loops_wave`).
+pub fn structure_wide_host(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
-    l.wide = wide.clone();
+    l.wide = wide.union(host).copied().collect();
+    l.host = host.difference(wide).copied().collect();
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -532,6 +837,8 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    /// See [`Structured::host_wide`].
+    host: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -615,6 +922,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
         })
@@ -860,6 +1168,7 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
+            host_wide: self.host,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
@@ -908,6 +1217,19 @@ impl<'a> Lanes<'a> {
         if let Some(&m) = self.other.get(&k) {
             return (m, false);
         }
+        // A scalar pair can be parked in two VGPR lanes and restored one
+        // dword at a time. The spill pass turns these into scalar moves.
+        // Recover the original lane predicate only when the two words
+        // still come from the same known mask, in their original order.
+        // (From ZigZagBoi1/ScarlettPort a1eea72, after DexNom/VIctory
+        // 76749ce5, GPL-3.0.)
+        if self.p.wave64 {
+            let source = (self.move_source(k.0), self.move_source(k.1));
+            if source != k && let Some(&m) = self.masks.get(&source) {
+                self.masks.insert(k, m);
+                return (m, true);
+            }
+        }
         let p = self.p;
         let (m, derived) = match self.join(k) {
             Some(join) => join,
@@ -948,6 +1270,21 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    /// The value a chain of `s_mov_b32` copies of `value` started from.
+    fn move_source(&self, mut value: Value) -> Value {
+        while let Some(&(b, i)) = self.defs.get(&value) {
+            let inst = &self.p.blocks[b].insts[i];
+            let [(Reg::S(_), source)] = inst.reads.as_slice() else {
+                break;
+            };
+            if inst.name() != "s_mov_b32" {
+                break;
+            }
+            value = *source;
+        }
+        value
     }
 
     /// A mask joined by phis at a block entry, and whether a mask coming in
@@ -1344,13 +1681,11 @@ impl<'a> Lanes<'a> {
                     Some(k) => self.mask(k).0,
                     None => Bool::FALSE,
                 };
-                // Scalar VCC branches test the complete VCC mask. EXEC
-                // controls which lanes execute vector instructions; it does
-                // not mask the scalar branch condition.
+                let any = self.b.and(vcc, exec);
                 if n.ends_with("nz") {
-                    vcc
+                    any
                 } else {
-                    self.b.not(vcc)
+                    self.b.not(any)
                 }
             }
             n => {
@@ -1542,6 +1877,322 @@ mod tests {
         assert!(seen.none.len() > 100);
     }
 
+    /// [`Bools::given`] as it was before [`Bools::forced`]: each atom of `b` tested against
+    /// `known` with a conjunction built for it.
+    fn given_anew(b: &mut Bools, mut f: Bool, known: Bool) -> Bool {
+        for v in b.vars(f) {
+            let x = b.mk(v, Bool::FALSE, Bool::TRUE);
+            let nx = b.not(x);
+            if b.implies(known, x) {
+                f = b.restrict(f, v, true, &mut Map::default());
+            } else if b.implies(known, nx) {
+                f = b.restrict(f, v, false, &mut Map::default());
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn given_as_the_forced_literals_of_what_is_known_gives_what_testing_each_atom_gave() {
+        // Functions of 10 atoms put together at random, with conjunctions of a few literals among
+        // them (what a block's reach is made of) and the constants: every function given every
+        // known condition is what testing each atom against the condition gave, that is the
+        // function itself where nothing is forced and the constant 0 or 1 where nothing holds.
+        let mut b = Bools::new();
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let atoms: Vec<Bool> = (0..10).map(|i| b.atom(Atom::Constant(i + 2), i as usize)).collect();
+        let mut f = atoms.clone();
+        f.extend([Bool::FALSE, Bool::TRUE]);
+        for _ in 0..60 {
+            let (x, y) = (f[random(f.len())], f[random(f.len())]);
+            let made = match random(5) {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                3 => b.not(x),
+                _ => {
+                    // a conjunction of literals, as a reach is
+                    let mut c = Bool::TRUE;
+                    for _ in 0..1 + random(4) {
+                        let a = atoms[random(atoms.len())];
+                        let lit = if random(2) == 0 { a } else { b.not(a) };
+                        c = b.and(c, lit);
+                    }
+                    b.and(c, x)
+                }
+            };
+            f.push(made);
+        }
+        let (mut changed, mut same, mut impossible, mut forced_some) = (0, 0, 0, 0);
+        for &known in &f {
+            let (start, len) = b.forced(known);
+            if (start, len) != NONE && len > 0 {
+                forced_some += 1;
+            }
+            for &x in &f {
+                let want = given_anew(&mut b, x, known);
+                assert_eq!(b.given(x, known), want, "{x:?} given {known:?}");
+                if known == Bool::FALSE {
+                    impossible += 1;
+                } else if want == x {
+                    same += 1;
+                } else {
+                    changed += 1;
+                }
+            }
+        }
+        // The forced literals are the atoms `known` decides: with each one set the other way
+        // nothing is left, and nothing else is decided.
+        for &known in &f {
+            let (start, len) = b.forced(known);
+            if (start, len) == NONE {
+                assert_eq!(known, Bool::FALSE);
+                continue;
+            }
+            let lits = b.forced_pool[start as usize..(start + len) as usize].to_vec();
+            for v in 0..b.atoms.len() as u32 {
+                let x = b.mk(v, Bool::FALSE, Bool::TRUE);
+                let nx = b.not(x);
+                let decided = match (b.implies(known, x), b.implies(known, nx)) {
+                    (true, _) => Some(true),
+                    (false, true) => Some(false),
+                    _ => None,
+                };
+                let listed = lits.iter().find(|l| l.0 == v).map(|l| l.1);
+                assert_eq!(listed, decided, "atom {v} of {known:?}");
+            }
+            assert!(lits.windows(2).all(|w| w[0].0 < w[1].0), "in variable order");
+        }
+        assert!(changed > 100 && same > 100 && impossible > 10 && forced_some > 10, "{changed} {same} {impossible} {forced_some}");
+    }
+
+    #[test]
+    fn the_memo_keeps_the_newest_results_of_a_set_and_forgets_the_rest() {
+        // One set of four entries: of ten results put in, the last four are
+        // found, and none is found for a triple that differs in one place.
+        let mut memo = IteCache::bounded(1, 1);
+        let triple = |i: u32| (Bool(2 + i), Bool(3), Bool(4));
+        for i in 0..10 {
+            let (f, g, h) = triple(i);
+            memo.put(f, g, h, Bool(100 + i));
+        }
+        for i in 0..10 {
+            let (f, g, h) = triple(i);
+            assert_eq!(memo.get(f, g, h), (i >= 6).then_some(Bool(100 + i)), "{i}");
+        }
+        assert_eq!(memo.get(Bool(11), Bool(3), Bool(5)), None);
+        assert_eq!(memo.get(Bool(11), Bool(5), Bool(4)), None);
+        assert_eq!(memo.get(Bool(12), Bool(3), Bool(4)), None);
+        // Nothing is stored for an empty entry's triple (its first is FALSE).
+        assert_eq!(memo.get(Bool::FALSE, Bool::FALSE, Bool::FALSE), None);
+    }
+
+    #[test]
+    fn the_memo_grows_to_its_limit_and_keeps_what_it_holds() {
+        let mut memo = IteCache::bounded(1, 1 << 8);
+        let triple = |i: u32| (Bool(2 + i), Bool(7 + i), Bool(3));
+        for i in 0..MEMO_WAYS as u32 {
+            let (f, g, h) = triple(i);
+            memo.put(f, g, h, Bool(50 + i));
+        }
+        for _ in 0..8 {
+            memo.grow();
+        }
+        assert_eq!(memo.entries(), MEMO_WAYS << 8);
+        for i in 0..MEMO_WAYS as u32 {
+            let (f, g, h) = triple(i);
+            assert_eq!(memo.get(f, g, h), Some(Bool(50 + i)), "{i}");
+        }
+        memo.grow();
+        assert_eq!(memo.entries(), MEMO_WAYS << 8, "past its limit");
+    }
+
+    /// Whether `f` holds where atom `v` is set exactly when bit `v` of `bits` is.
+    fn eval(b: &Bools, mut f: Bool, bits: usize) -> bool {
+        loop {
+            let (v, lo, hi) = b.nodes[f.0 as usize];
+            if v == TERMINAL {
+                return f == Bool::TRUE;
+            }
+            f = if bits >> v & 1 != 0 { hi } else { lo };
+        }
+    }
+
+    #[test]
+    fn a_memo_that_forgets_gives_the_nodes_one_that_keeps_all_gives() {
+        // Functions of 8 variables put together at random, on a diagram that
+        // keeps what `ite` found as it grows, one whose memo holds four
+        // entries and one with room for all: every result is the same node
+        // in the same place, and holds where the function it stands for does.
+        // Asking the small one again, with almost nothing it could still
+        // remember, makes no node.
+        const ATOMS: usize = 8;
+        type Table = [u64; 4];
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let new = |memo: Option<IteCache>| {
+            let mut b = Bools::new();
+            if let Some(memo) = memo {
+                b.memo = memo;
+            }
+            let f: Vec<Bool> = (0..ATOMS)
+                .map(|i| b.atom(Atom::Constant(i as u64 + 2), 0))
+                .collect();
+            (b, f)
+        };
+        let (mut grown, mut fg) = new(None);
+        let (mut small, mut fs) = new(Some(IteCache::bounded(1, 1)));
+        let (mut big, mut fb) = new(Some(IteCache::bounded(1 << 14, 1 << 14)));
+        let mut table: Vec<Table> = (0..ATOMS)
+            .map(|v| {
+                let mut t = [0; 4];
+                for bits in 0..1usize << ATOMS {
+                    t[bits / 64] |= ((bits >> v & 1) as u64) << (bits % 64);
+                }
+                t
+            })
+            .collect();
+        // The atoms are the same nodes on all three.
+        assert!(fg == fs && fg == fb);
+        fg.extend([Bool::FALSE, Bool::TRUE]);
+        fs.extend([Bool::FALSE, Bool::TRUE]);
+        fb.extend([Bool::FALSE, Bool::TRUE]);
+        table.extend([[0; 4], [u64::MAX; 4]]);
+        let mut script = Vec::new();
+        for _ in 0..400 {
+            let n = fg.len();
+            let (x, y, z) = (random(n), random(n), random(n));
+            let op = random(5);
+            script.push((op, x, y, z));
+            let want: Table = std::array::from_fn(|w| {
+                let (a, b, c) = (table[x][w], table[y][w], table[z][w]);
+                match op {
+                    0 => a & b,
+                    1 => a | b,
+                    2 => a ^ b,
+                    3 => !a,
+                    _ => (a & b) | (!a & c),
+                }
+            });
+            let mut made = Vec::new();
+            for (b, f) in [(&mut grown, &fg), (&mut small, &fs), (&mut big, &fb)] {
+                let r = match op {
+                    0 => b.and(f[x], f[y]),
+                    1 => b.or(f[x], f[y]),
+                    2 => b.xor(f[x], f[y]),
+                    3 => b.not(f[x]),
+                    _ => b.ite(f[x], f[y], f[z]),
+                };
+                for bits in 0..1usize << ATOMS {
+                    let holds = want[bits / 64] >> (bits % 64) & 1 != 0;
+                    assert_eq!(
+                        eval(b, r, bits),
+                        holds,
+                        "op {op} of {x} {y} {z} at {bits:#x}"
+                    );
+                }
+                made.push(r);
+            }
+            assert!(made.iter().all(|&r| r == made[0]), "{made:?}");
+            fg.push(made[0]);
+            fs.push(made[1]);
+            fb.push(made[2]);
+            table.push(want);
+        }
+        assert_eq!(small.nodes, big.nodes);
+        assert_eq!(grown.nodes, big.nodes);
+        // The runs were large enough to tell the memos apart: one grew, one
+        // could not, and the node count passed what the small one holds.
+        assert!(grown.memo.entries() > MEMO_SETS * MEMO_WAYS);
+        assert_eq!(small.memo.entries(), MEMO_WAYS);
+        assert!(small.nodes.len() > 20 * MEMO_WAYS, "{}", small.nodes.len());
+        // Asking again: the small memo cannot hold the answers, so each call
+        // works its result out anew.
+        let before = small.nodes.len();
+        for (i, &(op, x, y, z)) in script.iter().enumerate() {
+            let r = match op {
+                0 => small.and(fs[x], fs[y]),
+                1 => small.or(fs[x], fs[y]),
+                2 => small.xor(fs[x], fs[y]),
+                3 => small.not(fs[x]),
+                _ => small.ite(fs[x], fs[y], fs[z]),
+            };
+            assert_eq!(r, fs[ATOMS + 2 + i], "{i}");
+        }
+        assert_eq!(small.nodes.len(), before);
+    }
+
+    #[test]
+    fn the_unique_table_gives_a_triple_its_node_again_through_every_growth() {
+        // Nodes made at random (half of them over the first few nodes, so that triples come up
+        // again; the others over any), checked against a hash map of the triples: the
+        // same triple is the same node, a new one is the next node, and after the table has
+        // doubled many times every triple is still found, and none that was not made is.
+        let mut b = Bools::new();
+        let mut model: HashMap<(u32, Bool, Bool), Bool> = HashMap::new();
+        let mut state = 0xA076_1D64_78BD_642F_u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut made = vec![Bool::FALSE, Bool::TRUE];
+        let (mut again, mut fresh) = (0, 0);
+        for i in 0..400_000 {
+            let pool = if i % 2 == 0 {
+                made.len().min(60)
+            } else {
+                made.len()
+            };
+            let (lo, hi) = (made[random(pool)], made[random(pool)]);
+            let v = random(40) as u32;
+            let got = b.mk(v, lo, hi);
+            if lo == hi {
+                assert_eq!(got, lo);
+                continue;
+            }
+            match model.get(&(v, lo, hi)) {
+                Some(&was) => {
+                    assert_eq!(got, was);
+                    again += 1;
+                }
+                None => {
+                    assert_eq!(
+                        got.0 as usize,
+                        b.nodes.len() - 1,
+                        "a new triple is the next node"
+                    );
+                    model.insert((v, lo, hi), got);
+                    made.push(got);
+                    fresh += 1;
+                }
+            }
+            assert_eq!(b.nodes[got.0 as usize], (v, lo, hi));
+        }
+        assert_eq!(b.nodes.len(), model.len() + 2);
+        assert!(again > 20_000 && fresh > 100_000, "{again} {fresh}");
+        assert!(b.unique.slots.len() >= 1 << 18, "{}", b.unique.slots.len());
+        let nodes = b.nodes.len();
+        for (&(v, lo, hi), &node) in &model {
+            assert_eq!(b.mk(v, lo, hi), node);
+        }
+        assert_eq!(b.nodes.len(), nodes, "every triple was found");
+        // A triple of the variable no node was made over is new, whatever its children.
+        assert_eq!(b.mk(40, made[2], made[3]).0 as usize, nodes);
+    }
+
     #[test]
     fn divergent_if_becomes_a_lane_branch() {
         let p = build(
@@ -1572,30 +2223,6 @@ mod tests {
             Some((Atom::Lane(cmp), Bool::TRUE, Bool::FALSE))
         );
         assert_eq!(guarded(&s), 0, "{:?}", s.guards);
-    }
-
-    #[test]
-    fn vcc_branch_tests_the_raw_mask_even_when_exec_is_empty() {
-        let p = build(
-            &[
-                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
-                0xBEFE_0480, // s_mov_b64 exec, 0
-                0xBF87_0001, // s_cbranch_vccnz -> 16
-                0x7E02_0280, // v_mov_b32 v1, 0
-                0x7E04_0280, // 20: v_mov_b32 v2, 0
-                S_ENDPGM,
-            ],
-            true,
-        );
-        let s = structure(&p).unwrap();
-        let LaneExit::Branch { when, taken: 2, not_taken: 1 } = s.exits[0] else {
-            panic!("{:?}", s.exits);
-        };
-        let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
-        assert_eq!(
-            s.bools.node(when),
-            Some((Atom::Lane(compare), Bool::TRUE, Bool::FALSE))
-        );
     }
 
     #[test]
@@ -1759,6 +2386,32 @@ mod tests {
     }
 
     #[test]
+    fn split_scalar_copies_across_a_branch_preserve_both_words_of_a_wave64_mask() {
+        for (high, intact) in [(0xBE83_036B, true), (0xBE83_036A, false)] {
+            let p = build(
+                &[
+                    0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                    0xBE84_046A, // s_mov_b64 s[4:5], vcc
+                    0xBF06_0100, // s_cmp_eq_u32 s0, s1
+                    0xBF85_0004, // s_cbranch_scc1 -> join at 32
+                    0xBE82_036A, // s_mov_b32 s2, vcc_lo
+                    high,        // s_mov_b32 s3, vcc_hi (or vcc_lo)
+                    0xBE84_0302, // s_mov_b32 s4, s2
+                    0xBE85_0303, // s_mov_b32 s5, s3
+                    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+                    0x7E02_0280, // v_mov_b32 v1, 0
+                    S_ENDPGM,
+                ],
+                true,
+            );
+            let s = structure(&p).unwrap();
+            let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+            let restored = p.blocks[2].insts[0].write(Reg::S(EXEC)).unwrap();
+            assert_eq!(s.masks[&restored] == s.masks[&compare], intact);
+        }
+    }
+
+    #[test]
     fn a_mask_joined_over_a_back_edge_with_a_rewritten_high_dword_is_not_the_compare() {
         let p = build(
             &[
@@ -1913,4 +2566,30 @@ mod tests {
             "{edges:?}"
         );
     }
+
+    #[test]
+    fn vcc_branch_tests_the_raw_mask_even_when_exec_is_empty() {
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBEFE_0480, // s_mov_b64 exec, 0
+                0xBF87_0001, // s_cbranch_vccnz -> 16
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0x7E04_0280, // 20: v_mov_b32 v2, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, taken: 2, not_taken: 1 } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        assert_eq!(
+            s.bools.node(when),
+            Some((Atom::Lane(compare), Bool::TRUE, Bool::FALSE))
+        );
+    }
+
+
 }
