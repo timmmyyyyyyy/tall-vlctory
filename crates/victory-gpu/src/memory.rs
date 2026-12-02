@@ -202,8 +202,6 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
-    /// Reusable 64 KiB scratch page: one mapped copy per dirty page, not sixteen 4 KiB copies.
-    bring_buf: Box<[u8; PAGE as usize]>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -328,7 +326,6 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
-            bring_buf: Box::new([0u8; PAGE as usize]),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -651,21 +648,14 @@ impl Memory {
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
-            // Read the whole 64 KiB page in one mapped-copy operation rather
-            // than sixteen 4 KiB operations. This cuts soft-page/SEH lookups
-            // by 16x on the hot title-memory refresh path.
-            crate::host::copy_mapped(
-                self.bring_buf.as_mut_ptr(),
-                (page * PAGE) as *const u8,
-                PAGE as usize,
-                false,
-            );
+            let mut title = [0u8; PIECE];
             for piece in (0..PAGE as usize).step_by(PIECE) {
-                let from = &self.bring_buf[piece..piece + PIECE];
-                let title: &[u8; PIECE] = from.try_into().expect("fixed-size page piece");
+                let from = (page * PAGE) as usize + piece;
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(title, ours, never) as u64 * 4;
+                self.stats.changed += merge(&title, ours, never) as u64 * 4;
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -1329,22 +1319,6 @@ mod trace {
         u64::from_le_bytes(b)
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::note_asked;
-
-        #[test]
-        fn pending_size_observations_have_a_hard_limit() {
-            let mut asked = Vec::new();
-            assert!(note_asked(&mut asked, (1, 2, 3, 4), 2));
-            assert!(note_asked(&mut asked, (2, 3, 4, 5), 2));
-            assert_eq!(asked.len(), 2);
-            // The production bound is large; exercise the fallible helper
-            // with the same invariant by filling only up to the fixed cap.
-            assert!(!note_asked(&mut asked, (3, 4, 5, 6), 2));
-        }
-    }
-
     impl Trace {
         fn say(&mut self, text: String) {
             self.said += 1;
@@ -1414,6 +1388,23 @@ mod trace {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::note_asked;
+
+        #[test]
+        fn pending_size_observations_have_a_hard_limit() {
+            let mut asked = Vec::new();
+            assert!(note_asked(&mut asked, (1, 2, 3, 4), 2));
+            assert!(note_asked(&mut asked, (2, 3, 4, 5), 2));
+            assert_eq!(asked.len(), 2);
+            // The production bound is large; exercise the fallible helper
+            // with the same invariant by filling only up to the fixed cap.
+            assert!(!note_asked(&mut asked, (3, 4, 5, 6), 2));
+        }
+    }
+
 }
 
 /// `VICTORY_MEMORY_DUMP=<folder>`: when a file `go` appears there, the arenas
