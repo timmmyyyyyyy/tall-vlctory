@@ -2783,6 +2783,17 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(made);
     }
 
+    // This cache owns placed-texture Resource objects independently of the
+    // optional ordinary host-texture sweep. Keep reclaiming it even when
+    // VICTORY_TEXTURE_SWEEP=0, or streamed-out address records accumulate.
+    let pruned = prune_unmapped_placed_textures();
+    if pruned != 0 {
+        tracing::info!(
+            textures = pruned,
+            "released stale placed-texture records whose title-memory backing was unmapped"
+        );
+    }
+
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -2904,17 +2915,6 @@ pub(crate) fn let_go_idle() {
         });
     }
 
-    // Placed-texture Resource objects are cache-owned rather than released by
-    // the title. When streaming decommits their backing page and no list or
-    // descriptor still owns either the object or its host resources, retire
-    // the whole record instead of retaining it for the process lifetime.
-    let pruned = prune_unmapped_placed_textures();
-    if pruned != 0 {
-        tracing::info!(
-            textures = pruned,
-            "released stale placed-texture records whose title-memory backing was unmapped"
-        );
-    }
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
