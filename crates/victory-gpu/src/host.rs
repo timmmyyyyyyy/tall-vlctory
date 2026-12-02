@@ -9411,7 +9411,7 @@ mod written_spans_tests {
 
     #[test]
     fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
-        use Touch::{Nothing, Part, Refresh, Title, Write};
+        use Touch::{Nothing, Part, Refresh, Write};
         let found = front_spans(
             [
                 Refresh(1, 10, 20),
@@ -9423,7 +9423,6 @@ mod written_spans_tests {
                 Refresh(1, 0, 100),
                 Write(3),
                 Refresh(3, 1, 2),
-                Title,
                 Refresh(4, 7, 9),
                 Part,
                 // The next part's bytes under the first one's writes.
@@ -9450,7 +9449,7 @@ mod written_spans_tests {
     }
 
     #[test]
-    fn what_is_written_is_refreshed_ahead_up_to_its_write_and_to_title_writes() {
+    fn only_ranges_refreshed_before_shader_writes_are_brought_ahead() {
         use Touch::{Nothing, Refresh, Write};
         let mut found = written_spans(
             [
