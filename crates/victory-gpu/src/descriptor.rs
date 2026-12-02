@@ -45,6 +45,60 @@ struct Placement {
     size: u64,
 }
 
+/// Descriptor writes made before the lazily-created host heap exists.
+/// Keep only distinct slots: replay reads the title's current record, so an
+/// earlier write to the same slot is already superseded.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Pending {
+    indices: Vec<u32>,
+    overflowed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Pending {
+    fn queue(&mut self, index: u32) {
+        self.queue_with(index, |indices| indices.try_reserve(1).is_ok());
+    }
+
+    fn queue_with(
+        &mut self,
+        index: u32,
+        reserve: impl FnOnce(&mut Vec<u32>) -> bool,
+    ) {
+        if self.overflowed {
+            return;
+        }
+        if !reserve(&mut self.indices) {
+            // We can reconstruct the whole host heap from the title's live
+            // slots when it is first needed. Drop the partial queue so a
+            // failed reservation never turns descriptor writes into aborts.
+            self.indices = Vec::new();
+            self.overflowed = true;
+            return;
+        }
+        self.indices.push(index);
+    }
+
+    fn replay(&mut self, count: u32, mut mirror: impl FnMut(u32)) {
+        if self.overflowed {
+            for index in 0..count {
+                mirror(index);
+            }
+        } else {
+            self.indices.sort_unstable();
+            self.indices.dedup();
+            for &index in &self.indices {
+                if index < count {
+                    mirror(index);
+                }
+            }
+        }
+        self.indices.clear();
+        self.overflowed = false;
+    }
+}
+
 /// The console title sometimes appends a placement pair after HeapDesc,
 /// while other callers pass only the documented 16-byte structure. Do not
 /// dereference beyond that structure in Rust on Windows: read the optional
@@ -94,7 +148,7 @@ pub(crate) struct Heap {
     #[cfg(windows)]
     host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
     #[cfg(windows)]
-    pending: std::sync::Mutex<Vec<u32>>,
+    pending: std::sync::Mutex<Pending>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
@@ -131,9 +185,9 @@ impl Heap {
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
+                pending.replay(h.count(), |i| {
                     h.mirror(i, self.start + u64::from(i) * step, false);
-                }
+                });
                 Some(std::sync::Arc::new(h))
             })
             .as_deref()
@@ -213,7 +267,7 @@ fn mirror(handle: u64) {
     crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending.queue(index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -1885,6 +1939,48 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod pending_replay_tests {
+    use super::Pending;
+
+    #[test]
+    fn repeated_writes_replay_each_current_slot_once() {
+        let mut pending = Pending::default();
+        pending.queue(7);
+        pending.queue(2);
+        pending.queue(7);
+        pending.queue(2);
+
+        let mut replayed = Vec::new();
+        pending.replay(10, |index| replayed.push(index));
+        assert_eq!(replayed, [2, 7]);
+    }
+
+    #[test]
+    fn failed_queue_growth_falls_back_to_a_full_heap_replay() {
+        let mut pending = Pending::default();
+        pending.queue(3);
+        pending.queue_with(4, |_| false);
+        pending.queue(5);
+
+        assert!(pending.overflowed);
+        assert!(pending.indices.is_empty());
+        let mut replayed = Vec::new();
+        pending.replay(4, |index| replayed.push(index));
+        assert_eq!(replayed, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn replay_skips_slots_outside_a_capped_host_heap() {
+        let mut pending = Pending::default();
+        pending.queue(1);
+        pending.queue(8);
+        let mut replayed = Vec::new();
+        pending.replay(4, |index| replayed.push(index));
+        assert_eq!(replayed, [1]);
+    }
+}
 
 #[cfg(test)]
 mod tests {
