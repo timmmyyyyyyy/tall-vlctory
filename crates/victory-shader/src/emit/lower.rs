@@ -2394,25 +2394,42 @@ impl<'a> Lower<'a> {
     fn section_inst(&mut self, b: usize, i: usize, start: usize) {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
-        for &(_, w) in &inst.writes {
-            let val = if self.section_out.contains(&w) {
-                let shape = self.sections[&b][&start].shapes.get(&w).copied();
-                let own = self.own_bits.totals.contains(&w);
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
-                    Ok(x) => Val::I32(x),
-                    Err(why) => {
-                        // The section may be correct but lie behind a
-                        // divergent outer branch. Remember this block so
-                        // emit's exact wave-wide retry can widen the branch
-                        // around the section instead of dropping the shader.
-                        if why == UNKNOWN {
-                            need(b);
-                        }
-                        Val::Missing(why)
-                    }
-                }
+        for &(reg, w) in &inst.writes {
+            let shape = if self.section_out.contains(&w) {
+                self.sections[&b][&start].shapes.get(&w).copied()
             } else {
-                Val::Missing(UNKNOWN)
+                None
+            };
+            // Reduction trees leave partial sums in scratch VGPRs that the
+            // next tree overwrites in every lane before reading. Such values
+            // do not need a simulated shape at all.
+            if shape.is_none()
+                && self.section_out.contains(&w)
+                && wave::unseen_after(
+                    self.x.p,
+                    &self.sections,
+                    (b, start, self.sections[&b][&start].end),
+                    reg,
+                    w,
+                )
+            {
+                let zero = self.s.m.i32(0);
+                self.vals.insert(w, Val::I32(zero));
+                continue;
+            }
+            let own = self.own_bits.totals.contains(&w);
+            let val = match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
+                Ok(x) => Val::I32(x),
+                Err(why) => {
+                    // The section may be correct but lie behind a
+                    // divergent outer branch. Remember this block so
+                    // emit's exact wave-wide retry can widen the branch
+                    // around the section instead of dropping the shader.
+                    if why == UNKNOWN {
+                        need(b);
+                    }
+                    Val::Missing(why)
+                }
             };
             self.vals.insert(w, val);
         }
