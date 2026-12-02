@@ -185,6 +185,13 @@ impl ImageInfo {
                 .is_some_and(|d| d.virtual_address.get(LE) != 0 && d.size.get(LE) != 0)
         };
 
+        let entry_rva = opt.address_of_entry_point();
+        if entry_rva != 0 && entry_rva >= opt.size_of_image() {
+            return Err(PeError::Malformed(format!(
+                "entry point RVA {entry_rva:#x} is outside the image"
+            )));
+        }
+
         let imports = match file.import_table()? {
             Some(table) => parse_imports(&table, opt.size_of_image())?,
             None => Vec::new(),
@@ -206,7 +213,7 @@ impl ImageInfo {
             dll_characteristics: opt.dll_characteristics().0,
             image_base: opt.image_base(),
             size_of_image: opt.size_of_image(),
-            entry_rva: opt.address_of_entry_point(),
+            entry_rva,
             stack_reserve: opt.size_of_stack_reserve(),
             stack_commit: opt.size_of_stack_commit(),
             sections,
@@ -658,6 +665,19 @@ mod tests {
         d.extend_from_slice(body);
         d.resize(0x400, 0);
         d
+    }
+
+    #[test]
+    fn rejects_entry_points_outside_the_image() {
+        let mut data = synthetic_image(&vec![0u8; 0x200]);
+        let opt = 0x58;
+        data[opt + layout::OPT_ADDRESS_OF_ENTRY_POINT
+            ..opt + layout::OPT_ADDRESS_OF_ENTRY_POINT + 4]
+            .copy_from_slice(&0x2000u32.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&data),
+            Err(PeError::Malformed(_))
+        ));
     }
 
     #[test]
