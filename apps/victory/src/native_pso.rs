@@ -600,7 +600,11 @@ mod tests {
             b"DXBC synthetic shader payload with enough bytes for a container",
         ));
         archive.extend_from_slice(&[0x42; 24]);
-        archive.extend_from_slice(&rpf_entry(b"VS_second", 1, b"not a DXBC payload"));
+        archive.extend_from_slice(&rpf_entry(
+            b"VS_second",
+            1,
+            b"this is a sufficiently long non-DXBC payload rejected after inflate",
+        ));
         let mut carved = Vec::new();
         let stats = scan_archive(&archive, |data| {
             carved.push(data.to_vec());
