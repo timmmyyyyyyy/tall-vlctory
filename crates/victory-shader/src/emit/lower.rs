@@ -3100,17 +3100,11 @@ impl<'a> Lower<'a> {
         let shift = self.s.m.i32(20);
         let wave_bits = self.s.m.bin(c, Bin::Shl, wave_index, shift);
         let is_first_wave = self.s.m.cmp(c, pred::EQ, wave_index, zero);
-        let first_bit = self.s.m.select(
-            c,
-            is_first_wave,
-            self.s.m.i32(1 << 31),
-            zero,
-        );
+        let first_wave_bit = self.s.m.i32(1 << 31);
+        let first_bit = self.s.m.select(c, is_first_wave, first_wave_bit, zero);
         let with_first = self.s.m.bin(c, Bin::Or, first_bit, wave_bits);
-        let with_count = self
-            .s
-            .m
-            .bin(c, Bin::Or, with_first, self.s.m.i32(waves_in_group));
+        let wave_count = self.s.m.i32(waves_in_group);
+        let with_count = self.s.m.bin(c, Bin::Or, with_first, wave_count);
         Val::I32(with_count)
     }
 
