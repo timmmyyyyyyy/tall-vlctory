@@ -346,36 +346,6 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// A serialized console graphics pipeline is not a host D3D12 PSO.
-/// Decline the cache record with a null output so the title can fall back to
-/// its normal stream-based CreatePipelineState path.
-fn reject_console_graphics_pipeline_cache(out: *mut This) -> HRESULT {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static REPORTED: AtomicBool = AtomicBool::new(false);
-
-    if !out.is_null() {
-        // SAFETY: the title supplies its output local.
-        unsafe { *out = std::ptr::null() };
-    }
-    if !REPORTED.swap(true, Ordering::Relaxed) {
-        tracing::debug!(
-            slot = "0x1c8",
-            method = "DeserializeGraphicsPipelineStateX",
-            "console graphics pipeline-cache record declined; the title falls back to stream-based host pipeline creation"
-        );
-    }
-    E_NOTIMPL
-}
-
-extern "system" fn deserialize_graphics_pipeline_state_x(
-    _: This,
-    _desc: *const u8,
-    _iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    reject_console_graphics_pipeline_cache(out)
-}
-
 /// The host device's state: the console's device is removed when the host's is
 /// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
@@ -426,7 +396,7 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = deserialize_graphics_pipeline_state_x as *const (); // 0x1c8
+    f[57] = pipeline::deserialize_graphics_x as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
     f[67] = pipeline::deserialize_compute_x as *const (); // 0x218
@@ -541,12 +511,12 @@ mod tests {
     }
 
     #[test]
-    fn graphics_pipeline_cache_miss_clears_output_for_stream_fallback() {
+    fn native_graphics_deserializer_is_installed_at_slot_0x1c8() {
         type Deserialize = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
         let device = device();
         let call = slot::<Deserialize>(device, 0x1c8);
         let mut out = device;
-        assert_eq!(call(device, std::ptr::null(), std::ptr::null(), &mut out), E_NOTIMPL);
+        assert_eq!(call(device, std::ptr::null(), std::ptr::null(), &mut out), E_INVALIDARG);
         assert!(out.is_null());
     }
 
