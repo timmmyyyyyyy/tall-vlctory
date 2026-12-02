@@ -1238,6 +1238,9 @@ impl<'a> Tracer<'a> {
         if let Some(source) = self.loaded(words) {
             return Ok(source);
         }
+        if let Some(source) = self.loaded_parts(words) {
+            return Ok(source);
+        }
         if let [lo, hi, Term::Const(w2), Term::Const(w3)] = *words {
             let (mut hi, mut bits) = (hi, 0);
             while let Term::Value(v) = hi
@@ -2199,6 +2202,62 @@ impl<'a> Tracer<'a> {
         same.then_some(Source::Loaded {
             load,
             first: first as u8,
+        })
+    }
+
+    /// A descriptor whose dwords are loaded by separate scalar loads (or
+    /// copied through scalar moves). The loads must name consecutive dwords
+    /// at one root-relative address; accepting unrelated loads here would
+    /// manufacture a descriptor from values that never occupied one slot.
+    fn loaded_parts(&self, words: &[Term]) -> Option<Source> {
+        let mut parts = Vec::with_capacity(words.len());
+        for word in words {
+            let Term::Value(mut value) = *word else {
+                return None;
+            };
+            let mut origin = None;
+            for _ in 0..=MAX_JOINS {
+                let site = self.defs.get(value.0 as usize).copied().flatten()?;
+                let inst = self.inst(site);
+                if inst.name().starts_with("s_load_") {
+                    let dword = inst.writes.iter().position(|w| w.1 == value)?;
+                    origin = Some((site, u8::try_from(dword).ok()?));
+                    break;
+                }
+                let dword = inst.writes.iter().position(|w| w.1 == value)?;
+                match copy_source(inst, dword)? {
+                    Moved::Value(next) => value = next,
+                    Moved::Const(_) => return None,
+                }
+            }
+            parts.push(origin?);
+        }
+
+        let &(first_load, first_dword) = parts.first()?;
+        let first_inst = self.inst(first_load);
+        let Fields::Smem { base, offset, soffset, .. } = &first_inst.fields else {
+            return None;
+        };
+        let mut expected = self.smem_address(first_inst, base, *offset, soffset).ok()?;
+        expected.offset = expected.offset.wrapping_add(4 * u32::from(first_dword));
+
+        for (k, &(site, dword)) in parts.iter().enumerate() {
+            let inst = self.inst(site);
+            let Fields::Smem { base, offset, soffset, .. } = &inst.fields else {
+                return None;
+            };
+            let mut actual = self.smem_address(inst, base, *offset, soffset).ok()?;
+            actual.offset = actual.offset.wrapping_add(4 * u32::from(dword));
+            let mut at = expected;
+            at.offset = at.offset.wrapping_add(4 * k as u32);
+            if actual != at {
+                return None;
+            }
+        }
+
+        Some(Source::Loaded {
+            load: first_load,
+            first: first_dword,
         })
     }
 
