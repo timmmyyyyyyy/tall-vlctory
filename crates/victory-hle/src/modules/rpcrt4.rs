@@ -128,11 +128,16 @@ extern "system" fn UuidToStringA(uuid: *const Guid, out: *mut *mut c_char) -> i3
         return INVALID_STRING_UUID;
     }
     let text = format(g);
-    let mut bytes = Vec::with_capacity(37);
-    bytes.extend_from_slice(&text);
-    bytes.push(0);
-    // SAFETY: `out` is the caller's pointer variable.
-    unsafe { out.write(allocate(&bytes).cast()) };
+    let mut bytes = [0u8; 37];
+    bytes[..text.len()].copy_from_slice(&text);
+    // SAFETY: out is the caller's pointer variable.
+    unsafe { out.write(std::ptr::null_mut()) };
+    let pointer = match allocate(&bytes) {
+        Ok(pointer) => pointer,
+        Err(error) => return error,
+    };
+    // SAFETY: out is the caller's pointer variable.
+    unsafe { out.write(pointer.cast()) };
     OK
 }
 
@@ -145,11 +150,18 @@ extern "system" fn UuidToStringW(uuid: *const Guid, out: *mut *mut u16) -> i32 {
         return INVALID_STRING_UUID;
     }
     let text = format(g);
-    let mut units: Vec<u16> = text.iter().map(|&b| u16::from(b)).collect();
-    units.push(0);
-    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-    // SAFETY: `out` is the caller's pointer variable.
-    unsafe { out.write(allocate(&bytes).cast()) };
+    let mut bytes = [0u8; 74];
+    for (index, byte) in text.iter().copied().enumerate() {
+        bytes[index * 2] = byte;
+    }
+    // SAFETY: out is the caller's pointer variable.
+    unsafe { out.write(std::ptr::null_mut()) };
+    let pointer = match allocate(&bytes) {
+        Ok(pointer) => pointer,
+        Err(error) => return error,
+    };
+    // SAFETY: out is the caller's pointer variable.
+    unsafe { out.write(pointer.cast()) };
     OK
 }
 
@@ -248,18 +260,28 @@ fn assemble(digits: &[u8; 32]) -> Guid {
 ///
 /// The length is kept in a word before the bytes, so a title that hands the
 /// pointer back through either free (A or W) releases the whole thing.
-fn allocate(bytes: &[u8]) -> *mut u8 {
-    let len = 8 + bytes.len();
-    let layout = std::alloc::Layout::from_size_align(len, 8).expect("a small allocation");
-    // SAFETY: a fresh allocation of `len` bytes.
+fn allocate(bytes: &[u8]) -> Result<*mut u8, i32> {
+    allocate_with(bytes, |layout| {
+        // SAFETY: the caller supplies a valid allocation layout.
+        unsafe { std::alloc::alloc(layout) }
+    })
+}
+
+fn allocate_with(
+    bytes: &[u8],
+    allocator: impl FnOnce(std::alloc::Layout) -> *mut u8,
+) -> Result<*mut u8, i32> {
+    let len = 8usize.checked_add(bytes.len()).ok_or(OUT_OF_MEMORY)?;
+    let layout = std::alloc::Layout::from_size_align(len, 8).map_err(|_| OUT_OF_MEMORY)?;
+    let base = allocator(layout);
+    if base.is_null() {
+        return Err(OUT_OF_MEMORY);
+    }
+    // SAFETY: the allocator returned a fresh block matching the layout.
     unsafe {
-        let base = std::alloc::alloc(layout);
-        if base.is_null() {
-            return std::ptr::null_mut();
-        }
         base.cast::<u64>().write_unaligned(bytes.len() as u64);
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(8), bytes.len());
-        base.add(8)
+        Ok(base.add(8))
     }
 }
 
@@ -347,6 +369,21 @@ mod tests {
             assert_eq!(g.data4[0] >> 6, 0b10, "{g}");
             assert_ne!((g.data1, g.data2, g.data3, g.data4), (0, 0, 0, [0; 8]));
         }
+    }
+
+    #[test]
+    fn uuid_string_allocation_failure_reports_out_of_memory() {
+        let error = allocate_with(b"uuid", |_| std::ptr::null_mut()).unwrap_err();
+        assert_eq!(error, OUT_OF_MEMORY);
+
+        let guid = Guid::new(1, 2, 3, [4, 5, 6, 7, 8, 9, 10, 11]);
+        let mut narrow = 1usize as *mut c_char;
+        assert_eq!(UuidToStringA(&guid, &mut narrow), OUT_OF_MEMORY);
+        assert!(narrow.is_null());
+
+        let mut wide = 1usize as *mut u16;
+        assert_eq!(UuidToStringW(&guid, &mut wide), OUT_OF_MEMORY);
+        assert!(wide.is_null());
     }
 
     #[test]
