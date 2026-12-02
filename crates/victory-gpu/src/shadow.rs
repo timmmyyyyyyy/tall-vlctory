@@ -6341,6 +6341,10 @@ pub(crate) fn register_with_access(
     if let Some(mut replaced) = replaced {
         card_room_restore(&mut replaced);
     }
+    // A loose-window shadow may have been created while this address was
+    // outside every registered buffer. Do not let that old snapshot become
+    // visible again if this buffer is later released and the VA is reused.
+    forget_loose_range(start, len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -6351,6 +6355,12 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     };
     card_room_restore(&mut entry);
     let end = entry.end;
+
+    // A loose window can overlap a buffer even when the ask that created it
+    // lay just outside the buffer. Remove those snapshots on both allocation
+    // and release, so reusing this VA cannot resurrect bytes from an older
+    // mapping.
+    forget_loose_range(start, end.saturating_sub(start));
 
     // Exact-view shadows are keyed by virtual address, not by the title
     // resource that owned that address. Retire overlapping cache entries
@@ -6782,6 +6792,72 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+
+fn loose_range_overlaps(key: (u64, u64), start: u64, end: u64) -> bool {
+    key.0 < end && key.0.saturating_add(key.1) > start
+}
+
+/// Remove loose snapshots that intersect a title buffer's lifetime. Loose
+/// windows are at most one 4 MiB cell, so no earlier key can reach start.
+/// Objects are retired after unlocking: lists and descriptor slots may still
+/// own an Arc and must keep it until their submissions finish.
+fn forget_loose_range(start: u64, len: u64) {
+    let end = start.saturating_add(len);
+    if start >= end {
+        return;
+    }
+    let first = start.saturating_sub(WINDOW);
+    let gone = {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let range = (first, 0)..(end, 0);
+        let count = map.range(range.clone()).count();
+        let mut keys = Vec::new();
+        if keys.try_reserve_exact(count).is_err() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("loose-window invalidation deferred: could not reserve its key list"));
+            return;
+        }
+        keys.extend(
+            map.range(range)
+                .filter_map(|(&key, _)| loose_range_overlaps(key, start, end).then_some(key)),
+        );
+        let mut gone = Vec::new();
+        if gone.try_reserve_exact(keys.len()).is_err() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("loose-window invalidation deferred: could not reserve its retirement list"));
+            return;
+        }
+        for key in keys {
+            if let Some(shadow) = map.remove(&key) {
+                gone.push(shadow);
+            }
+        }
+        gone
+    };
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+}
+
+#[cfg(test)]
+mod loose_invalidation_tests {
+    use super::{WINDOW, loose_range_overlaps};
+
+    #[test]
+    fn buffer_lifetime_invalidates_only_intersecting_loose_windows() {
+        assert!(loose_range_overlaps((0x1000, 0x4000), 0x2000, 0x3000));
+        assert!(loose_range_overlaps((0x1000, 0x4000), 0x5000, 0x6000));
+        assert!(!loose_range_overlaps((0x1000, 0x1000), 0x2000, 0x3000));
+        assert!(!loose_range_overlaps((0x3000, 0x1000), 0x1000, 0x3000));
+    }
+
+    #[test]
+    fn maximum_cell_window_can_overlap_from_one_cell_below() {
+        let start = WINDOW * 3;
+        assert!(loose_range_overlaps((start - WINDOW, WINDOW), start, start + 1));
+        assert!(!loose_range_overlaps((start - WINDOW - 1, WINDOW), start, start + 1));
+    }
+}
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
