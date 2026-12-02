@@ -386,6 +386,8 @@ impl<'a> Lower<'a> {
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
+    // Its explicit SSA operands mirror the node decoder's live values.
+    #[allow(clippy::too_many_arguments)]
     fn bvh_test_box(
         &mut self,
         bx: [V; 6],
