@@ -147,19 +147,29 @@ pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
         tracked.dedup();
         return Ok(tracked);
     }
-    // Not a git repository: walk everything except build output.
-    Ok(walkdir::WalkDir::new(root)
+    // Not a git repository: walk everything except build output. Do not
+    // discard WalkDir errors: an unreadable directory must fail closed rather
+    // than letting the asset policy silently omit files beneath it.
+    walk_files(root)
+}
+
+/// Walks a non-Git workspace without silently skipping unreadable entries.
+fn walk_files(root: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| !matches!(e.file_name().to_str(), Some("target" | ".git")))
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| {
-            e.path()
+    {
+        let entry = entry.with_context(|| format!("walking {}", root.display()))?;
+        if entry.file_type().is_file() {
+            let path = entry
+                .path()
                 .strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        })
-        .collect())
+                .with_context(|| format!("resolving path beneath {}", root.display()))?;
+            files.push(path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(files)
 }
 
 /// All problems with one file. Pure, for testing.
@@ -365,6 +375,14 @@ mod tests {
     #[test]
     fn repository_passes_policy() {
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn fallback_walk_fails_when_the_root_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let error = walk_files(&missing).unwrap_err();
+        assert!(error.to_string().contains("walking"));
     }
 
     #[test]
