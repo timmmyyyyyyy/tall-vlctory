@@ -1964,6 +1964,7 @@ mod mirror_later_tests {
 
 impl Drop for HostHeap {
     fn drop(&mut self) {
+        crate::memory::forget_heap(self as *const Self as usize);
         if self.page_writes_kept.load(std::sync::atomic::Ordering::Acquire) {
             PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.page_write_id);
         }
