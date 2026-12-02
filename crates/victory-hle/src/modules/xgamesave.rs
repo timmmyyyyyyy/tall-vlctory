@@ -187,25 +187,97 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
 
 /// The manifest: length-prefixed strings (u32 LE): container name, display
 /// name, then each blob name.
-fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for s in [name, display].into_iter().chain(blobs.iter().copied()) {
-        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        out.extend_from_slice(s.as_bytes());
-    }
-    out
+fn out_of_memory(error: std::collections::TryReserveError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
 }
 
-fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
+/// The encoded size of one length-prefixed string, rejecting values which
+/// cannot be represented by the manifest's u32 length field.
+fn manifest_field_size(bytes: u64) -> std::io::Result<usize> {
+    u32::try_from(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest string exceeds its u32 length field",
+        )
+    })?;
+    let bytes = usize::try_from(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest string does not fit the host address space",
+        )
+    })?;
+    bytes.checked_add(4).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest size overflow",
+        )
+    })
+}
+
+fn manifest<'a>(
+    name: &'a str,
+    display: &'a str,
+    blobs: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<Vec<u8>> {
+    let fields = std::iter::once(name)
+        .chain(std::iter::once(display))
+        .chain(blobs);
+    let mut total = 0usize;
+    for field in fields {
+        let length = u64::try_from(field.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest string length conversion failed",
+            )
+        })?;
+        total = total.checked_add(manifest_field_size(length)?).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest total size overflow",
+            )
+        })?;
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(out_of_memory)?;
+    let fields = std::iter::once(name)
+        .chain(std::iter::once(display))
+        .chain(blobs);
+    for field in fields {
+        let length = u32::try_from(field.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest string exceeds its u32 length field",
+            )
+        })?;
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    Ok(out)
+}
+
+fn parse_manifest(bytes: &[u8]) -> std::io::Result<Option<Vec<String>>> {
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
-        let (len, tail) = rest.split_first_chunk::<4>()?;
-        let len = u32::from_le_bytes(*len) as usize;
-        out.push(String::from_utf8(tail.get(..len)?.to_vec()).ok()?);
+        let Some((encoded_len, tail)) = rest.split_first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_le_bytes(*encoded_len) as usize;
+        let Some(encoded) = tail.get(..len) else {
+            return Ok(None);
+        };
+        let Ok(value) = std::str::from_utf8(encoded) else {
+            return Ok(None);
+        };
+        out.try_reserve(1).map_err(out_of_memory)?;
+        let mut owned = String::new();
+        owned.try_reserve_exact(value.len()).map_err(out_of_memory)?;
+        owned.push_str(value);
+        out.push(owned);
         rest = &tail[len..];
     }
-    (out.len() >= 2).then_some(out)
+    Ok((out.len() >= 2).then_some(out))
 }
 
 /// The number of a version folder exactly as [`commit`] names it (`v1`,
@@ -273,8 +345,28 @@ fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
 
 fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut file = open_regular_file(path)?;
+    let size = usize::try_from(file.metadata()?.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file size does not fit the host address space",
+        )
+    })?;
+    let reserve = size.checked_add(1).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file size overflow",
+        )
+    })?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    bytes.try_reserve_exact(reserve).map_err(out_of_memory)?;
+    let mut bounded = file.take(reserve as u64);
+    bounded.read_to_end(&mut bytes)?;
+    if bytes.len() != size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file changed while being read",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -286,7 +378,7 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let Some(mut names) = parse_manifest(&bytes) else {
+    let Some(mut names) = parse_manifest(&bytes)? else {
         return Ok(None);
     };
     let blobs = names.split_off(2);
@@ -436,8 +528,8 @@ fn commit(
         }
         step();
     }
-    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    let encoded = manifest(name, display, blobs.iter().map(|(n, _)| *n))?;
+    write(staged.join(MANIFEST), &encoded)?;
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     step();
@@ -1960,6 +2052,30 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
+    #[test]
+    fn manifest_round_trips_without_collecting_blob_names() {
+        let encoded = manifest("slot", "display", ["alpha", "βeta"].into_iter()).unwrap();
+        assert_eq!(
+            parse_manifest(&encoded).unwrap(),
+            Some(vec!["slot".into(), "display".into(), "alpha".into(), "βeta".into()])
+        );
+    }
+
+    #[test]
+    fn manifest_parser_rejects_truncated_lengths_and_invalid_utf8() {
+        assert_eq!(parse_manifest(&[1, 2, 3]).unwrap(), None);
+
+        let mut invalid = 1u32.to_le_bytes().to_vec();
+        invalid.push(0xff);
+        assert_eq!(parse_manifest(&invalid).unwrap(), None);
+    }
+
+    #[test]
+    fn manifest_field_length_rejects_values_outside_u32() {
+        assert!(manifest_field_size(u64::from(u32::MAX)).is_ok());
+        assert!(manifest_field_size(u64::from(u32::MAX) + 1).is_err());
+    }
+
     #[test]
     fn manifests_and_legacy_files_must_be_regular_files() {
         #[cfg(unix)]
