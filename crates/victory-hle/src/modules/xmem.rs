@@ -275,8 +275,8 @@ fn forget_xmem_allocations_in(
         known.remove(&base);
         return;
     };
-    known.retain(|&at, &(size, _)| {
-        at.checked_add(size).is_none_or(|allocation_end| allocation_end <= base || at >= end)
+    known.retain(|&at, allocation| {
+        at.checked_add(allocation.0).is_none_or(|allocation_end| allocation_end <= base || at >= end)
     });
 }
 
