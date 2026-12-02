@@ -528,7 +528,7 @@ fn parse_code_map(
         Some(NATIVE_CODES_HEADER_V1) => false,
         _ => return Err("native_codes.txt has an unknown or missing header".into()),
     };
-    let mut map = HashMap::new();
+    let mut map: HashMap<[u8; 32], CodeMatch> = HashMap::new();
     for (line_index, line) in lines.enumerate() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() || line.starts_with('#') {
