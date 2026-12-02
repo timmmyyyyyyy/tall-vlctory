@@ -14,7 +14,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     DebugBreak, FlushInstructionCache, IsDebuggerPresent,
 };
@@ -91,7 +91,13 @@ pub(crate) struct ThunkBlock {
 impl ThunkBlock {
     /// Reserves room for `count` stubs (writable until [`Self::seal`]).
     pub(crate) fn new(count: usize) -> Result<Self> {
-        let len = (count.max(1) * THUNK_SIZE).next_multiple_of(4096);
+        let bytes = count
+            .max(1)
+            .checked_mul(THUNK_SIZE)
+            .context("import stub block size overflows usize")?;
+        let len = bytes
+            .checked_next_multiple_of(4096)
+            .context("page-rounded import stub block size overflows usize")?;
         // SAFETY: fresh anonymous allocation; no existing memory is touched.
         let base = unsafe {
             VirtualAlloc(
@@ -189,6 +195,11 @@ mod tests {
             calls: AtomicU64::new(0),
         }));
         unimplemented_import(site);
+    }
+
+    #[test]
+    fn an_import_count_that_overflows_the_allocation_size_is_rejected() {
+        assert!(ThunkBlock::new(usize::MAX).is_err());
     }
 
     #[test]
