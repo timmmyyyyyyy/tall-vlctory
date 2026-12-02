@@ -554,30 +554,6 @@ fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> 
     })
 }
 
-/// Whether a texture all of whose memory is mapped is read through the
-/// kernel's copy instead of in place (`VICTORY_TEXTURE_COPY=1`; off by
-/// default). Round 3 of the memory work read every such texture that way
-/// to be safe from pages taken away under the read; it cost 0.6 ms per MB
-/// against 0.3 in place (90-105 ms a frame while the world streams in, runs
-/// 72 and 73, against 20-40), and both runs with it lost the graphics
-/// device, for a reason not found. The read in place is safe now for
-/// another reason (`crate::watch::title_memory_reading`); this switch is
-/// left to tell whether the copy was what lost the device.
-fn through_copy() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COPY").is_some_and(|v| v == "1"))
-}
-
-/// Calls `f` with the `size` bytes of title memory at `memory`, read
-/// through the kernel into this thread's read buffer; pages that are not
-/// there read as zeros. The bytes are those a read in place would see.
-fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
-    with_read(size, |read| {
-        crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
-        f(read)
-    })
-}
-
 /// Staging buffers alive (also those only a list still holds) and their
 /// bytes.
 static STAGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -2252,6 +2228,28 @@ mod texture_footprint_allocation_tests {
         let (footprints, rows) = footprint_buffers(2).unwrap();
         assert_eq!(footprints.len(), 2);
         assert_eq!(rows, [0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod read_buffer_tests {
+    use super::with_read_buffer;
+
+    #[test]
+    fn oversized_read_buffer_returns_none_when_reservation_fails() {
+        let mut cache = Vec::new();
+        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
+    }
+
+    #[test]
+    fn ordinary_read_buffer_is_reused_and_zero_initialized() {
+        let mut cache = Vec::new();
+        let first = with_read_buffer(&mut cache, 32, |bytes| bytes.iter().all(|&byte| byte == 0));
+        assert_eq!(first, Some(true));
+        let capacity = cache.capacity();
+        let second = with_read_buffer(&mut cache, 16, |bytes| bytes.len());
+        assert_eq!(second, Some(16));
+        assert_eq!(cache.capacity(), capacity);
     }
 }
 
