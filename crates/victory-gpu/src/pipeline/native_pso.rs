@@ -120,7 +120,7 @@ fn read_index_file(path: &Path) -> std::io::Result<String> {
     Ok(text)
 }
 const NATIVE_HASHES_HEADER: &str = "# native_pso_hashes 1";
-const NATIVE_CODES_HEADER: &str = "# native_codes 1";
+const NATIVE_CODES_HEADER: &str = "# native_codes 2";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -312,12 +312,18 @@ struct ShaderRef {
     path: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeMatch {
+    digest: [u8; 16],
+    verify_source_code: bool,
+}
+
 struct NativeIndex {
     index_file: PathBuf,
     base_dir: PathBuf,
     workspace: PathBuf,
     entries: HashMap<[u8; 16], ShaderRef>,
-    codes: HashMap<[u8; 32], [u8; 16]>,
+    codes: HashMap<[u8; 32], CodeMatch>,
 }
 
 impl NativeIndex {
@@ -353,7 +359,7 @@ impl NativeIndex {
         })
     }
 
-    fn digest_for_code(&self, code: &[u8]) -> Option<[u8; 16]> {
+    fn digest_for_code(&self, code: &[u8]) -> Option<CodeMatch> {
         let hash = *blake3::hash(code).as_bytes();
         self.codes.get(&hash).copied()
     }
@@ -389,11 +395,16 @@ impl NativeIndex {
         if hash.data.len() < 20 || hash.data[4..20] != digest[..] {
             return Err("source container HASH digest does not match the pipeline record".into());
         }
-        let dxil = container
-            .part(victory_shader::FourCC::DXIL)
-            .or(container.part(victory_shader::FourCC::ACCC))
-            .ok_or_else(|| "source container has neither DXIL nor ACCC data".to_owned())?;
-        let programs = victory_shader::native_programs(dxil.data)
+        let dxil_part = container.part(victory_shader::FourCC::DXIL);
+        let accc_part = container.part(victory_shader::FourCC::ACCC);
+        let (part, actual_stage_from_dxil) = if let Some(dxil) = dxil_part {
+            (dxil, dxil_program_stage(dxil.data))
+        } else if let Some(accc) = accc_part {
+            (accc, None)
+        } else {
+            return Err("source container has neither DXIL nor ACCC data".into());
+        };
+        let programs = victory_shader::native_programs(part.data)
             .map_err(|e| format!("cannot inspect source container native stage: {e}"))?;
         if let Some(expected) = expected_code_hash
             && !programs
@@ -402,7 +413,7 @@ impl NativeIndex {
         {
             return Err("source container does not contain the exact native code matched by the fallback index".into());
         }
-        let mut actual_stage: Option<&'static str> = None;
+        let mut actual_stage = actual_stage_from_dxil;
         for program in &programs {
             let stage = match program.stage {
                 victory_shader::HwStage::Vs => "vs",
@@ -432,6 +443,22 @@ impl NativeIndex {
 
 static NATIVE_INDEX: OnceLock<Result<NativeIndex, String>> = OnceLock::new();
 
+/// The low 16 bits of a DXIL program-version word carry the D3D shader kind.
+fn dxil_program_stage(dxil: &[u8]) -> Option<&'static str> {
+    let version = u32::from_le_bytes(dxil.get(..4)?.try_into().ok()?);
+    Some(match version & 0xffff {
+        0 => "ps",
+        1 => "vs",
+        2 => "gs",
+        3 => "hs",
+        4 => "ds",
+        5 => "cs",
+        13 => "ms",
+        14 => "as",
+        _ => return None,
+    })
+}
+
 fn native_index() -> Result<&'static NativeIndex, &'static str> {
     match NATIVE_INDEX.get_or_init(NativeIndex::load) {
         Ok(index) => Ok(index),
@@ -457,7 +484,7 @@ fn parse_hash_map(text: &str) -> Result<HashMap<[u8; 16], ShaderRef>, String> {
         let Some(digest) = parse_digest(digest_text) else {
             return Err(format!("native_hashes.txt line {} has an invalid 16-byte digest", line_index + 2));
         };
-        if !matches!(stage, "vs" | "ps" | "gs" | "ms" | "cs" | "hs" | "ds" | "ls" | "es") || path.is_empty() {
+        if !matches!(stage, "vs" | "ps" | "gs" | "ms" | "cs" | "hs" | "ds" | "ls" | "es" | "as") || path.is_empty() {
             return Err(format!("native_hashes.txt line {} has an invalid stage or path", line_index + 2));
         }
         let entry = ShaderRef {
@@ -482,7 +509,7 @@ fn parse_hash_map(text: &str) -> Result<HashMap<[u8; 16], ShaderRef>, String> {
 fn parse_code_map(
     text: &str,
     entries: &HashMap<[u8; 16], ShaderRef>,
-) -> Result<HashMap<[u8; 32], [u8; 16]>, String> {
+) -> Result<HashMap<[u8; 32], CodeMatch>, String> {
     let mut lines = text.lines();
     if lines.next().is_none_or(|line| line.trim_end_matches('\r') != NATIVE_CODES_HEADER) {
         return Err("native_codes.txt has an unknown or missing header".into());
@@ -493,28 +520,39 @@ fn parse_code_map(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((code_text, digest_text)) = line.split_once('\t') else {
-            return Err(format!("native_codes.txt line {} must contain two fields", line_index + 2));
-        };
+        let mut fields = line.split('\t');
+        let code_text = fields.next().unwrap_or_default();
+        let digest_text = fields.next().unwrap_or_default();
+        let verify_text = fields.next().unwrap_or_default();
+        if fields.next().is_some() {
+            return Err(format!("native_codes.txt line {} must contain three fields", line_index + 2));
+        }
         let Some(code_hash) = parse_digest32(code_text) else {
             return Err(format!("native_codes.txt line {} has an invalid 32-byte code hash", line_index + 2));
         };
         let Some(digest) = parse_digest(digest_text) else {
             return Err(format!("native_codes.txt line {} has an invalid 16-byte HASH digest", line_index + 2));
         };
+        let verify_source_code = match verify_text {
+            "0" => false,
+            "1" => true,
+            _ => return Err(format!("native_codes.txt line {} has an invalid source-code verification flag", line_index + 2)),
+        };
         if !entries.contains_key(&digest) {
             return Err(format!("native_codes.txt line {} names a digest absent from native_hashes.txt", line_index + 2));
         }
-        if let Some(previous) = map.get(&code_hash) {
-            if *previous != digest {
+        let entry = CodeMatch { digest, verify_source_code };
+        if let Some(previous) = map.get_mut(&code_hash) {
+            if previous.digest != digest {
                 return Err(format!("native_codes.txt line {} conflicts with an earlier code hash", line_index + 2));
             }
+            previous.verify_source_code |= verify_source_code;
         } else {
             if map.len() >= MAX_CODE_ENTRIES {
                 return Err(format!("native_codes.txt exceeds the {MAX_CODE_ENTRIES} code-hash safety limit"));
             }
             map.try_reserve(1).map_err(|_| "unable to allocate native_codes.txt code-hash index".to_owned())?;
-            map.insert(code_hash, digest);
+            map.insert(code_hash, entry);
         }
     }
     Ok(map)
@@ -753,10 +791,12 @@ pub(crate) extern "system" fn deserialize_graphics_x(
                 }
             };
             match index.digest_for_code(&code) {
-                Some(digest) => {
+                Some(code_match) => {
                     resolved_by_code = true;
-                    resolved_code_hash = Some(*blake3::hash(&code).as_bytes());
-                    digest
+                    if code_match.verify_source_code {
+                        resolved_code_hash = Some(*blake3::hash(&code).as_bytes());
+                    }
+                    code_match.digest
                 }
                 None => {
                     tracing::debug!(block = block_index, "slot 0x1c8 stage has no matching HASH or native-code identity");
