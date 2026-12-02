@@ -5597,7 +5597,7 @@ fn same_bytes(old: u64, new: u64) {
             return None;
         };
         let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-        crate::resource::texture_held(crate::resource::texture_at_made(address, resource)?)
+        crate::resource::with_texture_at_made(address, resource, crate::resource::texture_held)?
     };
     let class = match kin(&old, &new) {
         Kin::Moved => 0,
