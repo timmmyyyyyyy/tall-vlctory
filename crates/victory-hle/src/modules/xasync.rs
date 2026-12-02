@@ -1880,6 +1880,43 @@ mod tests {
     }
 
     #[test]
+    fn terminate_notifies_manual_port_monitors_for_canceled_callbacks() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn monitor(_: *mut c_void, _: *const Queue, _: u32) {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "system" fn noop(_: *mut c_void, _: bool) {}
+
+        CALLS.store(0, Ordering::SeqCst);
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut token = 0;
+        assert_eq!(
+            XTaskQueueRegisterMonitor(q, std::ptr::null_mut(), Some(monitor), &mut token),
+            S_OK
+        );
+        let none = std::ptr::null_mut();
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(noop)),
+            S_OK
+        );
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "submission wakes the monitor");
+
+        assert_eq!(XTaskQueueTerminate(q, false, none, None), S_OK);
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            2,
+            "re-publishing canceled work must wake manual dispatch integrations"
+        );
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert!(!XTaskQueueDispatch(q, WORK, 0));
+        XTaskQueueUnregisterMonitor(q, token);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
     fn terminate_cancels_manual_work_on_its_port_and_finishes_asynchronously() {
         static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
         extern "system" fn terminated(_: *mut c_void) {
