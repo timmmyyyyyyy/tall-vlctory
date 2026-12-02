@@ -3200,7 +3200,7 @@ pub(crate) mod tests {
         assert_eq!(r.scalar.len(), 1);
         let address = r.scalar[0].1;
         assert_eq!(address.param, 0, "{address:?}");
-        assert!(matches!(address.offset, 0x50 | 0x90), "{address:?}");
+        assert_eq!(address.offset, 0x50, "{address:?}");
     }
 
     #[test]
