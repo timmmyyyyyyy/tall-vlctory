@@ -5166,22 +5166,22 @@ impl Shadow {
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
                     map.remove(&at);
-                } else if let Some(times) = note_differing(&mut *map, at, DIFFERING_MOST) {
-                    if times == 3 {
-                        let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-                        if said <= 64 || said.is_power_of_two() {
-                            tracing::warn!(
-                                said,
-                                copy = self.id,
-                                copy_start = format_args!("{start:#x}"),
-                                copy_bytes = self.len,
-                                address = format_args!("{at:#x}"),
-                                refreshed = format_args!("{from:#x}..{to:#x}"),
-                                on_the_card = self.card.is_some(),
-                                window = self.window,
-                                "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
-                            );
-                        }
+                } else if let Some(times) = note_differing(&mut *map, at, DIFFERING_MOST)
+                    && times == 3
+                {
+                    let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                    if said <= 64 || said.is_power_of_two() {
+                        tracing::warn!(
+                            said,
+                            copy = self.id,
+                            copy_start = format_args!("{start:#x}"),
+                            copy_bytes = self.len,
+                            address = format_args!("{at:#x}"),
+                            refreshed = format_args!("{from:#x}..{to:#x}"),
+                            on_the_card = self.card.is_some(),
+                            window = self.window,
+                            "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
+                        );
                     }
                 }
             }
