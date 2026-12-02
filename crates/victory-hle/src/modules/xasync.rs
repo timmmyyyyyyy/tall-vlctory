@@ -32,6 +32,7 @@ pub const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
+const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
 
@@ -88,34 +89,62 @@ impl Task {
     }
 }
 
-/// Tracks work accepted by a queue until its callback has actually returned.
+/// Accepted work and continuations that become runnable when it drains.
+#[derive(Default)]
+struct ActivityState {
+    count: usize,
+    idle_callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
 #[derive(Default)]
 struct Activity {
-    count: Mutex<usize>,
+    state: Mutex<ActivityState>,
     idle: Condvar,
 }
 
 impl Activity {
     fn add(&self) {
-        *lock(&self.count) += 1;
+        lock(&self.state).count += 1;
     }
 
     fn finish(&self) {
-        let mut count = lock(&self.count);
-        debug_assert!(*count > 0, "queue activity underflow");
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            self.idle.notify_all();
+        let callbacks = {
+            let mut state = lock(&self.state);
+            debug_assert!(state.count > 0, "queue activity underflow");
+            state.count = state.count.saturating_sub(1);
+            if state.count == 0 {
+                self.idle.notify_all();
+                std::mem::take(&mut state.idle_callbacks)
+            } else {
+                Vec::new()
+            }
+        };
+        // Run continuations without the activity lock: publishing a
+        // termination callback can execute synchronously on an immediate port.
+        for callback in callbacks {
+            callback();
         }
     }
 
     fn wait(&self) {
-        let count = lock(&self.count);
+        let state = lock(&self.state);
         drop(
             self.idle
-                .wait_while(count, |count| *count != 0)
+                .wait_while(state, |state| state.count != 0)
                 .unwrap_or_else(|e| e.into_inner()),
         );
+    }
+
+    /// Run once the last accepted callback returns. This avoids needing an
+    /// extra OS thread merely to wait for queue activity to drain.
+    fn when_idle(&self, callback: Box<dyn FnOnce() + Send>) {
+        let mut state = lock(&self.state);
+        if state.count == 0 {
+            drop(state);
+            callback();
+        } else {
+            state.idle_callbacks.push(callback);
+        }
     }
 }
 
@@ -160,7 +189,16 @@ struct Port {
 }
 
 impl Port {
-    fn new(mode: Mode) -> Arc<Port> {
+    fn new(mode: Mode) -> std::io::Result<Arc<Port>> {
+        Self::new_with(mode, |worker| {
+            std::thread::Builder::new().spawn(worker).map(drop)
+        })
+    }
+
+    fn new_with(
+        mode: Mode,
+        spawn_worker: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> std::io::Result<Arc<Port>> {
         let port = Arc::new(Port {
             mode,
             tasks: Mutex::default(),
@@ -170,17 +208,15 @@ impl Port {
             // The worker ends once it holds the last reference (every queue
             // using the port is closed) and nothing is left to run.
             let worker = port.clone();
-            std::thread::spawn(move || {
-                loop {
-                    match worker.take(1000, || false) {
-                        Some(task) => task.run(),
-                        None if Arc::strong_count(&worker) == 1 => break,
-                        None => {}
-                    }
+            spawn_worker(Box::new(move || loop {
+                match worker.take(1000, || false) {
+                    Some(task) => task.run(),
+                    None if Arc::strong_count(&worker) == 1 => break,
+                    None => {}
                 }
-            });
+            }))?;
         }
-        port
+        Ok(port)
     }
 
     /// Publishes a callback to this port without invoking an immediate
@@ -469,8 +505,8 @@ fn process_queue() -> Option<Arc<Queue>> {
     lock(&PROCESS_QUEUE)
         .get_or_insert_with(|| {
             Some(Queue::new([
-                Port::new(Mode::ThreadPool),
-                Port::new(Mode::ThreadPool),
+                Port::new(Mode::ThreadPool).expect("thread-pool ports do not spawn workers"),
+                Port::new(Mode::ThreadPool).expect("thread-pool ports do not spawn workers"),
             ]))
         })
         .clone()
@@ -495,7 +531,21 @@ pub fn XTaskQueueCreate(work: u32, completion: u32, out: *mut *const Queue) -> H
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let queue = Queue::new([Port::new(work), Port::new(completion)]);
+    let work = match Port::new(work) {
+        Ok(port) => port,
+        Err(error) => {
+            tracing::warn!(%error, "XTaskQueue work-port worker creation failed");
+            return E_OUTOFMEMORY;
+        }
+    };
+    let completion = match Port::new(completion) {
+        Ok(port) => port,
+        Err(error) => {
+            tracing::warn!(%error, "XTaskQueue completion-port worker creation failed");
+            return E_OUTOFMEMORY;
+        }
+    };
+    let queue = Queue::new([work, completion]);
     // SAFETY: checked non-null; the title passes room for a handle.
     unsafe { out.write(Arc::into_raw(queue)) };
     S_OK
@@ -679,7 +729,6 @@ pub fn XTaskQueueTerminate(
 
     let schedule = move |queue: Arc<Queue>, callback: TerminatedCallback, context: usize,
                          done: Option<std::sync::mpsc::Sender<()>>| {
-        queue.activity.wait();
         let termination = Box::new(Termination {
             callback: callback as usize,
             context,
@@ -692,8 +741,7 @@ pub fn XTaskQueueTerminate(
             activity: None,
         });
         // The termination callback is not subject to cancellation. It is
-        // scheduled only after accepted work has ended, even though the queue
-        // is already marked terminated.
+        // published only after accepted work has ended.
         if let Some(task) = immediate {
             task.run();
         }
@@ -707,10 +755,13 @@ pub fn XTaskQueueTerminate(
     };
 
     if wait {
+        queue.activity.wait();
         schedule(queue, callback, context as usize, done);
         let _ = finished.expect("wait=true has a completion receiver").recv();
     } else {
-        std::thread::spawn(move || schedule(queue, callback, context as usize, done));
+        queue.activity.when_idle(Box::new(move || {
+            schedule(queue, callback, context as usize, done);
+        }));
     }
     S_OK
 }
@@ -1478,6 +1529,14 @@ mod pool_spawn_tests {
     extern "system" fn noop(_: *mut c_void, _: bool) {}
 
     #[test]
+    fn serialized_port_worker_creation_failure_is_reported() {
+        let result = Port::new_with(Mode::Serialized, |_| {
+            Err(std::io::Error::other("simulated worker creation failure"))
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn a_failed_worker_spawn_returns_the_task_for_inline_execution() {
         let pool = Pool {
             state: Mutex::new((VecDeque::new(), 0)),
@@ -1521,12 +1580,34 @@ mod pool_spawn_tests {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn activity_continuations_run_once_only_after_the_last_callback_returns() {
+        let activity = Activity::default();
+        let calls = Arc::new(AtomicU64::new(0));
+        activity.add();
+        activity.add();
+        let observed = calls.clone();
+        activity.when_idle(Box::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        activity.finish();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        activity.finish();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let observed = calls.clone();
+        activity.when_idle(Box::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn immediate_callbacks_release_the_queue_activity_lease() {
         extern "system" fn noop(_: *mut c_void, _: bool) {}
 
         let queue = Queue::new([
-            Port::new(Mode::Immediate),
-            Port::new(Mode::Immediate),
+            Port::new(Mode::Immediate).unwrap(),
+            Port::new(Mode::Immediate).unwrap(),
         ]);
         assert_eq!(
             queue.submit(WORK, 0, Task::new(std::ptr::null_mut(), noop)),
@@ -1571,8 +1652,8 @@ mod tests {
     #[test]
     fn immediate_callback_waiting_to_start_is_canceled_by_termination() {
         let queue = Queue::new([
-            Port::new(Mode::Immediate),
-            Port::new(Mode::Immediate),
+            Port::new(Mode::Immediate).unwrap(),
+            Port::new(Mode::Immediate).unwrap(),
         ]);
         let canceled = AtomicU32::new(0);
 
@@ -1593,8 +1674,8 @@ mod tests {
     #[test]
     fn immediate_callback_claimed_before_termination_is_not_canceled() {
         let queue = Queue::new([
-            Port::new(Mode::Immediate),
-            Port::new(Mode::Immediate),
+            Port::new(Mode::Immediate).unwrap(),
+            Port::new(Mode::Immediate).unwrap(),
         ]);
         let canceled = AtomicU32::new(0);
 
