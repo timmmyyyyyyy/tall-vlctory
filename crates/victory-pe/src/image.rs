@@ -191,7 +191,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.image_base(), opt.size_of_image())?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -416,6 +416,7 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -433,7 +434,7 @@ fn parse_tls(
 
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
-        let array_rva = va_to_rva(callbacks_va, image_base)?;
+        let array_rva = va_to_rva(callbacks_va, image_base, size_of_image)?;
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
@@ -442,7 +443,7 @@ fn parse_tls(
             if va == 0 {
                 break;
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            callback_rvas.push(va_to_rva(va, image_base, size_of_image)?);
         }
     }
     Ok(Some(TlsInfo {
@@ -452,9 +453,10 @@ fn parse_tls(
     }))
 }
 
-fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
+fn va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
+        .filter(|&rva| rva < size_of_image)
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
 }
 
@@ -476,6 +478,14 @@ mod tests {
         assert!(export_address_to_rva(0x17ff_ffff_ffff, 0x1_8000_0000, 0x2000).is_err());
         assert!(export_address_to_rva(0x1_8000_2000, 0x1_8000_0000, 0x2000).is_err());
         assert!(export_address_to_rva(0x2_8000_0000, 0x1_8000_0000, 0x2000).is_err());
+    }
+
+    #[test]
+    fn tls_va_must_resolve_inside_the_image() {
+        assert_eq!(va_to_rva(0x1_8000_1200, 0x1_8000_0000, 0x2000).unwrap(), 0x1200);
+        assert!(va_to_rva(0x17ff_ffff_ffff, 0x1_8000_0000, 0x2000).is_err());
+        assert!(va_to_rva(0x1_8000_2000, 0x1_8000_0000, 0x2000).is_err());
+        assert!(va_to_rva(0x2_8000_0000, 0x1_8000_0000, 0x2000).is_err());
     }
 
     #[test]
