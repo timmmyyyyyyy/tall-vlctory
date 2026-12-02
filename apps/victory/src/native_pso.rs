@@ -1,8 +1,9 @@
 //! Build the local source-shader catalog used by native graphics PSO slot 0x1c8.
 //!
 //! This adapts the measured shaders.rpf entry layout used by ProjectLeonida/mandy
-//! PR #1592. It carves the user's raw-DEFLATE DXBC entries, indexes their 0x43
-//! HASH records, and writes all derived bytes under the configured local cache.
+//! PR #1592 (source commit 817b4be0b9dbea4045a0a07470bd01f109fe3d67). It
+//! carves the user's raw-DEFLATE DXBC entries, indexes their 0x43 HASH records,
+//! and writes all derived bytes under the configured local cache.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
