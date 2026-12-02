@@ -1,9 +1,49 @@
 //! Host D3D12 checks for emitted shaders: pipeline creation and, for
 //! tests, drawing a full-screen triangle and reading the target back.
 
-use std::ffi::CString;
-
 use windows::Win32::Graphics::Direct3D::*;
+/// Pack semantic names into one stable NUL-terminated byte buffer.
+/// DXBC strings may contain embedded NULs even though the host API cannot
+/// represent them; reject those inputs rather than panicking in CString.
+fn semantic_name_storage<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+) -> Result<Vec<u8>, String> {
+    if names.clone().any(|name| name.as_bytes().contains(&0)) {
+        return Err("input semantic name contains an embedded NUL".into());
+    }
+    let size = names.clone().try_fold(0usize, |size, name| {
+        size.checked_add(name.len())?.checked_add(1)
+    }).ok_or_else(|| "input semantic name storage size overflow".to_string())?;
+    let mut storage = Vec::new();
+    storage.try_reserve_exact(size)
+        .map_err(|error| format!("allocating input semantic names: {error}"))?;
+    for name in names {
+        storage.extend_from_slice(name.as_bytes());
+        storage.push(0);
+    }
+    Ok(storage)
+}
+
+#[cfg(test)]
+mod semantic_name_tests {
+    use super::semantic_name_storage;
+
+    #[test]
+    fn semantic_names_share_a_single_nul_terminated_buffer() {
+        let names = ["POSITION", "TEXCOORD0", "SV_VertexID"];
+        assert_eq!(
+            semantic_name_storage(names.into_iter()).unwrap(),
+            b"POSITION\0TEXCOORD0\0SV_VertexID\0"
+        );
+    }
+
+    #[test]
+    fn embedded_nul_is_a_recoverable_shader_error() {
+        let names = ["POSITION", "TEX\0COORD"];
+        assert!(semantic_name_storage(names.into_iter()).is_err());
+    }
+}
+
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -416,13 +456,22 @@ impl Host {
             for i in 0..queue.GetNumStoredMessages() {
                 let mut len = 0usize;
                 let _ = queue.GetMessage(i, None, &mut len);
-                let mut buffer = vec![0u64; len.div_ceil(8)];
+                let words = len.div_ceil(8);
+                let mut buffer = Vec::new();
+                if buffer.try_reserve_exact(words).is_err() {
+                    text.push_str(" | D3D12 debug message unavailable (allocation failed)");
+                    break;
+                }
+                buffer.resize(words, 0);
                 let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
                 if queue.GetMessage(i, Some(message), &mut len).is_ok() {
                     let m = &*message;
-                    let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
-                    text.push_str(" | ");
-                    text.push_str(&String::from_utf8_lossy(bytes));
+                    let bytes_len = m.DescriptionByteLength.saturating_sub(1);
+                    if !m.pDescription.is_null() && bytes_len != 0 {
+                        let bytes = std::slice::from_raw_parts(m.pDescription, bytes_len);
+                        text.push_str(" | ");
+                        text.push_str(&String::from_utf8_lossy(bytes));
+                    }
                 }
             }
             queue.ClearStoredMessages();
@@ -463,24 +512,29 @@ impl Host {
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
         let inputs = sig(vs, FourCC::ISG1)?;
-        let names: Vec<CString> = inputs
-            .iter()
-            .map(|e| CString::new(e.name.clone()).unwrap())
-            .collect();
-        let layout: Vec<D3D12_INPUT_ELEMENT_DESC> = inputs
-            .iter()
-            .zip(&names)
-            .filter(|(e, _)| e.kind == 0)
-            .map(|(e, n)| D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(n.as_ptr().cast()),
-                SemanticIndex: e.index,
-                Format: format(e),
+        let names = semantic_name_storage(inputs.iter().map(|element| element.name.as_str()))?;
+        let mut layout = Vec::new();
+        layout.try_reserve_exact(inputs.len())
+            .map_err(|error| format!("allocating D3D12 input layout: {error}"))?;
+        let mut name_offset = 0usize;
+        for element in &inputs {
+            let name = &names[name_offset..];
+            name_offset = name_offset
+                .checked_add(element.name.len() + 1)
+                .ok_or_else(|| "input semantic name offset overflow".to_string())?;
+            if element.kind != 0 {
+                continue;
+            }
+            layout.push(D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr()),
+                SemanticIndex: element.index,
+                Format: format(element),
                 InputSlot: 0,
                 AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
                 InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
                 InstanceDataStepRate: 0,
-            })
-            .collect();
+            });
+        }
         let outputs = sig(ps, FourCC::OSG1)?;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the descriptor never releases.
