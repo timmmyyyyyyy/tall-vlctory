@@ -540,9 +540,13 @@ mod by_address_card_budget_tests {
     }
 
     #[test]
-    fn local_vram_release_target_is_shared_between_window_and_exact_caches() {
-        assert_eq!(1_000u64.saturating_sub(400), 600);
-        assert_eq!(1_000u64.saturating_sub(1_200), 0);
+    fn card_buffer_headroom_scales_with_the_aggregate_vram_allowance() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(super::card_buffer_headroom(4 * GIB, 0, 0), GIB);
+        assert_eq!(super::card_buffer_headroom(8 * GIB, 0, 0), 2 * GIB);
+        assert_eq!(super::card_buffer_headroom(16 * GIB, 0, 0), 4 * GIB);
+        assert_eq!(super::card_buffer_headroom(8 * GIB, GIB, 512 << 20), 512 << 20);
+        assert_eq!(super::card_buffer_headroom(8 * GIB, 3 * GIB, 0), 0);
     }
 
     #[test]
@@ -743,19 +747,22 @@ fn card_room_kept_on() -> bool {
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The bytes of the card's memory the texture queue leaves free for card
-/// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
-/// the switch off or without card copies.
+/// copies of title buffers not made yet ([`card_room_kept_on`]): one quarter
+/// of the aggregate card-buffer allowance, which scales with detected VRAM.
+/// Returns zero with the switch off or without card copies.
+fn card_buffer_headroom(max_card_buffer_bytes: u64, live_bytes: u64, refused_bytes: u64) -> u64 {
+    (max_card_buffer_bytes / 4).saturating_sub(live_bytes.saturating_add(refused_bytes))
+}
+
 pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
-    // Not more than such copies came to in any session, whatever they may
-    // come to: on a card of 24 GB a quarter of its budget was kept for them,
-    // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
-    // no texture was made any more with 5 GB of the card free (session
-    // play-1125-0127: 1,453 passes refused, the ground and people black).
-    const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    card_buffer_headroom(
+        card_limits().1,
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_REFUSED[1].load(Ordering::Relaxed),
+    )
 }
 
 /// Local-VRAM space protected for render targets. Optional card-side
