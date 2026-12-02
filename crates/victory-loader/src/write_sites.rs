@@ -358,7 +358,10 @@ mod tests {
     #[test]
     fn write_site_offsets_are_checked_before_forming_image_pointers() {
         assert_eq!(site_address(0x1000, 0x100, 0x10), Some(0x1010));
-        assert_eq!(site_address(0x1000, 0x100, 0xf0), None);
+        // Sixteen bytes at the final aligned in-range offset end exactly at
+        // the image boundary and are readable; the next byte is not.
+        assert_eq!(site_address(0x1000, 0x100, 0xf0), Some(0x10f0));
+        assert_eq!(site_address(0x1000, 0x100, 0xf1), None);
         assert_eq!(site_address(0x1000, 0x100, usize::MAX - 7), None);
         assert_eq!(site_address(usize::MAX - 7, 0x100, 8), None);
         assert_eq!(site_address(0x1000, 0, 0), None);
