@@ -1313,6 +1313,30 @@ static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and
 /// which slice a number names is not observable by the title.
+/// Indexes the physical page number currently owning each slice in one
+/// section. Reserving all entries first keeps OOM from interrupting a reorder.
+fn section_owners(
+    table: &Pages,
+    section: &Arc<Section>,
+    reserve: impl FnOnce(&mut HashMap<usize, usize>, usize) -> bool,
+) -> Option<HashMap<usize, usize>> {
+    let count = table
+        .pages
+        .values()
+        .filter(|slice| Arc::ptr_eq(&slice.section, section))
+        .count();
+    let mut owner = HashMap::new();
+    if !reserve(&mut owner, count) {
+        return None;
+    }
+    for (&number, slice) in &table.pages {
+        if Arc::ptr_eq(&slice.section, section) {
+            owner.insert(slice.index, number);
+        }
+    }
+    Some(owner)
+}
+
 fn arrange(base: usize, pages: &[usize]) {
     let Some((first, bytes)) = LOW_RESERVATIONS
         .lock()
@@ -1343,13 +1367,14 @@ fn arrange(base: usize, pages: &[usize]) {
         return;
     }
     let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
-    // Which number has which slice of the section.
-    let mut owner: HashMap<usize, usize> = table
-        .pages
-        .iter()
-        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
-        .map(|(&number, s)| (s.index, number))
-        .collect();
+    // Rearranging is an optimization only: if its reverse index cannot
+    // be reserved, leave the valid section mappings in their current order.
+    let Some(mut owner) =
+        section_owners(&table, &section, |owner, count| owner.try_reserve(count).is_ok())
+    else {
+        tracing::warn!(pages = table.pages.len(), "could not allocate low-address page arrangement index");
+        return;
+    };
     let mut moved = 0u64;
     for (i, number) in pages.iter().enumerate() {
         let want = (base - first) / PAGE + i;
@@ -2559,6 +2584,29 @@ mod tests {
         let mut reservations = vec![(0x1000, 0x2000), (0x5000, 0x3000)];
         forget_low_reservation(&mut reservations, 0x1000);
         assert_eq!(reservations, [(0x5000, 0x3000)]);
+    }
+
+    #[test]
+    fn low_address_page_arrangement_index_reservation_is_fallible() {
+        let section = Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            pages: 4,
+            window: std::sync::OnceLock::new(),
+            committed: vec![std::sync::atomic::AtomicU64::new(0)],
+        });
+        let table = Pages {
+            next_page: 0,
+            pages: HashMap::from([
+                (10, Slice { section: section.clone(), index: 2 }),
+                (11, Slice { section: section.clone(), index: 0 }),
+            ]),
+        };
+        let owners = section_owners(&table, &section, |owners, count| {
+            owners.try_reserve(count).is_ok()
+        }).unwrap();
+        assert_eq!(owners.get(&2), Some(&10));
+        assert_eq!(owners.get(&0), Some(&11));
+        assert!(section_owners(&table, &section, |_, _| false).is_none());
     }
 
     #[test]
