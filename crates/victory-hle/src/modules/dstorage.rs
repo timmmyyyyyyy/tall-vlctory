@@ -100,6 +100,23 @@ extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
     }
     left
 }
+/// The file's path is retained only for the optional walls trace, and only
+/// while the COM file object is alive.
+extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
+    // SAFETY: an instance we created and the title still holds.
+    let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        if walls_trace() != 0 {
+            WALLS_FILES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(address, _)| *address != this as usize);
+        }
+        // SAFETY: the last reference; created by `Instance::create`.
+        drop(unsafe { Box::from_raw(this) });
+    }
+    left
+}
 
 fn iid_text(iid: *const Guid) -> String {
     // SAFETY: the title passes a GUID (null tolerated).
@@ -154,7 +171,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    if walls_trace() != 0 {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    }
     put(out, file)
 }
 
@@ -470,7 +489,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
-    release::<File> as *const (),
+    release_file as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     missing::<5> as *const (),
