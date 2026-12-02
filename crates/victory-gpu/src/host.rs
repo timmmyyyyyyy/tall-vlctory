@@ -12038,16 +12038,16 @@ impl Host {
                 static REFUSED: AtomicU64 = AtomicU64::new(0);
                 let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 16 || n.is_power_of_two() {
-                    let [budget, used, ..] = memory.unwrap_or_default();
+                    let [capacity, used, ..] = memory.unwrap_or_default();
                     let effective_used = crate::shadow::local_vram_usage(used);
                     let percent = local_vram_admission_percent();
-                    let admission_limit = (u128::from(budget) * u128::from(percent) / 100)
+                    let admission_limit = (u128::from(capacity) * u128::from(percent) / 100)
                         .saturating_sub(u128::from(headroom))
                         .min(u128::from(u64::MAX)) as u64;
                     tracing::warn!(
                         logical_bytes = size,
                         allocation_bytes,
-                        local_budget_mib = budget >> 20,
+                        local_capacity_mib = capacity >> 20,
                         dxgi_used_mib = used >> 20,
                         effective_used_mib = effective_used >> 20,
                         admission_percent = percent,
