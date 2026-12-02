@@ -1158,17 +1158,11 @@ extern "system" fn write_blob(
     {
         return UPDATE_TOO_BIG;
     }
-    if !update.changes.iter().any(|(old, _)| old == &name)
-        && update.changes.try_reserve(1).is_err()
-    {
-        return E_OUTOFMEMORY;
-    }
     let data = match copy_blob_data(data, size) {
         Ok(data) => data,
         Err(error) => return error,
     };
-    set_change(update, name, Some(data));
-    S_OK
+    set_change(update, name, Some(data)).map_or_else(|error| error, |_| S_OK)
 }
 
 /// Copy a title-owned blob into update staging without allowing allocation
@@ -1188,8 +1182,7 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            set_change(update, name, None);
-            S_OK
+            set_change(update, name, None).map_or_else(|error| error, |_| S_OK)
         }
         _ => E_INVALIDARG,
     }
@@ -1197,12 +1190,14 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 /// Keeps one pending operation per blob name. A later write or deletion
 /// replaces the earlier one and releases any superseded byte buffer.
-fn set_change(update: &mut Update, name: String, data: Option<Vec<u8>>) {
+fn set_change(update: &mut Update, name: String, data: Option<Vec<u8>>) -> Result<(), HRESULT> {
     if let Some((_, previous)) = update.changes.iter_mut().find(|(old, _)| old == &name) {
         *previous = data;
     } else {
+        update.changes.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
         update.changes.push((name, data));
     }
+    Ok(())
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
