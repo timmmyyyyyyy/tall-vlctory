@@ -48,6 +48,8 @@ mod book;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+pub mod raytracing;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
@@ -112,6 +114,18 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+
+/// Whether the host device supports the DXR 1.1 backend.
+#[cfg(windows)]
+pub fn native_dxr_11_supported() -> bool {
+    host::host().is_some_and(host::Host::native_dxr_11)
+}
+
+/// Numeric D3D12 ray-tracing tier reported by the host (zero if unavailable).
+#[cfg(windows)]
+pub fn native_raytracing_tier() -> u32 {
+    host::host().map_or(0, |h| h.raytracing_tier)
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
