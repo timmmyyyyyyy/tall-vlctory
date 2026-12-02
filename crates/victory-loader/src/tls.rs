@@ -14,7 +14,7 @@ use victory_pe::ImageInfo;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_RELEASE, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -22,6 +22,24 @@ const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
+
+/// Owns the executable page used by TLS thunks. It is intentionally leaked
+/// only after every image patch and instruction-cache flush succeeds.
+struct ThunkPage(*mut u8);
+
+impl Drop for ThunkPage {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this is the exact base returned by VirtualAlloc.
+            if unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) } == 0 {
+                tracing::warn!(
+                    error = unsafe { windows_sys::Win32::Foundation::GetLastError() },
+                    "failed to release an unused TLS thunk page"
+                );
+            }
+        }
+    }
+}
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
@@ -42,7 +60,8 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if index == 0 {
         return Ok(0);
     }
-    let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
+    let thunk_page = ThunkPage(near(base, info.size_of_image as usize)?);
+    let thunks = thunks(thunk_page.0, index)?;
     let mut patched = 0;
     for section in info
         .sections
@@ -50,7 +69,13 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
     {
         let start = base + section.rva as usize;
-        let len = section.virtual_size as usize;
+        // Match the PE parser's section span. VirtualSize is authoritative when
+        // nonzero; a zero value falls back to SizeOfRawData. Without that
+        // fallback, VirtualProtect receives a zero length for a valid section.
+        let len = mapped_section_len(section.virtual_size, section.file_size);
+        if len == 0 {
+            continue;
+        }
         let mut old = 0;
         // SAFETY: the section is part of the mapped image.
         if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
@@ -78,8 +103,40 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
+    // Keep the page only if at least one call site now references it. On
+    // every earlier error, or when no loads matched, the guard releases it.
+    if patched != 0 {
+        std::mem::forget(thunk_page);
+    }
     tracing::info!(index, patched, "static TLS redirected");
     Ok(patched)
+}
+
+/// Size of the executable section span. Match the PE parser's interpretation:
+/// VirtualSize is authoritative when nonzero; zero uses the raw size fallback.
+fn mapped_section_len(virtual_size: u32, file_size: u32) -> usize {
+    if virtual_size == 0 {
+        file_size as usize
+    } else {
+        virtual_size as usize
+    }
+}
+
+#[cfg(test)]
+mod mapped_section_len_tests {
+    use super::mapped_section_len;
+
+    #[test]
+    fn falls_back_to_raw_size_only_when_virtual_size_is_zero() {
+        assert_eq!(mapped_section_len(0, 4096), 4096);
+        assert_eq!(mapped_section_len(1024, 4096), 1024);
+    }
+
+    #[test]
+    fn preserves_larger_virtual_section_span() {
+        assert_eq!(mapped_section_len(8192, 4096), 8192);
+        assert_eq!(mapped_section_len(0, 0), 0);
+    }
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
@@ -153,8 +210,8 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
     Ok(block as usize)
 }
 
-/// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
-/// title code calls into it for the life of the process.
+/// One writable page within `rel32` reach of `[base, base + size)`. The caller
+/// owns it until every call site is patched, then retains it for the process.
 fn near(base: usize, size: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
@@ -199,8 +256,9 @@ mod tests {
 
     #[test]
     fn loads_become_calls_that_yield_the_title_slot() {
-        let page = near(tls_array as *const () as usize, 0).unwrap();
-        let thunks = thunks(near(page as usize, 4096).unwrap(), 3).unwrap();
+        let page = ThunkPage(near(tls_array as *const () as usize, 0).unwrap());
+        let thunk_page = ThunkPage(near(page.0 as usize, 4096).unwrap());
+        let thunks = thunks(thunk_page.0, 3).unwrap();
         // (before the load, REX, ModRM, after the load): each case returns
         // the loaded register in rax; r12 is saved, being callee-saved.
         let cases: [(&[u8], u8, u8, &[u8]); 3] = [
@@ -218,17 +276,17 @@ mod tests {
             code.extend([0x65, rex, 0x8B, modrm, 0x25, 0x58, 0, 0, 0]);
             code.extend(after);
             // SAFETY: the page is ours and writable.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
+            let bytes = unsafe { std::slice::from_raw_parts_mut(page.0, code.len()) };
             bytes.copy_from_slice(&code);
-            assert_eq!(patch(bytes, page as usize, thunks), 1);
+            assert_eq!(patch(bytes, page.0 as usize, thunks), 1);
             let mut old = 0;
             // SAFETY: our page, made executable to run the patched code.
-            unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+            unsafe { VirtualProtect(page.0 as _, 4096, PAGE_EXECUTE_READ, &mut old) };
             // SAFETY: the page holds the patched load and a return.
-            let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page) };
+            let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page.0) };
             assert_eq!(f(), tls_array() + 3 * 8, "REX {rex:#x} ModRM {modrm:#x}");
             // SAFETY: our page again.
-            unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
+            unsafe { VirtualProtect(page.0 as _, 4096, PAGE_READWRITE, &mut old) };
         }
     }
 }

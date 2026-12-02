@@ -82,7 +82,16 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        if let Err(error) = unsafe { crate::tls::redirect(loaded.base(), &loaded.info) } {
+            // LoadedImage has no Drop implementation because successful
+            // mappings are explicitly unloaded after title shutdown. This
+            // partially initialized mapping must not survive a failed TLS
+            // redirect.
+            // SAFETY: no title code has run and the failed mapping is not
+            // registered with the thread-notice machinery yet.
+            unsafe { FreeLibrary(module) };
+            return Err(error).context("redirecting executable static TLS");
+        }
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
@@ -106,7 +115,10 @@ pub fn load_title_dlls(
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
     let dirs = (title_dir, cache_dir);
-    map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
+    if let Err(error) = map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded) {
+        unload_unattached(&mut loaded);
+        return Err(error);
+    }
     Ok(loaded)
 }
 
@@ -122,7 +134,10 @@ pub fn load_title_dll(
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
     let dirs = (title_dir, cache_dir);
-    map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
+    if let Err(error) = map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded) {
+        unload_unattached(&mut loaded);
+        return Err(error);
+    }
     Ok(loaded)
 }
 
@@ -137,6 +152,16 @@ fn map_imports(
         map_dll(&module.dll, dirs, wanted, seen, loaded)?;
     }
     Ok(())
+}
+
+/// Unmaps title DLLs accumulated by a failed dependency walk. They have
+/// not been attached or allowed to run title code; dependencies were pushed
+/// before their dependants, so popping preserves reverse load order.
+fn unload_unattached(loaded: &mut Vec<(String, LoadedImage)>) {
+    while let Some((_, image)) = loaded.pop() {
+        // SAFETY: map_dll only adds images before any attach or title execution.
+        unsafe { image.unload() };
+    }
 }
 
 fn map_dll(
@@ -154,7 +179,14 @@ fn map_dll(
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
-    map_imports(&image.info, dirs, wanted, seen, loaded)?;
+    if let Err(error) = map_imports(&image.info, dirs, wanted, seen, loaded) {
+        // This image was mapped before its dependencies were walked, but it
+        // has not been attached. Unmap it before the caller unwinds the
+        // already loaded dependencies.
+        // SAFETY: no title code has run in this image.
+        unsafe { image.unload() };
+        return Err(error);
+    }
     loaded.push((name, image));
     Ok(())
 }
