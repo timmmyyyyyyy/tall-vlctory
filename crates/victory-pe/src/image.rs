@@ -854,7 +854,7 @@ mod tests {
             SectionInfo {
                 name: ".text".into(),
                 rva: 0x1000,
-                virtual_size: 0x1000,
+                virtual_size: 0x200,
                 file_offset: 0x200,
                 file_size: 0x800,
                 characteristics: 0x6000_0020,
