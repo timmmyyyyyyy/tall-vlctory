@@ -848,8 +848,467 @@ struct View {
 }
 
 impl View {
-    /// Maps pages at an address, in place of what is mapped there; null
-/// pages unmaps. Returns the address, or null if a page or the host fails.
+    /// Maps `n` slices from `slice` on.
+    fn map(slice: &Slice, n: usize) -> Option<View> {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
+        // SAFETY: slices of a section we own; the view is ours until dropped.
+        let at = unsafe {
+            MapViewOfFile(
+                slice.section.handle,
+                FILE_MAP_WRITE,
+                (offset >> 32) as u32,
+                offset as u32,
+                len,
+            )
+        };
+        if at.Value.is_null() {
+            tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not mapped for a write");
+            return None;
+        }
+        let view = View { at, len };
+        if !commit(at.Value as usize, len) {
+            tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
+            return None;
+        }
+        Some(view)
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the view holds `len` committed read-write bytes, ours
+        // alone while `self` lives (other views of the slices only alias
+        // them, as the console's do).
+        unsafe { std::slice::from_raw_parts_mut(self.at.Value.cast(), self.len) }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(self.at) };
+    }
+}
+
+/// The pages behind bytes `[offset, offset + len)` of `pages` (64 KiB
+/// each), as runs of consecutive slices of one section: each run's first
+/// slice and its length in pages. One look at the page table. `None`
+/// if a page is unknown or `pages` ends early.
+fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
+    let end = offset.checked_add(len)?;
+    let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
+    let table = page_table();
+    let mut runs: Vec<(Slice, usize)> = Vec::new();
+    for page in pages {
+        let Some(slice) = table.pages.get(page) else {
+            tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
+            return None;
+        };
+        match runs.last_mut() {
+            Some((first, n))
+                if Arc::ptr_eq(&first.section, &slice.section)
+                    && slice.index == first.index + *n =>
+            {
+                *n += 1;
+            }
+            _ => runs.push((slice.clone(), 1)),
+        }
+    }
+    Some(runs)
+}
+
+/// Whether the title owns every page under bytes `[offset, offset + len)`.
+pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
+    let table = page_table();
+    pages
+        .get(offset / PAGE..end.div_ceil(PAGE))
+        .is_some_and(|pages| pages.iter().all(|page| table.pages.contains_key(page)))
+}
+
+/// Where the title sees the pages under bytes `[offset, offset + len)` now,
+/// in order (for the streaming trace: whether that changed while a request
+/// wrote them).
+pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let numbers = pages.get(offset / PAGE..end.div_ceil(PAGE)).unwrap_or_default();
+    let slices: Vec<Slice> = {
+        let table = page_table();
+        numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
+    };
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let mut at: Vec<(usize, usize)> = slices.iter().flat_map(|slice| shown.at(slice)).collect();
+    at.sort_unstable();
+    at
+}
+
+/// Copies `data` into physical pages, from `offset` bytes into the first,
+/// whether or not they are mapped anywhere (DirectStorage destinations).
+/// One view per run of consecutive pages, not one per page: each view
+/// costs a map, a commit and an unmap (which flushes every core's TLB).
+/// False if a page is unknown or the host fails.
+pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    let Some(runs) = runs(pages, offset, data.len()) else {
+        return false;
+    };
+    let (mut within, mut done) = (offset % PAGE, 0);
+    for (slice, n) in &runs {
+        let k = (n * PAGE - within).min(data.len() - done);
+        if let Some(at) = slice.section.window(slice.index, *n) {
+            // SAFETY: committed bytes of the section's view, which `runs`
+            // holds; the title's other uses of them race as on the console.
+            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
+        } else {
+            let Some(mut view) = View::map(slice, *n) else {
+                return false;
+            };
+            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        }
+        (within, done) = (0, done + k);
+    }
+    true
+}
+
+/// Bytes `[offset, offset + len)` of physical pages, writable in place
+/// until dropped: DirectStorage decodes into it instead of a buffer it
+/// would then copy.
+pub(crate) struct PageWindow {
+    view: Window,
+    within: usize,
+    len: usize,
+}
+
+enum Window {
+    /// In the section's own view, which the section holds.
+    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    Own(View),
+}
+
+impl PageWindow {
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
+        let (within, len) = (self.within, self.len);
+        match &mut self.view {
+            // SAFETY: committed bytes of the section's view, ours alone as
+            // far as the runtime goes (other views alias them, as the
+            // console's do).
+            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
+            Window::Own(view) => &mut view.bytes()[within..within + len],
+        }
+    }
+}
+
+/// A window on bytes `[offset, offset + len)` of `pages` when they are
+/// consecutive pages of one allocation (how titles usually hand them out);
+/// `None` otherwise (pages of several allocations, out of order, or
+/// unknown, or a host failure), which `write_physical` then handles or
+/// reports.
+pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
+    let runs = runs(pages, offset, len)?;
+    let [(slice, n)] = runs.as_slice() else {
+        return None;
+    };
+    let view = match slice.section.window(slice.index, *n) {
+        Some(at) => Window::Kept(at, slice.section.clone()),
+        None => Window::Own(View::map(slice, *n)?),
+    };
+    Some(PageWindow {
+        view,
+        within: offset % PAGE,
+        len,
+    })
+}
+
+/// The title addresses that show bytes `[offset, offset + len)` of `pages`
+/// now, byte for byte, as runs (address, bytes) in address order: a write
+/// to the pages through a view of our own ([`page_window`],
+/// [`write_physical`]) lands there too, and nothing that watches those
+/// addresses sees it. Empty if no view shows them. Byte for byte, not by
+/// whole pages: the title packs several small textures into one page and
+/// fills each with a request of its own.
+pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+        return Vec::new();
+    };
+    let slices: Vec<Option<Slice>> = {
+        let table = page_table();
+        touched.iter().map(|page| table.pages.get(page).cloned()).collect()
+    };
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        for (i, slice) in slices.iter().enumerate() {
+            let Some(slice) = slice else { continue };
+            // The bytes of this page that the write covers.
+            let lo = if i == 0 { offset % PAGE } else { 0 };
+            let hi = (end - (first + i) * PAGE).min(PAGE);
+            pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, hi - lo)));
+        }
+    }
+    pieces.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (at, bytes) in pieces {
+        match runs.last_mut() {
+            Some((start, n)) if *start + *n == at => *n += bytes,
+            _ => runs.push((at, bytes)),
+        }
+    }
+    runs
+}
+
+/// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
+/// memory, through a view of our own: the GPU side is told where the title
+/// sees them, so that what it copied there before they arrived (a texture
+/// uploaded when its view was written holds whatever the pages held then)
+/// is copied again. Call when the bytes are there.
+/// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
+/// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
+pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for (at, bytes) in shown_at(pages, offset, len) {
+        if stream_notice() {
+            victory_gpu::kernel_will_write(at, bytes);
+        } else {
+            victory_gpu::title_memory_written(at, bytes, true);
+        }
+    }
+}
+
+/// What the title's mapping calls cost since the last asking, for the
+/// streaming log, counted only while that log is on: calls, pages,
+/// milliseconds in all, the longest one's and waiting for the lock; the same
+/// of the GPU's page-mapping copies ([`map_alias`]; calls and milliseconds);
+/// and by system call (unmap, split, map, commit) how many and their
+/// milliseconds.
+static MAPPING: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+
+pub(crate) fn map_costs() -> Option<String> {
+    let n: [u64; 15] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
+    let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
+    (n[0] + n[5] > 0).then(|| {
+        let all: Vec<String> = n
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| if time(i) { n / 1_000_000 } else { n })
+            .map(|n| n.to_string())
+            .collect();
+        all.join("\t")
+    })
+}
+
+/// The system calls that change a mapping, as [`MAPPING`] counts them.
+#[derive(Clone, Copy)]
+enum Call {
+    Unmap = 7,
+    Split = 9,
+    Map = 11,
+    Commit = 13,
+}
+
+/// Runs `f`, a system call, and counts it while the streaming log is on.
+fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    if !super::dstorage::stream_log::on() {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let done = f();
+    MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
+    MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    done
+}
+
+/// Counts a mapping call when dropped.
+struct Costed {
+    started: std::time::Instant,
+    /// `None`: a copy of mappings.
+    pages: Option<usize>,
+    waited: u64,
+}
+
+impl Costed {
+    fn begin(pages: Option<usize>) -> Option<Costed> {
+        super::dstorage::stream_log::on().then(|| Costed { started: std::time::Instant::now(), pages, waited: 0 })
+    }
+}
+
+impl Drop for Costed {
+    fn drop(&mut self) {
+        let ns = self.started.elapsed().as_nanos() as u64;
+        let Some(pages) = self.pages else {
+            MAPPING[5].fetch_add(1, Ordering::Relaxed);
+            MAPPING[6].fetch_add(ns, Ordering::Relaxed);
+            return;
+        };
+        for (i, n) in [1, pages as u64, ns].into_iter().enumerate() {
+            MAPPING[i].fetch_add(n, Ordering::Relaxed);
+        }
+        MAPPING[3].fetch_max(ns, Ordering::Relaxed);
+        MAPPING[4].fetch_add(self.waited, Ordering::Relaxed);
+    }
+}
+
+/// Whether a mapping change asks the host only for what it needs: no split
+/// of a placeholder that is already the view's own, no commit of section
+/// pages that are committed (`VICTORY_MAP_LEAN=0`: both every time, as
+/// before).
+///
+/// All of the title's streaming goes through one thread, which maps the
+/// pages of a batch and then submits it. Each call waits for the process's
+/// one address-space lock, behind the guards' and the driver's: 200 to 400
+/// us a page in the world against 10 in a menu, 2 to 4 s of every 5 s of
+/// that thread (runs stream-1 and -2; all six stacks taken of it in the
+/// opening were in these calls), so that models came as fast as their pages
+/// could be mapped. A page took up to four calls (unmap, split, map,
+/// commit), twice: the title maps a page into its pool and then has the GPU
+/// map it into its tiled heap.
+fn lean() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_LEAN").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// The title's streaming thread runs below normal priority, as do sixteen
+/// workers of ours when pipelines are made; on the console nothing else
+/// wants its core. Called where that thread maps and submits: lifts a
+/// thread that is below normal to above it (`VICTORY_STREAM_PRIORITY=0`:
+/// left as the title set it).
+pub(crate) fn lift_thread() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0"));
+    if !*ON {
+        return;
+    }
+    // SAFETY: plain calls on this thread.
+    unsafe {
+        let thread = GetCurrentThread();
+        if matches!(GetThreadPriority(thread), -2..0) {
+            SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+}
+
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
+/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+fn port_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+/// The title's reservations of 64 KiB pages for 32-bit graphics memory:
+/// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
+static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn forget_low_reservation(reservations: &mut Vec<(usize, usize)>, base: usize) {
+    reservations.retain(|&(at, _)| at != base);
+}
+
+/// Pages given another place in their section so far by [`arrange`], and
+/// the times it found a page that was not fresh.
+static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Before `pages` are mapped at `base`: if `base` lies in a 32-bit graphics
+/// reservation ([`LOW_RESERVATIONS`]) whose pages are all one section of
+/// the same size, the page numbers are given the slices of that section in
+/// the reservation's address order (each page at its offset in the
+/// reservation), so that the reservation becomes one stretch of the section
+/// and the GPU side can open it as one heap.
+///
+/// Grand Theft Auto VI takes all the pages of its 185 MB heap in one call
+/// and maps its five pieces in another order than their addresses (run
+/// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
+/// never written (no commit bit), so every page still reads as zeros and
+/// which slice a number names is not observable by the title.
+fn arrange(base: usize, pages: &[usize]) {
+    let Some((first, bytes)) = LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
+    else {
+        return;
+    };
+    let mut table = page_table_mut();
+    let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
+        return;
+    };
+    if section.pages * PAGE < bytes
+        || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
+    {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!(
+                at = format_args!("{base:#x}"),
+                pages = pages.len(),
+                section_pages = section.pages,
+                reservation = bytes / PAGE,
+                "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
+            );
+        }
+        return;
+    }
+    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    // Which number has which slice of the section.
+    let mut owner: HashMap<usize, usize> = table
+        .pages
+        .iter()
+        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
+        .map(|(&number, s)| (s.index, number))
+        .collect();
+    let mut moved = 0u64;
+    for (i, number) in pages.iter().enumerate() {
+        let want = (base - first) / PAGE + i;
+        let Some(have) = table.pages.get(number).map(|s| s.index) else {
+            continue;
+        };
+        if have == want {
+            continue;
+        }
+        if !fresh(have) || !fresh(want) {
+            ARRANGED[1].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if let Some(other) = owner.get(&want).copied()
+            && let Some(slice) = table.pages.get_mut(&other)
+        {
+            slice.index = have;
+            owner.insert(have, other);
+        } else {
+            // No page had `want`: none has `have` once this one leaves it.
+            owner.remove(&have);
+        }
+        if let Some(slice) = table.pages.get_mut(number) {
+            slice.index = want;
+        }
+        owner.insert(want, *number);
+        moved += 1;
+    }
+    if moved > 0 {
+        let all = ARRANGED[0].fetch_add(moved, Ordering::Relaxed) + moved;
+        tracing::info!(
+            at = format_args!("{base:#x}"),
+            pages = pages.len(),
+            moved,
+            all,
+            not_fresh = ARRANGED[1].load(Ordering::Relaxed),
+            "renderer port 1: the title's 32-bit graphics pages given their section's slices in address order"
+        );
+    }
+}
+
+/// Maps `n` pages at `address`, in place of what is mapped there; null
+/// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -861,25 +1320,13 @@ pub extern "system" fn XMemMapPhysicalPages(
         return std::ptr::null_mut();
     };
     if !pages.is_null() && checked_raw_array_bytes::<usize>(n).is_none() {
-        tracing::warn!(n, "XMemMapPhysicalPages page-number array exceeds Rust slice limits");
+        tracing::warn!(n, "XMemMapPhysicalPages page array is too large");
         return std::ptr::null_mut();
     }
     // Read before any lock is taken: a fault in title memory may wait for
-    // the mapping call that holds them. Reserve explicitly so allocation
-    // failure is reported instead of aborting the process.
-    let pages = if !pages.is_null() {
-        let mut copy = Vec::new();
-        if copy.try_reserve_exact(n).is_err() {
-            tracing::warn!(n, "XMemMapPhysicalPages could not copy its page-number array");
-            return std::ptr::null_mut();
-        }
-        // SAFETY: the title passes n page numbers; the checked byte length
-        // fits Rust's slice requirements. The title owns the source memory.
-        copy.extend_from_slice(unsafe { std::slice::from_raw_parts(pages, n) });
-        Some(copy)
-    } else {
-        None
-    };
+    // the mapping call that holds them.
+    // SAFETY: the title passes n page numbers, or null.
+    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
     if port_on()
         && let Some(pages) = &pages
     {
@@ -935,6 +1382,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
+
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
@@ -952,70 +1400,52 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 1;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
-        // Read before any lock is taken, as in `XMemMapPhysicalPages`.
-        let mut wanted = Vec::new();
-        if wanted.try_reserve_exact(n).is_err() {
-            return 0;
-        }
-        for i in 0..n {
-            // SAFETY: the byte lengths above validate the title's two arrays.
-            let (to, page) = unsafe {
-                (
-                    *addresses.add(i) as usize,
-                    if pages.is_null() { 0 } else { *pages.add(i) },
-                )
-            };
-            if to.checked_add(PAGE).is_none() {
-                tracing::warn!(address = format_args!("{to:#x}"), "scatter page destination overflows the host address space");
-                return 0;
-            }
-            wanted.push((to, page));
-        }
-        if wanted.iter().all(|w| w.0.is_multiple_of(PAGE)) {
-            return scatter(&wanted).into();
-        }
-        // Keep the fallback on the already-validated snapshot. Passing a
-        // pointer to the local page value is safe: XMemMapPhysicalPages
-        // consumes it synchronously before this iteration ends.
-        for (to, page) in wanted {
-            let page = if page == 0 { std::ptr::null() } else { &page };
-            if XMemMapPhysicalPages(to as *mut c_void, 1, page).is_null() {
-                return 0;
-            }
-        }
-        return 1;
-    }
-
-    // Validate the entire destination list before the first unmap. The
-    // single-threaded fallback would otherwise partially apply a batch whose
-    // last address wraps at the end of the host address space.
-    for i in 0..n {
-        // SAFETY: the byte length above validates the title's address array.
-        let to = unsafe { *addresses.add(i) as usize };
-        if to.checked_add(PAGE).is_none() {
-            tracing::warn!(address = format_args!("{to:#x}"), "scatter page destination overflows the host address space");
-            return 0;
-        }
+    // Snapshot both arrays and validate the entire request before applying
+    // any mapping. This gives the fast and fallback paths identical behavior
+    // for bad page numbers and malformed destinations.
+    let mut wanted = Vec::new();
+    if wanted.try_reserve_exact(n).is_err() {
+        return 0;
     }
     for i in 0..n {
-        // SAFETY: the byte lengths above validate the title's arrays.
-        let (address, page) = unsafe {
+        // SAFETY: the byte lengths above validate the title's two arrays.
+        let (to, page) = unsafe {
             (
-                *addresses.add(i),
-                if pages.is_null() || *pages.add(i) == 0 {
-                    std::ptr::null()
-                } else {
-                    pages.add(i)
-                },
+                *addresses.add(i) as usize,
+                if pages.is_null() { 0 } else { *pages.add(i) },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if !to.is_multiple_of(PAGE) || to.checked_add(PAGE).is_none() {
+            tracing::warn!(address = format_args!("{to:#x}"), "scatter page destination is unaligned or overflows the host address space");
+            return 0;
+        }
+        wanted.push((to, page));
+    }
+    let numbers = wanted.iter().map(|&(_, page)| page).collect::<Vec<_>>();
+    {
+        let table = page_table();
+        if !page_numbers_known(&numbers, &table.pages, true) {
+            if let Some(&(_, page)) = wanted
+                .iter()
+                .find(|&&(_, page)| page != 0 && !table.pages.contains_key(&page))
+            {
+                tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+            }
+            return 0;
+        }
+    }
+    if side_by_side() > 1 && n > 1 {
+        return scatter(&wanted).into();
+    }
+    for (to, page) in wanted {
+        let page = if page == 0 { std::ptr::null() } else { &page };
+        if XMemMapPhysicalPages(to as *mut c_void, 1, page).is_null() {
             return 0;
         }
     }
     1
 }
+
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
@@ -1059,9 +1489,9 @@ fn map_alias_checked(to: usize, from: usize, len: usize) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
-    // Snapshot all sources before unmapping any destination. This prevents
-    // invalid source pages from destroying existing mappings and preserves
-    // overlapping aliases, including a range aliased onto itself.
+    // Snapshot every source page before unmapping the destination. Invalid
+    // sources must not destroy existing mappings, and overlapping aliases
+    // (including to == from) must keep their original source slices.
     let slices = if from == 0 {
         None
     } else {
@@ -1136,24 +1566,10 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
                 break;
             }
-            let slice = match from {
-                Some(from) => {
-                    let Some(slice) = physical.slice_at(from) else {
-                        tracing::warn!(
-                            source = format_args!("{from:#x}"),
-                            "page-mapping alias source is not mapped physical memory"
-                        );
-                        // Do not turn an invalid source into an unmap. The
-                        // single-range path preserves the destination on this
-                        // failure, so the batched path must do the same.
-                        return false;
-                    };
-                    Some(slice)
-                }
-                None => None,
-            };
+            let slice = from.map(|from| physical.slice_at(from));
+            ok &= !matches!(slice, Some(None));
             touched.insert(to);
-            ops.push(Op::new(to, slice));
+            ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
         let _changing = victory_gpu::title_memory_remapping();
@@ -1166,8 +1582,8 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 /// the title's or the host refuses one.
 fn scatter(wanted: &[(usize, usize)]) -> bool {
     // Zero explicitly unmaps. Validate and snapshot every other page before
-    // changing any destination, so an unknown later page cannot be turned
-    // into an unintended unmap after earlier operations have been applied.
+    // changing any destination, so a bad later page cannot become an
+    // unintended unmap after earlier operations have already been applied.
     let slices = {
         let table = page_table();
         let numbers = wanted.iter().map(|&(_, page)| page).collect::<Vec<_>>();
@@ -1185,6 +1601,9 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             .map(|&(_, page)| (page != 0).then(|| table.pages[&page].clone()))
             .collect::<Vec<_>>()
     };
+    if wanted.iter().any(|&(to, _)| !to.is_multiple_of(PAGE) || to.checked_add(PAGE).is_none()) {
+        return false;
+    }
     let mut at = 0;
     while at < wanted.len() {
         let _busy = Busy::begin();
@@ -2682,6 +3101,27 @@ mod tests {
         assert!(checked_raw_array_bytes::<usize>(
             (isize::MAX as usize / std::mem::size_of::<usize>()) + 1
         ).is_none());
+    }
+
+    #[test]
+    fn page_number_preflight_distinguishes_unknown_from_explicit_unmap() {
+        let pages = HashMap::from([(0x10_0000usize, ())]);
+        assert!(page_numbers_known(&[0x10_0000], &pages, false));
+        assert!(!page_numbers_known(&[0x10_0000, 0x20_0000], &pages, false));
+        assert!(!page_numbers_known(&[0], &pages, false));
+        assert!(page_numbers_known(&[0, 0x10_0000], &pages, true));
+        assert!(!page_numbers_known(&[0x20_0000], &pages, true));
+    }
+
+    #[test]
+    fn physical_and_alias_mapping_ranges_require_page_alignment() {
+        assert_eq!(physical_mapping_len(0x1_0000, 2), Some(2 * PAGE));
+        assert_eq!(physical_mapping_len(0x1_0001, 1), None);
+        assert!(alias_range_aligned(0x1_0000, 0x2_0000, 2 * PAGE));
+        assert!(alias_range_aligned(0x1_0000, 0, 2 * PAGE));
+        assert!(!alias_range_aligned(0x1_0001, 0x2_0000, PAGE));
+        assert!(!alias_range_aligned(0x1_0000, 0x2_0001, PAGE));
+        assert!(!alias_range_aligned(0x1_0000, 0, PAGE + 1));
     }
 
     #[test]
