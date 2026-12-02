@@ -561,10 +561,13 @@ pub(crate) fn sync_heaps() {
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
-        let Some(before) = host.copied_before(frame) else {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| tracing::warn!("descriptor heap sync deferred: could not reserve the ready-slot list"));
-            continue;
+        let before: Vec<u32> = match host.copied_before(frame) {
+            Some(before) => before,
+            None => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!("descriptor heap sync deferred: could not reserve the ready-slot list"));
+                continue;
+            }
         };
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         let (pages_a_job, records_a_job) = sync_jobs();
