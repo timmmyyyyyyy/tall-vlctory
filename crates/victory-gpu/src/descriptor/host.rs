@@ -49,6 +49,25 @@ impl Slots {
         })
     }
 
+    /// Snapshot the words before allocating the selected-slot list. `take`
+    /// later clears only bits in this snapshot, so concurrent writes to
+    /// other bits are not lost.
+    fn snapshot(&self) -> Option<(Vec<u64>, usize)> {
+        let mut words = Vec::new();
+        if words.try_reserve_exact(self.0.len()).is_err() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("descriptor slots: could not allocate the atomic word snapshot; retrying on a later pass"));
+            return None;
+        }
+        let mut count = 0usize;
+        for word in &self.0 {
+            let bits = word.load(std::sync::atomic::Ordering::Acquire);
+            count = count.checked_add(bits.count_ones() as usize)?;
+            words.push(bits);
+        }
+        Some((words, count))
+    }
+
     fn of(n: usize, mut bits: u64, out: &mut Vec<u32>) {
         while bits != 0 {
             out.push(n as u32 * 64 + bits.trailing_zeros());
@@ -57,19 +76,22 @@ impl Slots {
     }
 
     /// The set slots selected by the same mask in each 64-slot word, in order.
-    fn all(&self, mask: u64) -> Vec<u32> {
+    /// Allocation failure returns `None`; the atomic slot set is left untouched.
+    fn all(&self, mask: u64) -> Option<Vec<u32>> {
+        let (words, count) = self.snapshot()?;
         let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out);
+        out.try_reserve_exact(count).ok()?;
+        for (n, bits) in words.into_iter().enumerate() {
+            Self::of(n, bits & mask, &mut out);
         }
-        out
+        Some(out)
     }
 
     /// One part of a round-robin scan. The pattern repeats at every word boundary.
-    fn part<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
+    fn part<const PARTS: u32>(&self, part: u32) -> Option<Vec<u32>> {
         const { assert!(PARTS > 0 && u64::BITS % PARTS == 0) };
         if part >= PARTS {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let mask = (part..u64::BITS)
             .step_by(PARTS as usize)
@@ -77,16 +99,18 @@ impl Slots {
         self.all(mask)
     }
 
-    /// All of them, and none is left.
-    fn take(&self) -> Vec<u32> {
+    /// All currently set bits, and none of those bits is left. A failed
+    /// reservation leaves the bitset intact so the caller can retry.
+    fn take(&self) -> Option<Vec<u32>> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let (words, count) = self.snapshot()?;
         let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
-            if bits.load(Acquire) != 0 {
-                Self::of(n, bits.swap(0, AcqRel), &mut out);
-            }
+        out.try_reserve_exact(count).ok()?;
+        for (n, (word, seen)) in self.0.iter().zip(words).enumerate() {
+            let removed = word.fetch_and(!seen, AcqRel) & seen;
+            Self::of(n, removed, &mut out);
         }
-        out
+        Some(out)
     }
 }
 
@@ -3137,19 +3161,19 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        self.buffers.all(u64::MAX)
+        self.buffers.all(u64::MAX).unwrap_or_default()
     }
 
     /// Of [`HostHeap::buffer_slots`], those of one of `PARTS` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
-        self.buffers.part::<PARTS>(part)
+        self.buffers.part::<PARTS>(part).unwrap_or_default()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        self.changed.take()
+        self.changed.take().unwrap_or_default()
     }
 
     /// Records what title slot `index` now holds for shaders that pick
@@ -6739,7 +6763,7 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
-        let marked = |slot: u32| heap.spanned.all(u64::MAX).contains(&slot);
+        let marked = |slot: u32| heap.spanned.all(u64::MAX).unwrap_or_default().contains(&slot);
         let at = 0x7fed_0000_0000u64;
         let view = |address: u64, width: u32| {
             let mut desc = [0u32; 16];
@@ -6760,7 +6784,7 @@ mod tests {
         assert!(heap.note_buffer(2, None, false).is_empty());
         let spans = heap.placed.lock().unwrap();
         assert!(spans.by_slot.is_empty() && spans.by_start.is_empty() && spans.first.is_empty());
-        assert!(heap.spanned.all(u64::MAX).is_empty());
+        assert!(heap.spanned.all(u64::MAX).unwrap().is_empty());
     }
 
     #[test]
@@ -6769,11 +6793,23 @@ mod tests {
         for slot in [199, 0, 64, 63, 130, 64] {
             set.put(slot);
         }
-        assert_eq!(set.all(u64::MAX), [0, 63, 64, 130, 199]);
-        assert_eq!(set.part::<2>(0), [0, 64, 130]);
+        assert_eq!(set.all(u64::MAX).unwrap(), [0, 63, 64, 130, 199]);
+        assert_eq!(set.part::<2>(0).unwrap(), [0, 64, 130]);
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
-        assert_eq!(set.take(), [0, 63, 130, 199]);
-        assert!(set.take().is_empty());
+        assert_eq!(set.take().unwrap(), [0, 63, 130, 199]);
+        assert!(set.take().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_slot_scan_reservation_does_not_clear_pending_bits() {
+        let set = Slots::new(64).unwrap();
+        set.put(7);
+        assert!(set.take().unwrap().contains(&7));
+        set.put(11);
+        let (words, count) = set.snapshot().unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(words[0], 1 << 11);
+        assert!(set.take().unwrap().contains(&11));
     }
 
     #[test]
@@ -6785,10 +6821,10 @@ mod tests {
         }
         for part in 0..16 {
             let expected: Vec<_> = live.iter().copied().filter(|slot| slot % 16 == part).collect();
-            assert_eq!(set.part::<16>(part), expected);
+            assert_eq!(set.part::<16>(part).unwrap(), expected);
         }
-        assert!(set.part::<16>(16).is_empty());
-        assert_eq!(set.take(), live);
+        assert!(set.part::<16>(16).unwrap().is_empty());
+        assert_eq!(set.take().unwrap(), live);
     }
 
     /// A slot a draw read through a table leaves the queue; the title's
