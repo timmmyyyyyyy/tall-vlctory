@@ -115,5 +115,4 @@ should integrate with that command so preparation remains a single step.
 See [docs/attributions/credits.md](docs/attributions/credits.md) for the full attribution list.
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later. See [LICENSE](LICENSE) and [asset policy](docs/asset-policy.md).
