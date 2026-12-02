@@ -1104,6 +1104,14 @@ mod tests {
         let mut code_payloads = Vec::new();
         for (index, digest) in digests.iter().enumerate() {
             let graphics_record = graphics_table + index * PIPELINE_GRAPHICS_RECORD;
+            // Zero is a valid blob/program index. Mark every unused stage
+            // pair explicitly absent so the fixture describes only its
+            // intended pixel-shader reference.
+            for slot in 0..7usize {
+                let pair = graphics_record + 56 + slot * 8;
+                put_u32(&mut library, pair, PIPELINE_NONE);
+                put_u32(&mut library, pair + 4, PIPELINE_NONE);
+            }
             let stage_pair = graphics_record + 56; // slot 0 = pixel
             put_u32(&mut library, stage_pair, index as u32);
             put_u32(&mut library, stage_pair + 4, index as u32);
