@@ -301,6 +301,10 @@ pub struct Queue {
     dispatch_ended: AtomicBool,
     /// Serializes submission admission against termination and delayed release.
     admission: Mutex<()>,
+    /// Linearizes starting immediate callbacks against queue termination.
+    /// A callback claimed before termination is already dispatched; one still
+    /// waiting to start when termination wins must receive canceled=true.
+    dispatch: Mutex<()>,
     /// Accepted callbacks remain counted until their callback returns.
     activity: Arc<Activity>,
     /// Delayed callbacks in submission order, with their destination port.
@@ -317,6 +321,7 @@ impl Queue {
             terminated: AtomicBool::new(false),
             dispatch_ended: AtomicBool::new(false),
             admission: Mutex::default(),
+            dispatch: Mutex::default(),
             activity: Arc::new(Activity::default()),
             delayed: Mutex::default(),
         })
@@ -353,11 +358,8 @@ impl Queue {
             }
         };
 
-        if let Some(task) = immediate {
-            task.run();
-        }
         if delay_ms == 0 {
-            self.notify_monitors(port);
+            self.finish_delivery(port, immediate);
             return S_OK;
         }
 
@@ -379,11 +381,23 @@ impl Queue {
         S_OK
     }
 
+    /// Claims an immediate callback's start against termination. The gate is
+    /// released before invoking title code, so callbacks may re-enter this
+    /// queue without deadlocking it.
+    fn claim_immediate(&self, task: OwnedTask) -> OwnedTask {
+        let _dispatch = lock(&self.dispatch);
+        if self.terminated.load(Ordering::Acquire) {
+            task.cancel()
+        } else {
+            task
+        }
+    }
+
     /// Completes a delivery after its queue publication was serialized with
-    /// termination. Immediate callbacks run outside the admission lock.
+    /// termination. Immediate callbacks run outside both queue locks.
     fn finish_delivery(self: &Arc<Self>, port: u32, immediate: Option<OwnedTask>) {
         if let Some(task) = immediate {
-            task.run();
+            self.claim_immediate(task).run();
         }
         self.notify_monitors(port);
     }
@@ -569,6 +583,7 @@ pub fn XTaskQueueTerminate(
     // observe an empty terminated port while callbacks are still being moved.
     let (immediate, notified) = {
         let _admission = lock(&queue.admission);
+        let _dispatch = lock(&queue.dispatch);
         let mut notified = [false; 2];
         for (index, port) in queue.ports.iter().enumerate() {
             notified[index] = port.cancel_owner(queue.id);
@@ -632,7 +647,13 @@ pub fn XTaskQueueTerminate(
             canceled: false,
             activity: None,
         });
-        queue.finish_delivery(COMPLETION as u32, immediate);
+        // The termination callback is not subject to cancellation. It is
+        // scheduled only after accepted work has ended, even though the queue
+        // is already marked terminated.
+        if let Some(task) = immediate {
+            task.run();
+        }
+        queue.notify_monitors(COMPLETION as u32);
         // Manual dispatch must stay alive until the termination callback
         // itself is visible on the completion port.
         queue.dispatch_ended.store(true, Ordering::Release);
@@ -1407,6 +1428,65 @@ mod tests {
             if canceled { 100 } else { context as u32 },
             Ordering::SeqCst,
         );
+    }
+
+    extern "system" fn record_immediate_cancellation(context: *mut c_void, canceled: bool) {
+        // SAFETY: the test supplies a live AtomicU32 until the synchronous
+        // immediate callback returns.
+        let outcome = unsafe { &*context.cast::<AtomicU32>() };
+        outcome.store(u32::from(canceled), Ordering::SeqCst);
+    }
+
+    fn immediate_task(queue: &Arc<Queue>, outcome: &AtomicU32) -> OwnedTask {
+        queue.activity.add();
+        OwnedTask {
+            owner: queue.id,
+            task: Task::new(std::ptr::from_ref(outcome).cast_mut().cast(), record_immediate_cancellation),
+            canceled: false,
+            activity: Some(queue.activity.clone()),
+        }
+    }
+
+    #[test]
+    fn immediate_callback_waiting_to_start_is_canceled_by_termination() {
+        let queue = Queue::new([
+            Port::new(Mode::Immediate),
+            Port::new(Mode::Immediate),
+        ]);
+        let canceled = AtomicU32::new(0);
+
+        // Model the interval after an immediate task was removed from its
+        // port but before finish_delivery claims the right to invoke it.
+        let task = immediate_task(&queue, &canceled);
+        {
+            let _admission = lock(&queue.admission);
+            let _dispatch = lock(&queue.dispatch);
+            queue.terminated.store(true, Ordering::Release);
+        }
+        queue.finish_delivery(WORK, Some(task));
+
+        assert_eq!(canceled.load(Ordering::SeqCst), 1);
+        assert_eq!(*lock(&queue.activity.count), 0);
+    }
+
+    #[test]
+    fn immediate_callback_claimed_before_termination_is_not_canceled() {
+        let queue = Queue::new([
+            Port::new(Mode::Immediate),
+            Port::new(Mode::Immediate),
+        ]);
+        let canceled = AtomicU32::new(0);
+
+        let task = queue.claim_immediate(immediate_task(&queue, &canceled));
+        {
+            let _admission = lock(&queue.admission);
+            let _dispatch = lock(&queue.dispatch);
+            queue.terminated.store(true, Ordering::Release);
+        }
+        task.run();
+
+        assert_eq!(canceled.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&queue.activity.count), 0);
     }
 
     #[test]
