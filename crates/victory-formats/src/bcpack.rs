@@ -17,11 +17,13 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
+const OUT_OF_MEMORY: Error = Error("out of memory");
+
 impl Error {
     /// Whether this error was caused by failure to allocate decoder scratch
     /// storage, rather than malformed or unsupported compressed data.
     pub fn is_out_of_memory(&self) -> bool {
-        self.0 == "out of memory"
+        self == &OUT_OF_MEMORY
     }
 }
 
@@ -268,7 +270,7 @@ fn records_buffer(blocks: usize, stride: usize) -> Result<Vec<u8>, Error> {
         .checked_mul(stride)
         .ok_or(Error("record buffer size overflow"))?;
     let mut records = Vec::new();
-    records.try_reserve_exact(len).map_err(|_| Error("out of memory"))?;
+    records.try_reserve_exact(len).map_err(|_| OUT_OF_MEMORY)?;
     records.resize(len, 0);
     Ok(records)
 }
