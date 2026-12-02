@@ -121,11 +121,11 @@ unsafe impl Sync for Host {}
 /// In parts, a thread always in the same one: the list threads and those of
 /// the heaps' records retire some 10,000 views a frame, and stood 12 ms a frame
 /// for one lock of them all (run city1).
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; 16] =
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Box<dyn std::any::Any + Send>)>>; 16] =
     [const { Mutex::new(std::collections::VecDeque::new()) }; 16];
 
 /// The calling thread's part of [`RETIRED`].
-fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, Retired)>> {
+fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, Box<dyn std::any::Any + Send>)>> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static PART: usize = NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED.len();
@@ -138,11 +138,6 @@ fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, 
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A retired object, dropped on whatever thread finishes the submission.
-enum Retired {
-    Any(Box<dyn std::any::Any + Send>),
-}
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
@@ -931,7 +926,7 @@ pub(crate) fn retire<T: Send + 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Any(Box::new(object))));
+    retired().push_back((started, Box::new(object)));
 }
 
 
@@ -955,7 +950,7 @@ fn bury_lag() -> u64 {
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
+        let done: Vec<(u64, Box<dyn std::any::Any + Send>)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
             let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
             if n == 0 {
