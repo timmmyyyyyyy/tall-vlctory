@@ -303,6 +303,158 @@ fn lane_number(op: &Operand) -> Option<u32> {
     }
 }
 
+/// A scalar operand as one dword while the section is simulated. Values
+/// coming from before the section stay as references; values already made
+/// inside it retain their symbolic reduction or prefix.
+fn scalar_operand(
+    inst: &Inst,
+    op: &Operand,
+    part: u8,
+    wide: bool,
+    uni: &HashMap<Value, Sym>,
+) -> Sym {
+    match *op {
+        Operand::Scalar { code: NULL, .. } => Sym::K(0),
+        Operand::Scalar { code, .. } => inst
+            .read(Reg::S(code.checked_add(part).unwrap_or(NULL)))
+            .map(|v| uni.get(&v).copied().unwrap_or(Sym::Uni(v)))
+            .unwrap_or(Sym::Unknown),
+        Operand::Const(c) => match crate::resource::inline(c) {
+            Some(k) if part == 0 => Sym::K(k),
+            Some(k) if wide && (128..=208).contains(&c) && (k as i32) < 0 => {
+                Sym::K(u32::MAX)
+            }
+            Some(_) => Sym::K(0),
+            None => Sym::Unknown,
+        },
+        Operand::Literal(k) if part == 0 => Sym::K(k),
+        Operand::Literal(k) if wide && inst.name().ends_with("_i64") && (k as i32) < 0 => {
+            Sym::K(u32::MAX)
+        }
+        Operand::Literal(_) if wide => Sym::K(0),
+        _ => Sym::Unknown,
+    }
+}
+
+fn scalar_not(value: Sym) -> Sym {
+    match value {
+        Sym::K(k) => Sym::K(!k),
+        _ => Sym::Unknown,
+    }
+}
+
+fn scalar_binary(op: Op, a: Sym, b: Sym) -> Sym {
+    match (a, b) {
+        (Sym::K(x), Sym::K(y)) => Sym::K(match op {
+            Op::AddU => x.wrapping_add(y),
+            Op::Or => x | y,
+            Op::And => x & y,
+            Op::Xor => x ^ y,
+            Op::MinU => x.min(y),
+            Op::MaxU => x.max(y),
+            Op::MinI => ((x as i32).min(y as i32)) as u32,
+            Op::MaxI => ((x as i32).max(y as i32)) as u32,
+            _ => return Sym::Unknown,
+        }),
+        _ => combine(op, a, b),
+    }
+}
+
+/// Scalar ALU inside a whole-wave section. SGPR operations are uniform, but
+/// values read from a lane in the section are not necessarily constants:
+/// preserve the reductions they combine instead of replacing every SOP
+/// result with Unknown.
+fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
+    let Fields::Sop { dst, src, imm } = &inst.fields else {
+        return Sym::Unknown;
+    };
+    let name = inst.name();
+    let wide = name.ends_with("_b64") || name.ends_with("_i64");
+    let operand = |k: usize| src.get(k).map(|o| scalar_operand(inst, o, part, wide, uni)).unwrap_or(Sym::Unknown);
+    let a = operand(0);
+    let b = operand(1);
+    match name {
+        "s_mov_b32" | "s_mov_b64" => a,
+        "s_not_b32" | "s_not_b64" => scalar_not(a),
+        "s_and_b32" | "s_and_b64" => scalar_binary(Op::And, a, b),
+        "s_or_b32" | "s_or_b64" => scalar_binary(Op::Or, a, b),
+        "s_xor_b32" | "s_xor_b64" => scalar_binary(Op::Xor, a, b),
+        "s_nand_b32" | "s_nand_b64" => scalar_not(scalar_binary(Op::And, a, b)),
+        "s_nor_b32" | "s_nor_b64" => scalar_not(scalar_binary(Op::Or, a, b)),
+        "s_xnor_b32" | "s_xnor_b64" => scalar_not(scalar_binary(Op::Xor, a, b)),
+        "s_andn2_b32" | "s_andn2_b64" => match b {
+            Sym::K(0) => a,
+            Sym::K(u32::MAX) => Sym::K(0),
+            _ => Sym::Unknown,
+        },
+        "s_orn2_b32" | "s_orn2_b64" => match b {
+            Sym::K(u32::MAX) => a,
+            Sym::K(0) => Sym::K(u32::MAX),
+            _ => Sym::Unknown,
+        },
+        "s_add_u32" | "s_add_i32" => scalar_binary(Op::AddU, a, b),
+        "s_addk_i32" => {
+            let k = Sym::K(u32::from(imm.unwrap_or(0) as i16 as i32 as u32));
+            scalar_binary(Op::AddU, a, k)
+        }
+        "s_sub_u32" | "s_sub_i32" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => Sym::K(x.wrapping_sub(y)),
+            (Sym::Red { op, src, mask, ident, lanes: left },
+             Sym::Red { src: right_src, mask: right_mask, ident: right_ident, lanes: right, .. })
+                if src == right_src && mask == right_mask && ident == right_ident
+                    && left & right == right =>
+            {
+                let remain = left & !right;
+                if remain == 0 {
+                    Sym::K(0)
+                } else {
+                    Sym::Red { op: Some(Op::AddU), src, mask, ident, lanes: remain }
+                }
+            }
+            _ => Sym::Unknown,
+        },
+        "s_min_u32" => scalar_binary(Op::MinU, a, b),
+        "s_max_u32" => scalar_binary(Op::MaxU, a, b),
+        "s_min_i32" => scalar_binary(Op::MinI, a, b),
+        "s_max_i32" => scalar_binary(Op::MaxI, a, b),
+        "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => {
+                let n = y & 31;
+                Sym::K(match name {
+                    "s_lshl_b32" => x.wrapping_shl(n),
+                    "s_lshr_b32" => x.wrapping_shr(n),
+                    _ => ((x as i32) >> n) as u32,
+                })
+            }
+            (x, Sym::K(0)) => x,
+            _ => Sym::Unknown,
+        },
+        "s_brev_b32" => match a {
+            Sym::K(k) => Sym::K(k.reverse_bits()),
+            _ => Sym::Unknown,
+        },
+        "s_bfm_b32" => match (a, b) {
+            (Sym::K(width), Sym::K(offset)) => {
+                let width = width & 31;
+                let offset = offset & 31;
+                Sym::K(((1u32 << width).wrapping_sub(1)).wrapping_shl(offset))
+            }
+            _ => Sym::Unknown,
+        },
+        "s_bitset1_b32" | "s_bitset0_b32" => {
+            let old = dst.as_ref().map(|d| scalar_operand(inst, d, 0, false, uni)).unwrap_or(Sym::Unknown);
+            match (old, a) {
+                (Sym::K(old), Sym::K(bit)) => {
+                    let bit = 1u32.wrapping_shl(bit & 31);
+                    Sym::K(if name == "s_bitset1_b32" { old | bit } else { old & !bit })
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        _ => Sym::Unknown,
+    }
+}
+
 /// The lanes' values of the VGPRs the section writes, and its scalars.
 type Left = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
 
@@ -347,30 +499,35 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
         }
-        if let Fields::Sop { dst, src, .. } = &inst.fields {
+        if let Fields::Sop { src, .. } = &inst.fields {
             if name.starts_with("s_and_b")
-                && src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if inst.read(Reg::S(code)).is_some_and(|v| masked.contains(&v))))
+                && src.iter().any(|o| {
+                    matches!(*o, Operand::Scalar { code, .. }
+                        if inst.read(Reg::S(code)).is_some_and(|v| masked.contains(&v)))
+                })
                 && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
             {
                 masked.push(w);
             }
-            if name == "s_mov_b32"
-                && let (Some(Operand::Scalar { code: dc, .. }), Some(s0)) = (dst, src.first())
-                && *dc != NULL
-                && let Some(w) = inst.write(Reg::S(*dc))
-            {
-                let sym = match *s0 {
-                    Operand::Scalar { code, .. } if code != NULL => inst
-                        .read(Reg::S(code))
-                        .map_or(Sym::Unknown, |x| uni.get(&x).copied().unwrap_or(Sym::Uni(x))),
-                    Operand::Const(c) => crate::resource::inline(c).map_or(Sym::Unknown, Sym::K),
-                    Operand::Literal(x) => Sym::K(x),
-                    _ => Sym::Unknown,
-                };
-                uni.insert(w, sym);
-            }
-            for &(_, w) in &inst.writes {
-                uni.entry(w).or_insert(Sym::Unknown);
+            // Scalar writes in a section are uniform. Preserve values copied
+            // from before the section and symbolic reductions; other scalar
+            // instructions remain Unknown until their operation is modelled.
+            for &(reg, w) in &inst.writes {
+                if let Reg::S(code) = reg {
+                    let part = code.saturating_sub(match &inst.fields {
+                        Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } => *code,
+                        _ => code,
+                    });
+                    let sym = if matches!(name, "s_mov_b32" | "s_mov_b64") {
+                        let op = src.first().unwrap_or(&Operand::Scalar { code: NULL, dwords: 1 });
+                        scalar_operand(inst, op, part.min(1), name.ends_with("_b64"), &uni)
+                    } else {
+                        scalar_result(inst, part.min(1), &uni)
+                    };
+                    uni.insert(w, sym);
+                } else {
+                    uni.entry(w).or_insert(Sym::Unknown);
+                }
             }
             continue;
         }
