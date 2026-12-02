@@ -309,6 +309,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decodes_all_predefined_xml_entities() {
+        assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp;"), "<>\"'&");
+    }
+
+    #[test]
     fn a_quoted_angle_bracket_does_not_end_its_tag() {
         let text = "<Game><ShellVisuals DefaultDisplayName=\"A > B\" Description='x>y'/>\
                     <TitleId>639AA8DD</TitleId>\
