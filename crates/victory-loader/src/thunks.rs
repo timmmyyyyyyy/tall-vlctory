@@ -117,7 +117,7 @@ impl ThunkBlock {
     }
 
     /// Emits a stub for `site` and returns its address.
-    pub(crate) fn emit(&mut self, site: &'static ImportSite) -> Result<usize> {
+    pub(crate) fn emit(&mut self, site: &ImportSite) -> Result<usize> {
         if self.used + THUNK_SIZE > self.len {
             bail!("import stub block is full");
         }
@@ -140,7 +140,7 @@ impl ThunkBlock {
 
     /// Makes the block read+execute. The block is intentionally leaked:
     /// title code may hold these addresses for the life of the process.
-    pub(crate) fn seal(mut self) -> Result<()> {
+    pub(crate) fn seal(&mut self) -> Result<()> {
         let mut old = 0;
         // SAFETY: `base..base+len` is the allocation made in `new`.
         let ok = unsafe { VirtualProtect(self.base as _, self.len, PAGE_EXECUTE_READ, &mut old) };
@@ -157,12 +157,15 @@ impl ThunkBlock {
                 std::io::Error::last_os_error()
             );
         }
-        // Successful stubs may be installed in title IATs and are retained
-        // for the process lifetime. Null the owner so Drop only frees blocks
-        // abandoned before they became executable.
+        Ok(())
+    }
+
+    /// Transfers ownership to the process after every IAT slot has been
+    /// written successfully. Until then Drop must still be able to reclaim
+    /// the executable page if import binding fails.
+    pub(crate) fn publish(&mut self) {
         self.base = std::ptr::null_mut();
         self.len = 0;
-        Ok(())
     }
 }
 
