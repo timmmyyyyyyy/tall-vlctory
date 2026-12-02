@@ -1575,38 +1575,26 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             .iter()
             .all(|&(to, from, len)| map_alias_checked(to, from, len));
     }
-    // By the page: the address, and the one whose page it is to show.
-    let Some(page_count) = ranges.iter().try_fold(0usize, |total, &(_, _, len)| {
-        total.checked_add(len / PAGE)
-    }) else {
-        tracing::warn!("page-alias batch page count overflows the host address space");
-        return false;
-    };
-    let mut pages: Vec<(usize, Option<usize>)> = Vec::new();
-    if pages.try_reserve_exact(page_count).is_err() {
-        tracing::warn!(pages = page_count, "could not allocate page-alias batch");
-        return false;
-    }
-    for &(to, from, len) in &ranges {
-        for offset in (0..len).step_by(PAGE) {
-            pages.push((to + offset, (from != 0).then_some(from + offset)));
-        }
-    }
-    if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
-        return ranges
-            .iter()
-            .all(|&(to, from, len)| map_alias_checked(to, from, len));
-    }
+    // Stream pages into bounded groups instead of materializing one
+    // (destination, source) tuple per page. Large mapping batches therefore
+    // use memory proportional to GROUP, not to the total mapped byte count.
+    // checked_alias_range has already verified 64 KiB alignment and all
+    // exclusive ends.
+    let mut pages = ranges
+        .iter()
+        .flat_map(|&(to, from, len)| {
+            (0..len).step_by(PAGE).map(move |offset| (to + offset, (from != 0).then_some(from + offset)))
+        });
+    let mut next = pages.next();
     let mut ok = true;
-    let mut at = 0;
-    while at < pages.len() {
+    while next.is_some() {
         let _busy = Busy::begin();
         let mut physical = physical();
-        let mut ops: Vec<Op> = Vec::new();
-        let mut touched = std::collections::HashSet::new();
-        for &(to, from) in &pages[at..] {
+        let mut ops: Vec<Op> = Vec::with_capacity(GROUP);
+        let mut touched = std::collections::HashSet::with_capacity(GROUP * 2);
+        while let Some((to, from)) = next {
             // A page the group changes already, or one it would be mapped
-            // from: after it.
+            // from: leave it for the next group, in the title's order.
             if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
                 break;
             }
@@ -1624,7 +1612,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             };
             touched.insert(to);
             ops.push(Op::new(to, slice));
-            at += 1;
+            next = pages.next();
         }
         let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
