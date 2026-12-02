@@ -363,6 +363,9 @@ pub(crate) fn round_mark() -> u64 {
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
 fn overlaps_shader_heap(at: usize, len: usize, start: u64, end: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
     let Some(to) = at.checked_add(len) else {
         return false;
     };
