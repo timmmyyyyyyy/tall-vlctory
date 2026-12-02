@@ -4420,9 +4420,7 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     } else {
         crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let Some(start) = first.checked_mul(element) else {
-        return None;
-    };
+    let start = first.checked_mul(element)?;
     let end = first
         .checked_add(u64::from(count))?
         .checked_mul(element)?
@@ -4455,11 +4453,8 @@ fn buffer_srv(
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let Some((start, view_len)) =
-        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)
-    else {
-        return None;
-    };
+    let (start, view_len) =
+        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let Some(home) = view_home(shadow.clone(), start, view_len, kind) else {
         // Exact-range shadows are bounded and may be refused temporarily by
@@ -4588,11 +4583,8 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let Some((start, view_len)) =
-        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)
-    else {
-        return None;
-    };
+    let (start, view_len) =
+        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let Some(home) = view_home(shadow.clone(), start, view_len, kind) else {
         // Exact-range shadows are bounded and may be refused temporarily by
