@@ -17,6 +17,14 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
+impl Error {
+    /// Whether this error was caused by failure to allocate decoder scratch
+    /// storage, rather than malformed or unsupported compressed data.
+    pub fn is_out_of_memory(&self) -> bool {
+        self.0 == "out of memory"
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "BCPack: {}", self.0)
@@ -252,6 +260,19 @@ impl Tables {
     }
 }
 
+/// Allocates the temporary lane records using a checked size and a
+/// fallible reservation. The output size is supplied by the caller and can
+/// be much larger than the compressed input.
+fn records_buffer(blocks: usize, stride: usize) -> Result<Vec<u8>, Error> {
+    let len = blocks
+        .checked_mul(stride)
+        .ok_or(Error("record buffer size overflow"))?;
+    let mut records = Vec::new();
+    records.try_reserve_exact(len).map_err(|_| Error("out of memory"))?;
+    records.resize(len, 0);
+    Ok(records)
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
@@ -274,7 +295,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    let mut records = records_buffer(blocks, stride)?;
     let mut next = src.iter().copied();
     lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
     let records = records.chunks_exact(stride);
@@ -1163,6 +1184,18 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn record_scratch_allocation_is_checked_and_fallible() {
+        assert_eq!(super::records_buffer(2, 3).unwrap(), [0; 6]);
+
+        let overflow = super::records_buffer(usize::MAX, 2).unwrap_err();
+        assert_eq!(overflow.0, "record buffer size overflow");
+        assert!(!overflow.is_out_of_memory());
+
+        let allocation = super::records_buffer(usize::MAX, 1).unwrap_err();
+        assert!(allocation.is_out_of_memory());
+    }
+
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
