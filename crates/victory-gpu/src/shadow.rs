@@ -466,10 +466,18 @@ static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 static BY_ADDRESS_CARD_USED: AtomicU64 = AtomicU64::new(0);
 
 /// By-address shadows use a local DEFAULT/UAV resource plus separately
-/// admitted CPU-readable L0 writeback staging. Keep the default arena working
-/// set bounded; users may tune it with VICTORY_MEMORY_CARD_MB.
-fn by_address_local_budget_bytes(override_mb: Option<u64>) -> u64 {
-    override_mb.unwrap_or(4096).saturating_mul(1 << 20)
+/// admitted CPU-readable L0 writeback staging. Scale the default arena working
+/// set to 25% of detected local capacity (minimum 512 MiB); unknown adapters
+/// retain the former 4 GiB fallback. Users may tune it with
+/// VICTORY_MEMORY_CARD_MB.
+fn by_address_local_budget_bytes(local_vram_budget: Option<u64>, override_mb: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const MIN: u64 = 512 * MIB;
+    const UNKNOWN: u64 = 4096 * MIB;
+    override_mb.map_or_else(
+        || local_vram_budget.map_or(UNKNOWN, |budget| (budget / 4).max(MIN)),
+        |mb| mb.saturating_mul(MIB),
+    )
 }
 
 #[cfg(test)]
@@ -477,11 +485,17 @@ mod by_address_budget_limit_tests {
     use super::by_address_local_budget_bytes;
 
     #[test]
-    fn by_address_local_budget_preserves_arena_capacity_and_override_is_saturating() {
-        assert_eq!(by_address_local_budget_bytes(None), 4096 << 20);
-        assert_eq!(by_address_local_budget_bytes(Some(0)), 0);
-        assert_eq!(by_address_local_budget_bytes(Some(1024)), 1024 << 20);
-        assert_eq!(by_address_local_budget_bytes(Some(u64::MAX)), u64::MAX);
+    fn by_address_local_budget_scales_with_vram_and_explicit_override_wins() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(by_address_local_budget_bytes(None, None), 4 * GIB);
+        assert_eq!(by_address_local_budget_bytes(Some(4 * GIB), None), GIB);
+        assert_eq!(by_address_local_budget_bytes(Some(8 * GIB), None), 2 * GIB);
+        assert_eq!(by_address_local_budget_bytes(Some(16 * GIB), None), 4 * GIB);
+        assert_eq!(by_address_local_budget_bytes(Some(32 * GIB), None), 8 * GIB);
+        assert_eq!(by_address_local_budget_bytes(Some(64 * GIB), None), 16 * GIB);
+        assert_eq!(by_address_local_budget_bytes(Some(16 * GIB), Some(0)), 0);
+        assert_eq!(by_address_local_budget_bytes(Some(16 * GIB), Some(1024)), 1024 * GIB / 1024);
+        assert_eq!(by_address_local_budget_bytes(None, Some(u64::MAX)), u64::MAX);
     }
 }
 
@@ -6843,12 +6857,14 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// side for safe snapshots and shader-writeback.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
-    // The local DEFAULT resource is bounded by VICTORY_MEMORY_CARD_MB;
-    // its CPU-readable L0 staging side is admitted separately.
+    // The local DEFAULT resource is bounded by 25% of detected local
+    // capacity by default; VICTORY_MEMORY_CARD_MB overrides it. Its
+    // CPU-readable L0 staging side is admitted separately.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        by_address_local_budget_bytes(mb)
+        let local_vram_budget = host.video_memory().map(|[budget, ..]| budget);
+        by_address_local_budget_bytes(local_vram_budget, mb)
     });
     let allocation_bytes = host.uav_allocation_size(len)?;
     if !reserve_by_address_card(&BY_ADDRESS_CARD_USED, allocation_bytes, most) {
