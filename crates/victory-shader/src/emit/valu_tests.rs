@@ -513,6 +513,23 @@ fn packed_add_selects_halves_of_inline_constants() {
     }
 }
 
+#[test]
+fn packed_fmac_accepts_inline_f16_and_packed_literal_operands() {
+    let inputs = [[0x3c00_3c00, 0, 0, 0]];
+
+    // Inline 1/(2*pi) is a low-half f16 constant with +0 in the high half.
+    let inline = build_valu_cs(&[vop2(0x3c, 0, 248, 1)]);
+    run_cases(&inline, &inputs, |backend, _, _, got| {
+        assert_eq!(got, 0x0000_3118, "{backend}: inline packed-f16 FMAC");
+    });
+
+    // A literal is a complete packed dword, so both f16 halves participate.
+    let literal = build_valu_cs(&[vop2(0x3c, 0, 255, 1), 0x3c00_3c00]);
+    run_cases(&literal, &inputs, |backend, _, _, got| {
+        assert_eq!(got, 0x3c00_3c00, "{backend}: literal packed-f16 FMAC");
+    });
+}
+
 /// The float `v_cvt_f32_f64` gives for `x`: Rust's rounding (to nearest
 /// even), with results below the smallest normal float flushed to signed
 /// zero as the console's default float mode does.
