@@ -19,6 +19,7 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -217,17 +218,65 @@ fn version_number(file: &str) -> Option<u64> {
 
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
-/// Reads a save-owned regular file without following a symbolic link or
-/// another reparse point out of its containing directory.
-fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+/// Open a save-owned regular file without following a symbolic link or
+/// another reparse point. Validate the opened handle, not just the path:
+/// checking metadata and then opening by name would leave a replacement race.
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(not(windows))]
+    let path_metadata = std::fs::symlink_metadata(path)?;
+
+    #[cfg(not(windows))]
+    if !path_metadata.file_type().is_file() || is_reparse_point(&path_metadata) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("save file is not a regular file: {}", path.display()),
         ));
     }
-    std::fs::read(path)
+
+    let file = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::File::open(path)?
+        }
+    };
+
+    let opened = file.metadata()?;
+    if !opened.is_file() || is_reparse_point(&opened) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("save file is not a regular file: {}", path.display()),
+        ));
+    }
+
+    // On Unix, compare the lstat result with the opened handle as an
+    // additional guard against a path being replaced between the two calls.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if path_metadata.dev() != opened.dev() || path_metadata.ino() != opened.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("save file changed while being opened: {}", path.display()),
+            ));
+        }
+    }
+
+    Ok(file)
+}
+
+fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// The names in version folder `dir`: container, display, blobs; `None` if
@@ -338,6 +387,8 @@ fn step() {
 enum Source<'a> {
     Data(&'a [u8]),
     Kept(PathBuf),
+    /// A legacy file that must be copied through a validated open handle.
+    Streamed(PathBuf),
 }
 
 /// Writes version `number` of the container in `dir` and commits it.
@@ -364,7 +415,24 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+                if std::fs::hard_link(from, &path).is_err() {
+                    // Hard-link limits are platform-specific. Fall back to a
+                    // bounded-memory copy rather than reading an entire save
+                    // blob into a temporary Vec before writing it.
+                    let mut source = open_regular_file(from)?;
+                    let mut destination = std::fs::File::create(path)?;
+                    std::io::copy(&mut source, &mut destination)?;
+                    destination.sync_all()?;
+                }
+            }
+            Source::Streamed(from) => {
+                // Legacy migration validates the opened file handle instead
+                // of hard-linking a path that could be swapped for a reparse
+                // point after the directory scan.
+                let mut source = open_regular_file(from)?;
+                let mut destination = std::fs::File::create(path)?;
+                std::io::copy(&mut source, &mut destination)?;
+                destination.sync_all()?;
             }
         }
         step();
@@ -433,12 +501,14 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
             let Some(blob) = entry.file_name().to_str().and_then(decode) else {
                 continue;
             };
-            blobs.push((blob, read_regular_file(&path)?));
+            // Retain paths here. commit() hard-links each immutable source
+            // into the new version, with a streaming copy fallback.
+            blobs.push((blob, path));
         }
-        blobs.sort();
+        blobs.sort_by(|a, b| a.0.cmp(&b.0));
         let sources: Vec<_> = blobs
             .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
+            .map(|(n, path)| (n.as_str(), Source::Streamed(path.clone())))
             .collect();
         commit(&dir, 1, name, &display, &sources)?;
     }
@@ -476,8 +546,10 @@ struct Update {
     name: String,
     dir: PathBuf,
     display: Option<String>,
-    /// Blob writes (`Some`) and deletions (`None`), in order.
-    changes: Vec<(String, Option<Vec<u8>>)>,
+    /// One pending write (`Some`) or deletion (`None`) per blob name.
+    changes: HashMap<String, Option<Vec<u8>>>,
+    /// Total bytes in pending writes, excluding deletions.
+    staged_bytes: usize,
 }
 
 /// A handle we gave out.
@@ -568,28 +640,26 @@ impl Update {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
         }
-        // The blobs after the update: name → new data or the kept file.
+        // Retain unchanged blobs with one hash lookup per name, then add
+        // the staged writes. The previous caller-by-caller retain loop was
+        // quadratic in the number of existing and changed blobs.
         let mut blobs: Vec<(&str, Source<'_>)> = current
             .iter()
             .flat_map(|v| {
-                let kept = v.blobs.iter().enumerate();
-                kept.map(|(i, n)| (n.as_str(), Source::Kept(v.blob(i))))
+                v.blobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, name)| !self.changes.contains_key(name.as_str()))
+                    .map(|(i, name)| (name.as_str(), Source::Kept(v.blob(i))))
             })
             .collect();
         for (name, data) in &self.changes {
-            blobs.retain(|(n, _)| n != name);
             if let Some(data) = data {
-                blobs.push((name, Source::Data(data)));
+                blobs.push((name.as_str(), Source::Data(data)));
             }
         }
         blobs.sort_by(|a, b| a.0.cmp(b.0));
-        let written: usize = blobs
-            .iter()
-            .map(|(_, s)| match s {
-                Source::Data(d) => d.len(),
-                Source::Kept(_) => 0,
-            })
-            .sum();
+        let written = self.staged_bytes;
         if written > MAX_UPDATE {
             return UPDATE_TOO_BIG;
         }
@@ -601,7 +671,7 @@ impl Update {
             let mut replaced = 0u64;
             for (_, size) in sizes
                 .iter()
-                .filter(|(name, _)| self.changes.iter().any(|(changed, _)| changed == name))
+                .filter(|(name, _)| self.changes.contains_key(name.as_str()))
             {
                 let Some(total) = replaced.checked_add(*size) else {
                     return io_error(
@@ -688,7 +758,10 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let index = version.blobs.iter().position(|blob| *blob == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(index)).map_err(|error| io_error(&c.dir, &error))?;
+            let mut file = open_regular_file(&version.blob(index))
+                .map_err(|error| io_error(&c.dir, &error))?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).map_err(|error| io_error(&c.dir, &error))?;
             Ok((name, data))
         })
         .collect()
@@ -763,8 +836,22 @@ fn read_layout(
 
         let data_at = base.checked_add(cursor).ok_or(E_INVALIDARG)?;
         let data_end = cursor.checked_add(entry.size).ok_or(UPDATE_TOO_BIG)?;
-        let mut file = std::fs::File::open(&entry.path)
+        let mut file = open_regular_file(&entry.path)
             .map_err(|error| io_error(&version.dir, &error))?;
+        if file
+            .metadata()
+            .map_err(|error| io_error(&version.dir, &error))?
+            .len()
+            != entry.size as u64
+        {
+            return Err(io_error(
+                &version.dir,
+                &std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "game save blob changed before being read",
+                ),
+            ));
+        }
         file.read_exact(&mut out[cursor..data_end])
             .map_err(|error| io_error(&version.dir, &error))?;
         if file
@@ -1196,7 +1283,8 @@ extern "system" fn create_update(
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
-            changes: Vec::new(),
+            changes: HashMap::new(),
+            staged_bytes: 0,
         }),
     )
 }
@@ -1218,20 +1306,10 @@ extern "system" fn write_blob(
     if name.is_empty() || (data.is_null() && size > 0) {
         return E_INVALIDARG;
     }
-    // Replacing a name supersedes its previous staged payload. Count the
-    // other pending payloads before copying so repeated writes cannot retain
-    // unbounded data until submit.
-    let staged = update
-        .changes
-        .iter()
-        .filter(|(old, _)| old != &name)
-        .try_fold(0usize, |total, (_, pending)| {
-            total.checked_add(pending.as_ref().map_or(0, Vec::len))
-        });
-    if staged
-        .and_then(|bytes| bytes.checked_add(size))
-        .is_none_or(|bytes| bytes > MAX_UPDATE)
-    {
+    // Account for a replacement before copying its bytes. The running
+    // total and keyed update map make this independent of the number of
+    // other blobs already staged.
+    if staged_after(update, &name, size).is_none_or(|bytes| bytes > MAX_UPDATE) {
         return UPDATE_TOO_BIG;
     }
     let data = match copy_blob_data(data, size) {
@@ -1264,15 +1342,29 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
-/// Keeps one pending operation per blob name. A later write or deletion
-/// replaces the earlier one and releases any superseded byte buffer.
+/// Pending write bytes after replacing (or deleting) `name`.
+fn staged_after(update: &Update, name: &str, new_bytes: usize) -> Option<usize> {
+    let previous = update
+        .changes
+        .get(name)
+        .and_then(Option::as_ref)
+        .map_or(0, Vec::len);
+    update.staged_bytes.checked_sub(previous)?.checked_add(new_bytes)
+}
+
+/// Keeps one pending operation per blob name. HashMap lookup avoids a linear
+/// scan on every title call; replacing an entry also releases its old buffer.
 fn set_change(update: &mut Update, name: String, data: Option<Vec<u8>>) -> Result<(), HRESULT> {
-    if let Some((_, previous)) = update.changes.iter_mut().find(|(old, _)| old == &name) {
-        *previous = data;
-    } else {
-        update.changes.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
-        update.changes.push((name, data));
+    let new_bytes = data.as_ref().map_or(0, Vec::len);
+    let staged = staged_after(update, &name, new_bytes).ok_or(UPDATE_TOO_BIG)?;
+    if staged > MAX_UPDATE {
+        return Err(UPDATE_TOO_BIG);
     }
+    if !update.changes.contains_key(&name) {
+        update.changes.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+    }
+    update.changes.insert(name, data);
+    update.staged_bytes = staged;
     Ok(())
 }
 
@@ -1448,14 +1540,21 @@ mod tests {
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
+        let changes: HashMap<String, Option<Vec<u8>>> = changes
+            .iter()
+            .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
+            .collect();
+        let staged_bytes = changes
+            .values()
+            .filter_map(Option::as_ref)
+            .map(Vec::len)
+            .sum();
         Update {
             name: "Slot".into(),
             dir: container_dir(root, "Slot"),
             display: Some(display.into()),
-            changes: changes
-                .iter()
-                .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
-                .collect(),
+            changes,
+            staged_bytes,
         }
         .submit()
     }
@@ -1590,14 +1689,21 @@ mod tests {
         let blobs = ["A", "a", "CON", "nul.txt", "x/y:z*?\"<>|", long.as_str(), "end. "];
         for container in ["Save", "save", "SAVE/CON.x"] {
             let c = p.container(container);
+            let changes: HashMap<String, Option<Vec<u8>>> = blobs
+                .iter()
+                .map(|b| (b.to_string(), Some(format!("{container}:{b}").into_bytes())))
+                .collect();
+            let staged_bytes = changes
+                .values()
+                .filter_map(Option::as_ref)
+                .map(Vec::len)
+                .sum();
             let u = Update {
                 name: c.name.clone(),
                 dir: c.dir.clone(),
                 display: None,
-                changes: blobs
-                    .iter()
-                    .map(|b| (b.to_string(), Some(format!("{container}:{b}").into_bytes())))
-                    .collect(),
+                changes,
+                staged_bytes,
             };
             assert_eq!(u.submit(), S_OK, "{container}");
         }
@@ -2101,16 +2207,43 @@ mod tests {
             name: "Slot".into(),
             dir: container_dir(dir.path(), "Slot"),
             display: None,
-            changes: Vec::new(),
+            changes: HashMap::new(),
+            staged_bytes: 0,
         };
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"blob".as_ptr(), b"first".as_ptr(), 5), S_OK);
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"blob".as_ptr(), b"second".as_ptr(), 6), S_OK);
         assert_eq!(update.changes.len(), 1);
-        assert_eq!(update.changes[0], ("blob".into(), Some(b"second".to_vec())));
+        assert_eq!(update.changes.get("blob").and_then(Option::as_deref), Some(&b"second"[..]));
+        assert_eq!(update.staged_bytes, 6);
 
         assert_eq!(delete_blob(std::ptr::null(), &mut update, c"blob".as_ptr()), S_OK);
         assert_eq!(update.changes.len(), 1);
-        assert_eq!(update.changes[0], ("blob".into(), None));
+        assert_eq!(update.changes.get("blob").unwrap(), &None);
+        assert_eq!(update.staged_bytes, 0);
+    }
+
+    #[test]
+    fn staged_byte_total_tracks_distinct_writes_replacements_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut update = Update {
+            name: "Slot".into(),
+            dir: container_dir(dir.path(), "Slot"),
+            display: None,
+            changes: HashMap::new(),
+            staged_bytes: 0,
+        };
+
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"123".as_ptr(), 3), S_OK);
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"b".as_ptr(), b"4567".as_ptr(), 4), S_OK);
+        assert_eq!(update.staged_bytes, 7);
+
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"x".as_ptr(), 1), S_OK);
+        assert_eq!(update.staged_bytes, 5);
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"b".as_ptr()), S_OK);
+        assert_eq!(update.staged_bytes, 1);
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"a".as_ptr()), S_OK);
+        assert_eq!(update.staged_bytes, 0);
+        assert_eq!(update.changes.len(), 2);
     }
 
     #[test]
@@ -2128,7 +2261,8 @@ mod tests {
             name: "Slot".into(),
             dir: container_dir(dir.path(), "Slot"),
             display: None,
-            changes: Vec::new(),
+            changes: HashMap::new(),
+            staged_bytes: 0,
         };
         let full = vec![0u8; MAX_UPDATE];
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), full.as_ptr(), full.len()), S_OK);
@@ -2138,9 +2272,11 @@ mod tests {
         // so another name can then be staged within the same update budget.
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"tiny".as_ptr(), 4), S_OK);
         assert_eq!(update.changes.len(), 1);
-        assert_eq!(update.changes[0], ("a".into(), Some(b"tiny".to_vec())));
+        assert_eq!(update.changes.get("a").and_then(Option::as_deref), Some(&b"tiny"[..]));
+        assert_eq!(update.staged_bytes, 4);
         assert_eq!(delete_blob(std::ptr::null(), &mut update, c"a".as_ptr()), S_OK);
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"b".as_ptr(), b"x".as_ptr(), 1), S_OK);
         assert_eq!(update.changes.len(), 2);
+        assert_eq!(update.staged_bytes, 1);
     }
 }

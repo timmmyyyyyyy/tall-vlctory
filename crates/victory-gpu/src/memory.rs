@@ -109,16 +109,23 @@ const FAULTS: usize = 128;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
-/// Takes at most `limit` queued fault pages, preserving the remainder.
-fn take_fault_batch(pending: &mut VecDeque<u64>, limit: usize) -> Vec<u64> {
-    let mut batch = Vec::with_capacity(limit.min(pending.len()));
-    while batch.len() < limit {
+/// Takes at most `limit` queued fault pages without allocating. Faults are
+/// processed while memory may already be under pressure, so use a fixed-size
+/// stack batch and preserve every page that does not fit in this frame.
+fn take_fault_batch(
+    pending: &mut VecDeque<u64>,
+    limit: usize,
+) -> ([u64; FAULTS], usize) {
+    let mut batch = [0; FAULTS];
+    let mut count = 0;
+    while count < limit.min(FAULTS) {
         let Some(page) = pending.pop_front() else {
             break;
         };
-        batch.push(page);
+        batch[count] = page;
+        count += 1;
     }
-    batch
+    (batch, count)
 }
 
 /// What a draw or dispatch does with title memory by address.
@@ -541,15 +548,14 @@ impl Memory {
         // Root views can contain arbitrary GPU virtual addresses. A malformed
         // address near u64::MAX must be ignored, not overflow while computing
         // the exclusive end of the requested span.
-        let Some(limit) = address.checked_add(len) else {
+        let Some((first, end)) = checked_page_range(address, len) else {
             return;
         };
-        let first = address / PAGE;
-        let mut end = first;
-        while end * PAGE < limit && self.map(end) {
-            end += 1;
+        let mut mapped = first;
+        while mapped < end && self.map(mapped) {
+            mapped += 1;
         }
-        self.bring(first, end);
+        self.bring(first, mapped);
     }
 
     /// Takes the pages `[first, end)` that are in arenas from title memory
@@ -759,9 +765,9 @@ impl Memory {
             unsafe { self.faults.1.add(slot).write_volatile(0) };
         }
 
-        let batch = take_fault_batch(&mut self.pending_faults, FAULTS);
+        let (batch, batch_len) = take_fault_batch(&mut self.pending_faults, FAULTS);
         let mut made = 0;
-        for page in batch {
+        for page in batch.into_iter().take(batch_len) {
             self.pending.remove(&page);
             if self.copy_of(page).is_some() {
                 continue;
@@ -892,6 +898,26 @@ impl Memory {
         );
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// Exclusive page range covering a title-memory byte span.
+///
+/// The exclusive aligned end must itself be representable: downstream
+/// change-tracking queries use it as an address. A range that reaches beyond
+/// the largest aligned address is malformed and is ignored.
+fn checked_page_range(address: u64, len: u64) -> Option<(u64, u64)> {
+    let limit = checked_span_end(address, len)?;
+    let first = address / PAGE;
+    if len == 0 {
+        return Some((first, first));
+    }
+    let end = limit.div_ceil(PAGE);
+    end.checked_mul(PAGE)?;
+    Some((first, end))
+}
+
+fn checked_span_end(address: u64, len: u64) -> Option<u64> {
+    address.checked_add(len)
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
@@ -1404,21 +1430,36 @@ mod tests {
     }
 
     #[test]
-    fn address_span_end_rejects_u64_overflow() {
-        assert_eq!((0x1000u64).checked_add(0x1000), Some(0x2000));
-        assert_eq!((u64::MAX - 1).checked_add(1), Some(u64::MAX));
-        assert_eq!((u64::MAX - 1).checked_add(2), None);
+    fn page_ranges_are_aligned_and_reject_unrepresentable_ends() {
+        assert_eq!(checked_page_range(0x1001, 1), Some((1, 2)));
+        assert_eq!(checked_page_range(0x1001, 0), Some((1, 1)));
+        assert_eq!(checked_page_range(PAGE, PAGE), Some((1, 2)));
+        assert_eq!(checked_page_range(u64::MAX - 1, 1), None);
+        assert_eq!(checked_page_range(u64::MAX, 1), None);
+        assert_eq!(checked_page_range(u64::MAX, 0), Some((u64::MAX / PAGE, u64::MAX / PAGE)));
     }
 
     #[test]
-    fn fault_batch_limit_preserves_unprocessed_pages() {
+    fn fault_batch_limit_preserves_unprocessed_pages_without_allocating() {
         let mut pending: VecDeque<u64> = (1..=FAULTS as u64 + 3).collect();
-        let first = take_fault_batch(&mut pending, FAULTS);
-        assert_eq!(first, (1..=FAULTS as u64).collect::<Vec<_>>());
+        let (first, first_len) = take_fault_batch(&mut pending, FAULTS);
+        assert_eq!(first_len, FAULTS);
+        assert_eq!(&first[..first_len], (1..=FAULTS as u64).collect::<Vec<_>>());
         assert_eq!(pending.iter().copied().collect::<Vec<_>>(), vec![129, 130, 131]);
-        let second = take_fault_batch(&mut pending, FAULTS);
-        assert_eq!(second, vec![129, 130, 131]);
+
+        let (second, second_len) = take_fault_batch(&mut pending, FAULTS);
+        assert_eq!(&second[..second_len], &[129, 130, 131]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn fault_batch_never_exceeds_its_fixed_stack_capacity() {
+        let mut pending: VecDeque<u64> = (1..=FAULTS as u64 + 1).collect();
+        let (batch, count) = take_fault_batch(&mut pending, usize::MAX);
+        assert_eq!(count, FAULTS);
+        assert_eq!(pending.front(), Some(&(FAULTS as u64 + 1)));
+        assert_eq!(batch[0], 1);
+        assert_eq!(batch[count - 1], FAULTS as u64);
     }
 }
 

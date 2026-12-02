@@ -39,6 +39,16 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// A missing package manifest is supported, but other I/O and encoding
+/// failures must not silently turn a title into the shared zero-ID profile.
+fn read_optional_manifest(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(manifest) => Ok(manifest),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -107,9 +117,10 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // A missing manifest leaves id 0 and no storage quota; unreadable or
+    // invalidly encoded manifests are real package errors, not missing files.
+    let manifest = read_optional_manifest(&title_dir.join("MicrosoftGame.config"))
+        .with_context(|| format!("reading {}/MicrosoftGame.config", title_dir.display()))?;
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
@@ -199,7 +210,10 @@ pub fn run(
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
         // marks are a static.
         let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
-        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        let patched = done
+            .iter()
+            .filter(|d| matches!(**d, Hooked::Done | Hooked::InstalledWithWarning(_)))
+            .count();
         println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
     }
@@ -650,6 +664,27 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::read_optional_manifest;
+
+    #[test]
+    fn only_a_missing_manifest_is_treated_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.config");
+        assert_eq!(read_optional_manifest(&missing).unwrap(), "");
+
+        let invalid_utf8 = dir.path().join("invalid.config");
+        std::fs::write(&invalid_utf8, [0xff]).unwrap();
+        assert_eq!(
+            read_optional_manifest(&invalid_utf8).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        assert!(read_optional_manifest(dir.path()).is_err());
     }
 }
 

@@ -98,8 +98,11 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         // the loader maps the copy away from its preferred base (Wine always
         // does for DYNAMIC_BASE images), and the loader then reads callbacks
         // from there. Make that entry a no-op.
-        let field_rva = tls.directory_rva + layout::TLS64_ADDRESS_OF_CALLBACKS as u32;
-        for (entry, target) in dir64_relocations(&bytes, &info) {
+        let field_rva = tls
+            .directory_rva
+            .checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32)
+            .ok_or(PrepareError::Patch("TLS callback field RVA overflow"))?;
+        for (entry, target) in dir64_relocations(&bytes, &info)? {
             if target == field_rva {
                 write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
             }
@@ -121,46 +124,137 @@ fn relocation_target(page_rva: u32, within_page: u16) -> Option<u32> {
     page_rva.checked_add(u32::from(within_page))
 }
 
+/// The file-backed range for an RVA directory contained in one section.
+/// The directory size is part of the untrusted PE header; checking only its
+/// first RVA lets a malformed table run into unrelated bytes after the
+/// section's raw data.
+fn section_file_range(
+    section: &victory_pe::SectionInfo,
+    file_len: usize,
+    rva: u32,
+    size: u32,
+) -> Option<std::ops::Range<usize>> {
+    let delta = rva.checked_sub(section.rva)?;
+    let backed = if section.virtual_size == 0 {
+        section.file_size
+    } else {
+        section.virtual_size.min(section.file_size)
+    };
+    if size == 0 || delta >= backed || size > backed.checked_sub(delta)? {
+        return None;
+    }
+    let start = u64::from(section.file_offset).checked_add(u64::from(delta))?;
+    let end = start.checked_add(u64::from(size))?;
+    if end > file_len as u64 {
+        return None;
+    }
+    Some(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+}
+
+fn file_backed_range(
+    info: &ImageInfo,
+    file_len: usize,
+    rva: u32,
+    size: u32,
+) -> Option<std::ops::Range<usize>> {
+    info.sections
+        .iter()
+        .find_map(|section| section_file_range(section, file_len, rva, size))
+}
+
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
-/// RVA it patches). Empty if the image has no readable relocation table.
-fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
+/// RVA it patches). The complete table must be file-backed, and malformed
+/// blocks fail preparation rather than being partially interpreted.
+fn parse_dir64_relocations(
+    bytes: &[u8],
+    range: std::ops::Range<usize>,
+    image_size: u32,
+) -> Result<Vec<(usize, u32)>, PrepareError> {
     const DIR64: u16 = 10;
+    if range.start > range.end || range.end > bytes.len() {
+        return Err(PrepareError::Patch("base relocation range is outside the file"));
+    }
+    if range.start % 4 != 0 || (range.end - range.start) % 4 != 0 {
+        return Err(PrepareError::Patch("base relocation table is not DWORD-aligned"));
+    }
     let mut out = Vec::new();
-    let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
-        return out;
-    };
-    let (Some(rva), Some(size)) = (layout::read_u32(bytes, d), layout::read_u32(bytes, d + 4))
-    else {
-        return out;
-    };
-    let Some(start) = info.rva_to_file_offset(rva).filter(|_| size != 0) else {
-        return out;
-    };
-    let (mut at, end) = (start as usize, start as usize + size as usize);
-    while at + 8 <= end {
-        let (Some(page), Some(block)) =
-            (layout::read_u32(bytes, at), layout::read_u32(bytes, at + 4))
-        else {
-            break;
-        };
-        let block = block as usize;
-        if block < 8 || at + block > end {
-            break;
+    let mut at = range.start;
+    while at < range.end {
+        let remaining = range.end - at;
+        if remaining < 8 {
+            return Err(PrepareError::Patch("truncated base relocation block"));
+        }
+        let page = layout::read_u32(bytes, at)
+            .ok_or(PrepareError::Patch("truncated base relocation page RVA"))?;
+        let block_size = layout::read_u32(bytes, at + 4)
+            .ok_or(PrepareError::Patch("truncated base relocation block size"))?;
+        let block = usize::try_from(block_size)
+            .map_err(|_| PrepareError::Patch("base relocation block size overflow"))?;
+        // Each block starts on a DWORD boundary. Since every block follows
+        // the previous one immediately, its size must preserve that alignment;
+        // IMAGE_REL_BASED_ABSOLUTE entries provide the required padding.
+        if page & 0xFFF != 0 || block < 8 || block % 4 != 0 || block > remaining {
+            return Err(PrepareError::Patch("invalid base relocation block"));
         }
         for entry in (at + 8..at + block).step_by(2) {
-            let Some(e) = bytes.get(entry..entry + 2) else {
-                break;
-            };
-            let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64
-                && let Some(target) = relocation_target(page, e & 0xFFF)
-            {
+            let e = read_u16(bytes, entry)
+                .ok_or(PrepareError::Patch("truncated base relocation entry"))?;
+            if e >> 12 == DIR64 {
+                let target = relocation_target(page, e & 0xFFF)
+                    .ok_or(PrepareError::Patch("base relocation target RVA overflow"))?;
+                if target.checked_add(8).is_none_or(|end| end > image_size) {
+                    return Err(PrepareError::Patch("base relocation target lies outside the image"));
+                }
+                out.try_reserve(1)
+                    .map_err(|_| PrepareError::Patch("cannot allocate base relocation entries"))?;
                 out.push((entry, target));
             }
         }
         at += block;
     }
-    out
+    Ok(out)
+}
+
+fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Result<Vec<(usize, u32)>, PrepareError> {
+    let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
+        return Ok(Vec::new());
+    };
+    let rva = layout::read_u32(bytes, d)
+        .ok_or(PrepareError::Patch("no base relocation RVA"))?;
+    let size = layout::read_u32(
+        bytes,
+        d.checked_add(4)
+            .ok_or(PrepareError::Patch("base relocation directory offset overflow"))?,
+    )
+    .ok_or(PrepareError::Patch("no base relocation size"))?;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    if rva % 4 != 0 {
+        return Err(PrepareError::Patch("base relocation directory RVA is not DWORD-aligned"));
+    }
+    let range = file_backed_range(info, bytes.len(), rva, size)
+        .ok_or(PrepareError::Patch("base relocation directory is not wholly file-backed"))?;
+    parse_dir64_relocations(bytes, range, info.size_of_image)
+}
+
+/// Read one little-endian word from untrusted image bytes without
+/// allowing the end offset to wrap.
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(bytes.get(at..end)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod read_u16_tests {
+    use super::read_u16;
+
+    #[test]
+    fn reads_words_and_rejects_truncated_or_overflowing_offsets() {
+        assert_eq!(read_u16(&[0x34, 0x12], 0), Some(0x1234));
+        assert_eq!(read_u16(&[0x34], 0), None);
+        assert_eq!(read_u16(&[0; 2], usize::MAX), None);
+    }
 }
 
 fn write_u16(bytes: &mut [u8], at: usize, v: u16) -> Result<(), PrepareError> {
@@ -178,6 +272,129 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(test)]
+mod relocation_block_tests {
+    use super::{PrepareError, parse_dir64_relocations};
+
+    fn block(page: u32, entries: &[u16]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&page.to_le_bytes());
+        bytes.extend_from_slice(&(8u32 + (entries.len() as u32) * 2).to_le_bytes());
+        for entry in entries {
+            bytes.extend_from_slice(&entry.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn parses_valid_dword_padded_dir64_entries() {
+        let bytes = block(0x1000, &[0xA020, 0x0000]);
+        assert_eq!(
+            parse_dir64_relocations(&bytes, 0..bytes.len(), 0x4000).unwrap(),
+            [(8, 0x1020)]
+        );
+    }
+
+    #[test]
+    fn rejects_unaligned_table_starts_and_non_dword_block_sizes() {
+        let bytes = block(0x1000, &[0xA020]);
+        assert!(matches!(
+            parse_dir64_relocations(&bytes, 0..bytes.len(), 0x4000),
+            Err(PrepareError::Patch("base relocation table is not DWORD-aligned"))
+        ));
+
+        let mut unaligned = vec![0];
+        unaligned.extend_from_slice(&block(0x1000, &[0xA020, 0]));
+        assert!(parse_dir64_relocations(&unaligned, 1..unaligned.len(), 0x4000).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_page_rvas_truncated_blocks_and_out_of_image_targets() {
+        let bad_page = block(0x1001, &[0xA020, 0]);
+        assert!(parse_dir64_relocations(&bad_page, 0..bad_page.len(), 0x4000).is_err());
+
+        let mut truncated = block(0x1000, &[0xA020, 0]);
+        truncated[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert!(parse_dir64_relocations(&truncated, 0..truncated.len(), 0x4000).is_err());
+
+        let outside = block(0x3000, &[0xAFFC, 0]);
+        assert!(parse_dir64_relocations(&outside, 0..outside.len(), 0x4000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod relocation_range_tests {
+    use super::{file_backed_range, section_file_range};
+    use victory_pe::SectionInfo;
+
+    fn section(virtual_size: u32, file_size: u32) -> SectionInfo {
+        SectionInfo {
+            name: ".reloc".into(),
+            rva: 0x1000,
+            virtual_size,
+            file_offset: 0x200,
+            file_size,
+            characteristics: 0,
+        }
+    }
+
+    #[test]
+    fn accepts_only_directories_wholly_inside_raw_backed_section_bytes() {
+        let section = section(0x200, 0x300);
+        assert_eq!(section_file_range(&section, 0x800, 0x1010, 0x20), Some(0x210..0x230));
+        assert_eq!(section_file_range(&section, 0x800, 0x11f0, 0x10), Some(0x3f0..0x400));
+        assert_eq!(section_file_range(&section, 0x800, 0x11f0, 0x11), None);
+        assert_eq!(section_file_range(&section, 0x800, 0x1200, 1), None);
+    }
+
+    #[test]
+    fn rejects_directories_that_run_past_the_file_even_when_rvas_fit() {
+        let section = section(0x200, 0x300);
+        assert_eq!(section_file_range(&section, 0x3ff, 0x11f0, 0x10), None);
+    }
+
+    #[test]
+    fn zero_virtual_size_uses_the_raw_size_as_the_mapped_span() {
+        let section = section(0, 0x300);
+        assert_eq!(section_file_range(&section, 0x800, 0x1200, 0x10), Some(0x400..0x410));
+    }
+
+    #[test]
+    fn file_backed_range_uses_the_first_section_that_contains_the_entire_range() {
+        let first = section(0x100, 0x300);
+        let second = SectionInfo {
+            name: ".reloc2".into(),
+            rva: 0x1100,
+            virtual_size: 0x100,
+            file_offset: 0x600,
+            file_size: 0x100,
+            characteristics: 0,
+        };
+        let info = victory_pe::ImageInfo {
+            machine: 0,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0,
+            size_of_image: 0,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections: vec![first, second],
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        };
+        assert_eq!(file_backed_range(&info, 0x800, 0x1100, 0x20), Some(0x600..0x620));
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +431,7 @@ mod tests {
             let field = tls.directory_rva + layout::TLS64_ADDRESS_OF_CALLBACKS as u32;
             assert!(
                 dir64_relocations(&prepared.bytes, &patched)
+                    .unwrap()
                     .iter()
                     .all(|&(_, target)| target != field),
                 "the cleared callback pointer must not be relocated"
