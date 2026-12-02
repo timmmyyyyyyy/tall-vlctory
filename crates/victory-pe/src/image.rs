@@ -349,6 +349,22 @@ fn entries<'data>(
     Ok(entries)
 }
 
+fn export_address_to_rva(
+    address: u64,
+    image_base: u64,
+    size_of_image: u32,
+) -> Result<u32, PeError> {
+    address
+        .checked_sub(image_base)
+        .and_then(|rva| u32::try_from(rva).ok())
+        .filter(|&rva| rva < size_of_image)
+        .ok_or_else(|| {
+            PeError::Malformed(format!(
+                "export target {address:#x} is outside the image"
+            ))
+        })
+}
+
 fn parse_exports(
     file: &PeFile64<'_>,
     image_base: u64,
@@ -374,15 +390,7 @@ fn parse_exports(
             let (rva, forward) = match e.target() {
                 // The generic iterator adds the image base to an address.
                 ReadTarget::Address { address } => {
-                    let rva = address
-                        .checked_sub(image_base)
-                        .and_then(|rva| u32::try_from(rva).ok())
-                        .filter(|&rva| rva < size_of_image)
-                        .ok_or_else(|| {
-                            PeError::Malformed(format!(
-                                "export target {address:#x} is outside the image"
-                            ))
-                        })?;
+                    let rva = export_address_to_rva(address, image_base, size_of_image)?;
                     (Some(rva), None)
                 }
                 ReadTarget::Reexport { library, name } => {
@@ -461,18 +469,13 @@ mod tests {
 
     #[test]
     fn export_address_must_be_inside_the_image_and_above_its_base() {
-        fn convert(address: u64, base: u64, size: u32) -> Result<u32, PeError> {
-            address
-                .checked_sub(base)
-                .and_then(|rva| u32::try_from(rva).ok())
-                .filter(|&rva| rva < size)
-                .ok_or_else(|| PeError::Malformed("export target outside image".into()))
-        }
-
-        assert_eq!(convert(0x1_8000_1200, 0x1_8000_0000, 0x2000).unwrap(), 0x1200);
-        assert!(convert(0x17ff_ffff_ffff, 0x1_8000_0000, 0x2000).is_err());
-        assert!(convert(0x1_8000_2000, 0x1_8000_0000, 0x2000).is_err());
-        assert!(convert(0x2_8000_0000, 0x1_8000_0000, 0x2000).is_err());
+        assert_eq!(
+            export_address_to_rva(0x1_8000_1200, 0x1_8000_0000, 0x2000).unwrap(),
+            0x1200
+        );
+        assert!(export_address_to_rva(0x17ff_ffff_ffff, 0x1_8000_0000, 0x2000).is_err());
+        assert!(export_address_to_rva(0x1_8000_2000, 0x1_8000_0000, 0x2000).is_err());
+        assert!(export_address_to_rva(0x2_8000_0000, 0x1_8000_0000, 0x2000).is_err());
     }
 
     #[test]
