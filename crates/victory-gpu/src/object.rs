@@ -81,6 +81,7 @@ pub(crate) extern "system" fn release(this: This) -> u32 {
 ///
 /// This is used only while another owner (such as the placed-texture cache)
 /// already guarantees the object remains alive.
+#[cfg(windows)]
 pub(crate) fn references(this: This) -> u32 {
     if this.is_null() {
         return 0;
