@@ -273,7 +273,7 @@ fn pipeline_section<'a>(
 /// 16-byte HASH digest of its source DXBC container.
 fn pipeline_stage_digest(blob: &[u8]) -> Option<[u8; 16]> {
     let head = match *blob.first()? { 2 => 16, 3 => 24, _ => return None };
-    if blob.len() < head || blob.get(head - 4) != Some(&0x40) { return None; }
+    if blob.len() < head || next_u32(blob, head - 4)? != 0x40 { return None; }
     let mut offset = head;
     while offset.checked_add(4)? <= blob.len() {
         match next_u32(blob, offset)? {
@@ -315,6 +315,16 @@ fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
     let mut seen_programs = HashSet::new();
     for index in 0..layout.graphics {
         let at = PIPELINE_LIBRARY_HEADER.checked_add(index.checked_mul(PIPELINE_GRAPHICS_RECORD)?)?;
+        // Validate the graphics record's state and input-layout references,
+        // even though this indexer only consumes its stage program pairs.
+        let state_blob = next_u32(bytes, at.checked_add(8)?)?;
+        let input_layout_blob = next_u32(bytes, at.checked_add(12)?)?;
+        if [state_blob, input_layout_blob]
+            .into_iter()
+            .any(|blob| blob != PIPELINE_NONE && blob as usize >= layout.blobs)
+        {
+            return None;
+        }
         for slot in 0..7usize {
             let pair = at.checked_add(56)?.checked_add(slot.checked_mul(8)?)?;
             let program = next_u32(bytes, pair)?;
