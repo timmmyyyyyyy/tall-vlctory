@@ -80,8 +80,21 @@ impl Pending {
         self.indices.push(index);
     }
 
-    fn replay(&mut self, count: u32, mut mirror: impl FnMut(u32)) {
+    fn replay(
+        &mut self,
+        count: u32,
+        full_replay_is_safe: bool,
+        mut mirror: impl FnMut(u32),
+    ) -> bool {
         if self.overflowed {
+            // A non-placed heap's backing store was zeroed by us, so scanning
+            // every slot reconstructs exactly the current initialized views.
+            // A placed heap belongs to the title and may contain arbitrary
+            // bytes in slots it never initialized: do not interpret those as
+            // descriptors after losing the write list.
+            if !full_replay_is_safe {
+                return false;
+            }
             for index in 0..count {
                 mirror(index);
             }
@@ -96,6 +109,7 @@ impl Pending {
         }
         self.indices.clear();
         self.overflowed = false;
+        true
     }
 }
 
@@ -185,9 +199,15 @@ impl Heap {
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                pending.replay(h.count(), |i| {
+                if !pending.replay(h.count(), self.memory.is_some(), |i| {
                     h.mirror(i, self.start + u64::from(i) * step, false);
-                });
+                }) {
+                    tracing::warn!(
+                        count = self.desc.count,
+                        "host descriptor heap unavailable: pending writes could not be retained"
+                    );
+                    return None;
+                }
                 Some(std::sync::Arc::new(h))
             })
             .as_deref()
@@ -1953,7 +1973,7 @@ mod pending_replay_tests {
         pending.queue(2);
 
         let mut replayed = Vec::new();
-        pending.replay(10, |index| replayed.push(index));
+        assert!(pending.replay(10, true, |index| replayed.push(index)));
         assert_eq!(replayed, [2, 7]);
     }
 
@@ -1967,8 +1987,20 @@ mod pending_replay_tests {
         assert!(pending.overflowed);
         assert!(pending.indices.is_empty());
         let mut replayed = Vec::new();
-        pending.replay(4, |index| replayed.push(index));
-        assert_eq!(replayed, [0, 1, 2, 3]);
+        assert!(!pending.replay(4, false, |index| replayed.push(index)));
+        assert!(replayed.is_empty());
+        assert!(pending.overflowed);
+    }
+
+    #[test]
+    fn failed_queue_growth_can_recover_only_for_zeroed_owned_heaps() {
+        let mut pending = Pending::default();
+        pending.queue_with(4, |_| false);
+
+        let mut replayed = Vec::new();
+        assert!(pending.replay(3, true, |index| replayed.push(index)));
+        assert_eq!(replayed, [0, 1, 2]);
+        assert!(!pending.overflowed);
     }
 
     #[test]
@@ -1977,7 +2009,7 @@ mod pending_replay_tests {
         pending.queue(1);
         pending.queue(8);
         let mut replayed = Vec::new();
-        pending.replay(4, |index| replayed.push(index));
+        assert!(pending.replay(4, true, |index| replayed.push(index)));
         assert_eq!(replayed, [1]);
     }
 }
