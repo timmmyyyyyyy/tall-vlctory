@@ -1446,7 +1446,10 @@ fn create() -> windows::core::Result<Host> {
                                             budget_mb = before.Budget >> 20,
                                             current_usage_mb = before.CurrentUsage >> 20,
                                             available_before_mb = before.AvailableForReservation >> 20,
-                                            "DXGI accepted a partial local video-memory reservation; available capacity is below the adapter-safe target"
+                                            available_after_mb = if verified.is_ok() { after.AvailableForReservation >> 20 } else { 0 },
+                                            budget_after_mb = if verified.is_ok() { after.Budget >> 20 } else { 0 },
+                                            usage_after_mb = if verified.is_ok() { after.CurrentUsage >> 20 } else { 0 },
+                                            "DXGI accepted the maximum reservation currently available to this process, which is below the adapter-safe target; this is an OS reservation limit, not the adapter's physical VRAM capacity"
                                         );
                                     } else {
                                         tracing::info!(
@@ -1456,6 +1459,9 @@ fn create() -> windows::core::Result<Host> {
                                             budget_mb = before.Budget >> 20,
                                             current_usage_mb = before.CurrentUsage >> 20,
                                             available_before_mb = before.AvailableForReservation >> 20,
+                                            available_after_mb = after.AvailableForReservation >> 20,
+                                            budget_after_mb = after.Budget >> 20,
+                                            usage_after_mb = after.CurrentUsage >> 20,
                                             "DXGI local video-memory reservation accepted and read-back verified"
                                         );
                                     }
@@ -11413,8 +11419,10 @@ fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
         .then(|| dedicated_vram.saturating_sub(DRIVER_RESERVE).min(TARGET))
 }
 
-/// Cap the physical target by the OS-reported per-process reservation capacity.
-/// This is intentionally not calculated from DXGI Budget or CurrentUsage.
+/// Cap the physical target by DXGI's OS-reported per-process reservation limit.
+/// AvailableForReservation is the maximum total reservation the process may set
+/// for this segment, not an additional increment to add to CurrentReservation.
+/// This is intentionally distinct from DXGI Budget and CurrentUsage.
 fn reservation_request_bytes(target: u64, available_for_reservation: u64) -> u64 {
     target.min(available_for_reservation)
 }
