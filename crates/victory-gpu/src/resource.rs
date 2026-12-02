@@ -1278,7 +1278,7 @@ impl Memory {
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
     fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
-        let Some(&(alloc, _)) = ALLOCATOR.get() else {
+        let Some(&(alloc, free)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
         #[cfg(windows)]
