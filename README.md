@@ -11,9 +11,55 @@ being supported at lower render distances with 8gb sys ram being the traget for 
 64-16gb of sys RAM. (with hopes to run on 8gb sys ram on a reduced render distance ) 
 
 
+## Architectural direction: from compatibility layer to a cached recompilation shim
+
+The long-term goal is evolving beyond acting primarily as a traditional, always-live
+compatibility layer. The direction is to become a **shim that statically recompiles
+and converts the user's supplied files ahead of time, saves the results, and reuses
+those results on later runs**.
+
+Rather than repeatedly translating the same content while the game is running, the
+runtime will increasingly use prepared, native or otherwise runtime-ready
+representations stored in a self-contained `target/paths/` tree. The intention is
+to build this cache progressively: as more of the title's content is understood and
+supported by the offline conversion pipeline, more of the work can happen once
+instead of being repeated every launch or during gameplay.
+
+This does not mean removing the live translators. **Lazy, on-demand live
+translation remains the fallback.** If the shim encounters content that has not
+already been converted or cached, the relevant live translator can still handle it
+at runtime. Once that translation or conversion succeeds, the result can be saved
+under `target/paths/` so it is available for reuse. In this way, missing cache
+entries can be filled in on the fly instead of becoming a hard stop.
+
+The intended progression is:
+
+1. **Prepare what is already known:** statically process the user's files and
+   generate reusable converted outputs ahead of time.
+2. **Reuse prepared outputs:** load those outputs from `target/paths/` instead
+   of invoking a live translator again.
+3. **Catch anything not prepared:** keep lazy live translation enabled for
+   missing or newly encountered content.
+4. **Persist successful fallbacks:** save the newly translated or converted
+   result into the appropriate cache path, so future runs can use it directly.
+5. **Gradually reduce runtime work:** as coverage grows, fewer operations need
+   to enter the lazy translation path.
+
+This is a gradual architectural shift, not a claim that every subsystem has
+already been converted. Live translation and the existing compatibility behavior
+will remain in place while offline coverage is expanded and validated. The aim is
+for the prepared paths to handle more and more of the workload over time, while
+the live fallback keeps compatibility broad and helps fill gaps automatically.
+
+The expected benefit is less repeated translation and conversion during gameplay,
+less runtime contention and fewer worker-thread resources spent doing work that
+could have been completed beforehand. It should also make failures caused by
+unprepared content less likely to recur: once a missing item is successfully
+handled and its result is persisted, later runs can reuse that result rather than
+hitting the same translation path again. This is a long-term direction and will
+take time to implement across the different systems.
+
 below is all thats kept of the forks readme before i started my work over belobugs fork it may hold sum truth for reference but its not assumed to be the current state 
-
-
 
 
 Shaders are translated ahead of time#
@@ -23,7 +69,6 @@ lighting that is too bright or too dark when walking indoors
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's developer
-
 
 The measurements below come from one Windows 11 PC with an Intel i9-12900K,
 64 GB of system RAM and a Radeon RX 7900 XTX (24 GB of dedicated video memory).
@@ -74,7 +119,7 @@ describe which lighting paths run and the remaining rendering issues.
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
 | `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
 | `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
-| `VICTORY_KBM_GTA=1` | Optional GTA V PC-style keyboard and mouse mapping on the stand-in pad: `F2` or `` ` `` (`~`) toggles mouse-look and auto-hides the cursor while locked (`Esc`/`P`/focus loss unlocks and restores it), LMB/RMB = RT/LT, MMB/`C` = R3, `Shift` = A, `Space` = X, `R` = B, `F` = Y, `Tab` = LB, `Q` = RB, `Ctrl` = L3, `E` = D-pad Right, `V` = View. Tune with `VICTORY_MOUSE_SENS` (default `1.0`) and `VICTORY_MOUSE_INVERT_Y=1` (or pass via `scripts\play.ps1 -More @{VICTORY_KBM_GTA='1'}`) |
+| `VICTORY_KBM_GTA=1` | Optional GTA V PC-style keyboard and mouse mapping on the stand-in pad: `F2` or `` `` (`~`) toggles mouse-look and auto-hides the cursor while locked (`Esc`/`P`/focus loss unlocks and restores it), LMB/RMB = RT/LT, MMB/`C` = R3, `Shift` = A, `Space` = X, `R` = B, `F` = Y, `Tab` = LB, `Q` = RB, `Ctrl` = L3, `E` = D-pad Right, `V` = View. Tune with `VICTORY_MOUSE_SENS` (default `1.0`) and `VICTORY_MOUSE_INVERT_Y=1` (or pass via `scripts\\play.ps1 -More @{VICTORY_KBM_GTA='1'}`) |
 
 What is known to be wrong:
 
@@ -97,7 +142,7 @@ git clone https://github.com/timmmyyyyyyy/tall-vlctory
 cd tall-vlctory
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
+scripts\\play.ps1 -Exe <path of your copy's executable>
 ```
 
 The launcher requests light device removal diagnostics (DRED) by default with
@@ -105,7 +150,7 @@ The launcher requests light device removal diagnostics (DRED) by default with
 built with that feature, request DRED with
 `-Build release -More @{VICTORY_D3D12_DRED='light'}`.
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
+`scripts\\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
 For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
@@ -113,7 +158,7 @@ For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
 `amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
 `Kits/FidelityFX/signedbin`. [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
 
-`scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
+`scripts\\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
 the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
 and `performance` selects 1920×1080. All three output 3840×2160. With
 `victory run` directly, set `VICTORY_FSR_4K` to the preset name.
@@ -126,8 +171,8 @@ output sizes at the first successful temporal dispatch. The title profile
 and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/DexNom/VIctory/commit/ab34a8b21477c94da2a6cf07249138e8bc84602e).
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
-high-performance adapter with Shader Model 6.6. The runtime logs its adapter
-name, PCI vendor and device IDs, and dedicated VRAM. Set
+high-performance adapter with Shader Model 6.6. The runtime logs its
+adapter name, PCI vendor and device IDs, and dedicated VRAM. Set
 `VICTORY_D3D12_ADAPTER` to a zero-based DXGI index or part of the adapter's
 name to select it explicitly. With the launcher, pass
 `-More @{VICTORY_D3D12_ADAPTER='NVIDIA'}`.
@@ -135,8 +180,8 @@ name to select it explicitly. With the launcher, pass
 Before the first run, ahead of time (both can be stopped and go on later):
 
 ```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
+target\\diag\\victory.exe shaders <the shader archives>   # every shader translated, minutes
+target\\diag\\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
 ```
 
 At runtime, the native graphics-pipeline cache path also builds a local source
