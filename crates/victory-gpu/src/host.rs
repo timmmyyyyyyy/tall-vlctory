@@ -140,11 +140,8 @@ static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A retired object, dropped on whatever thread finishes the submission.
-#[allow(dead_code)]
 enum Retired {
     Any(Box<dyn std::any::Any>),
-    /// What a descriptor slot showed: 20,000 a frame, without a box each.
-    Resource(ID3D12Resource),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -9196,7 +9193,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
                 given[i] = part;
             }
             Touch::Part => part += 1,
-            Touch::Title | Touch::Nothing => {}
+            Touch::Nothing => {}
         }
     }
     spans.retain(|s| s.1 < s.2);
@@ -9378,15 +9375,12 @@ enum Touch {
     Refresh(usize, usize, usize),
     /// The copy is given to shaders.
     Write(usize),
-    /// Title memory is written.
-    #[allow(dead_code)]
-    Title,
     Nothing,
     /// Another part of the submission begins.
     Part,
 }
 
-/// Of `steps`, up to the first that writes title memory: the copies given to
+/// Of the touches before the first title-memory write: the copies given to
 /// shaders, each with the range its refreshes before that cover.
 fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
     // (From, to, given to shaders.)
@@ -9405,7 +9399,6 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
                     span.2 = true;
                 }
             }
-            Touch::Title => break,
             Touch::Nothing | Touch::Part => {}
         }
     }
@@ -9458,7 +9451,7 @@ mod written_spans_tests {
 
     #[test]
     fn what_is_written_is_refreshed_ahead_up_to_its_write_and_to_title_writes() {
-        use Touch::{Nothing, Refresh, Title, Write};
+        use Touch::{Nothing, Refresh, Write};
         let mut found = written_spans(
             [
                 Refresh(1, 10, 20),
@@ -9471,8 +9464,6 @@ mod written_spans_tests {
                 Refresh(3, 1, 2),
                 Refresh(4, 7, 9),
                 Write(4),
-                Title,
-                Write(2),
             ]
             .into_iter(),
         );
