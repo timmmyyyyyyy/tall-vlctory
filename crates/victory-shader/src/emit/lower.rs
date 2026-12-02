@@ -6274,7 +6274,10 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        let wide = name.ends_with("_b64") || name.ends_with("_u64") || name.ends_with("_i64");
+        let wide = name.ends_with("_b64")
+            || name.ends_with("_u64")
+            || name.ends_with("_i64")
+            || name == "s_bitreplicate_b64_b32";
         if wide {
             let hi = dst_code.and_then(|c| inst.write(Reg::S(c + 1)));
             let nonzero = |l: &mut Self, a: V, b: V| {
@@ -6391,6 +6394,59 @@ impl<'a> Lower<'a> {
                     self.set(hi, Val::I32(rh));
                     let s = nonzero(self, rl, rh);
                     self.set(scc, Val::Bit(s));
+                    Ok(())
+                }
+                "s_bfm_b64" => {
+                    // RDNA2 defines width and bit offset in the low five
+                    // bits of the two scalar sources; the result is 64-bit.
+                    let (width, offset) = (src32(self, 0)?, src32(self, 1)?);
+                    let k31 = self.s.m.i32(31);
+                    let width = self.s.m.bin(c, Bin::And, width, k31);
+                    let offset = self.s.m.bin(c, Bin::And, offset, k31);
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let one = self.s.m.int_const(i64t, 1);
+                    let width = self.s.m.cast(c, Cast::ZExt, width, i64t);
+                    let offset = self.s.m.cast(c, Cast::ZExt, offset, i64t);
+                    let mask = self.s.m.bin(c, Bin::Shl, one, width);
+                    let mask = self.s.m.bin(c, Bin::Sub, mask, one);
+                    let mask = self.s.m.bin(c, Bin::Shl, mask, offset);
+                    let low = self.s.m.cast(c, Cast::Trunc, mask, self.s.t.i32);
+                    let k32 = self.s.m.int_const(i64t, 32);
+                    let high = self.s.m.bin(c, Bin::LShr, mask, k32);
+                    let high = self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32);
+                    self.set(lo, Val::I32(low));
+                    self.set(hi, Val::I32(high));
+                    Ok(())
+                }
+                "s_bitreplicate_b64_b32" => {
+                    // Duplicate every input bit into the adjacent bit of
+                    // the 64-bit result (the inverse of s_quadmask_b64).
+                    let value = src32(self, 0)?;
+                    let i64t = self.s.m.int(64);
+                    self.s.flags |= flags::INT64;
+                    let mut x = self.s.m.cast(c, Cast::ZExt, value, i64t);
+                    let spread = |l: &mut Self, value: V, amount: u32, keep: u64| {
+                        let amount = l.s.m.int_const(i64t, i64::from(amount));
+                        let shifted = l.s.m.bin(c, Bin::Shl, value, amount);
+                        let merged = l.s.m.bin(c, Bin::Or, value, shifted);
+                        let keep = l.s.m.int_const(i64t, keep as i64);
+                        l.s.m.bin(c, Bin::And, merged, keep)
+                    };
+                    x = spread(self, x, 16, 0x0000_FFFF_0000_FFFF);
+                    x = spread(self, x, 8, 0x00FF_00FF_00FF_00FF);
+                    x = spread(self, x, 4, 0x0F0F_0F0F_0F0F_0F0F);
+                    x = spread(self, x, 2, 0x3333_3333_3333_3333);
+                    x = spread(self, x, 1, 0x5555_5555_5555_5555);
+                    let one = self.s.m.int_const(i64t, 1);
+                    let adjacent = self.s.m.bin(c, Bin::Shl, x, one);
+                    let result = self.s.m.bin(c, Bin::Or, x, adjacent);
+                    let low = self.s.m.cast(c, Cast::Trunc, result, self.s.t.i32);
+                    let k32 = self.s.m.int_const(i64t, 32);
+                    let high = self.s.m.bin(c, Bin::LShr, result, k32);
+                    let high = self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32);
+                    self.set(lo, Val::I32(low));
+                    self.set(hi, Val::I32(high));
                     Ok(())
                 }
                 "s_mov_b64" => {
@@ -6625,6 +6681,7 @@ impl<'a> Lower<'a> {
                         | "s_brev_b32"
                         | "s_mul_i32"
                         | "s_mulk_i32"
+                        | "s_bfm_b32"
                 ) =>
                 {
                     return Ok(());
@@ -13624,6 +13681,17 @@ mod tests {
     mod size_handles;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn scalar_bfm64_and_bitreplicate_lower() {
+        let words = [
+            0x9282_8281, // s_bfm_b64 s[2:3], 1, 2
+            0xBE84_3B83, // s_bitreplicate_b64_b32 s[4:5], 3
+            0x9206_8281, // s_bfm_b32 s6, 1, 2
+            S_ENDPGM,
+        ];
+        assert!(lower_wave(&words, vec![], vec![], false).is_ok());
+    }
 
     #[test]
     fn image_store_components_follow_enabled_channel_order() {
