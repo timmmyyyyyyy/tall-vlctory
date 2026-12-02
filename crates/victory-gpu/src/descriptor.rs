@@ -1839,10 +1839,11 @@ pub(crate) extern "system" fn copy(
     };
     // Snapshot both arrays before modifying destinations: title callers may
     // keep the range metadata adjacent to or inside descriptor storage.
-    let Some(src) = descriptor_ranges(src_ranges, src_starts, src_sizes, step) else {
+    let step_bytes = u64::from(step);
+    let Some(src) = descriptor_ranges(src_ranges, src_starts, src_sizes, step_bytes) else {
         return;
     };
-    let Some(dst) = descriptor_ranges(dst_ranges, dst_starts, dst_sizes, step) else {
+    let Some(dst) = descriptor_ranges(dst_ranges, dst_starts, dst_sizes, step_bytes) else {
         return;
     };
     let mut dst = dst.into_iter();
@@ -2057,7 +2058,7 @@ mod shader_heap_registry_tests {
 
     #[test]
     fn heap_range_registration_reserves_and_records_an_exclusive_end() {
-        let mut ranges = Vec::new();
+        let mut ranges: Vec<(u64, u64, usize)> = Vec::new();
         assert_eq!(register_shader_heap_range(&mut ranges, 0x1000, 0x2000, 7), Ok(()));
         assert_eq!(ranges, [(0x1000, 0x3000, 7)]);
         assert!(ranges.capacity() >= 1);
