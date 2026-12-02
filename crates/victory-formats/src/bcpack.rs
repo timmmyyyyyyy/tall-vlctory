@@ -17,6 +17,15 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
+const OUT_OF_MEMORY: Error = Error("not enough memory for BCpack records");
+
+impl Error {
+    /// Whether scratch-buffer allocation failed.
+    pub fn is_out_of_memory(&self) -> bool {
+        self == &OUT_OF_MEMORY
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "BCPack: {}", self.0)
@@ -258,7 +267,7 @@ fn zeroed_records(bytes: usize) -> Result<Vec<u8>, Error> {
     let mut records = Vec::new();
     records
         .try_reserve_exact(bytes)
-        .map_err(|_| Error("not enough memory for BCpack records"))?;
+        .map_err(|_| OUT_OF_MEMORY)?;
     records.resize(bytes, 0);
     Ok(records)
 }
