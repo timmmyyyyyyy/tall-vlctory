@@ -1475,6 +1475,22 @@ mod page_batch_range_tests {
     }
 }
 
+/// Xbox ID3D12CommandQueue::SuspendX(flags). Queue submissions in
+/// this runtime are executed synchronously (or held only for an unmet wait),
+/// so there is no native queue work to pause. The title uses this while
+/// suspending its window/process.
+extern "system" fn suspend_x(_this: This, flags: u32) -> HRESULT {
+    tracing::debug!(flags, "command queue suspended");
+    S_OK
+}
+
+/// Xbox ID3D12CommandQueue::ResumeX(). As with SuspendX, the host
+/// queue has no outstanding native execution to restart.
+extern "system" fn resume_x(_this: This) -> HRESULT {
+    tracing::debug!("command queue resumed");
+    S_OK
+}
+
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1485,7 +1501,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1496,6 +1512,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),              // 0xa8 SuspendX(flags)
+    (22, resume_x as *const ()),               // 0xb0 ResumeX()
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
@@ -1522,9 +1540,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
-    // SuspendX/ResumeX are known Xbox methods, but their retail vtable slots
-    // and signatures are not established. Leave them unfilled so unknown calls
-    // remain diagnosable instead of risking a mismatched ABI.
+    // SuspendX/ResumeX occupy 0xa8/0xb0 in the older queue layout.
+    // Newer queues insert two methods before Signal, moving them to 0xb8/0xc0.
     f
 }
 
@@ -1547,6 +1564,41 @@ mod tests {
         } else {
             0x70
         }
+    }
+
+    #[test]
+    fn queues_suspend_and_resume_in_both_vtable_layouts() {
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let make = |table: &'static Table<36>| {
+            Box::new(Queue {
+                object: Object::new(table),
+                kind: desc.kind,
+                desc,
+                #[cfg(windows)]
+                held: Default::default(),
+                #[cfg(windows)]
+                id: NEXT_QUEUE_ID.fetch_add(1, Ordering::Relaxed),
+            })
+        };
+
+        let mut older = make(&FUNCTIONS);
+        let older_this = (&mut *older as *mut Queue).cast();
+        let suspend = slot::<extern "system" fn(This, u32) -> HRESULT>(older_this, 0xa8);
+        let resume = slot::<extern "system" fn(This) -> HRESULT>(older_this, 0xb0);
+        assert_eq!(suspend(older_this, 0), S_OK);
+        assert_eq!(resume(older_this), S_OK);
+
+        let mut newer = make(&NEWER_FUNCTIONS);
+        let newer_this = (&mut *newer as *mut Queue).cast();
+        let suspend = slot::<extern "system" fn(This, u32) -> HRESULT>(newer_this, 0xb8);
+        let resume = slot::<extern "system" fn(This) -> HRESULT>(newer_this, 0xc0);
+        assert_eq!(suspend(newer_this, 0), S_OK);
+        assert_eq!(resume(newer_this), S_OK);
     }
 
     #[test]
