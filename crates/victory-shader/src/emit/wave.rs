@@ -1524,6 +1524,30 @@ mod tests {
     }
 
     #[test]
+    fn nested_saveexec_preserves_old_masks_and_simulates_new_exec() {
+        let p = build(
+            &[
+                sop1(4, 0x25, 193), // s_or_saveexec_b64 s[4:5], -1
+                sop1(8, 0x24, 128), // s_and_saveexec_b64 s[8:9], 0
+                sop1(10, 0x04, EXEC), // s_mov_b64 s[10:11], exec
+                sop1(EXEC, 0x04, 4), // s_mov_b64 exec, s[4:5]
+            ],
+            true,
+        );
+        let insts = &p.blocks[0].insts;
+        let saved_outer = insts[0].write(Reg::S(4)).unwrap();
+        let saved_inner = insts[1].write(Reg::S(8)).unwrap();
+        let observed_exec = insts[2].write(Reg::S(10)).unwrap();
+        let (_, uni) = simulate(&insts[1..3], 64, saved_outer);
+        assert_eq!(uni.get(&saved_inner), Some(&Sym::K(u32::MAX)));
+        let saved_inner_hi = insts[1].write(Reg::S(9)).unwrap();
+        assert_eq!(uni.get(&saved_inner_hi), Some(&Sym::K(u32::MAX)));
+        assert_eq!(uni.get(&observed_exec), Some(&Sym::K(0)));
+        let observed_exec_hi = insts[2].write(Reg::S(11)).unwrap();
+        assert_eq!(uni.get(&observed_exec_hi), Some(&Sym::K(0)));
+    }
+
+    #[test]
     fn dpp_lanes_follow_the_isa() {
         // row_shr:1 with bound_ctrl: lane 16 reads 0, lane 17 lane 16.
         let shr = Dpp::Row {
