@@ -2223,6 +2223,30 @@ mod tests {
     }
 
     #[test]
+    fn staged_byte_total_tracks_distinct_writes_replacements_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut update = Update {
+            name: "Slot".into(),
+            dir: container_dir(dir.path(), "Slot"),
+            display: None,
+            changes: HashMap::new(),
+            staged_bytes: 0,
+        };
+
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"123".as_ptr(), 3), S_OK);
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"b".as_ptr(), b"4567".as_ptr(), 4), S_OK);
+        assert_eq!(update.staged_bytes, 7);
+
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"x".as_ptr(), 1), S_OK);
+        assert_eq!(update.staged_bytes, 5);
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"b".as_ptr()), S_OK);
+        assert_eq!(update.staged_bytes, 1);
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"a".as_ptr()), S_OK);
+        assert_eq!(update.staged_bytes, 0);
+        assert_eq!(update.changes.len(), 2);
+    }
+
+    #[test]
     fn staged_blob_copy_reports_capacity_failure_without_reading_the_pointer() {
         assert_eq!(
             copy_blob_data(std::ptr::NonNull::<u8>::dangling().as_ptr(), usize::MAX).unwrap_err(),
