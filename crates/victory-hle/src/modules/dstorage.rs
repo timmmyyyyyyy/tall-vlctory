@@ -162,17 +162,21 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
-    if stream_log::on() {
-        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
-    }
-    if walls_trace() != 0 {
-        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    let stream = stream_log::on();
+    let walls = walls_trace() != 0;
+    if stream || walls {
+        let kept = name.clone();
+        if stream {
+            stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
+        }
+        if walls {
+            WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+        }
     }
     put(out, file)
 }
