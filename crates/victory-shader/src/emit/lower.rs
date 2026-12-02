@@ -4147,6 +4147,153 @@ impl<'a> Lower<'a> {
             return Some(self.s.m.bin(c, Bin::Mul, old, k));
         }
 
+        // The shift source is a 64-bit pair but its shift count is one
+        // dword. Resolve it before the generic per-dword source path.
+        if wide && matches!(op, "lshl" | "lshr" | "ashr_i") {
+            let lo = source(self, src.first()?, 0)?;
+            let hi = source(self, src.first()?, 1)?;
+            let count = source(self, src.get(1)?, 0)?;
+            let i64t = self.s.m.int(64);
+            self.s.flags |= flags::INT64;
+            let lo = self.s.m.cast(c, Cast::ZExt, lo, i64t);
+            let hi = self.s.m.cast(c, Cast::ZExt, hi, i64t);
+            let k32 = self.s.m.int_const(i64t, 32);
+            let hi = self.s.m.bin(c, Bin::Shl, hi, k32);
+            let pair = self.s.m.bin(c, Bin::Or, lo, hi);
+            let k63 = self.s.m.i32(63);
+            let count = self.s.m.bin(c, Bin::And, count, k63);
+            let count = self.s.m.cast(c, Cast::ZExt, count, i64t);
+            let kind = match op {
+                "lshl" => Bin::Shl,
+                "lshr" => Bin::LShr,
+                _ => Bin::AShr,
+            };
+            let result = self.s.m.bin(c, kind, pair, count);
+            let low = self.s.m.cast(c, Cast::Trunc, result, self.s.t.i32);
+            if part == 0 {
+                return Some(low);
+            }
+            let high = self.s.m.bin(c, Bin::LShr, result, k32);
+            return Some(self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32));
+        }
+
+        if name == "s_bfm_b64" {
+            // BFM64 takes two 32-bit scalar controls and returns a 64-bit mask.
+            let width = self.s.m.bin(c, Bin::And, source(self, src.first()?, 0)?, self.s.m.i32(63));
+            let offset = self.s.m.bin(c, Bin::And, source(self, src.get(1)?, 0)?, self.s.m.i32(63));
+            let i64t = self.s.m.int(64);
+            self.s.flags |= flags::INT64;
+            let one = self.s.m.int_const(i64t, 1);
+            let width = self.s.m.cast(c, Cast::ZExt, width, i64t);
+            let offset = self.s.m.cast(c, Cast::ZExt, offset, i64t);
+            let mask = self.s.m.bin(c, Bin::Shl, one, width);
+            let mask = self.s.m.bin(c, Bin::Sub, mask, one);
+            let result = self.s.m.bin(c, Bin::Shl, mask, offset);
+            let half = if part == 0 {
+                result
+            } else {
+                self.s.m.bin(c, Bin::LShr, result, self.s.m.int_const(i64t, 32))
+            };
+            return Some(self.s.m.cast(c, Cast::Trunc, half, self.s.t.i32));
+        }
+
+        if name == "s_bfe_u64" || name == "s_bfe_i64" {
+            // The data operand is a 64-bit pair; the control operand remains
+            // one dword in GFX10's SOP2 encoding.
+            let lo = source(self, src.first()?, 0)?;
+            let hi = source(self, src.first()?, 1)?;
+            let control = source(self, src.get(1)?, 0)?;
+            let i64t = self.s.m.int(64);
+            self.s.flags |= flags::INT64;
+            let lo = self.s.m.cast(c, Cast::ZExt, lo, i64t);
+            let hi = self.s.m.cast(c, Cast::ZExt, hi, i64t);
+            let shift32 = self.s.m.int_const(i64t, 32);
+            let data = self.s.m.bin(c, Bin::Shl, hi, shift32);
+            let data = self.s.m.bin(c, Bin::Or, data, lo);
+            let offset = self.s.m.bin(c, Bin::And, control, self.s.m.i32(63));
+            let width = self.s.m.bin(c, Bin::LShr, control, self.s.m.i32(16));
+            let width = self.s.m.bin(c, Bin::And, width, self.s.m.i32(127));
+            let remaining = self.s.m.bin(c, Bin::Sub, self.s.m.i32(64), offset);
+            let too_wide = self.s.m.cmp(c, pred::IUGT, width, remaining);
+            let width = self.s.m.select(c, too_wide, remaining, width);
+            let full = self.s.m.cmp(c, pred::EQ, width, self.s.m.i32(64));
+            let safe_width = self.s.m.select(c, full, self.s.m.i32(63), width);
+            let safe_width = self.s.m.cast(c, Cast::ZExt, safe_width, i64t);
+            let one = self.s.m.int_const(i64t, 1);
+            let raw_mask = self.s.m.bin(c, Bin::Shl, one, safe_width);
+            let raw_mask = self.s.m.bin(c, Bin::Sub, raw_mask, one);
+            let mask = self.s.m.select(c, full, self.s.m.int_const(i64t, u64::MAX), raw_mask);
+            let offset64 = self.s.m.cast(c, Cast::ZExt, offset, i64t);
+            let shifted = self.s.m.bin(c, Bin::LShr, data, offset64);
+            let field = self.s.m.bin(c, Bin::And, shifted, mask);
+            let result = if name == "s_bfe_i64" {
+                let empty = self.s.m.cmp(c, pred::EQ, width, self.s.m.i32(0));
+                let safe_width = self.s.m.select(c, empty, self.s.m.i32(1), width);
+                let left = self.s.m.bin(c, Bin::Sub, self.s.m.i32(64), safe_width);
+                let left = self.s.m.cast(c, Cast::ZExt, left, i64t);
+                let extended = self.s.m.bin(c, Bin::Shl, field, left);
+                let extended = self.s.m.bin(c, Bin::AShr, extended, left);
+                self.s.m.select(c, empty, self.s.m.int_const(i64t, 0), extended)
+            } else {
+                field
+            };
+            let half = if part == 0 {
+                result
+            } else {
+                self.s.m.bin(c, Bin::LShr, result, shift32)
+            };
+            return Some(self.s.m.cast(c, Cast::Trunc, half, self.s.t.i32));
+        }
+
+        if name == "s_bitset0_b32" || name == "s_bitset1_b32"
+            || name == "s_bitset0_b64" || name == "s_bitset1_b64"
+        {
+            let wide = name.ends_with("_b64");
+            let bit = source(self, src.first()?, 0)?;
+            let shift = self.s.m.bin(c, Bin::And, bit, self.s.m.i32(if wide { 63 } else { 31 }));
+            let mask = if wide {
+                let i64t = self.s.m.int(64);
+                self.s.flags |= flags::INT64;
+                let shift = self.s.m.cast(c, Cast::ZExt, shift, i64t);
+                let one = self.s.m.int_const(i64t, 1);
+                self.s.m.bin(c, Bin::Shl, one, shift)
+            } else {
+                self.s.m.bin(c, Bin::Shl, self.s.m.i32(1), shift)
+            };
+            let old_lo = source(self, dst.as_ref()?, 0)?;
+            let old = if wide {
+                let i64t = self.s.m.int(64);
+                let lo = self.s.m.cast(c, Cast::ZExt, old_lo, i64t);
+                let hi = self.s.m.cast(c, Cast::ZExt, source(self, dst.as_ref()?, 1)?, i64t);
+                let hi = self.s.m.bin(c, Bin::Shl, hi, self.s.m.int_const(i64t, 32));
+                self.s.m.bin(c, Bin::Or, hi, lo)
+            } else {
+                old_lo
+            };
+            let mask = if wide { mask } else { mask };
+            let result = if name.starts_with("s_bitset1") {
+                self.s.m.bin(c, Bin::Or, old, mask)
+            } else {
+                let not_mask = if wide {
+                    let i64t = self.s.m.int(64);
+                    self.s.m.bin(c, Bin::Xor, mask, self.s.m.int_const(i64t, u64::MAX))
+                } else {
+                    self.s.m.bin(c, Bin::Xor, mask, self.s.m.i32(u32::MAX))
+                };
+                self.s.m.bin(c, Bin::And, old, not_mask)
+            };
+            let half = if wide && part == 1 {
+                self.s.m.bin(c, Bin::LShr, result, self.s.m.int_const(self.s.m.int(64), 32))
+            } else {
+                result
+            };
+            return Some(if wide {
+                self.s.m.cast(c, Cast::Trunc, half, self.s.t.i32)
+            } else {
+                half
+            });
+        }
+
         if matches!(op, "cselect" | "cmov") {
             let scc = self.get(inst.read(Reg::Scc)?).ok()?;
             let Val::Bit(cond) = scc else { return None };
@@ -4200,33 +4347,7 @@ impl<'a> Lower<'a> {
         // 64-bit shifts are evaluated as a real i64 operation and then split
         // back into the dword this SSA value denotes. This avoids treating a
         // high-half mask as an independent 32-bit value.
-        if wide && matches!(op, "lshl" | "lshr" | "ashr_i") {
-            let lo = source(self, src.first()?, 0)?;
-            let hi = source(self, src.first()?, 1)?;
-            let count = source(self, src.get(1)?, 0)?;
-            let i64t = self.s.m.int(64);
-            self.s.flags |= flags::INT64;
-            let lo = self.s.m.cast(c, Cast::ZExt, lo, i64t);
-            let hi = self.s.m.cast(c, Cast::ZExt, hi, i64t);
-            let k32 = self.s.m.int_const(i64t, 32);
-            let hi = self.s.m.bin(c, Bin::Shl, hi, k32);
-            let pair = self.s.m.bin(c, Bin::Or, lo, hi);
-            let k63 = self.s.m.i32(63);
-            let count = self.s.m.bin(c, Bin::And, count, k63);
-            let count = self.s.m.cast(c, Cast::ZExt, count, i64t);
-            let kind = match op {
-                "lshl" => Bin::Shl,
-                "lshr" => Bin::LShr,
-                _ => Bin::AShr,
-            };
-            let result = self.s.m.bin(c, kind, pair, count);
-            let low = self.s.m.cast(c, Cast::Trunc, result, self.s.t.i32);
-            if part == 0 {
-                return Some(low);
-            }
-            let high = self.s.m.bin(c, Bin::LShr, result, k32);
-            return Some(self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32));
-        }
+
 
         // Scalar arithmetic on a saved lane mask is still ordinary integer
         // arithmetic. Preserve the exact low dword instead of rejecting the
@@ -4350,27 +4471,6 @@ impl<'a> Lower<'a> {
             _ => {}
         }
 
-        // 64-bit bitfield operations take a pair of source dwords and return
-        // the requested half. Keep the shift counts bounded before emitting
-        // LLVM shifts (out-of-range shifts are poison).
-        if name == "s_bfm_b64" {
-            let width = self.s.m.bin(c, Bin::And, a, self.s.m.i32(63));
-            let offset = self.s.m.bin(c, Bin::And, source(self, src.get(1)?, 0)?, self.s.m.i32(63));
-            let i64t = self.s.m.int(64);
-            self.s.flags |= flags::INT64;
-            let one = self.s.m.int_const(i64t, 1);
-            let width64 = self.s.m.cast(c, Cast::ZExt, width, i64t);
-            let offset64 = self.s.m.cast(c, Cast::ZExt, offset, i64t);
-            let mask = self.s.m.bin(c, Bin::Shl, one, width64);
-            let mask = self.s.m.bin(c, Bin::Sub, mask, one);
-            let result = self.s.m.bin(c, Bin::Shl, mask, offset64);
-            let half = if part == 0 {
-                result
-            } else {
-                self.s.m.bin(c, Bin::LShr, result, self.s.m.int_const(i64t, 32))
-            };
-            return Some(self.s.m.cast(c, Cast::Trunc, half, self.s.t.i32));
-        }
         None
     }
 
