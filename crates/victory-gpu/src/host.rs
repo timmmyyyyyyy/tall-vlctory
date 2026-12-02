@@ -13375,8 +13375,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // Even on a 64 GiB host, discrete L0 staging is capped independently of
         // the much larger DXGI non-local budget.
         let cap = 15 * 1024 * MIB;
-        assert!(super::host_visible_memory_fits(16 * GIB, cap - MIB, MIB, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(16 * GIB, cap - MIB, MIB + 1, 64 * GIB, false));
+        // 32 GiB makes the 90%-of-DXGI limit higher than the explicit
+        // 15 GiB host staging ceiling, isolating that ceiling in this test.
+        assert!(super::host_visible_memory_fits(32 * GIB, cap - MIB, MIB, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(32 * GIB, cap - MIB, MIB + 1, 64 * GIB, false));
         assert!(super::host_visible_memory_fits(16 * GIB, 0, cap, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, 0, cap + 1, 64 * GIB, false));
         // DXGI's process budget can impose a lower ceiling than our cap.
