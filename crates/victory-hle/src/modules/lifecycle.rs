@@ -350,6 +350,10 @@ fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) 
     }
 }
 
+fn previous_process_wait_succeeded(result: u32) -> bool {
+    result == 0
+}
+
 /// Set in the environment of a relaunched `victory`: an inherited handle
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
@@ -386,23 +390,41 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
 }
 
 /// In a relaunched `victory`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
+/// replaces to be gone, so the two never share the title's files. A timeout
+/// or invalid inherited handle fails closed: the new title must not start
+/// while the previous process may still be using the same files.
+pub fn wait_for_previous() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    let Some(handle) = std::env::var(RELAUNCHED_FROM)
-        .ok()
-        .and_then(|h| h.parse::<usize>().ok())
-    else {
-        return;
+
+    let Some(value) = std::env::var_os(RELAUNCHED_FROM) else {
+        return true;
     };
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
+    let Some(handle) = value
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|handle| *handle != 0)
+    else {
+        tracing::error!("invalid inherited previous-process handle; refusing to start title");
+        return false;
+    };
     let handle = handle as HANDLE;
     // SAFETY: the inherited process handle the previous process gave us.
-    unsafe {
-        WaitForSingleObject(handle, 30_000);
+    let result = unsafe {
+        let result = WaitForSingleObject(handle, 30_000);
         CloseHandle(handle);
+        result
+    };
+    if previous_process_wait_succeeded(result) {
+        true
+    } else {
+        tracing::error!(
+            wait_result = format_args!("{result:#010x}"),
+            "could not confirm the previous process exited; refusing to start title"
+        );
+        false
     }
 }
 
@@ -437,6 +459,17 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    #[test]
+    fn a_previous_process_wait_must_be_signaled_before_startup() {
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 258;
+        const WAIT_FAILED: u32 = u32::MAX;
+
+        assert!(previous_process_wait_succeeded(WAIT_OBJECT_0));
+        assert!(!previous_process_wait_succeeded(WAIT_TIMEOUT));
+        assert!(!previous_process_wait_succeeded(WAIT_FAILED));
+    }
 
     #[test]
     fn registrations_come_and_go() {

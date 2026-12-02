@@ -65,7 +65,10 @@ pub fn run(
         check_cpu_features()?;
     }
     // A title that relaunched itself: the old process must be gone first.
-    victory_hle::modules::lifecycle::wait_for_previous();
+    anyhow::ensure!(
+        victory_hle::modules::lifecycle::wait_for_previous(),
+        "the previous Victory process did not exit within 30 seconds; refusing to run a second title instance"
+    );
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
