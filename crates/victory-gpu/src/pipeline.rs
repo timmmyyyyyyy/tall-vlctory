@@ -290,6 +290,17 @@ pub(crate) struct Translated {
     pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
+/// Whether a translation failure may be replaced by Mandy-style no-op pipelines.
+///
+/// Credit: ProjectLeonida/mandy, `runtime/src/stub_pipeline.h` and
+/// `LEONIDA_STUB_PIPELINES` (GPL-3.0); adapted for Victory's host-D3D12 path.
+pub(crate) fn stub_pipelines_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_STUB_PIPELINES").is_ok_and(|value| value.trim() == "1")
+    })
+}
+
 #[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
@@ -323,6 +334,12 @@ impl Shader {
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
+                    ),
+                    Err(e) if stub_pipelines_enabled() => tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader translation failed; VICTORY_STUB_PIPELINES will replace its pipeline with a no-op"
                     ),
                     Err(e) => tracing::warn!(
                         stage = self.stage,
