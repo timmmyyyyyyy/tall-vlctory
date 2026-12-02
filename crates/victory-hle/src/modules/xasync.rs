@@ -10,10 +10,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
@@ -726,6 +727,8 @@ struct Call {
     identity: usize,
     done: Mutex<bool>,
     finished: Condvar,
+    /// Keeps provider-owned state alive while accepted workers still own this call.
+    _keepalive: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl Call {
@@ -792,8 +795,24 @@ pub fn XAsyncBegin(
     block: *mut AsyncBlock,
     context: *mut c_void,
     identity: *const c_void,
+    identity_name: *const u8,
+    provider: Option<Provider>,
+) -> HRESULT {
+    begin_with_keepalive(block, context, identity, identity_name, provider, None, None)
+}
+
+/// Begins a call whose provider context must outlive cancellation while
+/// accepted workers still hold the call. `bind` installs a Weak reference
+/// before OP_BEGIN is invoked, so a worker can capture the exact call rather
+/// than looking it up later by a reusable AsyncBlock address.
+fn begin_with_keepalive(
+    block: *mut AsyncBlock,
+    context: *mut c_void,
+    identity: *const c_void,
     _identity_name: *const u8,
     provider: Option<Provider>,
+    keepalive: Option<Arc<dyn Any + Send + Sync>>,
+    bind: Option<Box<dyn FnOnce(&Arc<Call>)>>,
 ) -> HRESULT {
     let Some(provider) = provider else {
         return E_INVALIDARG;
@@ -824,7 +843,11 @@ pub fn XAsyncBegin(
         identity: identity as usize,
         done: Mutex::new(false),
         finished: Condvar::new(),
+        _keepalive: keepalive,
     });
+    if let Some(bind) = bind {
+        bind(&call);
+    }
     lock(&CALLS).insert(block as usize, call.clone());
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
@@ -1064,23 +1087,35 @@ pub fn finished_with(
 
 /// Like [`finished_with`], but the result comes from `work`, run on a
 /// thread of ours; the call stays pending until it returns (a dialog, say).
+type PendingWork = Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>;
+
+struct PendingData {
+    work_and_result: Mutex<(Option<PendingWork>, Vec<u8>)>,
+    call: Mutex<Weak<Call>>,
+}
+
 pub fn pending_with(
     block: *mut AsyncBlock,
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
-    type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-        // SAFETY: the runtime passes valid provider data; the context is the
-        // boxed state until cleanup frees it.
+        // SAFETY: the Call retained by XAsyncBegin owns this PendingData.
         let data = unsafe { &*data };
-        let state = data.context.cast::<Data>();
+        let state = data.context.cast::<PendingData>();
         match op {
-            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
-            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
+            // The Call owns the state. In-flight workers retain the Call even
+            // after cancellation removes it from CALLS.
+            OP_CLEANUP => {}
             OP_BEGIN => {
-                // SAFETY: as above; cleanup waits for completion.
-                let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                // Capture the exact call before starting a worker. A block
+                // address may be reused as soon as cancellation completes it.
+                // SAFETY: the Call's keepalive owns this state.
+                let state_ref = unsafe { &*state };
+                let Some(call) = lock(&state_ref.call).upgrade() else {
+                    return E_ABORT;
+                };
+                let work = lock(&state_ref.work_and_result).0.take();
                 let (block, state) = (data.block as usize, state as usize);
                 std::thread::spawn(move || {
                     let result = work.map_or(Err(E_ABORT), |work| work());
@@ -1089,16 +1124,16 @@ pub fn pending_with(
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        // SAFETY: the call is pending, so its state lives.
-                        let state = unsafe { &*(state as *const Data) };
-                        state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        // SAFETY: the worker retains the Call and its state.
+                        let state = unsafe { &*(state as *const PendingData) };
+                        lock(&state.work_and_result).1 = bytes;
                     }
-                    XAsyncComplete(block as *mut AsyncBlock, hr, len);
+                    complete_call(&call, block as *mut AsyncBlock, hr, len);
                 });
             }
-            // SAFETY: as above; the runtime checked the buffer's size.
+            // SAFETY: the runtime checked the result buffer's size.
             OP_GET_RESULT => unsafe {
-                let state = (*state).lock().unwrap_or_else(|e| e.into_inner());
+                let state = (*state).work_and_result.lock().unwrap_or_else(|e| e.into_inner());
                 data.buffer
                     .cast::<u8>()
                     .copy_from(state.1.as_ptr(), state.1.len());
@@ -1107,14 +1142,25 @@ pub fn pending_with(
         }
         S_OK
     }
-    let state: Box<Data> = Box::new(Mutex::new((Some(Box::new(work)), Vec::new())));
-    let context = Box::into_raw(state);
-    let hr = XAsyncBegin(block, context.cast(), identity, std::ptr::null(), Some(provider));
-    if hr < 0 {
-        // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Box::from_raw(context) });
-    }
-    hr
+
+    let state = Arc::new(PendingData {
+        work_and_result: Mutex::new((Some(Box::new(work)), Vec::new())),
+        call: Mutex::new(Weak::new()),
+    });
+    let context = Arc::as_ptr(&state) as *mut c_void;
+    let keepalive: Arc<dyn Any + Send + Sync> = state.clone();
+    let bind_state = state.clone();
+    begin_with_keepalive(
+        block,
+        context,
+        identity,
+        std::ptr::null(),
+        Some(provider),
+        Some(keepalive),
+        Some(Box::new(move |call| {
+            *lock(&bind_state.call) = Arc::downgrade(call);
+        })),
+    )
 }
 
 /// The result of a call begun with [`finished_with`] for `identity`, as a
@@ -1985,6 +2031,69 @@ mod tests {
         assert_eq!(XTaskQueueTerminate(q, true, none, Some(terminated)), S_OK);
         assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn canceling_pending_work_keeps_state_alive_and_scopes_completion_to_its_call() {
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let identity = 0x79 as *const c_void;
+        assert_eq!(
+            pending_with(&mut block, identity, move || {
+                started.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                Ok(vec![0x5a])
+            }),
+            S_OK
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Cancellation removes the call from the block-address lookup, but
+        // the accepted worker must keep its provider state alive.
+        let pending = call(&mut block).expect("pending call");
+        let pending_weak = Arc::downgrade(&pending);
+        drop(pending);
+        XAsyncCancel(&mut block);
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        assert!(
+            pending_weak.upgrade().is_some(),
+            "the worker must retain the canceled call until it exits"
+        );
+
+        // Reuse the same block while the old worker is still running. Its
+        // eventual completion must not complete this new call.
+        block.internal = [0; 4];
+        extern "system" fn idle(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+        assert_eq!(
+            XAsyncBegin(&mut block, std::ptr::null_mut(), identity, std::ptr::null(), Some(idle)),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+
+        resume.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pending_weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            pending_weak.upgrade().is_none(),
+            "the worker must release the canceled call when it exits"
+        );
+        assert_eq!(
+            XAsyncGetStatus(&mut block, false),
+            E_PENDING,
+            "the old worker must not complete the reused block's new call"
+        );
+        XAsyncCancel(&mut block);
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
     }
 
     #[test]
