@@ -31,13 +31,14 @@ fn words(text: &str) -> Vec<Word> {
 fn read(base: usize, word: &Word) -> Option<u64> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let address = base.checked_add(word.offset)?;
     let mut value = [0u8; 8];
     // SAFETY: the kernel copies at most eight bytes into `value`, and fails
     // where there is nothing to read.
     let ok = unsafe {
         ReadProcessMemory(
             GetCurrentProcess(),
-            (base + word.offset) as *const _,
+            address as *const _,
             value.as_mut_ptr().cast(),
             word.bytes,
             std::ptr::null_mut(),
@@ -96,5 +97,6 @@ mod tests {
         assert_eq!(read(base, &word(0, 4)), Some(0x4433_2211));
         assert_eq!(read(base, &word(2, 1)), Some(0x33));
         assert_eq!(read(8, &word(0, 8)), None);
+        assert_eq!(read(usize::MAX, &word(1, 1)), None);
     }
 }

@@ -99,7 +99,7 @@ fn root_wide(root: &Path) -> Vec<u16> {
     // is longer than three units and must not collapse to "\\\\?\\C:".
     let extended_drive_root = wide.starts_with(&VERBATIM)
         && wide.len() == VERBATIM.len() + 3
-        && wide[VERBATIM.len()].is_ascii_alphabetic()
+        && u8::try_from(wide[VERBATIM.len()]).is_ok_and(|letter| letter.is_ascii_alphabetic())
         && wide[VERBATIM.len() + 1] == u16::from(b':')
         && SEPARATORS.contains(&wide[VERBATIM.len() + 2]);
     while wide.len() > 3
@@ -167,7 +167,7 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     };
     let drive_root = out.starts_with(&VERBATIM)
         && out.len() == VERBATIM.len() + 3
-        && out[VERBATIM.len()].is_ascii_alphabetic()
+        && u8::try_from(out[VERBATIM.len()]).is_ok_and(|letter| letter.is_ascii_alphabetic())
         && out[VERBATIM.len() + 1] == u16::from(b':')
         && out[VERBATIM.len() + 2] == backslash;
     while out.last() == Some(&backslash) {
