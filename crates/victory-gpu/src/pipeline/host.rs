@@ -51,10 +51,10 @@ pub(crate) struct GraphicsState {
     /// Whether the base stream actually supplied each state subobject.
     /// Derived-pipeline records must not silently patch a default that was
     /// never present in the base pipeline description.
-    has_blend: bool,
-    has_sample_mask: bool,
-    has_rasterizer: bool,
-    has_depth: bool,
+    pub(super) has_blend: bool,
+    pub(super) has_sample_mask: bool,
+    pub(super) has_rasterizer: bool,
+    pub(super) has_depth: bool,
     /// Input elements, their names pointing into `names`.
     pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     pub(super) names: Vec<CString>,
