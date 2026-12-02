@@ -264,6 +264,32 @@ fn line_of(key: &Key, entry: &Entry) -> String {
         entry.levels
     )
 }
+/// Append cache-index rows without assembling a multi-megabyte temporary
+/// String. Bounded buffering keeps the worker's peak working set independent
+/// of the number of keys being persisted.
+fn write_index_rows(writer: &mut impl std::io::Write, entries: &[(Key, Entry)]) -> std::io::Result<()> {
+    for (key, entry) in entries {
+        writeln!(
+            writer,
+            "v3 {} {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
+            key.shape.dimension,
+            key.shape.alignment,
+            key.shape.width,
+            key.shape.height,
+            key.shape.depth,
+            key.shape.mips,
+            key.shape.format,
+            key.shape.samples,
+            key.shape.layout,
+            key.shape.flags,
+            key.level,
+            key.digest,
+            entry.blob,
+            entry.levels
+        )?;
+    }
+    Ok(())
+}
 
 fn parse_line(line: &str) -> Option<(Key, Entry)> {
     let mut p = line.split_whitespace();
@@ -477,11 +503,12 @@ fn store() -> Option<&'static Store> {
             std::thread::Builder::new()
                 .name("texture store".into())
                 .spawn(move || {
-                    let Ok(mut index) =
+                    let Ok(index_file) =
                         std::fs::OpenOptions::new().create(true).append(true).open(to.join("index.txt"))
                     else {
                         return;
                     };
+                    let mut index = std::io::BufWriter::new(index_file);
                     for job in receive {
                         // (The store is made before this thread's first job.)
                         let Some(store) = store() else {
@@ -529,9 +556,11 @@ fn store() -> Option<&'static Store> {
                         ) {
                             continue;
                         }
-                        let text: String = keys.iter().map(|(k, e)| line_of(k, e) + "\n").collect();
-                        let _ = index.write_all(text.as_bytes());
-                        let _ = index.flush();
+                        if let Err(error) =
+                            write_index_rows(&mut index, &keys).and_then(|()| index.flush())
+                        {
+                            tracing::warn!(%error, "texture store: could not append cache index rows");
+                        }
                     }
                 })
                 .ok()?;
@@ -952,6 +981,26 @@ mod tests {
         let loaded = load_index(folder.path());
         assert_eq!(loaded.get(&present).map(|entry| entry.blob), Some(present_entry.blob));
         assert!(!loaded.contains_key(&missing));
+    }
+
+    #[test]
+    fn index_rows_stream_without_changing_the_persisted_format() {
+        let key = Key {
+            shape: Shape {
+                dimension: 3, alignment: 0, width: 64, height: 64, depth: 1,
+                mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0,
+            },
+            level: 2,
+            digest: 0x1234,
+        };
+        let entry = Entry { blob: 0x5678, levels: 2 };
+        let mut output = Vec::new();
+
+        write_index_rows(&mut output, &[(key, entry)]).unwrap();
+
+        assert_eq!(output, format!("{}\n", line_of(&key, &entry)).as_bytes());
+        let line = std::str::from_utf8(&output).unwrap().trim_end();
+        assert_eq!(parse_line(line), Some((key, entry)));
     }
 
     #[test]
