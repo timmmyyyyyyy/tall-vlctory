@@ -1951,3 +1951,74 @@ mod tests {
         let _ = offsets(&inputs);
     }
 }
+
+
+#[cfg(test)]
+mod derived_tests {
+    use super::*;
+
+    #[test]
+    fn derived_patches_apply_only_to_states_present_in_the_base() {
+        let mut state = GraphicsState::default();
+        let mut payload = vec![0u8; 0x148];
+
+        assert!(!state.apply_derived_patch(0, &payload));
+        assert!(!state.apply_derived_patch(1, &payload));
+        assert!(!state.apply_derived_patch(2, &payload));
+        assert!(!state.apply_derived_patch(3, &payload));
+        assert!(!state.apply_derived_patch(5, &payload));
+
+        state.has_depth = true;
+        state.has_rasterizer = true;
+        state.has_blend = true;
+        state.has_sample_mask = true;
+
+        let depth = D3D12_DEPTH_STENCIL_DESC {
+            StencilReadMask: 0x21,
+            StencilWriteMask: 0x43,
+            ..Default::default()
+        };
+        unsafe {
+            payload.as_mut_ptr().cast::<D3D12_DEPTH_STENCIL_DESC>().write_unaligned(depth);
+        }
+        assert!(state.apply_derived_patch(0, &payload));
+        assert_eq!(state.depth.StencilReadMask, 0x21);
+        assert_eq!(state.depth.StencilWriteMask, 0x43);
+
+        let rasterizer = D3D12_RASTERIZER_DESC {
+            DepthBias: 17,
+            ..Default::default()
+        };
+        unsafe {
+            payload.as_mut_ptr().cast::<D3D12_RASTERIZER_DESC>().write_unaligned(rasterizer);
+        }
+        assert!(state.apply_derived_patch(1, &payload));
+        assert_eq!(state.rasterizer.DepthBias, 17);
+
+        let target = D3D12_RENDER_TARGET_BLEND_DESC {
+            RenderTargetWriteMask: 0x5a,
+            ..Default::default()
+        };
+        let blend = D3D12_BLEND_DESC {
+            RenderTarget: [target; 8],
+            ..Default::default()
+        };
+        unsafe {
+            payload.as_mut_ptr().cast::<D3D12_BLEND_DESC>().write_unaligned(blend);
+        }
+        assert!(state.apply_derived_patch(2, &payload));
+        assert_eq!(state.blend.RenderTarget[0].RenderTargetWriteMask, 0x5a);
+
+        payload[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert!(state.apply_derived_patch(3, &payload));
+        assert_eq!(state.sample_mask, 0x1234_5678);
+
+        payload[0x10] = 0x65;
+        payload[0x11] = 0x87;
+        assert!(state.apply_derived_patch(5, &payload));
+        assert_eq!(state.depth.StencilReadMask, 0x65);
+        assert_eq!(state.depth.StencilWriteMask, 0x87);
+
+        assert!(!state.apply_derived_patch(4, &payload));
+    }
+}

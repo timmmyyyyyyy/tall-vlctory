@@ -969,7 +969,7 @@ pub(crate) extern "system" fn create_derived(
     }
     // COM creation methods leave the output null on every failure.
     unsafe { out.write(std::ptr::null()) };
-    if base.is_null() || records.is_null() {
+    if base.is_null() || records.is_null() || iid.is_null() {
         return object::E_POINTER;
     }
     if count == 0 || count > MAX_RECORDS {
