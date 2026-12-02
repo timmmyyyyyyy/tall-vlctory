@@ -251,7 +251,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     if let Some(into) = &r.retranslate {
         let capture = play::find(&r.folder)?;
-        check_output_path(&capture.join("containers"))?;
+        // retranslate stores containers beside the selected capture folder,
+        // not underneath it (with_file_name("containers")).
+        check_output_path(&capture.with_file_name("containers"))?;
         check_output_path(into)?;
     }
     if r.dump.is_none() && r.images.is_none() && r.retranslate.is_none()
