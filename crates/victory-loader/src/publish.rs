@@ -59,11 +59,25 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id()
     ));
     std::fs::write(&staging, bytes)?;
-    if let Err(error) = std::fs::rename(&staging, path) {
-        let _ = std::fs::remove_file(&staging);
-        return Err(error);
+    publish_staged(&staging, path, bytes)
+}
+
+/// Atomically publish a complete staging file. A concurrent publisher may
+/// win the rename on Windows, where replacing an existing destination is
+/// not supported by std::fs::rename; accept that race only when the winner
+/// installed the exact bytes we intended to publish.
+fn publish_staged(staging: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match std::fs::rename(staging, path) {
+        Ok(()) => Ok(()),
+        Err(_error) if contents_match(path, bytes) => {
+            let _ = std::fs::remove_file(staging);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(staging);
+            Err(error)
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -103,6 +117,35 @@ mod tests {
             .filter(|entry| entry.path() != path)
             .collect();
         assert!(leftovers.is_empty(), "staging files were removed: {leftovers:?}");
+    }
+
+    #[test]
+    fn a_concurrent_identical_winner_makes_rename_collision_successful() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.bin");
+        let staging = dir.path().join(".image.staging");
+        let bytes = b"complete prepared image";
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::write(&staging, bytes).unwrap();
+
+        publish_staged(&staging, &path, bytes).unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn a_different_existing_destination_does_not_hide_a_publish_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.bin");
+        let staging = dir.path().join(".image.staging");
+        std::fs::write(&path, b"winner's different bytes").unwrap();
+        std::fs::write(&staging, b"our bytes").unwrap();
+
+        assert!(publish_staged(&staging, &path, b"our bytes").is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"winner's different bytes");
+        assert!(!staging.exists());
     }
 
     #[test]
