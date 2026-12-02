@@ -1361,7 +1361,7 @@ mod tests {
     fn fspx_infers_root_constant_register_count_from_the_next_parameter() {
         let mut metadata = vec![0u8; FSPX_RECORDS + 3 * FSPX_RECORD];
         metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
-        metadata[8..12].copy_from_slice(&1u32.to_le_bytes());
+        metadata[8..12].copy_from_slice(&2u32.to_le_bytes());
 
         // Root constants begin at user-data dword 0 and end where the table
         // parameter begins at dword 6.
