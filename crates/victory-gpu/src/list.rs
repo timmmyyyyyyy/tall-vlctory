@@ -2515,6 +2515,8 @@ mod tests {
         let method = state::clear_uav_uint as *const ();
         assert_eq!(LIST_FUNCTIONS.0[53], method);
         assert_eq!(NEWER_LIST_FUNCTIONS.0[53], method);
+        assert_eq!(thin::table(false)[53], thin::clear_uav_uint as *const ());
+        assert_eq!(thin::table(true)[53], thin::clear_uav_uint as *const ());
     }
 
     #[test]
