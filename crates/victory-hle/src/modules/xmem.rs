@@ -1214,6 +1214,25 @@ fn port_on() -> bool {
     *ON
 }
 
+/// Serializes renderer-port-1 page-slice reordering with DirectStorage writes.
+///
+/// `arrange` uses the section's committed bit to decide whether a slice is
+/// still fresh. A DirectStorage writer can snapshot a `Slice` from the page
+/// table before its first commit; without this lock, `arrange` could exchange
+/// that slice after the snapshot and the writer would then commit/write the
+/// old section offset under the new page number. The lock is opt-in with
+/// renderer port 1 and is held only for page remapping or physical-page writes.
+static PORT_PAGE_ORDER: Mutex<()> = Mutex::new(());
+
+fn port_page_order() -> Option<MutexGuard<'static, ()>> {
+    port_on().then(|| PORT_PAGE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+fn page_order_lock_for_test(enabled: bool) -> Option<MutexGuard<'static, ()>> {
+    enabled.then(|| PORT_PAGE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
 /// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -1348,8 +1367,13 @@ pub extern "system" fn XMemMapPhysicalPages(
         copy.extend_from_slice(unsafe { std::slice::from_raw_parts(pages, n) });
         Some(copy)
     };
-    if port_on()
-        && let Some(pages) = &pages
+    // The title's array has been copied before taking this lock because
+    // reading caller memory may fault into the mapping path. From arrange
+    // through the completed page remap, exclude DirectStorage writers that
+    // may have captured a still-uncommitted section slice.
+    let _page_order = port_page_order();
+    if let Some(pages) = &pages
+        && _page_order.is_some()
     {
         arrange(base, pages);
     }
@@ -3166,6 +3190,15 @@ mod tests {
         assert!(checked_raw_array_bytes::<usize>(
             (isize::MAX as usize / std::mem::size_of::<usize>()) + 1
         ).is_none());
+    }
+
+    #[test]
+    fn renderer_port_page_order_lock_is_opt_in_and_exclusive() {
+        let guard = page_order_lock_for_test(true).expect("enabled port takes the lock");
+        assert!(PORT_PAGE_ORDER.try_lock().is_err());
+        drop(guard);
+        assert!(PORT_PAGE_ORDER.try_lock().is_ok());
+        assert!(page_order_lock_for_test(false).is_none());
     }
 
     #[test]
