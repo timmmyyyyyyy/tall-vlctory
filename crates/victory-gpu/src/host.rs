@@ -11515,7 +11515,7 @@ impl Host {
         {
             tracing::info!(
                 dxgi_budget_mb = dxgi.Budget >> 20,
-                admission_budget_mb = memory[0] >> 20,
+                admission_capacity_mb = memory[0] >> 20,
                 dedicated_vram_mb = dedicated_vram >> 20,
                 "using 95% of physical dedicated VRAM for 16 GiB-class admission; DXGI budget remains telemetry"
             );
