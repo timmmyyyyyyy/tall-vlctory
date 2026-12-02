@@ -198,10 +198,29 @@ impl ImageInfo {
         };
 
         let entry_rva = opt.address_of_entry_point();
-        if entry_rva != 0 && entry_rva >= opt.size_of_image() {
-            return Err(PeError::Malformed(format!(
-                "entry point RVA {entry_rva:#x} is outside the image"
-            )));
+        if entry_rva != 0 {
+            if entry_rva >= opt.size_of_image() {
+                return Err(PeError::Malformed(format!(
+                    "entry point RVA {entry_rva:#x} is outside the image"
+                )));
+            }
+            const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+            let executable = sections.iter().any(|section| {
+                let span = if section.virtual_size == 0 {
+                    section.file_size
+                } else {
+                    section.virtual_size
+                };
+                section.characteristics & SCN_MEM_EXECUTE != 0
+                    && entry_rva
+                        .checked_sub(section.rva)
+                        .is_some_and(|offset| offset < span)
+            });
+            if !executable {
+                return Err(PeError::Malformed(format!(
+                    "entry point RVA {entry_rva:#x} is not in an executable section"
+                )));
+            }
         }
 
         let imports = match file.import_table()? {
@@ -687,6 +706,19 @@ mod tests {
             .fill(0);
         let section = opt + 240;
         data[section + 12..section + 16].copy_from_slice(&0x1fffu32.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&data),
+            Err(PeError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_entry_points_in_non_executable_sections() {
+        let mut data = synthetic_image(&vec![0u8; 0x200]);
+        let opt = 0x58;
+        data[opt + layout::OPT_ADDRESS_OF_ENTRY_POINT
+            ..opt + layout::OPT_ADDRESS_OF_ENTRY_POINT + 4]
+            .copy_from_slice(&0x1000u32.to_le_bytes());
         assert!(matches!(
             ImageInfo::parse(&data),
             Err(PeError::Malformed(_))
