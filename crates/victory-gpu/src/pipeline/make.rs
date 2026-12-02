@@ -529,10 +529,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
-/// that is making it); whether it has a host pipeline.
+/// that is making it); whether it has a real, translated host pipeline.
+/// Diagnostic no-op stubs deliberately do not count as executable builder stages.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.make();
-    p.made.get().is_some_and(|made| made.is_some())
+    p.made
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|pipeline| !pipeline.stub)
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
