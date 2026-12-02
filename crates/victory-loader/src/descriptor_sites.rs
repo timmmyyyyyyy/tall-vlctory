@@ -118,6 +118,13 @@ pub enum Hooked {
     Failed(&'static str),
 }
 
+/// The next 16-byte-aligned offset in the fixed-size executable stub page.
+fn checked_stub_end(used: usize, body_len: usize, capacity: usize) -> Option<usize> {
+    let padded = body_len.checked_next_multiple_of(16)?;
+    let end = used.checked_add(padded)?;
+    (end <= capacity).then_some(end)
+}
+
 /// Hooks `sites` in the image of `size` bytes at `base`; the stubs read the
 /// cells at `marks` ([`MARKS_LEN`] bytes). What became of each, said in the
 /// log too.
@@ -159,12 +166,13 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             let (Some(body), Some(jump)) = (stub(store, at, to, marks), crate::console_insn::jump(at, to)) else {
                 return Hooked::Failed("not a store of the expected form, or out of reach");
             };
-            let Some(next_used) = used.checked_add(body.len()) else {
-                return Hooked::Failed("stub size overflows");
-            };
-            if next_used > crate::console_insn::STUBS_LEN {
+            let Some(next_used) = checked_stub_end(
+                *used,
+                body.len(),
+                crate::console_insn::STUBS_LEN,
+            ) else {
                 return Hooked::Failed("no room for code near the title's");
-            }
+            };
             let mut old = 0;
             // SAFETY: our own code memory, which nothing runs yet; then the
             // store, whose page is made writable for it and put back, and
@@ -184,7 +192,7 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
                 std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
                 let restored = VirtualProtect(at as *const _, site.len, old, &mut old) != 0;
                 let flushed = FlushInstructionCache(GetCurrentProcess(), at as *const _, site.len) != 0;
-                *used += body.len().next_multiple_of(16);
+                *used = next_used;
                 match (restored, flushed) {
                     (true, true) => Hooked::Done,
                     (false, false) => Hooked::InstalledWithWarning(
@@ -214,6 +222,15 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stub_capacity_includes_alignment_padding() {
+        assert_eq!(checked_stub_end(0, 1, 64), Some(16));
+        assert_eq!(checked_stub_end(48, 1, 64), Some(64));
+        assert_eq!(checked_stub_end(49, 1, 64), None);
+        assert_eq!(checked_stub_end(56, 1, 64), None);
+        assert_eq!(checked_stub_end(usize::MAX - 8, usize::MAX, usize::MAX), None);
+    }
 
     #[test]
     fn rejects_overflowing_store_ranges_before_reading_the_image() {

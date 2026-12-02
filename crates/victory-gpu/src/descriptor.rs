@@ -7,7 +7,7 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
+use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, E_OUTOFMEMORY, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
@@ -45,6 +45,42 @@ struct Placement {
     size: u64,
 }
 
+/// The console title sometimes appends a placement pair after HeapDesc,
+/// while other callers pass only the documented 16-byte structure. Do not
+/// dereference beyond that structure in Rust on Windows: read the optional
+/// adjacent ABI extension through the OS so an inaccessible next page is a
+/// normal "not extended" result rather than an access violation.
+#[cfg(windows)]
+fn read_heap_placement(desc_ptr: *const HeapDesc) -> Option<Placement> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let address = (desc_ptr as usize).checked_add(std::mem::size_of::<HeapDesc>())?;
+    let mut placement = Placement { address: 0, size: 0 };
+    let mut read = 0usize;
+    // SAFETY: ReadProcessMemory copies from this process into our initialized
+    // local value and reports inaccessible/incomplete source ranges.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const std::ffi::c_void,
+            (&mut placement as *mut Placement).cast(),
+            std::mem::size_of::<Placement>(),
+            &mut read,
+        )
+    };
+    (ok != 0 && read == std::mem::size_of::<Placement>()).then_some(placement)
+}
+
+/// Non-Windows unit tests construct the extended value directly. The
+/// application runtime is Windows-only; retain that test representation.
+#[cfg(not(windows))]
+fn read_heap_placement(desc_ptr: *const HeapDesc) -> Option<Placement> {
+    let address = (desc_ptr as usize).checked_add(std::mem::size_of::<HeapDesc>())?;
+    // SAFETY: callers in the non-Windows test harness pass an Extended value.
+    Some(unsafe { (address as *const Placement).read_unaligned() })
+}
+
 /// Descriptor writes made before the lazily-created host heap exists.
 /// Keep only distinct slots: replay reads the title's current record, so an
 /// earlier write to the same slot is already superseded.
@@ -66,7 +102,7 @@ impl Pending {
         index: u32,
         reserve: impl FnOnce(&mut Vec<u32>) -> bool,
     ) {
-        if self.overflowed {
+        if self.overflowed || self.indices.contains(&index) {
             return;
         }
         if !reserve(&mut self.indices) {
@@ -111,42 +147,6 @@ impl Pending {
         self.overflowed = false;
         true
     }
-}
-
-/// The console title sometimes appends a placement pair after HeapDesc,
-/// while other callers pass only the documented 16-byte structure. Do not
-/// dereference beyond that structure in Rust on Windows: read the optional
-/// adjacent ABI extension through the OS so an inaccessible next page is a
-/// normal "not extended" result rather than an access violation.
-#[cfg(windows)]
-fn read_heap_placement(desc_ptr: *const HeapDesc) -> Option<Placement> {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    let address = (desc_ptr as usize).checked_add(std::mem::size_of::<HeapDesc>())?;
-    let mut placement = Placement { address: 0, size: 0 };
-    let mut read = 0usize;
-    // SAFETY: ReadProcessMemory copies from this process into our initialized
-    // local value and reports inaccessible/incomplete source ranges.
-    let ok = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            address as *const std::ffi::c_void,
-            (&mut placement as *mut Placement).cast(),
-            std::mem::size_of::<Placement>(),
-            &mut read,
-        )
-    };
-    (ok != 0 && read == std::mem::size_of::<Placement>()).then_some(placement)
-}
-
-/// Non-Windows unit tests construct the extended value directly. The
-/// application runtime is Windows-only; retain that test representation.
-#[cfg(not(windows))]
-fn read_heap_placement(desc_ptr: *const HeapDesc) -> Option<Placement> {
-    let address = (desc_ptr as usize).checked_add(std::mem::size_of::<HeapDesc>())?;
-    // SAFETY: callers in the non-Windows test harness pass an Extended value.
-    Some(unsafe { (address as *const Placement).read_unaligned() })
 }
 
 #[repr(C)]
@@ -256,6 +256,20 @@ fn descriptor_index(start: u64, handle: u64, count: u32, step: u64) -> Option<u3
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
+
+/// Add a shader-visible heap to the address index without allowing an
+/// allocation failure or an overflowing end address to panic/poison it.
+fn register_shader_heap_range(
+    ranges: &mut Vec<(u64, u64, usize)>,
+    start: u64,
+    size: u64,
+    heap: usize,
+) -> Result<(), HRESULT> {
+    let end = start.checked_add(size).ok_or(E_INVALIDARG)?;
+    ranges.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+    ranges.push((start, end, heap));
+    Ok(())
+}
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap.
@@ -547,7 +561,14 @@ pub(crate) fn sync_heaps() {
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
-        let before = host.copied_before(frame);
+        let before: Vec<u32> = match host.copied_before(frame) {
+            Some(before) => before,
+            None => {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!("descriptor heap sync deferred: could not reserve the ready-slot list"));
+                continue;
+            }
+        };
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         let (pages_a_job, records_a_job) = sync_jobs();
         let phase = crate::timeline::span("the heaps' records: those that waited");
@@ -609,7 +630,11 @@ pub(crate) fn sync_heaps() {
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
-        let copied = host.copied_begin(step as usize);
+        let Some(copied) = host.copied_begin(step as usize) else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("descriptor heap sync skipped: last-seen snapshot allocation failed"));
+            continue;
+        };
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
@@ -764,7 +789,13 @@ pub(crate) fn sync_heaps() {
         phase.end();
         spent[2] += since(began);
         if !wait.is_empty() {
-            host.copied_wait(frame, std::mem::take(&mut wait));
+            if let Err(slots) = host.copied_wait(frame, std::mem::take(&mut wait)) {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!("descriptor heap sync: deferral queue allocation failed; mirroring affected slots immediately"));
+                for index in slots {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            }
         }
     }
     drop(heaps);
@@ -1763,6 +1794,46 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     }
 }
 
+/// Snapshot a title-provided descriptor range array before copying. Reserve
+/// fallibly and validate pointer arithmetic and each descriptor span first;
+/// malformed or excessive counts then fail closed before any destination
+/// descriptor is modified.
+fn descriptor_ranges(
+    count: u32,
+    starts: *const u64,
+    sizes: *const u32,
+    step: u64,
+) -> Option<Vec<(u64, u32)>> {
+    let count = usize::try_from(count).ok()?;
+    if starts.is_null() {
+        return None;
+    }
+    let starts_bytes = count.checked_mul(std::mem::size_of::<u64>())?;
+    (starts as usize).checked_add(starts_bytes)?;
+    if !sizes.is_null() {
+        let sizes_bytes = count.checked_mul(std::mem::size_of::<u32>())?;
+        (sizes as usize).checked_add(sizes_bytes)?;
+    }
+
+    let mut ranges = Vec::new();
+    ranges.try_reserve_exact(count).ok()?;
+    for index in 0..count {
+        // SAFETY: the title supplies `count` readable starts and, unless
+        // null, `count` readable sizes; the complete pointer spans above
+        // were checked for arithmetic overflow.
+        let (start, length) = unsafe {
+            (
+                starts.add(index).read(),
+                if sizes.is_null() { 1 } else { sizes.add(index).read() },
+            )
+        };
+        let bytes = u64::from(length).checked_mul(step)?;
+        start.checked_add(bytes)?;
+        ranges.push((start, length));
+    }
+    Some(ranges)
+}
+
 /// Device method: ranges of descriptors (start and count each) gathered
 /// from the sources and scattered to the destinations, in order.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
@@ -1779,26 +1850,16 @@ pub(crate) extern "system" fn copy(
     let Some(step) = increment(kind) else {
         return;
     };
-    // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
-    };
-    if dst_starts.is_null() || src_starts.is_null() {
+    // Snapshot both arrays before modifying destinations: title callers may
+    // keep the range metadata adjacent to or inside descriptor storage.
+    let step_bytes = u64::from(step);
+    let Some(src) = descriptor_ranges(src_ranges, src_starts, src_sizes, step_bytes) else {
         return;
-    }
-    let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
+    };
+    let Some(dst) = descriptor_ranges(dst_ranges, dst_starts, dst_sizes, step_bytes) else {
+        return;
+    };
+    let mut dst = dst.into_iter();
     let (mut to, mut room) = dst.next().unwrap_or((0, 0));
     for (mut from, mut left) in src {
         while left > 0 {
@@ -1880,16 +1941,23 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
-    // Renderer port #2: the title's own stores tell this heap's slots.
-    #[cfg(windows)]
-    if placed && visible && desc.kind == VIEWS_KIND {
-        crate::port_descriptors::adopt(start, desc.count);
-    }
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
+        if let Err(error) = register_shader_heap_range(&mut heaps, start, size, at) {
+            // Drop the registry lock before `Heap::drop` tries to remove
+            // the unregistered wrapper from this same index.
+            drop(heaps);
+            drop(heap);
+            return error;
+        }
+    }
+    // Renderer port #2: publish the title's own stores only after the
+    // shader-visible address index has accepted this heap.
+    #[cfg(windows)]
+    if placed && visible && desc.kind == VIEWS_KIND {
+        crate::port_descriptors::adopt(start, desc.count);
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -1959,6 +2027,75 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod descriptor_range_tests {
+    use super::descriptor_ranges;
+
+    #[test]
+    fn snapshots_ranges_and_defaults_missing_sizes_to_one() {
+        let starts = [0x1000u64, 0x2000];
+        let sizes = [3u32, 5];
+        assert_eq!(
+            descriptor_ranges(2, starts.as_ptr(), sizes.as_ptr(), 32),
+            Some(vec![(0x1000, 3), (0x2000, 5)])
+        );
+        assert_eq!(
+            descriptor_ranges(2, starts.as_ptr(), std::ptr::null(), 16),
+            Some(vec![(0x1000, 1), (0x2000, 1)])
+        );
+    }
+
+    #[test]
+    fn rejects_null_or_overflowing_range_arrays_before_dereferencing() {
+        assert!(descriptor_ranges(1, std::ptr::null(), std::ptr::null(), 32).is_none());
+        let starts = std::ptr::without_provenance::<u64>(usize::MAX - 3);
+        assert!(descriptor_ranges(1, starts, std::ptr::null(), 32).is_none());
+        let starts = [0x1000u64];
+        let sizes = std::ptr::without_provenance::<u32>(usize::MAX - 1);
+        assert!(descriptor_ranges(1, starts.as_ptr(), sizes, 32).is_none());
+    }
+
+    #[test]
+    fn rejects_descriptor_span_overflow_before_copying() {
+        let starts = [u64::MAX - 15];
+        let counts = [1u32];
+        assert!(descriptor_ranges(1, starts.as_ptr(), counts.as_ptr(), 32).is_none());
+    }
+}
+
+#[cfg(test)]
+mod shader_heap_registry_tests {
+    use super::register_shader_heap_range;
+    use crate::object::{E_INVALIDARG, E_OUTOFMEMORY};
+
+    #[test]
+    fn heap_range_registration_reserves_and_records_an_exclusive_end() {
+        let mut ranges: Vec<(u64, u64, usize)> = Vec::new();
+        assert_eq!(register_shader_heap_range(&mut ranges, 0x1000, 0x2000, 7), Ok(()));
+        assert_eq!(ranges, [(0x1000, 0x3000, 7)]);
+        assert!(ranges.capacity() >= 1);
+    }
+
+    #[test]
+    fn heap_range_registration_rejects_address_overflow_without_mutation() {
+        let mut ranges = vec![(0x1000, 0x2000, 1)];
+        assert_eq!(
+            register_shader_heap_range(&mut ranges, u64::MAX - 3, 8, 2),
+            Err(E_INVALIDARG)
+        );
+        assert_eq!(ranges, [(0x1000, 0x2000, 1)]);
+    }
+
+    #[test]
+    fn heap_range_registration_reports_capacity_overflow_as_out_of_memory() {
+        let mut ranges = Vec::new();
+        assert_eq!(
+            ranges.try_reserve(usize::MAX).map_err(|_| E_OUTOFMEMORY),
+            Err(E_OUTOFMEMORY)
+        );
+    }
+}
 
 #[cfg(test)]
 mod pending_replay_tests {
