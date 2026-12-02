@@ -261,11 +261,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let capture = play::find(&r.folder)?;
         let default_image = capture.join("replay.png");
         check_output_path(r.image.as_deref().unwrap_or(&default_image))?;
-        if r.compare && (r.no_barriers || r.merge_barriers || r.skip_clamps
-            || r.batch_clamps != 0 || r.skip_hash_passes || r.one_submit
-            || r.no_merge || r.wait_all || r.wait_lists || r.pace != 0.0
-            || !r.skip_shader.is_empty() || r.shaders_b.is_some())
-        {
+        if r.compare {
+            // Compare mode can save an unchanged pass when any experiment or
+            // alternate shader source is active; always reserve its path.
             check_output_path(&capture.join("replay-unchanged.png"))?;
         }
     }
