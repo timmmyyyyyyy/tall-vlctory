@@ -643,7 +643,7 @@ mod staging_alignment_tests {
         assert_eq!(aligned_staging_bytes(1), Some(512));
         assert_eq!(aligned_staging_bytes(512), Some(512));
         assert_eq!(aligned_staging_bytes(u64::MAX), None);
-        assert_eq!(aligned_staging_bytes(u64::MAX - 511), None);
+        assert_eq!(aligned_staging_bytes(u64::MAX - 510), None);
     }
 }
 
@@ -1297,7 +1297,7 @@ mod tests {
         pool.rested(20 + REST);
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
-        assert!(pool.take(BLOCK / 2, 65536, 30, make).is_none());
+        assert!(pool.take(BLOCK + 1, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, |_| None).is_none());
     }
