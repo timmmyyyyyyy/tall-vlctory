@@ -638,6 +638,8 @@ dependencies = [
  "memchr",
  "tempfile",
  "tracing",
+ "windows-sys",
+ "zlib-rs",
  "victory-core",
  "victory-game",
  "victory-hle",
