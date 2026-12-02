@@ -34,6 +34,7 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 
 pub struct Dsp {
     max_streams: u32,
+    max_channels: u32,
     active: Mutex<u32>,
 }
 
@@ -101,6 +102,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     );
     let dsp = Box::new(Dsp {
         max_streams,
+        max_channels,
         active: Mutex::new(0),
     });
     // SAFETY: checked non-null.
@@ -158,6 +160,9 @@ pub extern "system" fn XDspActivate(
     {
         // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
         let dsp = unsafe { &*dsp };
+        if channels > dsp.max_channels {
+            return E_INVALIDARG;
+        }
         let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
         if *active >= dsp.max_streams {
             return E_OUTOFMEMORY;
@@ -254,7 +259,7 @@ mod tests {
                 0x10_0000,
                 24,
                 0x80,
-                1,
+                2,
                 &mut dsp
             ),
             S_OK
@@ -286,6 +291,25 @@ mod tests {
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
+
+        // The connection's maximum channel count applies to every stream.
+        let mut mono_dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                0x80,
+                1,
+                &mut mono_dsp
+            ),
+            S_OK
+        );
+        assert_eq!(
+            XDspActivate(mono_dsp, &desc, &mut status, &mut stream),
+            E_INVALIDARG
+        );
+        assert_eq!(XDspDisconnect(mono_dsp), S_OK);
 
         // Mono streams refuse stereo options; transforms are mono only.
         let bad = StreamDesc {
