@@ -26,6 +26,17 @@ pub struct Record<'a> {
     unpacked_size: usize,
 }
 
+/// Grows the bounded decompression buffer without aborting if the host
+/// cannot satisfy a title-controlled allocation.
+fn grow_zeroed(out: &mut Vec<u8>, len: usize) -> Option<()> {
+    if len < out.len() {
+        return None;
+    }
+    out.try_reserve_exact(len - out.len()).ok()?;
+    out.resize(len, 0);
+    Some(())
+}
+
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
@@ -53,7 +64,7 @@ impl Record<'_> {
                 } else {
                     out.len().saturating_mul(2).min(self.unpacked_size)
                 };
-                out.resize(next_len, 0);
+                grow_zeroed(&mut out, next_len)?;
             }
             let status = state
                 .decompress(
@@ -92,12 +103,17 @@ pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
 
 fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
-        file.get(o..o + 4)
+        let end = o.checked_add(4)?;
+        file.get(o..end)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
     };
     let n = u32_at(at.checked_sub(4)?)?;
-    let unpacked_size = u32_at(at + 8)?;
-    if u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+    let size_at = at.checked_add(8)?;
+    let n_at = at.checked_add(4)?;
+    let packed_at = at.checked_add(12)?;
+    let packed_end = at.checked_add(n)?;
+    let unpacked_size = u32_at(size_at)?;
+    if u32_at(n_at)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
         return None;
     }
     let nul = at.checked_sub(6)?;
@@ -105,7 +121,7 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
         offset: at,
         name: (file[nul] == 0).then(|| name_before(file, nul)).flatten(),
         kind: file[at - 5],
-        packed: file.get(at + 12..at + n)?,
+        packed: file.get(packed_at..packed_end)?,
         unpacked_size,
     })
 }
@@ -174,6 +190,21 @@ mod tests {
         assert!(is_sgd5(&archive));
         assert_eq!(records(&archive).count(), 2);
         assert!(!is_sgd5(&archive[..0x1000]));
+    }
+
+    #[test]
+    fn malformed_marker_offsets_cannot_overflow_record_field_ranges() {
+        assert!(record(&[], usize::MAX - 7).is_none());
+        assert!(record(&[], usize::MAX).is_none());
+    }
+
+    #[test]
+    fn decompression_growth_is_zeroed_and_fails_fallibly() {
+        let mut output = Vec::new();
+        assert_eq!(grow_zeroed(&mut output, 4), Some(()));
+        assert_eq!(output, [0; 4]);
+        assert_eq!(grow_zeroed(&mut output, 2), None);
+        assert_eq!(grow_zeroed(&mut output, usize::MAX), None);
     }
 
     #[test]

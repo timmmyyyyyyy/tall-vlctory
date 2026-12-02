@@ -164,7 +164,7 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         // The same rule as `read_frame`: a length that does not cover its own
         // field is not a frame. A zero length would never move `at`, so a
         // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
             return None;
         }
         at += bits;
@@ -644,6 +644,9 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
+        let samples = self.channels * FRAME_SAMPLES;
+        out.try_reserve(samples)
+            .map_err(|_| Error("cannot allocate XMA decoded samples"))?;
         let mut b = Bits {
             data,
             pos: 0,
@@ -673,13 +676,17 @@ impl Decoder {
 
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
-    pub fn flush(&mut self, out: &mut Vec<i16>) {
+    pub fn flush(&mut self, out: &mut Vec<i16>) -> Result<(), Error> {
+        let samples = self.channels * (FRAME_SAMPLES / 2);
+        out.try_reserve(samples)
+            .map_err(|_| Error("cannot allocate XMA overlap samples"))?;
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
                 out.push(to_i16(self.ch[c].out[i]));
             }
         }
         self.reset();
+        Ok(())
     }
 
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
@@ -1204,6 +1211,24 @@ mod tests {
         assert_eq!(frame.next, None);
     }
 
+    /// The end-of-stream length marker is not a preceding frame when
+    /// locating a later frame in the same packet.
+    #[test]
+    fn an_end_marker_before_the_start_ends_the_search() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        let header = |frames: u32, first: u32| (frames << 26) | (first << 11);
+        put_bits(&mut data, 0, 32, header(2, 0));
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
+        let start = HEADER_BITS + 100;
+        put_bits(&mut data, start, LENGTH_BITS, 100);
+        put_bits(&mut data, PACKET_BITS, 32, header(1, 0));
+        put_bits(&mut data, PACKET_BITS + HEADER_BITS, LENGTH_BITS, 100);
+
+        let frame = read_frame(&data, start).expect("the frame at start is valid");
+        assert_eq!(frame.bits, 100);
+        assert_eq!(frame.next, None);
+    }
+
     /// A frame that crosses a packet where no frame begins (a full
     /// continuation) and ends in another such packet, followed by padding: the
     /// next frame is the first one of the next packet that has frames, not the
@@ -1621,7 +1646,7 @@ mod tests {
                     // A clean stream: every frame is walked.
                     assert_eq!(frames, written, "round {round}");
                 }
-                decoder.flush(&mut pcm);
+                decoder.flush(&mut pcm).unwrap();
                 assert_eq!(pcm.len(), frames * per_frame + per_frame / 2);
             }
         }
@@ -1655,7 +1680,7 @@ mod tests {
                     }
                 }
                 pcm.clear();
-                decoder.flush(&mut pcm);
+                decoder.flush(&mut pcm).unwrap();
                 assert_eq!(pcm.len(), FRAME_SAMPLES / 2 * channels);
             }
         }
