@@ -99,10 +99,11 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         // does for DYNAMIC_BASE images), and the loader then reads callbacks
         // from there. Make that entry a no-op.
         let field_rva = tls.directory_rva + layout::TLS64_ADDRESS_OF_CALLBACKS as u32;
-        for (entry, target) in dir64_relocations(&bytes, &info) {
-            if target == field_rva {
-                write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
-            }
+        // Clear matching entries in place rather than collecting every
+        // relocation into a temporary vector. Repeating the search also
+        // clears duplicate entries in malformed but parseable tables.
+        while let Some(entry) = dir64_relocation_entry(&bytes, &info, field_rva) {
+            write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
         }
     }
 
@@ -133,44 +134,46 @@ fn relocation_target(page_rva: u32, within_page: u16) -> Option<u32> {
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
-fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
+/// The file offset of the first DIR64 relocation targeting `target_rva`.
+/// Scans in place so a single TLS field lookup does not allocate a vector
+/// proportional to the image's entire relocation table.
+fn dir64_relocation_entry(bytes: &[u8], info: &ImageInfo, target_rva: u32) -> Option<usize> {
     const DIR64: u16 = 10;
-    let mut out = Vec::new();
-    let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
-        return out;
-    };
-    let (Some(rva), Some(size)) = (layout::read_u32(bytes, d), layout::read_u32(bytes, d + 4))
-    else {
-        return out;
-    };
-    let Some(start) = info.rva_to_file_offset(rva).filter(|_| size != 0) else {
-        return out;
-    };
-    let (mut at, end) = (start as usize, start as usize + size as usize);
-    while at + 8 <= end {
-        let (Some(page), Some(block)) =
-            (layout::read_u32(bytes, at), layout::read_u32(bytes, at + 4))
-        else {
-            break;
-        };
-        let block = block as usize;
-        if block < 8 || at + block > end {
+    let d = layout::data_directory_offset(bytes, dir::BASERELOC)?;
+    let (rva, size) = (layout::read_u32(bytes, d)?, layout::read_u32(bytes, d + 4)?);
+    if size == 0 {
+        return None;
+    }
+    let start = info.rva_to_file_offset(rva)? as usize;
+    let end = start.checked_add(size as usize)?;
+    let mut at = start;
+    loop {
+        let header_end = at.checked_add(8)?;
+        if header_end > end {
             break;
         }
-        for entry in (at + 8..at + block).step_by(2) {
-            let Some(e) = bytes.get(entry..entry + 2) else {
-                break;
-            };
-            let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64
-                && let Some(target) = relocation_target(page, e & 0xFFF)
+        let page = layout::read_u32(bytes, at)?;
+        let block = layout::read_u32(bytes, at + 4)? as usize;
+        if block < 8 {
+            break;
+        }
+        let block_end = at.checked_add(block)?;
+        if block_end > end {
+            break;
+        }
+        for entry in (header_end..block_end).step_by(2) {
+            let entry_end = entry.checked_add(2)?;
+            let raw = bytes.get(entry..entry_end)?;
+            let raw = u16::from_le_bytes([raw[0], raw[1]]);
+            if raw >> 12 == DIR64
+                && relocation_target(page, raw & 0x0FFF) == Some(target_rva)
             {
-                out.push((entry, target));
+                return Some(entry);
             }
         }
-        at += block;
+        at = block_end;
     }
-    out
+    None
 }
 
 fn write_u16(bytes: &mut [u8], at: usize, v: u16) -> Result<(), PrepareError> {
@@ -229,9 +232,7 @@ mod tests {
             assert_eq!(tls.callbacks_va, 0);
             let field = tls.directory_rva + layout::TLS64_ADDRESS_OF_CALLBACKS as u32;
             assert!(
-                dir64_relocations(&prepared.bytes, &patched)
-                    .iter()
-                    .all(|&(_, target)| target != field),
+                dir64_relocation_entry(&prepared.bytes, &patched, field).is_none(),
                 "the cleared callback pointer must not be relocated"
             );
         }
