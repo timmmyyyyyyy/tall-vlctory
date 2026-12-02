@@ -9289,6 +9289,20 @@ impl<'a> Lower<'a> {
                 };
                 float(self, r)
             }
+            "v_ldexp_f32" => {
+                // DXIL opcode 43 is ldexp(float, int): multiply the value by
+                // the exact integral power of two supplied by the second source.
+                let (value, exponent) = (f(self, 0)?, s(self, 1)?);
+                let r = self.s.op(
+                    c,
+                    "ldexp.f32",
+                    Attr::ReadNone,
+                    self.s.t.f32,
+                    43,
+                    &[value, exponent],
+                );
+                float(self, r)
+            }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 let a = f(self, 0)?;
@@ -13688,6 +13702,20 @@ mod tests {
             0x9282_8281, // s_bfm_b64 s[2:3], 1, 2
             0xBE84_3B83, // s_bitreplicate_b64_b32 s[4:5], 3
             0x9206_8281, // s_bfm_b32 s6, 1, 2
+            S_ENDPGM,
+        ];
+        assert!(lower_wave(&words, vec![], vec![], false).is_ok());
+    }
+
+    #[test]
+    fn v_ldexp_f32_translates_with_its_signed_integer_exponent() {
+        let words = [
+            0x7E00_02FF, // v_mov_b32 v0, 1.0
+            0x3F80_0000,
+            0x7E02_02FF, // v_mov_b32 v1, 2
+            0x0000_0002,
+            0xD762_0002, // v_ldexp_f32 v2, v0, v1
+            0x0002_0300,
             S_ENDPGM,
         ];
         assert!(lower_wave(&words, vec![], vec![], false).is_ok());
