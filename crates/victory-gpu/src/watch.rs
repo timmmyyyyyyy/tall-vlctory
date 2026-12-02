@@ -2600,8 +2600,38 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
 /// notes (run faults-5).
 struct Landed([std::sync::atomic::AtomicPtr<LandedPiece>; Landed::PIECES]);
 
-/// Of 256 MiB: the frame (its low 31 bits and one), 0 for never.
-type LandedPiece = [std::sync::atomic::AtomicU32; Landed::PAGES];
+/// A 256 MiB address piece. Track live stamps so an unmapped piece whose
+/// pages have all been forgotten can return its 256 KiB allocation.
+struct LandedPiece {
+    stamps: [std::sync::atomic::AtomicU32; Landed::PAGES],
+    live: std::sync::atomic::AtomicUsize,
+}
+
+/// Serializes lock-free readers/writers against releasing a sparse piece.
+/// The hot paths hold one shared guard for their whole batch, not per page.
+static LANDED_ACCESS: RwLock<()> = RwLock::new(());
+
+/// Clear stamps in one piece and report whether no live stamp remains.
+/// Callers hold LANDED_ACCESS exclusively, so the count and atomics cannot
+/// race a concurrent note or lookup.
+fn forget_landed_piece(
+    stamps: &[std::sync::atomic::AtomicU32],
+    live: &std::sync::atomic::AtomicUsize,
+    first: usize,
+    last: usize,
+) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    let mut removed = 0usize;
+    for stamp in stamps.get(first.min(stamps.len())..last.min(stamps.len())).into_iter().flatten() {
+        if stamp.swap(0, Relaxed) != 0 {
+            removed += 1;
+        }
+    }
+    if removed != 0 {
+        live.fetch_sub(removed, AcqRel);
+    }
+    live.load(Relaxed) == 0
+}
 
 impl Landed {
     const PAGES: usize = 1 << 16;
@@ -2619,7 +2649,10 @@ impl Landed {
         };
         let mut piece = place.load(Acquire);
         if piece.is_null() {
-            let made: Box<LandedPiece> = Box::new([const { std::sync::atomic::AtomicU32::new(0) }; Landed::PAGES]);
+            let made: Box<LandedPiece> = Box::new(LandedPiece {
+                stamps: [const { std::sync::atomic::AtomicU32::new(0) }; Landed::PAGES],
+                live: std::sync::atomic::AtomicUsize::new(0),
+            });
             let made = Box::into_raw(made);
             piece = match place.compare_exchange(std::ptr::null_mut(), made, AcqRel, Acquire) {
                 Ok(_) => made,
@@ -2630,13 +2663,50 @@ impl Landed {
                 }
             };
         }
-        // SAFETY: a piece, which is never freed.
-        let at = unsafe { &(&*piece)[page % Landed::PAGES] };
+        // SAFETY: LANDED_ACCESS keeps the pointed-to piece alive until this
+        // batch releases its shared guard.
+        let piece = unsafe { &*piece };
+        let at = &piece.stamps[page % Landed::PAGES];
         let stamp = Landed::stamp(frame);
         // (Most are noted several times a frame: no write then.)
-        if at.load(Relaxed) != stamp {
-            at.store(stamp, Relaxed);
+        if at.swap(stamp, Relaxed) == 0 {
+            piece.live.fetch_add(1, Relaxed);
         }
+    }
+
+    /// Forget every note in pages [first, last), freeing sparse 256 MiB
+    /// pieces when their last live page has been removed.
+    fn forget(&self, first: usize, last: usize) -> usize {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if first >= last {
+            return 0;
+        }
+        let first_piece = first / Self::PAGES;
+        let last_piece = (last - 1) / Self::PAGES;
+        let mut removed = 0usize;
+        for piece_index in first_piece..=last_piece {
+            let Some(place) = self.0.get(piece_index) else {
+                break;
+            };
+            let raw = place.load(Acquire);
+            if raw.is_null() {
+                continue;
+            }
+            // SAFETY: caller holds LANDED_ACCESS exclusively.
+            let piece = unsafe { &*raw };
+            let base = piece_index * Self::PAGES;
+            let from = first.saturating_sub(base);
+            let to = last.saturating_sub(base).min(Self::PAGES);
+            let before = piece.live.load(Acquire);
+            let empty = forget_landed_piece(&piece.stamps, &piece.live, from, to);
+            removed = removed.saturating_add(before.saturating_sub(piece.live.load(Acquire)));
+            if empty && place.compare_exchange(raw, std::ptr::null_mut(), AcqRel, Acquire).is_ok() {
+                // SAFETY: the exclusive gate prevents every reader and writer
+                // from retaining a reference to this piece.
+                drop(unsafe { Box::from_raw(raw) });
+            }
+        }
+        removed
     }
 
     /// Whether `page` was noted in a frame from `since` on, up to `now`.
@@ -2644,16 +2714,56 @@ impl Landed {
         let Some(place) = self.0.get(page / Landed::PAGES) else {
             return false;
         };
-        // SAFETY: null, or a piece, which is never freed.
-        let Some(piece) = (unsafe { place.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        let raw = place.load(std::sync::atomic::Ordering::Acquire);
+        if raw.is_null() {
             return false;
-        };
-        let stamp = piece[page % Landed::PAGES].load(std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: LANDED_ACCESS keeps the pointed-to piece alive until this
+        // lookup releases its shared guard.
+        let piece = unsafe { &*raw };
+        let stamp = piece.stamps[page % Landed::PAGES].load(std::sync::atomic::Ordering::Relaxed);
         stamp != 0 && u64::from(Landed::stamp(now).wrapping_sub(stamp) & 0x7fff_ffff) <= now.saturating_sub(since)
     }
 }
 
 static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+
+fn forget_landed_range(at: usize, end: usize) -> usize {
+    if at >= end {
+        return 0;
+    }
+    let first = at / KERNEL_PAGE;
+    let last = end.div_ceil(KERNEL_PAGE);
+    let _exclusive = LANDED_ACCESS.write().unwrap_or_else(|e| e.into_inner());
+    LANDED.forget(first, last)
+}
+
+#[cfg(test)]
+mod landed_reclamation_tests {
+    use super::forget_landed_piece;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
+
+    #[test]
+    fn released_pages_clear_stamps_and_count_only_live_entries() {
+        let stamps = [AtomicU32::new(0), AtomicU32::new(7), AtomicU32::new(9), AtomicU32::new(0)];
+        let live = AtomicUsize::new(2);
+        assert!(!forget_landed_piece(&stamps, &live, 1, 2));
+        assert_eq!(live.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(stamps[1].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(forget_landed_piece(&stamps, &live, 2, 3));
+        assert_eq!(live.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn empty_or_out_of_range_forget_is_safe() {
+        let stamps = [AtomicU32::new(5)];
+        let live = AtomicUsize::new(1);
+        assert!(!forget_landed_piece(&stamps, &live, 1, 0));
+        assert!(forget_landed_piece(&stamps, &live, usize::MAX, usize::MAX));
+        assert_eq!(stamps[0].load(std::sync::atomic::Ordering::Relaxed), 5);
+        assert_eq!(live.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
 
 /// A page's number, spread.
 #[derive(Default)]
@@ -2679,6 +2789,7 @@ impl std::hash::Hasher for PageHash {
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
     {
+        let _landed = LANDED_ACCESS.read().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
         (first..=last).for_each(|page| LANDED.note(page, frame));
@@ -2718,6 +2829,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     // what was put in either.
     let elsewhere: Vec<(usize, Vec<usize>)> = spans.iter().flat_map(|&(at, len)| elsewhere(at, len)).collect();
     {
+        let _landed = LANDED_ACCESS.read().unwrap_or_else(|e| e.into_inner());
         let frame = crate::frame::current();
         for &page in pages {
             LANDED.note(page, frame);
@@ -2783,6 +2895,7 @@ pub(crate) fn block_published(block: usize) -> bool {
 /// Whether shaders' writes went into a page of `[at, at + len)` in the last
 /// `frames` frames.
 pub(crate) fn landed_lately(at: usize, len: usize, frames: u64) -> bool {
+    let _landed = LANDED_ACCESS.read().unwrap_or_else(|e| e.into_inner());
     let now = crate::frame::current();
     (at / 4096..=(at + len.max(1) - 1) / 4096).any(|page| LANDED.since(page, now.saturating_sub(frames), now))
 }
@@ -3771,6 +3884,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     forget_writes(at, len);
+    forget_landed_range(at, at.saturating_add(len));
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3801,6 +3915,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     if end > at {
         forget_writes(at, end - at);
+        forget_landed_range(at, end);
     }
     if len != 0 {
         forget_views(at / BLOCK, end.div_ceil(BLOCK));
