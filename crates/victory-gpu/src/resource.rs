@@ -1340,10 +1340,7 @@ impl Memory {
             (ptr, true)
         };
         #[cfg(not(windows))]
-        let (ptr, low_address) = (
-            NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?,
-            false,
-        );
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
         if info.size >= 32 << 20 {
             tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
