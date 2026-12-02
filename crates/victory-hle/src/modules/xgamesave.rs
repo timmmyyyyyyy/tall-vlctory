@@ -236,17 +236,38 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
 /// An unreadable newer folder (a stray, or a broken manifest) is neither
 /// taken nor removed, and never costs the version below it.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    // Container paths are derived from a hash, but the save root is still
+    // writable local data. Never let a directory symlink/junction redirect
+    // manifest reads, cleanup, or a new-version commit outside that root.
+    let metadata = std::fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("save container is not a real directory: {}", dir.display()),
+        ));
+    }
+
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
+        let path = entry.path();
+        // file_type() does not follow symbolic links, but Windows junctions
+        // and other reparse points can still report directory attributes.
+        // Inspect the entry itself before deleting or traversing it.
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if is_reparse_point(&metadata) {
+            continue;
+        }
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            if metadata.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type()?.is_dir() {
+            if metadata.is_dir() {
                 committed.push(n);
             }
         }
@@ -1716,6 +1737,48 @@ mod tests {
         for stray in ["v01", "v001", "v+1", "v0", "v02"] {
             assert!(slot.join(stray).exists(), "{stray} was removed");
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn current_rejects_linked_container_and_version_directories() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let linked_container = root.path().join("container");
+        if let Err(error) = symlink_dir(outside.path(), &linked_container) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked container fixture: {error}");
+        }
+        assert_eq!(
+            current(&linked_container).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "a container link must not redirect save operations outside the root"
+        );
+
+        let real_container = root.path().join("real-container");
+        std::fs::create_dir(&real_container).unwrap();
+        let external_version = outside.path().join("v1");
+        std::fs::create_dir(&external_version).unwrap();
+        std::fs::write(external_version.join(MANIFEST), manifest("real-container", "", &[])).unwrap();
+        if let Err(error) = symlink_dir(&external_version, real_container.join("v1")) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked version fixture: {error}");
+        }
+        assert!(
+            current(&real_container).is_err(),
+            "a version junction must not cause an external manifest to be loaded"
+        );
     }
 
     #[test]
