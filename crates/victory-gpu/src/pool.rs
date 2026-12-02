@@ -997,11 +997,13 @@ mod tests {
     fn texture_pool_keeps_size_classes_separate_and_accounts_actual_heap_bytes() {
         let mut pool: Pool<u32> = Pool::textures(SPARE);
         let mut sizes = Vec::new();
-        let mut make = |size| { sizes.push(size); Some(size as u32) };
-        let (small, _, _) = pool.take(8 << 20, 65536, 0, &mut make).unwrap();
-        let (medium, _, _) = pool.take(20 << 20, 65536, 0, &mut make).unwrap();
-        let (large, _, _) = pool.take(40 << 20, 65536, 0, &mut make).unwrap();
-        drop(make);
+        let (small, medium, large) = {
+            let mut make = |size| { sizes.push(size); Some(size as u32) };
+            let (small, _, _) = pool.take(8 << 20, 65536, 0, &mut make).unwrap();
+            let (medium, _, _) = pool.take(20 << 20, 65536, 0, &mut make).unwrap();
+            let (large, _, _) = pool.take(40 << 20, 65536, 0, &mut make).unwrap();
+            (small, medium, large)
+        };
         assert_eq!(sizes, [TEXTURE_HEAP_16, TEXTURE_HEAP_32, TEXTURE_HEAP_64]);
         assert_eq!(pool.allocated_bytes(), 112 << 20);
         assert_eq!(pool.blocks[small.block].as_ref().unwrap().size, TEXTURE_HEAP_16);
