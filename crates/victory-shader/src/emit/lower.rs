@@ -14361,6 +14361,7 @@ mod tests {
         // intersection is active; s_cselect consumes that wave-level SCC
         // without directly reading the mask SGPR.
         let words = [
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
             0x8702_6A7E, // s_and_b32 s2, exec_lo, vcc_lo
             0x8503_0001, // s_cselect_b32 s3, s1, s0
             S_ENDPGM,
