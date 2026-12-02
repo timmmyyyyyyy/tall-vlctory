@@ -2151,7 +2151,8 @@ mod tests {
 
     #[test]
     fn factories_reject_null_outputs_before_creating_resources() {
-        let missing = tempfile::tempdir().unwrap().path().join("does-not-exist.bin");
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.bin");
         let path: Vec<u16> = missing.as_os_str().encode_wide().chain([0]).collect();
         assert_eq!(
             open_file(std::ptr::null(), path.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
