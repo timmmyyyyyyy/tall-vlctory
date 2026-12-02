@@ -187,14 +187,14 @@ impl<'a> Lower<'a> {
             }
             _ => unreachable!(),
         };
-        let pair = self.s.m.bin(self.cur, Bin::And, pointer, k6);
-        let is_box = self.s.m.cmp(self.cur, pred::EQ, pair, k4);
-        let (box_block, triangle_block) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(self.cur, Term::CondBr(is_box, box_block, triangle_block));
         // Both box and triangle nodes consume the first 64 bytes. Fetch
         // those 16 dwords once before diverging so mixed waves and triangle
         // leaves do not repeat the non-uniform directory/view lookup.
         let first_all = self.bvh_node_words(at, None, 0, 16);
+        let pair = self.s.m.bin(self.cur, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(self.cur, pred::EQ, pair, k4);
+        let (box_block, triangle_block) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(self.cur, Term::CondBr(is_box, box_block, triangle_block));
         self.cur = box_block;
         let boxes = self.bvh_boxes(at, &first_all, kind, &ray, sort);
         let box_end = self.cur;
