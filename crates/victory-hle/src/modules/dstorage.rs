@@ -1625,7 +1625,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request, source_name: &mut Option<String>) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(
+    request: &'a Request,
+    source_name: &mut Option<String>,
+) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -2161,13 +2164,14 @@ mod tests {
         assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 1);
         drop(file); // the last request reference closes and frees the object
 
+        let memory_source = pattern(16);
         let memory_request = request(
             MEMORY_SOURCE,
             std::ptr::null_mut(),
             16,
-            pattern(16).as_ptr().cast(),
+            memory_source.as_ptr().cast(),
             0,
-            16,
+            memory_source.len(),
         );
         assert!(
             FileRef::for_request(&memory_request).is_none(),
