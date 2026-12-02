@@ -1177,11 +1177,13 @@ pub(crate) struct TextureQueue {
 /// take nothing out of the queue (12 ms a frame of waiting, run city1).
 /// Empty: not known.
 #[derive(Default)]
-pub(crate) struct Queued(Box<[std::sync::atomic::AtomicU64]>);
+pub(crate) struct Queued(Vec<std::sync::atomic::AtomicU64>);
 
 impl Queued {
-    fn new(slots: u32) -> Queued {
-        Queued((0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+    fn new(slots: u32) -> Option<Queued> {
+        Some(Queued(try_filled(slots.div_ceil(64) as usize, || {
+            std::sync::atomic::AtomicU64::new(0)
+        })?))
     }
 
     fn set(&self, slot: u32, there: bool) {
@@ -1847,6 +1849,12 @@ mod fallible_allocation_tests {
     use std::sync::atomic::AtomicU64;
 
     #[test]
+    fn queued_descriptor_bitmap_reservation_is_fallible() {
+        assert!(super::Queued::new(128).is_some());
+        assert!(super::Queued::new(u32::MAX).is_none());
+    }
+
+    #[test]
     fn count_sized_metadata_reservations_fail_without_panicking() {
         assert_eq!(try_filled(4, || 7u8).unwrap(), [7; 4]);
         assert!(try_filled::<u8>(usize::MAX, || 0).is_none());
@@ -2046,7 +2054,7 @@ impl HostHeap {
             || std::sync::atomic::AtomicU32::new(0),
         )?;
         let spanned = Slots::new(total_slots)?;
-        let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
+        let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count })?);
         let page_write_id = NEXT_HEAP_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let h = HostHeap {
             buffer_sweep: Mutex::default(),

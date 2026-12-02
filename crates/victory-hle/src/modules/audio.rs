@@ -332,6 +332,9 @@ const INPUT_INVALID: u32 = 4;
 
 struct Voice {
     decoder: Option<xma::Decoder>,
+    /// Reused for each frame and the final overlap tail; avoids one heap
+    /// allocation per decoded frame on the audio worker.
+    scratch: Vec<i16>,
     pcm: VecDeque<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
@@ -431,6 +434,14 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
+        let mut scratch = Vec::new();
+        if scratch
+            .try_reserve_exact(xma::FRAME_SAMPLES * 2)
+            .is_err()
+        {
+            tracing::warn!(index, "could not allocate XMA frame scratch; voice remains disabled");
+            return;
+        }
         let mut slot = lock(&self.voices[index as usize]);
         context.set_field(2, 26, 6, 0);
         tracing::debug!(
@@ -442,6 +453,7 @@ impl Xma {
         dump_input(index, context);
         *slot = Some(Voice {
             decoder: None,
+            scratch,
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -608,9 +620,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.scratch.clear();
+                decoder.flush(&mut voice.scratch);
+                voice.pcm.extend(voice.scratch.iter().copied());
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -643,9 +655,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.scratch.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -666,7 +678,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -674,9 +686,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.scratch.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(voice.scratch[skip..].iter().copied());
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -995,6 +1007,21 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xma_frame_scratch_reserves_one_maximum_stereo_frame() {
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(xma::FRAME_SAMPLES * 2)
+            .unwrap();
+        assert!(scratch.capacity() >= xma::FRAME_SAMPLES * 2);
+        scratch.resize(xma::FRAME_SAMPLES * 2, 0);
+        scratch.clear();
+        let capacity = scratch.capacity();
+        scratch.resize(xma::FRAME_SAMPLES * 2, 0);
+        assert_eq!(scratch.len(), xma::FRAME_SAMPLES * 2);
+        assert_eq!(scratch.capacity(), capacity);
+    }
 
     #[test]
     fn voice_slot_allocation_is_fallible_for_title_supplied_counts() {
