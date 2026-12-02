@@ -187,7 +187,6 @@ fn end_other_threads(keep: &[u32]) {
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let mut ended = std::collections::HashSet::new();
     loop {
         // SAFETY: a snapshot of every thread, walked with a sized entry.
         let others: Vec<u32> = unsafe {
@@ -227,11 +226,14 @@ fn end_other_threads(keep: &[u32]) {
             }
             ids
         };
-        let new: Vec<u32> = others.into_iter().filter(|id| ended.insert(*id)).collect();
-        if new.is_empty() {
-            break;
-        }
-        for id in new {
+        // Thread IDs are reusable. A title thread can create another
+        // thread while this snapshot is being processed, and Windows may
+        // recycle an ID we already terminated. A process-lifetime seen set
+        // would then skip the new thread on the next snapshot. Wait for
+        // every non-ntdll thread in this snapshot, then take another snapshot
+        // until only our own thread and protected system workers remain.
+        let mut found_title_thread = false;
+        for id in others {
             // SAFETY: a thread of this process, which is exiting. Keep
             // SYNCHRONIZE so we can wait until a queued termination really
             // completes before running any image's process-detach callbacks.
@@ -251,6 +253,7 @@ fn end_other_threads(keep: &[u32]) {
                     continue;
                 }
                 if !starts_in(thread, c"ntdll.dll") {
+                    found_title_thread = true;
                     // TerminateThread only queues termination; it does not
                     // wait for the target to stop executing.
                     if TerminateThread(thread, 0) == 0 {
@@ -268,6 +271,9 @@ fn end_other_threads(keep: &[u32]) {
                 }
                 CloseHandle(thread);
             }
+        }
+        if !found_title_thread {
+            break;
         }
     }
 }
