@@ -119,3 +119,14 @@ The other requested groups remain unported and are not safe whole-file copies: r
 **CI status for the earlier PRESENT change:** GitHub Actions run `46965305420` did execute. The default test, diagnostics test, and Clippy jobs reported failure; the RPF9 change was committed after that run and therefore is not covered by it. The failure logs need inspection before interpreting whether they are pre-existing or caused by the PRESENT change. No test success is claimed.
 
 This is still a partial port, not completion of every selected subsystem. The confirmed results from this pass are: BCPack AVX2 already existed (verified identical), RPF9 reader newly ported, Xbox PRESENT translation previously implemented but awaiting CI failure diagnosis. All remaining listed feature groups are still outstanding.
+
+
+## Follow-up implementation — configurable title constant-ring capacity
+
+The reference's `crates/victory-loader/src/constant_ring.rs` documents the title's 32-page (8 MiB) constant ring and a 1 ms wait when no page is free. The target already had a build-hash-gated 256-byte CBV alignment patch in `crates/victory-loader/src/cbv_align.rs`, but did not expose the reference's independent page-pool sizing control.
+
+**Implemented on `Tall-vlctory-main`:** `VICTORY_TITLE_RING_PAGES=<32..256>` now changes the title's page-count immediate at RVA `0x5c5ff43`. The patch is independent of `VICTORY_CBV_ALIGN`, requires the existing exact executable SHA-256 (`b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93`), verifies the full 19-byte instruction window, changes only the four-byte immediate, flushes the instruction cache, and restores page protection. Invalid values and signature mismatches leave the site untouched. Default behavior is unchanged unless the new environment variable is set. Implementation commits: `5e0d4c12ce94765c5d946dd923b3d48c2b61648c` and `472ce41793f8d1fe888c561fae1b70fcbf9026b8`.
+
+The same review found two existing `native_pso` test fixtures initialized unused stage/program pairs to zero, which is a valid first-entry index and caused the parser to count three stages instead of one. The fixture now initializes all unused pairs to `PIPELINE_NONE` before setting the pixel-shader pair (commit `f81e3baf4b7b6306f2cd99134aa26dd98763b71c`). This corrects the fixture to match the parser's sentinel contract; the change awaits the queued full-suite CI run.
+
+A dedicated Windows CI job, `Format decoder tests`, was added so `cargo test -p victory-formats --locked` runs independently of unrelated application test failures (commit `e4b231772954e6e9cdf12c33ae19f5f87f3de755`). The latest-code CI run is `46967142547` and was queued when this report was updated. The format-only run `46966511303` and subsequent full CI runs are also queued; no final pass is claimed yet.
