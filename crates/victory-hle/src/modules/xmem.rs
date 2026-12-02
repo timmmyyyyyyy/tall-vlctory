@@ -650,8 +650,8 @@ fn forget_holes_in(holes: &mut HashMap<usize, usize>, base: usize, len: usize) {
         holes.clear();
         return;
     };
-    holes.retain(|&at, &size| {
-        at.checked_add(size).is_none_or(|hole_end| hole_end <= base || at >= end)
+    holes.retain(|&at, size| {
+        at.checked_add(*size).is_none_or(|hole_end| hole_end <= base || at >= end)
     });
 }
 
