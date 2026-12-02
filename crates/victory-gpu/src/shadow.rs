@@ -6996,7 +6996,9 @@ mod loose_invalidation_tests {
 
     #[test]
     fn maximum_cell_window_can_overlap_from_one_cell_below() {
-        let start = WINDOW * 3;
+        // The final case checks an eight-window range below `start`, so
+        // keep `start` high enough that the test itself cannot underflow.
+        let start = WINDOW * 8;
         assert!(!loose_range_overlaps((start - WINDOW, WINDOW), start, start + 1));
         assert!(loose_range_overlaps((start - WINDOW, WINDOW + 1), start, start + 1));
         assert!(!loose_range_overlaps((start - WINDOW - 1, WINDOW), start, start + 1));
