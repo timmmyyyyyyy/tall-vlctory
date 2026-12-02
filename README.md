@@ -1,8 +1,8 @@
 # VIctory on RX 9070 XT
 
-An independent fork of [Belobug's VIctory AMD fork](https://github.com/Belobug/VIctory-Belobug-AMD), built on the wider VIctory project. It focuses on improving memory management, allocation efficiency, and other areas of the runtime. Most changes are developed specifically for this fork; selected improvements from other forks are incorporated with attribution.
+A substantial architectural overhaul built from [Belobug's VIctory AMD fork](https://github.com/Belobug/VIctory-Belobug-AMD) and the wider VIctory codebase. This is not a conventional fork that simply adds patches to the existing runtime: its architecture is being reshaped around an offline-first preparation and caching model. Work from other forks is incorporated selectively and credited in the project history and attribution records.
 
-The project is a compatibility shim that runs an Xbox Series S|X title on Windows using game files supplied by the user.
+This project is an **offline-first execution shim** for running an Xbox Series S|X title on Windows from game files supplied by the user. Its intended model is to inspect and recompile or convert as much of the title's content as possible ahead of launch, save the resulting native artifacts, and use those cached results at runtime. A lazy runtime path remains for anything that cannot be prepared in advance; it handles the missing work, stores the result, and makes it reusable on later runs. The aim is to make live translation the exception rather than the normal way the title operates.
 
 ## The goal
 
