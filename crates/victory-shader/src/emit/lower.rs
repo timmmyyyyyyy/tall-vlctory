@@ -4043,6 +4043,7 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
         }
+
         let x = self.x;
         let inst: &Inst = x
             .p
@@ -4050,59 +4051,138 @@ impl<'a> Lower<'a> {
             .iter()
             .flat_map(|b| &b.insts)
             .find(|i| i.writes.iter().any(|w| w.1 == v && matches!(w.0, Reg::S(_))))?;
-        let Fields::Sop { src, .. } = &inst.fields else {
+        let Fields::Sop { dst, src, .. } = &inst.fields else {
             return None;
         };
-        let op = inst.name().strip_prefix("s_")?.strip_suffix("_b32")?;
-        if !matches!(op, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor" | "not" | "mov") {
+        let name = inst.name();
+        let dst_code = match dst {
+            Some(Operand::Scalar { code, .. }) => *code,
+            _ => return None,
+        };
+        let part = if inst.write(Reg::S(dst_code)) == Some(v) {
+            0u8
+        } else if inst.write(Reg::S(dst_code.checked_add(1)?)) == Some(v) {
+            1
+        } else {
             return None;
-        }
-        let mut xs = Vec::with_capacity(2);
-        for o in src {
-            let n = match *o {
-                Operand::Scalar { code, .. } if code != NULL => {
-                    let r = inst.read(Reg::S(code))?;
-                    self.mask_op_on_numbers(r, depth + 1)?
+        };
+        let wide = name.ends_with("_b64");
+        let op = name.strip_prefix("s_")?
+            .strip_suffix(if wide { "_b64" } else { "_b32" })?;
+
+        // A dword of a scalar source. For a 64-bit operation each source
+        // is a pair of SGPRs; inline constants are sign-extended exactly
+        // where the scalar ISA defines them as signed 64-bit values.
+        let source = |l: &mut Self, operand: &Operand, part: u8| -> Option<V> {
+            match *operand {
+                Operand::Scalar { code: NULL, .. } => Some(l.s.m.i32(0)),
+                Operand::Scalar { code, .. } => {
+                    let r = inst.read(Reg::S(code.checked_add(part)?))?;
+                    l.mask_op_on_numbers(r, depth + 1)
                 }
-                Operand::Scalar { .. } => self.s.m.i32(0),
-                Operand::Literal(k) => self.s.m.i32(k),
-                Operand::Const(k) => self.s.m.i32(crate::resource::inline(k)?),
-                _ => return None,
-            };
-            xs.push(n);
-        }
+                Operand::Literal(k) if part == 0 => Some(l.s.m.i32(k)),
+                Operand::Literal(k) if wide && name.ends_with("_i64") => {
+                    Some(l.s.m.i32(if (k as i32) < 0 { u32::MAX } else { 0 }))
+                }
+                Operand::Literal(_) => Some(l.s.m.i32(0)),
+                Operand::Const(k) => {
+                    let low = crate::resource::inline(k)?;
+                    Some(l.s.m.i32(if part == 0 {
+                        low
+                    } else if wide && (128..=208).contains(&k) && (low as i32) < 0 {
+                        u32::MAX
+                    } else {
+                        0
+                    }))
+                }
+                _ => None,
+            }
+        };
         let c = self.cur;
         let ones = self.s.m.i32(u32::MAX);
         let not = |l: &mut Self, a: V| l.s.m.bin(c, Bin::Xor, a, ones);
-        let r = match (op, &xs[..]) {
-            ("mov", &[a]) => a,
-            ("not", &[a]) => not(self, a),
-            ("and", &[a, b]) => self.s.m.bin(c, Bin::And, a, b),
-            ("or", &[a, b]) => self.s.m.bin(c, Bin::Or, a, b),
-            ("xor", &[a, b]) => self.s.m.bin(c, Bin::Xor, a, b),
-            ("andn2", &[a, b]) => {
-                let nb = not(self, b);
-                self.s.m.bin(c, Bin::And, a, nb)
-            }
-            ("orn2", &[a, b]) => {
-                let nb = not(self, b);
-                self.s.m.bin(c, Bin::Or, a, nb)
-            }
-            ("nand", &[a, b]) => {
-                let t = self.s.m.bin(c, Bin::And, a, b);
-                not(self, t)
-            }
-            ("nor", &[a, b]) => {
-                let t = self.s.m.bin(c, Bin::Or, a, b);
-                not(self, t)
-            }
-            ("xnor", &[a, b]) => {
-                let t = self.s.m.bin(c, Bin::Xor, a, b);
-                not(self, t)
-            }
-            _ => return None,
+
+        if matches!(op, "cselect" | "cmov") {
+            let scc = self.get(inst.read(Reg::Scc)?)?;
+            let Val::Bit(cond) = scc else { return None };
+            let set = source(self, src.first()?, part)?;
+            let clear = if op == "cmov" {
+                source(self, dst.as_ref()?, part)?
+            } else {
+                source(self, src.get(1)?, part)?
+            };
+            return Some(self.s.m.select(c, cond, set, clear));
+        }
+
+        let a = source(self, src.first()?, part)?;
+        let b = if matches!(op, "not" | "mov") {
+            None
+        } else {
+            Some(source(self, src.get(1)?, part)?)
         };
-        Some(r)
+        let bitwise = match op {
+            "mov" => return Some(a),
+            "not" => return Some(not(self, a)),
+            "and" => Some(Bin::And),
+            "or" => Some(Bin::Or),
+            "xor" => Some(Bin::Xor),
+            "andn2" => {
+                let b = not(self, b?);
+                return Some(self.s.m.bin(c, Bin::And, a, b));
+            }
+            "orn2" => {
+                let b = not(self, b?);
+                return Some(self.s.m.bin(c, Bin::Or, a, b));
+            }
+            "nand" => {
+                let t = self.s.m.bin(c, Bin::And, a, b?);
+                return Some(not(self, t));
+            }
+            "nor" => {
+                let t = self.s.m.bin(c, Bin::Or, a, b?);
+                return Some(not(self, t));
+            }
+            "xnor" => {
+                let t = self.s.m.bin(c, Bin::Xor, a, b?);
+                return Some(not(self, t));
+            }
+            _ => None,
+        };
+        if let Some(op) = bitwise {
+            return Some(self.s.m.bin(c, op, a, b?));
+        }
+
+        // 64-bit shifts are evaluated as a real i64 operation and then split
+        // back into the dword this SSA value denotes. This avoids treating a
+        // high-half mask as an independent 32-bit value.
+        if wide && matches!(op, "lshl" | "lshr" | "ashr_i") {
+            let lo = source(self, src.first()?, 0)?;
+            let hi = source(self, src.first()?, 1)?;
+            let count = source(self, src.get(1)?, 0)?;
+            let i64t = self.s.m.int(64);
+            self.s.flags |= flags::INT64;
+            let lo = self.s.m.cast(c, Cast::ZExt, lo, i64t);
+            let hi = self.s.m.cast(c, Cast::ZExt, hi, i64t);
+            let k32 = self.s.m.int_const(i64t, 32);
+            let hi = self.s.m.bin(c, Bin::Shl, hi, k32);
+            let pair = self.s.m.bin(c, Bin::Or, lo, hi);
+            let k63 = self.s.m.i32(63);
+            let count = self.s.m.bin(c, Bin::And, count, k63);
+            let count = self.s.m.cast(c, Cast::ZExt, count, i64t);
+            let kind = match op {
+                "lshl" => Bin::Shl,
+                "lshr" => Bin::LShr,
+                _ => Bin::AShr,
+            };
+            let result = self.s.m.bin(c, kind, pair, count);
+            let low = self.s.m.cast(c, Cast::Trunc, result, self.s.t.i32);
+            if part == 0 {
+                return Some(low);
+            }
+            let high = self.s.m.bin(c, Bin::LShr, result, k32);
+            return Some(self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32));
+        }
+        None
     }
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
@@ -4113,6 +4193,15 @@ impl<'a> Lower<'a> {
             Some(&lo) => (lo, true),
             None => (v, false),
         };
+        // Some console shaders deliberately reuse a saved lane-mask SGPR as
+        // ordinary descriptor/constant-buffer data. Evaluate scalar-only
+        // bitwise expressions as numbers before asking for a ballot; this
+        // also handles a high dword of a wave64 mask.
+        if MASK_OPS_ON_NUMBERS.get()
+            && let Some(number) = self.mask_op_on_numbers(v, 0)
+        {
+            return Ok(number);
+        }
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
