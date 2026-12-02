@@ -6864,7 +6864,7 @@ pub(crate) fn forget_loose_range(start: u64, len: u64) {
         return;
     }
 
-    let first = start.saturating_sub(LOOSE_MOST.load(Ordering::Relaxed));
+    let first;
     let mut deferred = false;
     let gone = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -6872,6 +6872,7 @@ pub(crate) fn forget_loose_range(start: u64, len: u64) {
         // an insert that wins the map lock first is removed below; one that
         // follows this pass is rejected by the caller's epoch check.
         LOOSE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        first = start.saturating_sub(LOOSE_MOST.load(Ordering::Relaxed));
         let range = (first, 0)..(end, 0);
         let count = map.range(range.clone()).count();
         let mut keys = Vec::new();
