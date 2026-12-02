@@ -225,18 +225,17 @@ fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
     let mut digits = [0u8; 32];
     let mut n = 0;
     let mut braced = false;
-    loop {
-        let c = match chars.next() {
-            Some(c) => c.into(),
-            None => break,
-        };
+    let mut closed = false;
+    for c in chars {
+        let c = c.into();
         if n == 32 {
             // A closing brace is optional for unbraced text, but required
             // after an opening brace; nothing may follow the final brace.
-            if c != u32::from(b'}') || !braced || chars.next().is_some() {
+            if c != u32::from(b'}') || !braced || closed {
                 return None;
             }
-            return Some(assemble(&digits));
+            closed = true;
+            continue;
         }
         if c == u32::from(b'-') {
             continue;
@@ -254,7 +253,7 @@ fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
         digits[n] = digit as u8;
         n += 1;
     }
-    (n == 32 && !braced).then(|| assemble(&digits))
+    (n == 32 && (!braced || closed)).then(|| assemble(&digits))
 }
 
 fn assemble(digits: &[u8; 32]) -> Guid {
