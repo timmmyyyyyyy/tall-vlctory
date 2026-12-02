@@ -1758,7 +1758,7 @@ mod tests {
             panic!("could not create linked container fixture: {error}");
         }
         assert_eq!(
-            current(&linked_container).unwrap_err().kind(),
+            current(&linked_container).err().unwrap().kind(),
             std::io::ErrorKind::InvalidData,
             "a container link must not redirect save operations outside the root"
         );
