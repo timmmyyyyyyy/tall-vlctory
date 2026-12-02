@@ -39,19 +39,26 @@ impl Source<'_> {
 
 /// The packed records of SGD5 data, and every container stored as is (the
 /// executable keeps some records uncompressed), found by its magic.
-pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
+pub(crate) fn sources(
+    data: &[u8],
+) -> Result<Vec<Source<'_>>, std::collections::TryReserveError> {
     let mut out: Vec<Source<'_>> = Vec::new();
     if sgd5::is_sgd5(data) {
-        out.extend(sgd5::records(data).map(Source::Packed));
+        for record in sgd5::records(data) {
+            out.try_reserve(1)?;
+            out.push(Source::Packed(record));
+        }
     }
-    let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
-        });
-    out.extend(raw);
-    out
+    for offset in memchr::memmem::find_iter(data, b"DXBC") {
+        if Container::parse(&data[offset..]).is_ok() {
+            out.try_reserve(1)?;
+            out.push(Source::Raw {
+                offset,
+                data: &data[offset..],
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -80,7 +87,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     for root in &paths {
         for (path, data) in scan.files(root) {
             let mut found_here = 0;
-            for source in sources(&data) {
+            for source in sources(&data)? {
                 let Some(bytes) = source.bytes() else {
                     eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;

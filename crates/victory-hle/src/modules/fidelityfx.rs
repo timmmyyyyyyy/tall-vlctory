@@ -307,7 +307,7 @@ fn is_fsr_4_1_2(name: &str) -> bool {
         .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// Allocate the two arrays requested by the external SDK without aborting
+/// Allocate the output arrays requested by the external SDK without aborting
 /// the process if its version count is corrupt or too large.
 fn version_query_buffers(count: u64) -> Result<(Vec<*const c_char>, Vec<u64>), String> {
     let count = usize::try_from(count)
