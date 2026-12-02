@@ -145,16 +145,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let trace_name = (walls_trace() != 0).then(|| name.clone());
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, trace_name },
+    );
     if stream_log::on() {
-        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
+        stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
 
@@ -288,6 +290,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Kept only for the optional walls trace; released with the COM file object.
+    trace_name: Option<String>,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -675,10 +679,6 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// The files opened, by the address of our file object, with their paths
-/// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
-
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
     let level = walls_trace();
@@ -686,11 +686,17 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
         return;
     }
     let file = if request.options & MEMORY_SOURCE != 0 {
-        "memory".to_string()
+        "memory"
     } else {
-        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
+        // The title keeps this DirectStorage file object alive until its
+        // requests complete; read_into uses the same object for the file.
+        // Keeping the trace name here couples its lifetime to that owner,
+        // rather than retaining every opened path in a process-wide map.
+        unsafe { &*request.source.cast::<Instance<File>>() }
+            .state
+            .trace_name
+            .as_deref()
+            .unwrap_or("?")
     };
     let hr = match result {
         Ok(()) => 0,
