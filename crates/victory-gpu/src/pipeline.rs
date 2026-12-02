@@ -197,6 +197,12 @@ static SHADER_CACHE_INSERTIONS: std::sync::atomic::AtomicUsize =
 /// the process-wide shader table, including their host-code byte counts.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[cfg(windows)]
+fn shader_cache_bytes() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    KEPT[1].load(Relaxed).saturating_add(KEPT[3].load(Relaxed))
+}
+
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
 /// the library's file (kept whole while the library lives) and what its
@@ -249,7 +255,7 @@ pub(crate) fn trim_unused_shaders() -> [u64; 4] {
     // Run this from the periodic host-memory sweep as well as on insertion:
     // if a title finishes creating pipelines and then drops them, no later
     // shader insertion may arrive to trigger the insertion-side trim.
-    if KEPT[1].load(Relaxed) <= SHADER_CACHE_SOFT_LIMIT_BYTES {
+    if shader_cache_bytes() <= SHADER_CACHE_SOFT_LIMIT_BYTES {
         return [0; 4];
     }
 
@@ -294,7 +300,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
     #[cfg(windows)]
     if created
-        && KEPT[1].load(std::sync::atomic::Ordering::Relaxed) > SHADER_CACHE_SOFT_LIMIT_BYTES
+        && shader_cache_bytes() > SHADER_CACHE_SOFT_LIMIT_BYTES
         && SHADER_CACHE_INSERTIONS
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .is_multiple_of(SHADER_CACHE_TRIM_EVERY_INSERTS)
