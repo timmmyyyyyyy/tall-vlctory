@@ -780,7 +780,7 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
                 (Sym::K(lo), Sym::K(hi)) => {
                     let mut value = u64::from(lo) | (u64::from(hi) << 32);
                     let mut result = 0u64;
-                    let count = if name == "s_wqm_b64" { 16 } else { 16 };
+                    let count = 16;
                     for group in 0..count {
                         let nibble = (value >> (group * 4)) & 0xF;
                         if nibble != 0 {
