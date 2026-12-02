@@ -224,25 +224,31 @@ impl GraphicsState {
         // descriptors unaligned rather than forming aligned references.
         unsafe {
             match tag {
-                0 if self.has_depth && payload.len() >= DEPTH_SIZE => {
+                // A pipeline stream may omit any of these subobjects. In that
+                // case GraphicsState already contains the effective D3D12
+                // default, and a derived record is still allowed to override
+                // that state. Requiring the base stream to have explicitly
+                // supplied the subobject incorrectly rejects valid derived
+                // pipelines (notably depth-state tag 0).
+                0 if payload.len() >= DEPTH_SIZE => {
                     self.depth = payload.as_ptr().cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     // Depth-bounds is a separate extension and remains as
                     // supplied by the base stream.
                     true
                 }
-                1 if self.has_rasterizer && payload.len() >= RASTER_SIZE => {
+                1 if payload.len() >= RASTER_SIZE => {
                     self.rasterizer = payload.as_ptr().cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
                     true
                 }
-                2 if self.has_blend && payload.len() >= BLEND_SIZE => {
+                2 if payload.len() >= BLEND_SIZE => {
                     self.blend = payload.as_ptr().cast::<D3D12_BLEND_DESC>().read_unaligned();
                     true
                 }
-                3 if self.has_sample_mask && payload.len() >= 4 => {
+                3 if payload.len() >= 4 => {
                     self.sample_mask = payload.as_ptr().cast::<u32>().read_unaligned();
                     true
                 }
-                5 if self.has_depth && payload.len() > 0x11 => {
+                5 if payload.len() > 0x11 => {
                     self.depth.StencilReadMask = payload[0x10];
                     self.depth.StencilWriteMask = payload[0x11];
                     true
@@ -1958,21 +1964,12 @@ mod derived_tests {
     use super::*;
 
     #[test]
-    fn derived_patches_apply_only_to_states_present_in_the_base() {
+    fn derived_patches_apply_to_effective_defaults_and_require_complete_payloads() {
         let mut state = GraphicsState::default();
         let mut payload = vec![0u8; 0x148];
 
-        assert!(!state.apply_derived_patch(0, &payload));
-        assert!(!state.apply_derived_patch(1, &payload));
-        assert!(!state.apply_derived_patch(2, &payload));
-        assert!(!state.apply_derived_patch(3, &payload));
-        assert!(!state.apply_derived_patch(5, &payload));
-
-        state.has_depth = true;
-        state.has_rasterizer = true;
-        state.has_blend = true;
-        state.has_sample_mask = true;
-
+        // A stream may omit these subobjects; the effective D3D12 defaults
+        // are still valid base state for a derived-pipeline override.
         let depth = D3D12_DEPTH_STENCIL_DESC {
             StencilReadMask: 0x21,
             StencilWriteMask: 0x43,
@@ -2019,6 +2016,10 @@ mod derived_tests {
         assert_eq!(state.depth.StencilReadMask, 0x65);
         assert_eq!(state.depth.StencilWriteMask, 0x87);
 
+        assert!(!state.apply_derived_patch(0, &payload[..0x33]));
+        assert!(!state.apply_derived_patch(1, &payload[..0x2b]));
+        assert!(!state.apply_derived_patch(2, &payload[..0x147]));
+        assert!(!state.apply_derived_patch(3, &payload[..3]));
+        assert!(!state.apply_derived_patch(5, &payload[..0x11]));
         assert!(!state.apply_derived_patch(4, &payload));
-    }
-}
+    }}
