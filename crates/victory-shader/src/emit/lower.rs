@@ -1527,6 +1527,24 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// Whether size fields read from a null descriptor count it as one texel
+/// and one mip, matching the console's empty descriptor rather than the
+/// host's all-zero null view. Set VICTORY_NULL_VIEW_SIZE=0 to restore the
+/// previous host-null-view behavior.
+fn null_view_size() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NULL_VIEW_SIZE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_VIEW_SIZE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NULL_VIEW_SIZE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -2947,7 +2965,17 @@ impl<'a> Lower<'a> {
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
                     // No wave overlaps this one (see `ordered_section`).
                     None if self.pops_collision(v) => Val::I32(self.s.m.i32(0)),
-                    None => Val::Missing("a hardware SGPR input"),
+                    None => {
+                        if std::env::var_os("VICTORY_SGPR_WHY").is_some() {
+                            eprintln!(
+                                "SGPR-WHY missing=s{n} initialized_sgprs={:?} io_inputs={:?} program_inputs={:?}",
+                                self.x.io.initialized_sgprs,
+                                self.x.io.inputs,
+                                self.x.p.inputs
+                            );
+                        }
+                        Val::Missing("a hardware SGPR input")
+                    }
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
                 Reg::V(_) => match io_inputs.get(&v) {
@@ -7313,12 +7341,24 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             if std::env::var_os("VICTORY_DESC_WHY").is_some() {
+                let registers = (0..count)
+                    .map(|k| {
+                        let reg = Reg::S(code + k as u8);
+                        match inst.write(reg) {
+                            Some(v) => format!("{reg:?}={v:?} value={:?}", self.vals.get(&v)),
+                            None => format!("{reg:?}=<not-written>"),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 eprintln!(
-                    "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
+                    "DESC-WHY {:#x} {} scalar={:?} lane_copied={} fields={:?} outputs=[{}]",
                     inst.machine.offset,
                     inst.name(),
                     address,
-                    self.x.res.lane_copied.contains(&site)
+                    self.x.res.lane_copied.contains(&site),
+                    inst.fields,
+                    registers
                 );
             }
             return Err("a descriptor read only as data");
@@ -7427,7 +7467,18 @@ impl<'a> Lower<'a> {
                     _ => (field(self, 1), field(self, 2)),
                 };
                 let levels = if uav { one } else { field(self, 3) };
-                let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
+                // An empty console descriptor reports one texel and one mip.
+                // A host D3D12 null view reports zero; subtracting one directly
+                // would turn that into 0xffff_ffff and fabricate a huge extent.
+                let floor = null_view_size();
+                let less = |l: &mut Self, x: V| {
+                    let x = if floor && x != one {
+                        l.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[x, one])
+                    } else {
+                        x
+                    };
+                    l.s.m.bin(c, Bin::Sub, x, one)
+                };
                 let (w, height, depth, levels) = (
                     less(self, w),
                     less(self, height),
@@ -13905,6 +13956,15 @@ mod tests {
     mod size_handles;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn null_view_size_matches_the_console_by_default_and_can_be_disabled() {
+        super::TEST_NULL_VIEW_SIZE.set(Some(true));
+        assert!(super::null_view_size());
+        super::TEST_NULL_VIEW_SIZE.set(Some(false));
+        assert!(!super::null_view_size());
+        super::TEST_NULL_VIEW_SIZE.set(None);
+    }
 
     #[test]
     fn ds_nop_does_not_require_an_lds_address_or_allocation() {
