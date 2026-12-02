@@ -1136,10 +1136,24 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
                 break;
             }
-            let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
+            let slice = match from {
+                Some(from) => {
+                    let Some(slice) = physical.slice_at(from) else {
+                        tracing::warn!(
+                            source = format_args!("{from:#x}"),
+                            "page-mapping alias source is not mapped physical memory"
+                        );
+                        // Do not turn an invalid source into an unmap. The
+                        // single-range path preserves the destination on this
+                        // failure, so the batched path must do the same.
+                        return false;
+                    };
+                    Some(slice)
+                }
+                None => None,
+            };
             touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
+            ops.push(Op::new(to, slice));
             at += 1;
         }
         let _changing = victory_gpu::title_memory_remapping();
