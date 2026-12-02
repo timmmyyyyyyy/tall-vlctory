@@ -306,6 +306,10 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
         let mut seen = Vec::new();
         let mut each = Vec::with_capacity(all.len());
         for d in all {
+            #[cfg(windows)]
+            if d.desc.dest != 0 {
+                victory_gpu::raytracing::NATIVE_AS.note_destination(d.desc.dest);
+            }
             // SAFETY: as above.
             let g = unsafe { geometries(&d.desc.inputs) };
             seen.extend(g.iter().filter(|g| g.kind == TRIANGLES).map(|g| (g.vertex_format, g.index_format)));
