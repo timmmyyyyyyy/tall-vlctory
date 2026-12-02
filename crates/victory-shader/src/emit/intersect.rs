@@ -275,6 +275,54 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Reads the second 64 bytes of a 128-byte box node. Most nodes stay
+    /// within one 64 KiB title-memory page, so reuse the first lookup and
+    /// only perform another directory lookup for the boundary-crossing case.
+    fn bvh_second_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
+        let (low, mapped) = match at {
+            NodeAt::Memory { low, mapped, .. } => (low, mapped),
+            NodeAt::Buffer { .. } => {
+                let second = self.bvh_second_half(at);
+                return (self.bvh_node_words(second, None, 0, 12), None);
+            }
+        };
+        if !super::super::bvh_page_reuse() {
+            let second = self.bvh_second_half(at);
+            let mapped = match second {
+                NodeAt::Memory { mapped, .. } => mapped,
+                NodeAt::Buffer { .. } => unreachable!(),
+            };
+            return (self.bvh_node_words(second, None, 0, 12), Some(mapped));
+        }
+        let near = self.bvh_node_words(at, None, 64, 12);
+        let from = self.cur;
+        let (page_mask, boundary) = (self.s.m.i32(0xffff), self.s.m.i32(0x1_0000 - 64));
+        let within = self.s.m.bin(from, Bin::And, low, page_mask);
+        let crosses = self.s.m.cmp(from, pred::IUGE, within, boundary);
+        let (look, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(from, Term::CondBr(crosses, look, join));
+        self.cur = look;
+        let second = self.bvh_second_half(at);
+        let far = self.bvh_node_words(second, None, 0, 12);
+        let far_mapped = match second {
+            NodeAt::Memory { mapped, .. } => mapped,
+            NodeAt::Buffer { .. } => unreachable!(),
+        };
+        let look_end = self.cur;
+        self.s.m.terminate(look_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let words = near.iter().zip(&far).map(|(&n, &f)| {
+            let phi = self.s.m.phi(join, i32t);
+            self.s.m.set_phi(phi, vec![(n, from), (f, look_end)]);
+            phi
+        }).collect();
+        let i1t = self.s.m.type_of(mapped);
+        let there = self.s.m.phi(join, i1t);
+        self.s.m.set_phi(there, vec![(mapped, from), (far_mapped, look_end)]);
+        (words, Some(there))
+    }
+
     /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
     /// (`base` computed, `offset` fixed), read four at a time.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
@@ -351,10 +399,15 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let (second_words, second_mapped) = self.bvh_second_words(at);
+        words.extend(second_words);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
-        // (The look for the second half goes on in another block.)
+        let wide_there = match (at, second_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
+                Some(self.s.m.bin(self.cur, Bin::And, first, last))
+            }
+            _ => None,
+        };
         let wide_block = self.cur;
         self.s.m.terminate(wide_block, Term::Br(join));
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
@@ -383,17 +436,14 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match at {
+            NodeAt::Memory { mapped: first, .. } => {
                 let i1t = self.s.m.type_of(first);
-                let mapped = self.s.m.phi(join, i1t);
-                self.s
-                    .m
-                    .set_phi(mapped, vec![(last, wide_block), (first, half_block)]);
-                let both = self.s.m.bin(join, Bin::And, first, mapped);
+                let both = self.s.m.phi(join, i1t);
+                self.s.m.set_phi(both, vec![(wide_there.unwrap_or(first), wide_block), (first, half_block)]);
                 Some([first, first, both, both])
             }
-            _ => None,
+            NodeAt::Buffer { .. } => None,
         };
         let mut coords = Vec::with_capacity(24);
         for n in 0..24 {
