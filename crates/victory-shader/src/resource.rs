@@ -727,6 +727,11 @@ impl<'a> Tracer<'a> {
                 dynamic: None,
             };
         }
+        // Paths that each add an index to a table in the code and meet before one
+        // load: the join itself is the computed term. Lowering gives every
+        // `s_getpc_b64` its own offset in the code as its value, so the join is the
+        // byte in the code whichever table a path took ([`Self::address`] adds no
+        // base to it).
         if let Some(pc) = self.code_join(v) {
             return Sum {
                 base: Some(pc),
@@ -734,6 +739,14 @@ impl<'a> Tracer<'a> {
                 dynamic: Some(v),
             };
         }
+        // An address computed in VGPRs and taken from the first lane (a
+        // table in the code indexed by a value held per lane, or a table
+        // offset held per lane, the console's waterfall): the sum of what
+        // the lanes hold. Loads at one offset in different loops (each with
+        // its own `v_readfirstlane_b32`) then have one address, which is
+        // what tells lowering that they read one descriptor. With
+        // `read_first_lane` a first-lane read of an index alone stays the
+        // computed term ([`Self::first_lane_offset`]).
         if let Some(lane) = self.first_lane(v) {
             let per_lane = self.sum_inner(self.vorigin(lane), resolve_live);
             return if per_lane.base.is_some() || !self.read_first_lane.get() {
