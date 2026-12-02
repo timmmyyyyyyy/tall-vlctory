@@ -87,10 +87,10 @@ fn slot_bytes(slot: &Slot) -> u64 {
     slot.bounce.as_ref().map_or(0, |bounce| bounce.1)
 }
 
-fn choose_slot(sizes: &[u64], needed: u64) -> Option<usize> {
+fn choose_slot(sizes: impl IntoIterator<Item = u64>, needed: u64) -> Option<usize> {
     let mut fitting: Option<(usize, u64)> = None;
     let mut smallest: Option<(usize, u64)> = None;
-    for (index, &size) in sizes.iter().enumerate() {
+    for (index, size) in sizes.into_iter().enumerate() {
         if smallest.is_none_or(|(_, best)| size < best) {
             smallest = Some((index, size));
         }
@@ -209,8 +209,10 @@ pub(super) unsafe fn send(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     };
-    let sizes: Vec<u64> = q.free.iter().map(slot_bytes).collect();
-    let cached = choose_slot(&sizes, total).map(|index| q.free.swap_remove(index));
+    // Select directly from the bounded cache; materializing a second
+    // vector here allocated on every upload submission for at most 8 slots.
+    let cached = choose_slot(q.free.iter().map(slot_bytes), total)
+        .map(|index| q.free.swap_remove(index));
     let Some(mut slot) = cached.or_else(|| make_slot(&host.device)) else {
         STATS[3].fetch_add(1, Relaxed);
         return None;
@@ -359,12 +361,12 @@ mod tests {
 
     #[test]
     fn copy_queue_reuses_the_smallest_fitting_buffer() {
-        assert_eq!(choose_slot(&[4, 512, 128, 256], 100), Some(2));
+        assert_eq!(choose_slot([4, 512, 128, 256], 100), Some(2));
     }
 
     #[test]
     fn copy_queue_grows_the_largest_cached_slot_when_none_fits() {
-        assert_eq!(choose_slot(&[4, 8, 16], 32), Some(0));
-        assert_eq!(choose_slot(&[], 32), None);
+        assert_eq!(choose_slot([4, 8, 16], 32), Some(0));
+        assert_eq!(choose_slot([], 32), None);
     }
 }
