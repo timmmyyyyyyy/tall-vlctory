@@ -5,7 +5,9 @@
 //! buffers a host copy when a draw reads them (`shadow`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::{Layout, dealloc};
+#[cfg(not(windows))]
+use std::alloc::alloc_zeroed;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
