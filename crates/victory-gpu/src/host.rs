@@ -13379,8 +13379,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // 15 GiB host staging ceiling, isolating that ceiling in this test.
         assert!(super::host_visible_memory_fits(32 * GIB, cap - MIB, MIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(32 * GIB, cap - MIB, MIB + 1, 64 * GIB, false));
-        assert!(super::host_visible_memory_fits(16 * GIB, 0, cap, 64 * GIB, false));
-        assert!(!super::host_visible_memory_fits(16 * GIB, 0, cap + 1, 64 * GIB, false));
+        // Use a generous DXGI budget so this checks the independent
+        // 15 GiB host-side cap rather than the 90%-of-DXGI limit.
+        assert!(super::host_visible_memory_fits(32 * GIB, 0, cap, 64 * GIB, false));
+        assert!(!super::host_visible_memory_fits(32 * GIB, 0, cap + 1, 64 * GIB, false));
         // DXGI's process budget can impose a lower ceiling than our cap.
         assert!(super::host_visible_memory_fits(512 * MIB, 0, 460 * MIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(512 * MIB, 0, 461 * MIB, 64 * GIB, false));
