@@ -24,7 +24,7 @@
 //! A texture shown wrong would be one of two such. Files are never trimmed.
 
 use std::collections::HashMap;
-use std::io::{BufRead as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -246,6 +246,51 @@ fn parse_line(line: &str) -> Option<(Key, Entry)> {
     let blob = u128::from_str_radix(n()?, 16).ok()?;
     let levels = n()?.parse().ok()?;
     Some((Key { shape, level, digest }, Entry { blob, levels }))
+}
+
+/// Read a cache blob only when its on-disk length matches the exact
+/// D3D12 footprint prefix expected by the requesting texture. Cache files
+/// are user-managed data: a corrupt or replaced file must not drive an
+/// unbounded allocation through `std::fs::read`.
+fn read_blob(path: &Path, expected_bytes: u64) -> Option<Vec<u8>> {
+    if expected_bytes == 0 {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() != expected_bytes {
+        return None;
+    }
+    let len = usize::try_from(expected_bytes).ok()?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes).ok()?;
+    // Metadata can change after the size check. Reject growth as well as
+    // truncation rather than returning a partial or oversized cache entry.
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra).ok()? != 0 {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod blob_file_tests {
+    use super::read_blob;
+
+    #[test]
+    fn reads_only_a_blob_with_the_exact_expected_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("texture.lv");
+        std::fs::write(&path, b"valid-prefix").unwrap();
+        assert_eq!(read_blob(&path, 12), Some(b"valid-prefix".to_vec()));
+        assert!(read_blob(&path, 11).is_none(), "a truncated expectation is rejected");
+        assert!(read_blob(&path, 13).is_none(), "a truncated file is rejected");
+
+        std::fs::write(&path, b"valid-prefix plus unexpected data").unwrap();
+        assert!(read_blob(&path, 12).is_none(), "an oversized file is rejected");
+        assert!(read_blob(&path, 0).is_none(), "an empty blob is not a valid texture prefix");
+    }
 }
 
 /// Load only index rows whose blob is present. A stale row must not make
@@ -485,7 +530,12 @@ fn kept(
 /// The larger levels of a texture of `shape` first viewed from `level`,
 /// whose memory from that level on holds `smaller`: levels `0..level` in
 /// the host's layout, if the store has them.
-pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u8>>> {
+pub(crate) fn find(
+    shape: Shape,
+    level: u32,
+    smaller: &[u8],
+    expected_bytes: u64,
+) -> Option<Arc<Vec<u8>>> {
     let store = store()?;
     STATS[2].fetch_add(1, Relaxed);
     let key = Key { shape, level, digest: crate::texture::digest(smaller).0 };
@@ -495,9 +545,11 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
     }
     let kept = store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&entry.blob).cloned();
     let bytes = match kept {
-        Some(bytes) => bytes,
+        Some(bytes) if bytes.len() as u64 == expected_bytes => bytes,
+        Some(_) => return None,
         None => {
-            let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
+            let path = store.folder.join(format!("{:032x}.lv", entry.blob));
+            let bytes = Arc::new(read_blob(&path, expected_bytes)?);
             STATS[4].fetch_add(1, Relaxed);
             cache_blob(&store.kept, &store.kept_bytes, entry.blob, bytes.clone(), KEPT);
             bytes
