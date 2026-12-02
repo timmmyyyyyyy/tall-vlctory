@@ -1224,7 +1224,7 @@ fn port_on() -> bool {
 /// renderer port 1 and is held only for page remapping or physical-page writes.
 static PORT_PAGE_ORDER: Mutex<()> = Mutex::new(());
 
-fn port_page_order() -> Option<MutexGuard<'static, ()>> {
+pub(crate) fn port_page_order() -> Option<MutexGuard<'static, ()>> {
     port_on().then(|| PORT_PAGE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
