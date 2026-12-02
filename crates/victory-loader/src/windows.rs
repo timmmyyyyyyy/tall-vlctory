@@ -283,25 +283,41 @@ impl LoadedImage {
             }
         }
 
+        // Keep both the generated page and its ImportSite records owned
+        // until all IAT writes succeed. A failed VirtualProtect midway
+        // through write_slots must not leak a page that the caller will
+        // abandon with the not-yet-attached image.
+        let mut pending_thunks: Option<(ThunkBlock, Vec<Box<ImportSite>>)> = None;
         if !unresolved.is_empty() {
             let mut block = ThunkBlock::new(unresolved.len())?;
+            let mut sites = Vec::with_capacity(unresolved.len());
             for (slot, dll, symbol) in unresolved {
-                let site: &'static ImportSite = Box::leak(Box::new(ImportSite {
+                let site = Box::new(ImportSite {
                     dll: dll.to_owned(),
                     symbol: symbol.to_string(),
                     policy,
                     calls: AtomicU64::new(0),
-                }));
-                slots.push((slot, block.emit(site)?));
+                });
+                slots.push((slot, block.emit(&site)?));
                 report.missing.push(MissingImport {
                     dll: site.dll.clone(),
                     symbol: site.symbol.clone(),
                 });
+                sites.push(site);
             }
             block.seal()?;
+            pending_thunks = Some((block, sites));
         }
 
         self.write_slots(&slots)?;
+        if let Some((mut block, sites)) = pending_thunks {
+            // The image is still not attached or running here, so the
+            // pointers become callable only after this function returns.
+            block.publish();
+            for site in sites {
+                let _ = Box::leak(site);
+            }
+        }
         tracing::info!(
             hle = report.hle,
             host = report.host,
