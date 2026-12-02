@@ -24,6 +24,43 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+#[cfg(test)]
+mod write_combined_tests {
+    use super::{merge_write_combined, non_wc_ranges, subtract_write_combined};
+
+    #[test]
+    fn adding_ranges_merges_overlaps_and_adjacency() {
+        let mut ranges = Vec::new();
+        merge_write_combined(&mut ranges, 100, 200);
+        merge_write_combined(&mut ranges, 150, 250);
+        merge_write_combined(&mut ranges, 250, 300);
+        assert_eq!(ranges, [(100, 300)]);
+    }
+
+    #[test]
+    fn freeing_a_subrange_preserves_both_sides() {
+        let mut ranges = vec![(100, 300)];
+        subtract_write_combined(&mut ranges, 150, 220);
+        assert_eq!(ranges, [(100, 150), (220, 300)]);
+    }
+
+    #[test]
+    fn non_wc_subranges_subtract_only_large_wc_regions() {
+        let regions = [(120, 180), (300, 500)];
+        assert_eq!(non_wc_ranges(&regions, 100, 400, 100), Some(vec![(100, 300)]));
+    }
+
+    #[test]
+    fn fully_write_combined_ranges_produce_no_copy_back_segments() {
+        assert_eq!(non_wc_ranges(&[(100, 300)], 120, 100, 100), Some(Vec::new()));
+    }
+
+    #[test]
+    fn small_write_combined_regions_are_ignored() {
+        assert_eq!(non_wc_ranges(&[(120, 180)], 100, 100, 100), None);
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -3987,6 +4024,137 @@ impl Shadow {
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
+/// Title memory ranges whose CPU writes are write-combined (the CPU does not
+/// read them). The host maps them cacheably, but shader write-back must not
+/// overwrite them with stale bytes.
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+static ANY_WRITE_COMBINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn merge_write_combined(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && from <= last.1
+        {
+            last.1 = last.1.max(to);
+        } else {
+            merged.push((from, to));
+        }
+    }
+    *ranges = merged;
+}
+
+fn subtract_write_combined(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut remaining = Vec::with_capacity(ranges.len() + 1);
+    for (from, to) in ranges.drain(..) {
+        if to <= start || from >= end {
+            remaining.push((from, to));
+        } else {
+            if from < start {
+                remaining.push((from, start));
+            }
+            if to > end {
+                remaining.push((end, to));
+            }
+        }
+    }
+    *ranges = remaining;
+}
+
+/// The title asked for [at, at + len) as write-combined (protection bit 0x400).
+/// Credit: hardly-relevant / ProjectLeonida/mandy f85d1790a + 51fbf718,
+/// GPL-3.0-or-later.
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if start >= end {
+        return;
+    }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    merge_write_combined(&mut all, start, end);
+    ANY_WRITE_COMBINED.store(!all.is_empty(), Ordering::Relaxed);
+}
+
+/// The title stopped using write-combined protection for [at, at + len).
+pub fn write_combined_freed(at: usize, len: usize) {
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if start >= end {
+        return;
+    }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    subtract_write_combined(&mut all, start, end);
+    ANY_WRITE_COMBINED.store(!all.is_empty(), Ordering::Relaxed);
+}
+
+/// Non-write-combined pieces of a requested range. None means no qualifying
+/// write-combined overlap; Some(empty) means the entire range is write-combined.
+fn non_wc_ranges(
+    ranges: &[(u64, u64)],
+    start: u64,
+    len: u64,
+    min_region_bytes: u64,
+) -> Option<Vec<(u64, u64)>> {
+    let end = start.saturating_add(len);
+    if len == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cursor = start;
+    let mut overlapped = false;
+    for &(from, to) in ranges {
+        if from >= end {
+            break;
+        }
+        if to <= start || to.saturating_sub(from) < min_region_bytes {
+            continue;
+        }
+        let clipped_from = from.max(start);
+        let clipped_to = to.min(end);
+        if clipped_from > cursor {
+            out.push((cursor, clipped_from));
+        }
+        cursor = cursor.max(clipped_to);
+        overlapped = true;
+        if cursor >= end {
+            break;
+        }
+    }
+    if !overlapped {
+        return None;
+    }
+    if cursor < end {
+        out.push((cursor, end));
+    }
+    Some(out)
+}
+
+/// Whether mixed card-backed copies subtract large write-combined regions
+/// from shader write-back (VICTORY_WC_SUBRANGE_NO_BACK=1; off by default).
+fn wc_subrange_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::hwrt::requested()
+            && std::env::var_os("VICTORY_WC_SUBRANGE_NO_BACK").is_some_and(|v| v == "1")
+    })
+}
+
+fn non_wc_subranges(start: u64, len: u64, min_region_bytes: u64) -> Option<Vec<(u64, u64)>> {
+    if !ANY_WRITE_COMBINED.load(Ordering::Relaxed) || len == 0 {
+        return None;
+    }
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    non_wc_ranges(&all, start, len, min_region_bytes)
+}
+
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
@@ -3996,8 +4164,27 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        if len == 0 {
+            return;
+        }
+        self.written.store(true, Ordering::Relaxed);
+        // A discrete card copy may contain a large write-combined subrange.
+        // The CPU must not read that region, so copying the host shadow back
+        // would overwrite the title's newer bytes with stale data.
+        const MIN_WC_REGION: u64 = 1 << 20;
+        if wc_subrange_no_back()
+            && (self.card.is_some() || (self.mapped && !self.window))
+            && self.len >= MIN_WC_REGION
+            && let Some(ranges) = non_wc_subranges(address, len, MIN_WC_REGION)
+        {
+            for (from, to) in ranges {
+                if from < to {
+                    list.defer_gpu_write(self, from as usize, (to - from) as usize);
+                }
+            }
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
