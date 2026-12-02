@@ -88,15 +88,12 @@ fn modrm_len(b: &[u8]) -> Option<usize> {
 pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
     let mut i = 0;
     // `rep`: the last of F2 / F3, which decides between them (and over 66) for SSE4a
-    let (mut p66, mut pf3, mut rep, mut rex) = (false, false, 0u8, 0u8);
+    let (mut p66, mut rep, mut rex) = (false, 0u8, 0u8);
     while let Some(&b) = code.get(i) {
         match b {
             0x66 => p66 = true,
             0xF2 => rep = 0xF2,
-            0xF3 => {
-                pf3 = true;
-                rep = 0xF3;
-            }
+            0xF3 => rep = 0xF3,
             0x2E | 0x3E | 0x26 | 0x36 | 0x64 | 0x65 | 0x67 => {}
             // REX counts only right before the opcode: one before a legacy prefix is ignored
             0x40..=0x4F => {
@@ -154,7 +151,7 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
         // 66 0F AE /6 with a memory operand (without 66 it is xsaveopt)
         (0xAE, Some(m)) if p66 && (m >> 3) & 7 == 6 && m >> 6 != 3 => Some((ConsoleOnly::Clwb, i + 2 + modrm_len(&code[i + 2..])?)),
         // F3 0F C7 /7 with a register operand
-        (0xC7, Some(m)) if pf3 && (m >> 3) & 7 == 7 && m >> 6 == 3 => Some((ConsoleOnly::Rdpid((m & 7) | (rex & 1) << 3), i + 3)),
+        (0xC7, Some(m)) if rep == 0xF3 && (m >> 3) & 7 == 7 && m >> 6 == 3 => Some((ConsoleOnly::Rdpid((m & 7) | (rex & 1) << 3), i + 3)),
         _ => None,
     }
 }
@@ -203,9 +200,12 @@ mod tests {
         assert_eq!(decode(&[0x66, 0x0F, 0xAE, 0x74, 0x24, 0x08]), Some((ConsoleOnly::Clwb, 6)));
         assert_eq!(decode(&[0x66, 0x0F, 0xAE, 0x35, 1, 2, 3, 4]), Some((ConsoleOnly::Clwb, 8)));
         assert_eq!(decode(&[0x66, 0x41, 0x0F, 0xAE, 0x30]), Some((ConsoleOnly::Clwb, 5)));
-        // rdpid rax; rdpid r9
+        // rdpid rax; rdpid r9. As with SSE4a, the last F2/F3 prefix
+        // decides which instruction encoding is present.
         assert_eq!(decode(&[0xF3, 0x0F, 0xC7, 0xF8]), Some((ConsoleOnly::Rdpid(0), 4)));
         assert_eq!(decode(&[0xF3, 0x41, 0x0F, 0xC7, 0xF9]), Some((ConsoleOnly::Rdpid(9), 5)));
+        assert_eq!(decode(&[0xF3, 0xF2, 0x0F, 0xC7, 0xF8]), None);
+        assert_eq!(decode(&[0xF2, 0xF3, 0x0F, 0xC7, 0xF8]), Some((ConsoleOnly::Rdpid(0), 5)));
         // not console-only: clflushopt (/7), xsaveopt (no 66), a plain mov, truncated bytes
         // SSE4a, as a retail game has it (#216: insertq xmm0, xmm1 with length / index bytes)
         assert_eq!(decode(&[0xF2, 0x0F, 0x78, 0xC1, 0x08, 0x10]), Some((ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 8, idx: 16 }, 6)));
