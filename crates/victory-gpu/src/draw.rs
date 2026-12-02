@@ -1565,6 +1565,26 @@ impl State {
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
+    /// The bound shader-visible view heap holding both descriptor handles.
+    /// The console ABI returns the same title address for CPU and GPU starts;
+    /// both handles must resolve to the same slot in the same bound view heap.
+    pub(crate) fn descriptor_heap_for_handles(
+        &self,
+        gpu_handle: u64,
+        cpu_handle: u64,
+    ) -> Option<(&'static crate::descriptor::Heap, u32)> {
+        self.heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .filter(|heap| !heap.samplers())
+            .find_map(|heap| {
+                let gpu_index = heap.index(gpu_handle)?;
+                let cpu_index = heap.index(cpu_handle)?;
+                (gpu_index == cpu_index).then_some((heap, gpu_index))
+            })
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
