@@ -241,12 +241,20 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
         }
         let listed = super::library::folder()
             .and_then(|dir| {
-                let file = std::fs::File::open(dir.join(super::known::WARM_BAD_FILE)).ok()?;
+                let mut file = std::fs::File::open(dir.join(super::known::WARM_BAD_FILE)).ok()?;
                 let size = file.metadata().ok()?.len();
+                let start = size.saturating_sub(MAX_BAD_LIST_BYTES);
+                std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).ok()?;
                 let mut reader = std::io::Read::take(file, MAX_BAD_LIST_BYTES);
                 let mut listed = String::new();
                 std::io::Read::read_to_string(&mut reader, &mut listed).ok()?;
-                if size > MAX_BAD_LIST_BYTES || reader.limit() == 0 {
+                if start != 0 {
+                    // The file is append-only. Discard the first partial line
+                    // from the bounded tail so the newest complete records win.
+                    let first_complete = listed.find('\n').map_or(listed.len(), |at| at + 1);
+                    listed.drain(..first_complete);
+                }
+                if reader.limit() == 0 {
                     let complete = listed.rfind('\n').map_or(0, |at| at + 1);
                     listed.truncate(complete);
                 }
