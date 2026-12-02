@@ -132,17 +132,29 @@ name, PCI vendor and device IDs, and dedicated VRAM. Set
 name to select it explicitly. With the launcher, pass
 `-More @{VICTORY_D3D12_ADAPTER='NVIDIA'}`.
 
-Before the first run, ahead of time (both can be stopped and go on later):
+Before launching, run the unified preparation command once:
 
 ```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
+target\diag\victory.exe prepare
 ```
 
-At runtime, the native graphics-pipeline cache path also builds a local source
-shader catalog from your own `shaders.rpf` under the configured cache directory.
-It is used to resolve Xbox graphics PSOs by their embedded shader HASH records;
-no game shader files are stored in this repository. See
+`prepare` performs the offline work in one pass: translates every supported
+shader into the persistent shader cache, pre-decodes supported XMA2 audio into
+the persistent audio cache, builds the native graphics shader source catalog,
+and warms pipelines recorded by earlier runs. Pass game/title directories
+explicitly when they are not set in `victory.toml`; `--jobs N` controls worker
+parallelism. The command is safe to rerun: existing content-addressed
+translations and completed pipeline work are reused. It may take a while on
+the first run, but you do not need to invoke the individual preparation
+commands one by one.
+
+`prepare` cannot pre-translate assets the current scanners or translators do
+not recognize, nor pipelines the title has never recorded. Those remain
+available through the runtime's lazy fallback paths. Run the title once with
+pipeline recording enabled before expecting `warm --used` to have a list of
+pipelines to prebuild. The native graphics source catalog is generated from
+your own `shaders.rpf` under the configured cache directory; no game shader
+files are stored in this repository. See
 [docs/graphics-pso-native.md](docs/graphics-pso-native.md). An explicit
 `VICTORY_NATIVE_SHADER_INDEX` can override the generated catalog.
 
