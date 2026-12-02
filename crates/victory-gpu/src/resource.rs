@@ -791,9 +791,13 @@ impl PlacedFootprint {
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
-        let lines = u64::from(self.height).div_ceil(block) * u64::from(self.depth);
-        let last = u64::from(self.width).div_ceil(block) * element;
-        Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
+        let lines = u64::from(self.height)
+            .div_ceil(block)
+            .checked_mul(u64::from(self.depth))?;
+        let last = u64::from(self.width).div_ceil(block).checked_mul(element)?;
+        u64::from(self.row_pitch)
+            .checked_mul(lines.saturating_sub(1))?
+            .checked_add(last)
     }
 
     /// For a read back through a host buffer: this footprint at offset 0
@@ -802,15 +806,19 @@ impl PlacedFootprint {
     /// rows, and the title's own pitch.
     pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
         let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
-        let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
+        let lines = u64::from(self.height)
+            .div_ceil(block)
+            .checked_mul(u64::from(self.depth))?
+            .max(1);
+        let row = u64::from(self.width).div_ceil(block).checked_mul(element)?;
+        let pitch = row.max(1).checked_next_multiple_of(256)?;
+        let bytes = pitch.checked_mul(lines)?;
         let host = PlacedFootprint {
             offset: 0,
             row_pitch: u32::try_from(pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        Some((host, [bytes, row, lines, u64::from(self.row_pitch)]))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -828,13 +836,14 @@ const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
 fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u64)> {
     const PITCH: u64 = 256;
     if desc.dimension == BUFFER {
+        let pitch = desc.width.checked_next_multiple_of(PITCH)?;
         let footprint = PlacedFootprint {
             offset: 0,
             format: 0,
             width: u32::try_from(desc.width).ok()?,
             height: 1,
             depth: 1,
-            row_pitch: u32::try_from(desc.width.next_multiple_of(PITCH)).ok()?,
+            row_pitch: u32::try_from(pitch).ok()?,
         };
         return (index == 0).then_some((footprint, 1, desc.width));
     }
@@ -856,23 +865,24 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
         _ => return None,
     };
     let (element, block) = element(format)?;
-    let width = (desc.width >> mip).max(1).next_multiple_of(block);
+    let width = (desc.width >> mip).max(1).checked_next_multiple_of(block)?;
     let height = (u64::from(desc.height) >> mip)
         .max(1)
-        .next_multiple_of(block);
+        .checked_next_multiple_of(block)?;
     let depth = if desc.dimension == TEXTURE_3D {
         (u32::from(desc.depth_or_array_size) >> mip).max(1)
     } else {
         1
     };
-    let row_size = width / block * element;
+    let row_size = (width / block).checked_mul(element)?;
+    let row_pitch = row_size.checked_next_multiple_of(pitch_alignment)?;
     let footprint = PlacedFootprint {
         offset: 0,
         format,
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
         depth,
-        row_pitch: u32::try_from(row_size.next_multiple_of(pitch_alignment)).ok()?,
+        row_pitch: u32::try_from(row_pitch).ok()?,
     };
     Some((footprint, u32::try_from(height / block).ok()?, row_size))
 }
@@ -4409,6 +4419,27 @@ mod tests {
         assert_eq!(layouts, [NO_FOOTPRINT; 2]);
         assert_eq!(rows, [u32::MAX; 2]);
         assert_eq!(sizes, [u64::MAX; 2]);
+        assert_eq!(total, u64::MAX);
+    }
+
+    #[test]
+    fn subresource_footprints_reject_row_pitch_overflow() {
+        let mut layouts = [NO_FOOTPRINT; 1];
+        let (mut rows, mut sizes, mut total) = ([0], [0], 0);
+        copyable_footprints(
+            std::ptr::null(),
+            &buffer(u64::MAX),
+            0,
+            1,
+            0,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            &mut total,
+        );
+        assert_eq!(layouts[0], NO_FOOTPRINT);
+        assert_eq!(rows[0], u32::MAX);
+        assert_eq!(sizes[0], u64::MAX);
         assert_eq!(total, u64::MAX);
     }
 
