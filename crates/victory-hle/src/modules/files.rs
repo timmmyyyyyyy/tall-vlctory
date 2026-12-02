@@ -102,6 +102,16 @@ fn root_wide(root: &Path) -> Vec<u16> {
 
 const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
 const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+const VERBATIM_UNC: [u16; 8] = [
+    b'\\' as u16,
+    b'\\' as u16,
+    b'?' as u16,
+    b'\\' as u16,
+    b'U' as u16,
+    b'N' as u16,
+    b'C' as u16,
+    b'\\' as u16,
+];
 
 /// Host paths from this length on take the `\\?\` form, which lifts the
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
@@ -160,25 +170,26 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return Some(out);
-    }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
+    // Normalize every mounted-drive path, not just extended-length paths.
+    // Otherwise a short `X:\\..\\outside` path is handed to Win32 as
+    // `root\\..\\outside`, allowing it to escape the virtual drive.
+    let long = prefix.is_empty() && root.len().saturating_add(tail.len()) >= LONG;
+    let mut out = verbatim(root, tail);
+    if prefix.is_empty() && !long && !root.starts_with(&VERBATIM) {
+        // `verbatim` adds `\\?\\` for normalization. Remove that prefix
+        // again for short ordinary paths, preserving UNC roots as `\\\\server`.
+        if out.starts_with(&VERBATIM_UNC) {
+            let mut normal = vec![b'\\' as u16; 2];
+            normal.extend_from_slice(&out[VERBATIM_UNC.len()..]);
+            out = normal;
+        } else if out.starts_with(&VERBATIM) {
+            out.drain(..VERBATIM.len());
         }
-    }));
+        // A configured drive root can itself be a volume root.
+        if out.last() == Some(&(b':' as u16)) {
+            out.push(b'\\' as u16);
+        }
+    }
     out.push(0);
     Some(out)
 }
@@ -837,6 +848,16 @@ mod tests {
         assert_eq!(
             tr(format!("{letter}:/a/b.txt")),
             Some(format!("{root}/a/b.txt"))
+        );
+        // Dot segments are resolved inside the virtual root for short paths
+        // too; a title cannot climb into the host folder's parent.
+        assert_eq!(
+            tr(format!(r"{letter}:\one\..\..\outside.txt")),
+            Some(format!(r"{root}\outside.txt"))
+        );
+        assert_eq!(
+            tr(format!(r"{letter}:..\..\outside.txt")),
+            Some(format!(r"{root}\outside.txt"))
         );
         let lower = letter.to_ascii_lowercase();
         assert_eq!(tr(format!("{lower}:\\a")), Some(format!("{root}\\a")));
