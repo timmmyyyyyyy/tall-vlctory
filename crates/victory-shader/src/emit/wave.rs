@@ -697,13 +697,16 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
         "s_bfe_u32" | "s_bfe_i32" => match (a, b) {
             (Sym::K(data), Sym::K(control)) => {
                 let offset = control & 31;
-                let width = (control >> 16) & 0x7F;
+                // RDNA2 stops a field at bit 31 when offset + width
+                // exceeds 32; signed extraction extends from the last bit
+                // that actually exists in the source dword.
+                let width = ((control >> 16) & 0x7F).min(32 - offset);
                 let result = if width == 0 {
                     0
                 } else {
-                    let field = (data >> offset) & if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                    let field = (data >> offset) & if width == 32 { u32::MAX } else { (1u32 << width) - 1 };
                     if name == "s_bfe_i32" && width < 32 && field & (1u32 << (width - 1)) != 0 {
-                        (field | (!0u32 << width)) as u32
+                        field | (!0u32 << width)
                     } else {
                         field
                     }
@@ -720,11 +723,11 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
             match (low, high, scalar_operand(inst, control, 0, false, uni)) {
                 (Sym::K(lo), Sym::K(hi), Sym::K(c)) => {
                     let offset = c & 63;
-                    let width = (c >> 16) & 0x7F;
+                    let width = ((c >> 16) & 0x7F).min(64 - offset);
                     let data = u64::from(lo) | (u64::from(hi) << 32);
                     let field = if width == 0 {
                         0
-                    } else if width >= 64 {
+                    } else if width == 64 {
                         data >> offset
                     } else {
                         (data >> offset) & ((1u64 << width) - 1)
@@ -793,6 +796,106 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
                 Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
             }
             _ => Sym::Unknown,
+        }
+        "s_mul_i32" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => Sym::K(((x as i32).wrapping_mul(y as i32)) as u32),
+            _ => Sym::Unknown,
+        },
+        "s_mul_hi_u32" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => Sym::K(((u64::from(x) * u64::from(y)) >> 32) as u32),
+            _ => Sym::Unknown,
+        },
+        "s_mul_hi_i32" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => Sym::K((((x as i32 as i64) * (y as i32 as i64)) >> 32) as u32),
+            _ => Sym::Unknown,
+        },
+        "s_pack_ll_b32_b16" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => Sym::K(((y & 0xFFFF) << 16) | (x & 0xFFFF)),
+            _ => Sym::Unknown,
+        },
+        "s_pack_lh_b32_b16" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => Sym::K((y & 0xFFFF_0000) | (x & 0xFFFF)),
+            _ => Sym::Unknown,
+        },
+        "s_pack_hh_b32_b16" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => Sym::K((y & 0xFFFF_0000) | ((x >> 16) & 0xFFFF)),
+            _ => Sym::Unknown,
+        },
+        "s_movk_i32" => imm.map(|k| Sym::K(i32::from(k as i16) as u32)).unwrap_or(Sym::Unknown),
+        "s_mulk_i32" => match (dst.as_ref().map(|d| scalar_operand(inst, d, 0, false, uni)), imm) {
+            (Some(Sym::K(x)), Some(k)) => Sym::K(((x as i32).wrapping_mul(i32::from(k as i16))) as u32),
+            _ => Sym::Unknown,
+        },
+        "s_cmovk_i32" => {
+            let Some(scc) = inst.read(Reg::Scc) else { return Sym::Unknown };
+            let Some(k) = imm else { return Sym::Unknown };
+            match uni.get(&scc).copied().unwrap_or(Sym::Unknown) {
+                Sym::K(flag) if flag != 0 => Sym::K(i32::from(k as i16) as u32),
+                Sym::K(_) => dst.as_ref().map(|d| scalar_operand(inst, d, 0, false, uni)).unwrap_or(Sym::Unknown),
+                _ => Sym::Unknown,
+            }
+        }
+        "s_sext_i32_i8" | "s_sext_i32_i16" => match a {
+            Sym::K(value) => {
+                let signed = if name == "s_sext_i32_i8" {
+                    (value as u8 as i8) as i32
+                } else {
+                    (value as u16 as i16) as i32
+                };
+                Sym::K(signed as u32)
+            }
+            _ => Sym::Unknown,
+        },
+        "s_bitset0_b64" | "s_bitset1_b64" => {
+            let Some(dst) = dst.as_ref() else { return Sym::Unknown };
+            let (lo, hi) = (
+                scalar_operand(inst, dst, 0, true, uni),
+                scalar_operand(inst, dst, 1, true, uni),
+            );
+            match (lo, hi, a) {
+                (Sym::K(lo), Sym::K(hi), Sym::K(bit)) => {
+                    let value = u64::from(lo) | (u64::from(hi) << 32);
+                    let mask = 1u64 << (bit & 63);
+                    let result = if name == "s_bitset1_b64" { value | mask } else { value & !mask };
+                    Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        "s_flbit_i32_b32" => match a {
+            Sym::K(0) => Sym::K(u32::MAX),
+            Sym::K(value) => Sym::K(value.leading_zeros()),
+            _ => Sym::Unknown,
+        },
+        "s_flbit_i32" => match a {
+            Sym::K(value) => {
+                let sign = value >> 31;
+                let bits = if sign != 0 { !value } else { value };
+                Sym::K(if bits == 0 { u32::MAX } else { bits.leading_zeros() })
+            }
+            _ => Sym::Unknown,
+        },
+        "s_flbit_i32_b64" | "s_flbit_i32_i64" => {
+            let Some(source) = src.first() else { return Sym::Unknown };
+            match (
+                scalar_operand(inst, source, 0, true, uni),
+                scalar_operand(inst, source, 1, true, uni),
+            ) {
+                (Sym::K(lo), Sym::K(hi)) => {
+                    let value = u64::from(lo) | (u64::from(hi) << 32);
+                    let result = if name == "s_flbit_i32_i64" {
+                        let sign = value >> 63;
+                        let bits = if sign != 0 { !value } else { value };
+                        if bits == 0 { u32::MAX } else { bits.leading_zeros() }
+                    } else if value == 0 {
+                        u32::MAX
+                    } else {
+                        value.leading_zeros()
+                    };
+                    Sym::K(result)
+                }
+                _ => Sym::Unknown,
+            }
         }
         _ => Sym::Unknown,
     }
