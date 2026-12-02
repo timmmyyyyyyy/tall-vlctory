@@ -128,6 +128,8 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// GPU address used to remove this heap from the diagnostic range registry.
+    gpu: u64,
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -1861,6 +1863,12 @@ mod mirror_later_tests {
 
 impl Drop for HostHeap {
     fn drop(&mut self) {
+        // GPU_RANGES is used by device-removed diagnostics. Descriptor heaps
+        // are recreated as title heaps come and go, so discard expired ranges.
+        GPU_RANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&(start, _, _, _)| start != self.gpu);
         if self.page_writes_kept.load(std::sync::atomic::Ordering::Acquire) {
             PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.page_write_id);
         }
@@ -1984,6 +1992,7 @@ impl HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
+            gpu,
             cpu,
             step,
             count,
