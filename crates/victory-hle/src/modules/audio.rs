@@ -1067,8 +1067,10 @@ mod tests {
 
         state.post(COMMAND_COMPLETED, &data);
         let message = state.messages.pop_front().unwrap();
-        assert_eq!(message.dropped, 4);
-        assert_eq!(&message.data[..data.len()], &data);
+        let dropped = message.dropped;
+        let message_data = message.data;
+        assert_eq!(dropped, 4);
+        assert_eq!(&message_data[..data.len()], &data);
         assert_eq!(state.dropped, 0);
     }
 
