@@ -170,14 +170,28 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: OwnedTask) {
+    /// Publishes a callback to this port without invoking an immediate
+    /// callback. Callers that coordinate with queue termination use this
+    /// while holding the queue's admission lock, then run the returned task
+    /// after releasing that lock so immediate callbacks can submit recursively.
+    fn enqueue(&self, task: OwnedTask) -> Option<OwnedTask> {
         match self.mode {
-            Mode::Immediate => task.run(),
-            Mode::ThreadPool => POOL.submit(task),
+            Mode::Immediate => Some(task),
+            Mode::ThreadPool => {
+                POOL.submit(task);
+                None
+            }
             Mode::Manual | Mode::Serialized => {
                 lock(&self.tasks).push_back(task);
                 self.ready.notify_one();
+                None
             }
+        }
+    }
+
+    fn submit(&self, task: OwnedTask) {
+        if let Some(task) = self.enqueue(task) {
+            task.run();
         }
     }
 
@@ -315,57 +329,67 @@ impl Queue {
             return E_INVALIDARG;
         }
 
-        let owned = {
+        // Acceptance and publication are one transaction with respect to
+        // termination. Otherwise termination can drain the ports after the
+        // activity lease is added but before the task reaches its port,
+        // allowing a callback to escape cancellation.
+        let (delayed_id, immediate) = {
             let _admission = lock(&self.admission);
             if self.terminated.load(Ordering::Acquire) {
                 return E_ABORT;
             }
             self.activity.add();
-            OwnedTask {
+            let owned = OwnedTask {
                 owner: self.id,
                 task,
                 canceled: false,
                 activity: Some(self.activity.clone()),
+            };
+            if delay_ms == 0 {
+                (None, self.ports[port as usize].enqueue(owned))
+            } else {
+                let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
+                lock(&self.delayed).insert(id, (port, owned));
+                (Some(id), None)
             }
         };
 
+        if let Some(task) = immediate {
+            task.run();
+        }
         if delay_ms == 0 {
-            // The admission lock is released before a callback can run:
-            // immediate callbacks may recursively submit to this queue.
-            self.deliver(port, owned);
+            self.notify_monitors(port);
             return S_OK;
         }
 
-        let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
-        {
-            let _admission = lock(&self.admission);
-            // Termination may have started after admission but before this
-            // delayed entry was stored. Keep the activity lease and deliver
-            // it as canceled through the selected port.
-            if self.terminated.load(Ordering::Acquire) {
-                drop(_admission);
-                self.ports[port as usize].submit(owned.cancel());
-                return S_OK;
-            }
-            lock(&self.delayed).insert(id, (port, owned));
-        }
-
+        let id = delayed_id.expect("a delayed submission has an id");
         let queue = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
             let ready = {
                 let _admission = lock(&queue.admission);
-                lock(&queue.delayed).remove(&id)
+                lock(&queue.delayed).remove(&id).map(|(port, task)| {
+                    let immediate = queue.ports[port as usize].enqueue(task);
+                    (port, immediate)
+                })
             };
-            if let Some((port, task)) = ready {
-                queue.deliver(port, task);
+            if let Some((port, immediate)) = ready {
+                queue.finish_delivery(port, immediate);
             }
         });
         S_OK
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, task: OwnedTask) {
-        self.ports[port as usize].submit(task);
+    /// Completes a delivery after its queue publication was serialized with
+    /// termination. Immediate callbacks run outside the admission lock.
+    fn finish_delivery(self: &Arc<Self>, port: u32, immediate: Option<OwnedTask>) {
+        if let Some(task) = immediate {
+            task.run();
+        }
+        self.notify_monitors(port);
+    }
+
+    fn notify_monitors(self: &Arc<Self>, port: u32) {
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
