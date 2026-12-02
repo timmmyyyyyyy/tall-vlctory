@@ -4079,7 +4079,7 @@ impl<'a> Lower<'a> {
             .iter()
             .flat_map(|b| &b.insts)
             .find(|i| i.writes.iter().any(|w| w.1 == v && matches!(w.0, Reg::S(_))))?;
-        let Fields::Sop { dst, src, .. } = &inst.fields else {
+        let Fields::Sop { dst, src, imm, .. } = &inst.fields else {
             return None;
         };
         let name = inst.name();
@@ -4095,7 +4095,7 @@ impl<'a> Lower<'a> {
             return None;
         };
         let suffix = [
-            "_b64", "_i64", "_u64", "_b32", "_i32", "_u32",
+            "_b64", "_i64", "_u64", "_b32", "_i32", "_u32", "_b16",
         ]
         .into_iter()
         .find(|suffix| name.ends_with(suffix))?;
@@ -4133,6 +4133,19 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let ones = self.s.m.i32(u32::MAX);
         let not = |l: &mut Self, a: V| l.s.m.bin(c, Bin::Xor, a, ones);
+
+        // SOPK has no explicit source operands: MOVK uses its immediate;
+        // MULK reads the old destination and multiplies it by the signed
+        // 16-bit immediate.
+        if name == "s_movk_i32" {
+            let k = i32::from((*imm)? as i16) as u32;
+            return Some(self.s.m.i32(k));
+        }
+        if name == "s_mulk_i32" {
+            let old = source(self, dst.as_ref()?, 0)?;
+            let k = self.s.m.i32(i32::from((*imm)? as i16) as u32);
+            return Some(self.s.m.bin(c, Bin::Mul, old, k));
+        }
 
         if matches!(op, "cselect" | "cmov") {
             let scc = self.get(inst.read(Reg::Scc)?).ok()?;
@@ -4279,28 +4292,22 @@ impl<'a> Lower<'a> {
                 let too_wide = self.s.m.cmp(c, pred::IUGT, width, remaining);
                 let width = self.s.m.select(c, too_wide, remaining, width);
                 let one = self.s.m.i32(1);
-                let raw_mask = self.s.m.bin(c, Bin::Shl, one, width);
-                let raw_mask = self.s.m.bin(c, Bin::Sub, raw_mask, one);
                 let full = self.s.m.cmp(c, pred::EQ, width, self.s.m.i32(32));
+                let safe_width = self.s.m.select(c, full, self.s.m.i32(31), width);
+                let raw_mask = self.s.m.bin(c, Bin::Shl, one, safe_width);
+                let raw_mask = self.s.m.bin(c, Bin::Sub, raw_mask, one);
                 let mask = self.s.m.select(c, full, self.s.m.i32(u32::MAX), raw_mask);
                 let shifted = self.s.m.bin(c, Bin::LShr, a, offset);
                 let field = self.s.m.bin(c, Bin::And, shifted, mask);
                 if name == "s_bfe_i32" {
-                    let left = self.s.m.bin(c, Bin::Sub, k31, width);
+                    let empty = self.s.m.cmp(c, pred::EQ, width, self.s.m.i32(0));
+                    let safe_width = self.s.m.select(c, empty, self.s.m.i32(1), width);
+                    let left = self.s.m.bin(c, Bin::Sub, self.s.m.i32(32), safe_width);
                     let sign_extended = self.s.m.bin(c, Bin::Shl, field, left);
                     let sign_extended = self.s.m.bin(c, Bin::AShr, sign_extended, left);
-                    let empty = self.s.m.cmp(c, pred::EQ, width, self.s.m.i32(0));
                     return Some(self.s.m.select(c, empty, self.s.m.i32(0), sign_extended));
                 }
                 return Some(field);
-            }
-            "s_mulk_i32" => {
-                let immediate = self.s.m.i32(i32::from(imm_as_i16(inst)?) as u32);
-                let old = source(self, dst.as_ref()?, 0)?;
-                return Some(self.s.m.bin(c, Bin::Mul, old, immediate));
-            }
-            "s_movk_i32" => {
-                return Some(self.s.m.i32(i32::from(imm_as_i16(inst)?) as u32));
             }
             "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
                 let second = b?;
@@ -4318,7 +4325,6 @@ impl<'a> Lower<'a> {
                     "s_pack_lh_b32_b16" => self.s.m.bin(c, Bin::Or, high_b, low_a),
                     _ => {
                         let a = self.s.m.bin(c, Bin::LShr, high_a, self.s.m.i32(16));
-                        let a = self.s.m.bin(c, Bin::Shl, a, self.s.m.i32(16));
                         self.s.m.bin(c, Bin::Or, high_b, a)
                     }
                 });
