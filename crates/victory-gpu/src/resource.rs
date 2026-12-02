@@ -1292,7 +1292,7 @@ impl Memory {
         #[cfg(windows)]
         {
             let _ = heap_kind;
-            return Memory::new(info);
+            Memory::new(info)
         }
 
         #[cfg(not(windows))]
