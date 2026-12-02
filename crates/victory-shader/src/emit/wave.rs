@@ -451,8 +451,131 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
                 _ => Sym::Unknown,
             }
         }
+        "s_cselect_b32" | "s_cselect_b64" | "s_cmov_b32" | "s_cmov_b64" => {
+            let Some(scc) = inst.read(Reg::S(crate::ir::SCC)) else {
+                return Sym::Unknown;
+            };
+            match uni.get(&scc).copied().unwrap_or(Sym::Unknown) {
+                Sym::K(flag) => {
+                    let set = a;
+                    let clear = if name.starts_with("s_cmov") {
+                        dst.as_ref().map(|d| scalar_operand(inst, d, part, wide, uni)).unwrap_or(Sym::Unknown)
+                    } else {
+                        b
+                    };
+                    if flag != 0 { set } else { clear }
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        "s_bcnt1_i32_b32" => match a {
+            Sym::K(k) => Sym::K(k.count_ones()),
+            _ => Sym::Unknown,
+        },
+        "s_ff1_i32_b32" => match a {
+            Sym::K(0) => Sym::K(u32::MAX),
+            Sym::K(k) => Sym::K(k.trailing_zeros()),
+            _ => Sym::Unknown,
+        },
+        "s_ff1_i32_b64" => {
+            let low = scalar_operand(inst, src.first().unwrap_or(&Operand::Scalar { code: NULL, dwords: 1 }), 0, true, uni);
+            let high = scalar_operand(inst, src.first().unwrap_or(&Operand::Scalar { code: NULL, dwords: 1 }), 1, true, uni);
+            match (low, high) {
+                (Sym::K(0), Sym::K(0)) => Sym::K(u32::MAX),
+                (Sym::K(0), Sym::K(h)) => Sym::K(32 + h.trailing_zeros()),
+                (Sym::K(l), _) if l != 0 => Sym::K(l.trailing_zeros()),
+                _ => Sym::Unknown,
+            }
+        }
         _ => Sym::Unknown,
     }
+}
+
+/// Scalar compare result in SCC. Only constant comparisons and identical
+/// symbolic operands are decided; a guessed uniform condition would corrupt
+/// the section's lane model.
+fn scalar_compare(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
+    let name = inst.name();
+    let (signed, op, wide, immediate) = if let Some(rest) = name.strip_prefix("s_cmpk_") {
+        let signed = rest.ends_with("_i32");
+        let op = rest.split('_').next().unwrap_or("");
+        (signed, op, false, true)
+    } else if let Some(rest) = name.strip_prefix("s_cmp_") {
+        let signed = rest.ends_with("_i32") || rest.ends_with("_i64");
+        let wide = rest.ends_with("_u64") || rest.ends_with("_i64");
+        let op = rest.split('_').next().unwrap_or("");
+        (signed, op, wide, false)
+    } else {
+        return Sym::Unknown;
+    };
+
+    let left = scalar_operand(inst, match &inst.fields {
+        Fields::Sop { src, .. } => match src.first() { Some(op) => op, None => return Sym::Unknown },
+        _ => return Sym::Unknown,
+    }, 0, wide, uni);
+    let right = if immediate {
+        match &inst.fields {
+            Fields::Sop { imm: Some(k), .. } => {
+                Sym::K(if signed { i32::from(*k as i16) as u32 } else { u32::from(*k) })
+            }
+            _ => Sym::Unknown,
+        }
+    } else {
+        match &inst.fields {
+            Fields::Sop { src, .. } => {
+                let Some(rhs) = src.get(1) else { return Sym::Unknown };
+                scalar_operand(inst, rhs, 0, wide, uni)
+            }
+            _ => Sym::Unknown,
+        }
+    };
+
+    let result = match (left, right) {
+        (Sym::K(a), Sym::K(b)) => {
+            let yes = match op {
+                "eq" => a == b,
+                "lg" => a != b,
+                "gt" if signed => (a as i32) > (b as i32),
+                "ge" if signed => (a as i32) >= (b as i32),
+                "lt" if signed => (a as i32) < (b as i32),
+                "le" if signed => (a as i32) <= (b as i32),
+                "gt" => a > b,
+                "ge" => a >= b,
+                "lt" => a < b,
+                "le" => a <= b,
+                _ => return Sym::Unknown,
+            };
+            Some(yes)
+        }
+        (a, b) if a == b => match op {
+            "eq" | "ge" | "le" => Some(true),
+            "lg" | "gt" | "lt" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    result.map_or(Sym::Unknown, |yes| Sym::K(u32::from(yes)))
+}
+
+/// Scalar carry/condition output of an SOP instruction.
+fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
+    let name = inst.name();
+    if name.starts_with("s_cmp_") || name.starts_with("s_cmpk_") {
+        return scalar_compare(inst, uni);
+    }
+    if name == "s_bcnt1_i32_b32" {
+        return match scalar_result(inst, 0, uni) {
+            Sym::K(n) => Sym::K(u32::from(n != 0)),
+            _ => Sym::Unknown,
+        };
+    }
+    if name == "s_ff1_i32_b32" || name == "s_ff1_i32_b64" {
+        return match scalar_result(inst, 0, uni) {
+            Sym::K(n) => Sym::K(u32::from(n != u32::MAX)),
+            _ => Sym::Unknown,
+        };
+    }
+    Sym::Unknown
 }
 
 /// The lanes' values of the VGPRs the section writes, and its scalars.
@@ -513,20 +636,29 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             // from before the section and symbolic reductions; other scalar
             // instructions remain Unknown until their operation is modelled.
             for &(reg, w) in &inst.writes {
-                if let Reg::S(code) = reg {
-                    let part = code.saturating_sub(match &inst.fields {
-                        Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } => *code,
-                        _ => code,
-                    });
-                    let sym = if matches!(name, "s_mov_b32" | "s_mov_b64") {
-                        let op = src.first().unwrap_or(&Operand::Scalar { code: NULL, dwords: 1 });
-                        scalar_operand(inst, op, part.min(1), name.ends_with("_b64"), &uni)
-                    } else {
-                        scalar_result(inst, part.min(1), &uni)
-                    };
-                    uni.insert(w, sym);
-                } else {
-                    uni.entry(w).or_insert(Sym::Unknown);
+                match reg {
+                    Reg::S(code) => {
+                        let base = match &inst.fields {
+                            Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } => *code,
+                            _ => code,
+                        };
+                        let part = code.saturating_sub(base).min(1);
+                        let sym = if matches!(name, "s_mov_b32" | "s_mov_b64") {
+                            match src.first() {
+                                Some(op) => scalar_operand(inst, op, part, name.ends_with("_b64"), &uni),
+                                None => Sym::Unknown,
+                            }
+                        } else {
+                            scalar_result(inst, part, &uni)
+                        };
+                        uni.insert(w, sym);
+                    }
+                    Reg::Scc => {
+                        uni.insert(w, scalar_scc(inst, &uni));
+                    }
+                    _ => {
+                        uni.entry(w).or_insert(Sym::Unknown);
+                    }
                 }
             }
             continue;
@@ -566,19 +698,19 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
         // the two together.
         let high_half = name == "v_add_f16" && v.opsel != 0;
         let modifiers = v.abs != 0 || v.neg != 0 || high_half || v.clamp || v.omod != 0 || v.sdwa.is_some();
-        if name == "v_readlane_b32" {
-            let (Some(Operand::Scalar { code, .. }), Some(src), Some(lane)) =
-                (v.dst, v.src.first(), v.src.get(1))
-            else {
+        if name == "v_readlane_b32" || name == "v_readfirstlane_b32" {
+            let (Some(Operand::Scalar { code, .. }), Some(src)) = (v.dst, v.src.first()) else {
                 continue;
             };
-            let l = lane_number(lane);
+            let lane = if name == "v_readfirstlane_b32" {
+                Some(0)
+            } else {
+                v.src.get(1).and_then(lane_number)
+            };
             let x = lanes(src, &vec, &uni);
             if let Some(w) = inst.write(Reg::S(code)) {
-                let s = l
-                    .and_then(|l| x.get(l as usize).copied())
-                    .unwrap_or(Sym::Unknown);
-                uni.insert(w, s);
+                let sym = lane.and_then(|l| x.get(l as usize).copied()).unwrap_or(Sym::Unknown);
+                uni.insert(w, sym);
             }
             continue;
         }
