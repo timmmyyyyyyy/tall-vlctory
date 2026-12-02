@@ -779,6 +779,7 @@ fn sweep() {
     {
         crate::resource::reclaim_unreferenced_records();
         crate::pool::sweep_unseen();
+        crate::pool::sweep_recent();
     }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
