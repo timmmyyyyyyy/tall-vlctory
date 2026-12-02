@@ -197,22 +197,21 @@ impl Port {
 
     /// Remove only one queue's callbacks; the port may be shared by
     /// composite queues that have independent termination lifetimes.
-    fn cancel_owner(&self, owner: u64) -> Vec<OwnedTask> {
+    /// Mark callbacks still in the port as canceled without removing them.
+    /// Keeping them in place prevents a manual dispatcher from seeing an
+    /// empty terminated port between cancellation and re-publication.
+    fn cancel_owner(&self, owner: u64) -> bool {
         match self.mode {
-            Mode::Immediate => Vec::new(),
+            Mode::Immediate => false,
             Mode::ThreadPool => POOL.cancel_owner(owner),
             Mode::Manual | Mode::Serialized => {
                 let mut queued = lock(&self.tasks);
-                let mut all = std::mem::take(&mut *queued);
-                let mut canceled = Vec::new();
-                while let Some(task) = all.pop_front() {
-                    if task.owner == owner {
-                        canceled.push(task);
-                    } else {
-                        queued.push_back(task);
-                    }
+                let mut found = false;
+                for task in queued.iter_mut().filter(|task| task.owner == owner) {
+                    task.canceled = true;
+                    found = true;
                 }
-                canceled
+                found
             }
         }
     }
@@ -262,18 +261,14 @@ impl Pool {
         }
     }
 
-    fn cancel_owner(&self, owner: u64) -> Vec<OwnedTask> {
+    fn cancel_owner(&self, owner: u64) -> bool {
         let mut state = lock(&self.state);
-        let mut all = std::mem::take(&mut state.0);
-        let mut canceled = Vec::new();
-        while let Some(task) = all.pop_front() {
-            if task.owner == owner {
-                canceled.push(task);
-            } else {
-                state.0.push_back(task);
-            }
+        let mut found = false;
+        for task in state.0.iter_mut().filter(|task| task.owner == owner) {
+            task.canceled = true;
+            found = true;
         }
-        canceled
+        found
     }
 
     fn work(&self) {
@@ -565,33 +560,32 @@ pub fn XTaskQueueTerminate(
         return E_INVALIDARG;
     };
 
-    let (pending, delayed) = {
+    // Mark queued work in place and publish delayed cancellations before
+    // setting the terminated flag. Manual dispatchers can therefore never
+    // observe an empty terminated port while callbacks are still being moved.
+    let (immediate, notified) = {
         let _admission = lock(&queue.admission);
+        let mut notified = [false; 2];
+        for (index, port) in queue.ports.iter().enumerate() {
+            notified[index] = port.cancel_owner(queue.id);
+        }
+
+        let mut immediate = Vec::new();
+        for (port, task) in std::mem::take(&mut *lock(&queue.delayed)).into_values() {
+            notified[port as usize] = true;
+            if let Some(task) = queue.ports[port as usize].enqueue(task.cancel()) {
+                immediate.push(task);
+            }
+        }
+
         queue.terminated.store(true, Ordering::Release);
-        let pending = queue
-            .ports
-            .iter()
-            .map(|port| port.cancel_owner(queue.id))
-            .collect::<Vec<_>>();
-        let delayed = std::mem::take(&mut *lock(&queue.delayed));
-        (pending, delayed)
+        (immediate, notified)
     };
 
-    // Re-submit canceled work through its own port. Manual callbacks remain
-    // manually dispatchable, while thread-pool/serialized/immediate modes
-    // retain their normal execution semantics. Notify monitors for each port
-    // that gained dispatchable cancellation callbacks; manual message-loop
-    // integrations rely on these notifications to wake their dispatchers.
-    let mut notified = [false; 2];
-    for (index, (port, tasks)) in queue.ports.iter().zip(pending).enumerate() {
-        notified[index] |= !tasks.is_empty();
-        for task in tasks {
-            port.submit(task.cancel());
-        }
-    }
-    for (port, task) in delayed.into_values() {
-        notified[port as usize] = true;
-        queue.ports[port as usize].submit(task.cancel());
+    // Immediate callbacks run after dropping admission because they may
+    // re-enter the queue API.
+    for task in immediate {
+        task.run();
     }
     for (index, was_notified) in notified.into_iter().enumerate() {
         queue.ports[index].ready.notify_all();
@@ -1873,10 +1867,12 @@ mod tests {
             XTaskQueueTerminate(composite, false, none, None),
             S_OK
         );
-        assert_eq!(*lock(&EVENTS), ["canceled"]);
+        assert!(lock(&EVENTS).is_empty(), "manual tasks are dispatched on their port");
 
         assert!(XTaskQueueDispatch(owner, WORK, 0));
-        assert_eq!(*lock(&EVENTS), ["canceled", "ran"]);
+        assert_eq!(*lock(&EVENTS), ["ran"]);
+        assert!(XTaskQueueDispatch(owner, WORK, 0));
+        assert_eq!(*lock(&EVENTS), ["ran", "canceled"]);
         assert!(!XTaskQueueDispatch(owner, WORK, 0));
 
         XTaskQueueCloseHandle(composite);
