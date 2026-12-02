@@ -114,17 +114,38 @@ fn adopt_now(start: u64, count: u32) -> bool {
         return false;
     }
     let count = count as usize;
-    let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
-    // (Never freed: a store of the title's may be marking while the heap
-    // goes; a few MB at most.)
-    let slots = leak(count);
-    let chunks = leak(count.div_ceil(CHUNK));
-    let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
+    let Some(writer_count) = count.checked_mul(32).map(|bytes| bytes.div_ceil(1 << 16)) else {
+        return false;
+    };
+    let Some(len) = (count as u64).checked_mul(32) else {
+        return false;
+    };
+    // These arrays are proportional to the title's descriptor count. A
+    // large/hostile placed heap must fall back to page tracking if the host
+    // cannot reserve the metadata, rather than aborting inside collect().
+    // Build every array before leaking or publishing any of their pointers.
+    let Some(slots) = zeroed_atomic_u8(count) else {
+        tracing::warn!(start = format_args!("{start:#x}"), count, "renderer port 2: could not allocate slot marks; using page tracking");
+        return false;
+    };
+    let Some(chunks) = zeroed_atomic_u8(count.div_ceil(CHUNK)) else {
+        tracing::warn!(start = format_args!("{start:#x}"), count, "renderer port 2: could not allocate chunk marks; using page tracking");
+        return false;
+    };
+    let Some(writers) = zeroed_atomic_usize(writer_count) else {
+        tracing::warn!(start = format_args!("{start:#x}"), count, "renderer port 2: could not allocate writer marks; using page tracking");
+        return false;
+    };
+    // Never freed: a patched title store may still be marking while the
+    // descriptor heap goes, so the published pointers must remain valid.
+    let slots: &'static [AtomicU8] = Vec::leak(slots);
+    let chunks: &'static [AtomicU8] = Vec::leak(chunks);
+    let writers: &'static [AtomicUsize] = Vec::leak(writers);
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
-    MARKS.len.store(count as u64 * 32, Release);
+    MARKS.len.store(len, Release);
     *adopted = Some(Adopted { start, count, slots, chunks, writers });
     tracing::info!(
         start = format_args!("{start:#x}"),
@@ -133,6 +154,22 @@ fn adopt_now(start: u64, count: u32) -> bool {
         "renderer port 2: the title's view heap's slots are told by its record stores and our calls, not looked for on its pages (VICTORY_PORT_DESCRIPTORS)"
     );
     true
+}
+
+/// Fallibly allocate and initialize metadata before any raw pointer to it
+/// is published to the title's patched descriptor stores.
+fn zeroed_atomic_u8(len: usize) -> Option<Vec<AtomicU8>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).ok()?;
+    values.resize_with(len, || AtomicU8::new(0));
+    Some(values)
+}
+
+fn zeroed_atomic_usize(len: usize) -> Option<Vec<AtomicUsize>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).ok()?;
+    values.resize_with(len, || AtomicUsize::new(0));
+    Some(values)
 }
 
 /// The heap at `start` goes: nothing more is marked for it.
@@ -588,6 +625,14 @@ mod tests {
     use super::*;
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn oversized_mark_metadata_reservations_fail_without_panicking() {
+        assert!(zeroed_atomic_u8(4).is_some());
+        assert!(zeroed_atomic_usize(4).is_some());
+        assert!(zeroed_atomic_u8(usize::MAX).is_none());
+        assert!(zeroed_atomic_usize(usize::MAX).is_none());
+    }
 
     #[test]
     fn marks_layout_is_what_the_stores_read() {

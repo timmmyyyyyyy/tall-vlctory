@@ -23,6 +23,9 @@ pub enum PeError {
     /// The file is truncated or internally inconsistent.
     #[error("malformed image: {0}")]
     Malformed(String),
+    /// The host could not allocate metadata while parsing the image.
+    #[error("out of memory while parsing image metadata")]
+    OutOfMemory,
 }
 
 impl From<object::read::Error> for PeError {

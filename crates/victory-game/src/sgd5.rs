@@ -103,12 +103,17 @@ pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
 
 fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
     let u32_at = |o: usize| {
-        file.get(o..o + 4)
+        let end = o.checked_add(4)?;
+        file.get(o..end)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
     };
     let n = u32_at(at.checked_sub(4)?)?;
-    let unpacked_size = u32_at(at + 8)?;
-    if u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+    let size_at = at.checked_add(8)?;
+    let n_at = at.checked_add(4)?;
+    let packed_at = at.checked_add(12)?;
+    let packed_end = at.checked_add(n)?;
+    let unpacked_size = u32_at(size_at)?;
+    if u32_at(n_at)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
         return None;
     }
     let nul = at.checked_sub(6)?;
@@ -116,7 +121,7 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
         offset: at,
         name: (file[nul] == 0).then(|| name_before(file, nul)).flatten(),
         kind: file[at - 5],
-        packed: file.get(at + 12..at + n)?,
+        packed: file.get(packed_at..packed_end)?,
         unpacked_size,
     })
 }
@@ -188,6 +193,11 @@ mod tests {
     }
 
     #[test]
+    fn malformed_marker_offsets_cannot_overflow_record_field_ranges() {
+        assert!(record(&[], usize::MAX - 7).is_none());
+        assert!(record(&[], usize::MAX).is_none());
+    }
+
     #[test]
     fn decompression_growth_is_zeroed_and_fails_fallibly() {
         let mut output = Vec::new();
@@ -197,6 +207,7 @@ mod tests {
         assert_eq!(grow_zeroed(&mut output, usize::MAX), None);
     }
 
+    #[test]
     fn corrupt_stream_does_not_unpack() {
         let mut file = record_bytes("CS_x", 0x3c, &[1; 64]);
         file[27] = 0xFF; // first packed byte: reserved block type

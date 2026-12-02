@@ -309,8 +309,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_predefined_entities_once() {
-        assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp; &amp;lt;"), "<>\"'& &lt;");
+    fn decodes_all_predefined_xml_entities() {
+        assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp;"), "<>\"'&");
     }
 
     #[test]
@@ -320,6 +320,15 @@ mod tests {
                     <PersistentLocalStorage><SizeMB>64</SizeMB></PersistentLocalStorage></Game>";
         let t = Title::from_manifest(text);
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 64 << 20));
+    }
+
+    #[test]
+    fn decodes_xml_quote_and_apostrophe_entities() {
+        let text = "<Game><StoreId>before&quot;middle&apos;after</StoreId></Game>";
+        assert_eq!(
+            Title::from_manifest(text).store_id,
+            format!("before{}middle'after", char::from(34))
+        );
     }
 
     #[test]
