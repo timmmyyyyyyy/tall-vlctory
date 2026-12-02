@@ -1,7 +1,6 @@
-//! Applies the title's 256-byte constant-buffer placement alignment.
-//! Ported from ImperialSpy/Nova commit 741c6eb42e3363b9aa0604b834744dcc82e272ad
-//! (which credits Lucid). Exact executable hash and all six instruction signatures
-//! are checked before any write. The separate material-heap rewrite is excluded.
+//! Applies the title's 256-byte constant-buffer placement alignment and optional
+//! shared constant-ring page-pool sizing. Every patch is gated by the exact image
+//! hash and its own complete instruction signature.
 use windows_sys::Win32::System::{
     Diagnostics::Debug::FlushInstructionCache,
     Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect},
@@ -41,22 +40,20 @@ pub(super) fn install(base: usize, hash: &blake3::Hash) {
             // The two sites at 0x248d6ed and 0x248d79d share a 4 KiB page.
             // Protect each page once so restoring protection cannot leave it RWX.
             let mut pages: Vec<(usize, u32)> = Vec::with_capacity(SITES.len());
+            let mut protection_ok = true;
             for rva in SITES {
                 let page = (base + rva) & !0xfff;
                 if pages.iter().any(|(seen, _)| *seen == page) { continue; }
                 let mut old = 0;
                 // SAFETY: exact image hash and all signatures verified; title code has not run.
                 if unsafe { VirtualProtect(page as *const _, 0x1000, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-                    for (prior, protection) in pages.iter().rev() {
-                        let mut ignored = 0;
-                        unsafe { VirtualProtect(*prior as *const _, 0x1000, *protection, &mut ignored); }
-                    }
                     tracing::warn!(rva = format_args!("{rva:#x}"), "CBV alignment: VirtualProtect failed; no sites patched");
+                    protection_ok = false;
                     break;
                 }
                 pages.push((page, old));
             }
-            if pages.len() == SITES.iter().map(|rva| (base + rva) & !0xfff).collect::<std::collections::HashSet<_>>().len() {
+            if protection_ok {
                 for rva in SITES {
                     let at = base + rva;
                     // SAFETY: all six exact instructions were verified and their pages made writable.
