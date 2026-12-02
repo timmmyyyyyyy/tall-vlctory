@@ -2380,7 +2380,16 @@ impl<'a> Lower<'a> {
                 let own = self.own_bits.totals.contains(&w);
                 match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
                     Ok(x) => Val::I32(x),
-                    Err(why) => Val::Missing(why),
+                    Err(why) => {
+                        // The section may be correct but lie behind a
+                        // divergent outer branch. Remember this block so
+                        // emit's exact wave-wide retry can widen the branch
+                        // around the section instead of dropping the shader.
+                        if why == UNKNOWN {
+                            need(b);
+                        }
+                        Val::Missing(why)
+                    }
                 }
             } else {
                 Val::Missing(UNKNOWN)
