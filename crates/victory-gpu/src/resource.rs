@@ -109,7 +109,7 @@ impl ResourceDesc {
             width: self.width as u32,
             height: self.height,
             depth: u32::from(self.depth_or_array_size),
-            mips: u32::from(self.mip_levels),
+            mips: mip_count(self),
             format: self.format,
             samples: self.sample_count,
             layout: self.layout,
@@ -4280,6 +4280,9 @@ mod tests {
         let layout = |d: &ResourceDesc| texture_layout(d).unwrap().size;
         let rgba = texture(256, 256, 28, 0);
         assert_eq!(texture_layout(&rgba).unwrap().planes[0].layout.mips.len(), 9);
+        assert_eq!(rgba.shape().mips, 9);
+        let smaller = rgba.from_level(3);
+        assert_eq!((smaller.width, smaller.height, smaller.mip_levels), (32, 32, 6));
         assert_eq!(size(&rgba), Some(layout(&rgba).next_multiple_of(4096)));
         let bc7 = footprint(&texture(512, 512, 98, 10));
         let console = AllocationInfo {
