@@ -2593,11 +2593,12 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
-/// and the frame it last was: in pieces made when first needed and never let
-/// go. Some 20,000 pages a frame are noted by the relay and the landing
-/// threads: in a map behind one lock that was 309 waits for it and 280 looks
-/// at its table in the 40 s of a profile, as many as all else of the landings'
-/// notes (run faults-5).
+/// and the frame it last was. Address pieces are created lazily and returned
+/// when all their pages are unmapped or released; LANDED_ACCESS protects
+/// their pointers while batched readers/writers use them. Some 20,000 pages
+/// a frame are noted by the relay and landing threads: in a map behind one
+/// lock that was 309 waits for it and 280 looks at its table in the 40 s of a
+/// profile, as many as all else of the landings' notes (run faults-5).
 struct Landed([std::sync::atomic::AtomicPtr<LandedPiece>; Landed::PIECES]);
 
 /// A 256 MiB address piece. Track live stamps so an unmapped piece whose
