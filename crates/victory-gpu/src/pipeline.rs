@@ -181,6 +181,18 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
+/// Keep the process-wide shader deduplication cache from retaining hundreds
+/// of MiB of shaders that no live pipeline uses. This is a soft limit: live
+/// pipeline/pending-build Arcs are never evicted, and the cache may exceed it
+/// while those shaders remain active.
+#[cfg(windows)]
+const SHADER_CACHE_SOFT_LIMIT_BYTES: u64 = 512 << 20;
+#[cfg(windows)]
+const SHADER_CACHE_TRIM_EVERY_INSERTS: usize = 256;
+#[cfg(windows)]
+static SHADER_CACHE_INSERTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// For the memory lines: containers and translations currently retained by
 /// the process-wide shader table, including their host-code byte counts.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -250,10 +262,12 @@ pub(crate) fn trim_unused_shaders() -> [u64; 4] {
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
+    let shaders = shaders.get_or_insert_with(HashMap::new);
+    let mut created = false;
+    let shader = shaders
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            created = true;
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -269,7 +283,26 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
             })
         })
-        .clone()
+        .clone();
+
+    #[cfg(windows)]
+    if created
+        && KEPT[1].load(std::sync::atomic::Ordering::Relaxed) > SHADER_CACHE_SOFT_LIMIT_BYTES
+        && SHADER_CACHE_INSERTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % SHADER_CACHE_TRIM_EVERY_INSERTS
+            == 0
+    {
+        // Only entries whose Arc is owned by the deduplication map are
+        // removed. Pipelines and in-flight builds retain their own Arcs.
+        let released = trim_unused_shader_entries(shaders);
+        for (counter, bytes) in KEPT.iter().zip(released) {
+            counter.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(not(windows))]
+    let _ = created;
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
