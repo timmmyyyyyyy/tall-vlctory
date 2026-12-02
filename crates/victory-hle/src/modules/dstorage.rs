@@ -679,32 +679,34 @@ fn walls_trace() -> u8 {
     })
 }
 
+/// A file name for the optional walls trace. Invalid request forms fail
+/// before execute() interprets the source as a DirectStorage file object.
+fn walls_file_name(request: &Request) -> &str {
+    if request.options & MEMORY_SOURCE != 0 {
+        return "memory";
+    }
+    if request.source.is_null()
+        || request.options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
+    {
+        return "?";
+    }
+    // The title keeps this DirectStorage file object alive until its requests
+    // complete; read_into uses the same object for the file. Keep the trace
+    // name with that owner instead of retaining paths in a process-wide map.
+    unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .trace_name
+        .as_deref()
+        .unwrap_or("?")
+}
+
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
     let level = walls_trace();
     if level == 0 || (level == 1 && result.is_ok()) {
         return;
     }
-    let file = if request.options & MEMORY_SOURCE != 0 {
-        "memory"
-    } else if request.source.is_null()
-        || request.options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
-    {
-        // execute() rejects these requests before interpreting source as a
-        // File object. The trace must preserve that error path, not deref an
-        // absent or unsupported source just to report it.
-        "?"
-    } else {
-        // The title keeps this DirectStorage file object alive until its
-        // requests complete; read_into uses the same object for the file.
-        // Keeping the trace name here couples its lifetime to that owner,
-        // rather than retaining every opened path in a process-wide map.
-        unsafe { &*request.source.cast::<Instance<File>>() }
-            .state
-            .trace_name
-            .as_deref()
-            .unwrap_or("?")
-    };
+    let file = walls_file_name(request);
     let hr = match result {
         Ok(()) => 0,
         Err(hr) => *hr as u32,
@@ -2726,5 +2728,36 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+}
+
+#[cfg(test)]
+mod walls_trace_tests {
+    use super::{MEMORY_SOURCE, Request, walls_file_name};
+
+    fn request(options: u64, source: usize) -> Request {
+        Request {
+            options,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            destination_size: 0,
+            source: source as *const std::ffi::c_void,
+            offset: 0,
+            source_size: 0,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn missing_or_unsupported_sources_are_not_dereferenced_for_tracing() {
+        assert_eq!(walls_file_name(&request(0, 0)), "?");
+        assert_eq!(walls_file_name(&request(1 << 30, usize::MAX)), "?");
+    }
+
+    #[test]
+    fn memory_source_is_identified_without_treating_it_as_a_file_object() {
+        assert_eq!(walls_file_name(&request(MEMORY_SOURCE, usize::MAX)), "memory");
     }
 }
