@@ -128,6 +128,8 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// The diagnostic GPU range registered while this host heap is live.
+    gpu_range: (u64, u64, u64, bool),
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -1864,6 +1866,25 @@ impl Drop for HostHeap {
         if self.page_writes_kept.load(std::sync::atomic::Ordering::Acquire) {
             PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.page_write_id);
         }
+        forget_gpu_range(&mut GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()), self.gpu_range);
+    }
+}
+
+fn forget_gpu_range(ranges: &mut Vec<(u64, u64, u64, bool)>, range: (u64, u64, u64, bool)) {
+    ranges.retain(|candidate| *candidate != range);
+}
+
+#[cfg(all(test, windows))]
+mod gpu_range_tests {
+    use super::forget_gpu_range;
+
+    #[test]
+    fn dropping_a_host_heap_removes_its_diagnostic_gpu_range() {
+        let live = (0x1000, 0x400, 32, false);
+        let other = (0x8000, 0x200, 16, true);
+        let mut ranges = vec![live, other];
+        forget_gpu_range(&mut ranges, live);
+        assert_eq!(ranges, vec![other]);
     }
 }
 
@@ -1954,12 +1975,7 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
+        let gpu_range = (gpu, u64::from(size) * u64::from(step), u64::from(step), sampler);
         let strides = (!sampler)
             .then(|| {
                 // The strides, then the views' title addresses
@@ -1984,6 +2000,7 @@ impl HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
+            gpu_range,
             cpu,
             step,
             count,
@@ -2034,8 +2051,12 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+            // Never publish a heap whose shader-visible slots may be
+            // uninitialized. Dropping it also retires its diagnostic range.
+            return None;
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push(h.gpu_range);
         Some(h)
     }
 
