@@ -224,7 +224,7 @@ fn format(g: &Guid) -> [u8; 36] {
 fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
     let mut digits = [0u8; 32];
     let mut n = 0;
-    for c in &mut chars {
+    while let Some(c) = chars.next() {
         let c = c.into();
         if n == 32 {
             // A closing brace is optional, but nothing may follow it.
