@@ -86,12 +86,58 @@ impl Task {
     }
 }
 
+/// Tracks work accepted by a queue until its callback has actually returned.
+#[derive(Default)]
+struct Activity {
+    count: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl Activity {
+    fn add(&self) {
+        *lock(&self.count) += 1;
+    }
+
+    fn finish(&self) {
+        let mut count = lock(&self.count);
+        debug_assert!(*count > 0, "queue activity underflow");
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        let count = lock(&self.count);
+        drop(
+            self.idle
+                .wait_while(count, |count| *count != 0)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+}
+
 /// Identifies which queue a callback belongs to when its port is shared by
-/// a composite queue.
-#[derive(Clone, Copy)]
+/// a composite queue. The activity lease remains live through callback return.
 struct OwnedTask {
     owner: u64,
     task: Task,
+    canceled: bool,
+    activity: Option<Arc<Activity>>,
+}
+
+impl OwnedTask {
+    fn run(mut self) {
+        self.task.run(self.canceled);
+        if let Some(activity) = self.activity.take() {
+            activity.finish();
+        }
+    }
+
+    fn cancel(mut self) -> Self {
+        self.canceled = true;
+        self
+    }
 }
 
 struct Port {
@@ -114,7 +160,7 @@ impl Port {
             std::thread::spawn(move || {
                 loop {
                     match worker.take(1000, || false) {
-                        Some(task) => task.task.run(false),
+                        Some(task) => task.run(),
                         None if Arc::strong_count(&worker) == 1 => break,
                         None => {}
                     }
@@ -137,21 +183,21 @@ impl Port {
 
     /// Remove only one queue's callbacks; the port may be shared by
     /// composite queues that have independent termination lifetimes.
-    fn cancel_owner(&self, owner: u64) -> Vec<Task> {
+    fn cancel_owner(&self, owner: u64) -> Vec<OwnedTask> {
         match self.mode {
             Mode::Immediate => Vec::new(),
             Mode::ThreadPool => POOL.cancel_owner(owner),
             Mode::Manual | Mode::Serialized => {
-                let mut tasks = lock(&self.tasks);
+                let mut queued = lock(&self.tasks);
+                let mut all = std::mem::take(&mut *queued);
                 let mut canceled = Vec::new();
-                tasks.retain(|queued| {
-                    if queued.owner == owner {
-                        canceled.push(queued.task);
-                        false
+                while let Some(task) = all.pop_front() {
+                    if task.owner == owner {
+                        canceled.push(task);
                     } else {
-                        true
+                        queued.push_back(task);
                     }
-                });
+                }
                 canceled
             }
         }
@@ -202,17 +248,17 @@ impl Pool {
         }
     }
 
-    fn cancel_owner(&self, owner: u64) -> Vec<Task> {
+    fn cancel_owner(&self, owner: u64) -> Vec<OwnedTask> {
         let mut state = lock(&self.state);
+        let mut all = std::mem::take(&mut state.0);
         let mut canceled = Vec::new();
-        state.0.retain(|queued| {
-            if queued.owner == owner {
-                canceled.push(queued.task);
-                false
+        while let Some(task) = all.pop_front() {
+            if task.owner == owner {
+                canceled.push(task);
             } else {
-                true
+                state.0.push_back(task);
             }
-        });
+        }
         canceled
     }
 
@@ -227,7 +273,7 @@ impl Pool {
             let task = state.0.pop_front();
             drop(state);
             if let Some(task) = task {
-                task.task.run(false);
+                task.run();
             }
             state = lock(&self.state);
         }
@@ -241,9 +287,12 @@ pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
-    /// Delayed callbacks still waiting out their delay, in submission
-    /// order: terminating the queue cancels them with the queued ones.
-    delayed: Mutex<BTreeMap<u64, Task>>,
+    /// Serializes submission admission against termination and delayed release.
+    admission: Mutex<()>,
+    /// Accepted callbacks remain counted until their callback returns.
+    activity: Arc<Activity>,
+    /// Delayed callbacks in submission order, with their destination port.
+    delayed: Mutex<BTreeMap<u64, (u32, OwnedTask)>>,
 }
 
 impl Queue {
@@ -254,6 +303,8 @@ impl Queue {
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
+            admission: Mutex::default(),
+            activity: Arc::new(Activity::default()),
             delayed: Mutex::default(),
         })
     }
@@ -263,40 +314,58 @@ impl Queue {
         if port > COMPLETION {
             return E_INVALIDARG;
         }
-        if self.terminated.load(Ordering::Acquire) {
-            return E_ABORT;
-        }
-        if delay_ms == 0 {
-            self.deliver(port, task);
-            return S_OK;
-        }
-        let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
-        {
-            // Checked again under the lock termination drains: the callback
-            // is either canceled with the others or refused.
-            let mut delayed = lock(&self.delayed);
+
+        let owned = {
+            let _admission = lock(&self.admission);
             if self.terminated.load(Ordering::Acquire) {
                 return E_ABORT;
             }
-            delayed.insert(id, task);
+            self.activity.add();
+            OwnedTask {
+                owner: self.id,
+                task,
+                canceled: false,
+                activity: Some(self.activity.clone()),
+            }
+        };
+
+        if delay_ms == 0 {
+            // The admission lock is released before a callback can run:
+            // immediate callbacks may recursively submit to this queue.
+            self.deliver(port, owned);
+            return S_OK;
         }
+
+        let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
+        {
+            let _admission = lock(&self.admission);
+            // Termination may have started after admission but before this
+            // delayed entry was stored. Keep the activity lease and deliver
+            // it as canceled through the selected port.
+            if self.terminated.load(Ordering::Acquire) {
+                drop(_admission);
+                self.ports[port as usize].submit(owned.cancel());
+                return S_OK;
+            }
+            lock(&self.delayed).insert(id, (port, owned));
+        }
+
         let queue = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
-            // Gone if the queue was terminated meanwhile, which canceled it.
-            let task = lock(&queue.delayed).remove(&id);
-            if let Some(task) = task {
+            let ready = {
+                let _admission = lock(&queue.admission);
+                lock(&queue.delayed).remove(&id)
+            };
+            if let Some((port, task)) = ready {
                 queue.deliver(port, task);
             }
         });
         S_OK
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(OwnedTask {
-            owner: self.id,
-            task,
-        });
+    fn deliver(self: &Arc<Self>, port: u32, task: OwnedTask) {
+        self.ports[port as usize].submit(task);
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -418,7 +487,7 @@ pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> b
     }
     match port.take(timeout_ms, || queue.terminated.load(Ordering::Acquire)) {
         Some(task) => {
-            task.task.run(false);
+            task.run();
             true
         }
         None => false,
@@ -438,35 +507,103 @@ pub fn XTaskQueueSubmitDelayedCallback(
     }
 }
 
-/// Cancels what is still queued or waiting out a delay (callbacks see
-/// `canceled`), refuses new work, then calls `callback`.
+/// Runs the termination callback on the completion port after every accepted
+/// work callback has returned. The optional event lets wait=true include the
+/// termination callback itself in the wait.
+struct Termination {
+    callback: usize,
+    context: usize,
+    done: Option<std::sync::mpsc::Sender<()>>,
+}
+
+extern "system" fn terminated(context: *mut c_void, _canceled: bool) {
+    // SAFETY: allocated in XTaskQueueTerminate and submitted exactly once.
+    let termination = unsafe { Box::from_raw(context.cast::<Termination>()) };
+    // SAFETY: stored from a TerminatedCallback.
+    let callback: TerminatedCallback = unsafe { std::mem::transmute(termination.callback) };
+    callback(termination.context as *mut c_void);
+    if let Some(done) = termination.done {
+        let _ = done.send(());
+    }
+}
+
+/// Cancels queued and delayed callbacks, refuses new submissions, and calls
+/// the termination callback on the completion port once accepted work ends.
+/// With wait=true, waits through that callback; with wait=false, returns
+/// after initiating termination and completes asynchronously.
 pub fn XTaskQueueTerminate(
     handle: *const Queue,
-    _wait: bool,
+    wait: bool,
     context: *mut c_void,
     callback: Option<TerminatedCallback>,
 ) -> HRESULT {
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    queue.terminated.store(true, Ordering::Release);
-    for port in &queue.ports {
-        // Composite queues share port dispatch but not termination ownership.
-        let pending = port.cancel_owner(queue.id);
-        // Dispatches waiting on this queue end: nothing more will come.
-        // (Those of other queues on the port see theirs is open and wait
-        // on.) After the lock above, so none misses both flag and wake.
+
+    let (pending, delayed) = {
+        let _admission = lock(&queue.admission);
+        queue.terminated.store(true, Ordering::Release);
+        let pending = queue
+            .ports
+            .iter()
+            .map(|port| port.cancel_owner(queue.id))
+            .collect::<Vec<_>>();
+        let delayed = std::mem::take(&mut *lock(&queue.delayed));
+        (pending, delayed)
+    };
+
+    // Re-submit canceled work through its own port. Manual callbacks remain
+    // manually dispatchable, while thread-pool/serialized/immediate modes
+    // retain their normal execution semantics.
+    for (port, tasks) in queue.ports.iter().zip(pending) {
         port.ready.notify_all();
-        for task in pending {
-            task.run(true);
+        for task in tasks {
+            port.submit(task.cancel());
         }
     }
-    let delayed = std::mem::take(&mut *lock(&queue.delayed));
-    for task in delayed.into_values() {
-        task.run(true);
+    for (port, task) in delayed.into_values() {
+        queue.ports[port as usize].submit(task.cancel());
     }
-    if let Some(callback) = callback {
-        callback(context);
+    for port in &queue.ports {
+        port.ready.notify_all();
+    }
+
+    let Some(callback) = callback else {
+        if wait {
+            queue.activity.wait();
+        }
+        return S_OK;
+    };
+
+    let (done, finished) = if wait {
+        let (done, finished) = std::sync::mpsc::channel();
+        (Some(done), Some(finished))
+    } else {
+        (None, None)
+    };
+
+    let schedule = move |queue: Arc<Queue>, callback: TerminatedCallback, context: usize,
+                         done: Option<std::sync::mpsc::Sender<()>>| {
+        queue.activity.wait();
+        let termination = Box::new(Termination {
+            callback: callback as usize,
+            context,
+            done,
+        });
+        queue.ports[COMPLETION].submit(OwnedTask {
+            owner: queue.id,
+            task: Task::new(Box::into_raw(termination).cast(), terminated),
+            canceled: false,
+            activity: None,
+        });
+    };
+
+    if wait {
+        schedule(queue, callback, context as usize, done);
+        let _ = finished.expect("wait=true has a completion receiver").recv();
+    } else {
+        std::thread::spawn(move || schedule(queue, callback, context as usize, done));
     }
     S_OK
 }
@@ -1699,32 +1836,56 @@ mod tests {
     }
 
     #[test]
-    fn terminate_cancels_what_is_queued() {
-        static TERMINATED: AtomicBool = AtomicBool::new(false);
+    fn terminate_cancels_manual_work_on_its_port_and_finishes_asynchronously() {
+        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
         extern "system" fn terminated(_: *mut c_void) {
-            TERMINATED.store(true, Ordering::SeqCst);
+            lock(&EVENTS).push("terminated");
         }
-        extern "system" fn note(context: *mut c_void, canceled: bool) {
-            // SAFETY: the test passes a pointer to its flag.
-            unsafe { *context.cast::<bool>() = canceled };
+        extern "system" fn note(_: *mut c_void, canceled: bool) {
+            lock(&EVENTS).push(if canceled { "canceled" } else { "ran" });
         }
+
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
-        let mut canceled = false;
-        let flag = (&mut canceled as *mut bool).cast();
+        let none = std::ptr::null_mut();
         assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, flag, Some(note)),
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(note)),
             S_OK
         );
+        assert_eq!(XTaskQueueTerminate(q, false, none, Some(terminated)), S_OK);
+        assert!(lock(&EVENTS).is_empty(), "manual cancellation is dispatched");
+
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(*lock(&EVENTS), ["canceled"]);
+        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
+        assert!(!XTaskQueueDispatch(q, WORK, 0));
         assert_eq!(
-            XTaskQueueTerminate(q, true, std::ptr::null_mut(), Some(terminated)),
-            S_OK
-        );
-        assert!(canceled && TERMINATED.load(Ordering::SeqCst));
-        assert_eq!(
-            XTaskQueueSubmitDelayedCallback(q, WORK, 0, flag, Some(note)),
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(note)),
             E_ABORT
         );
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn terminate_waits_for_thread_pool_callbacks_and_termination_callback() {
+        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        extern "system" fn terminated(_: *mut c_void) {
+            lock(&EVENTS).push("terminated");
+        }
+        extern "system" fn note(_: *mut c_void, canceled: bool) {
+            lock(&EVENTS).push(if canceled { "canceled" } else { "ran" });
+        }
+
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut q), S_OK);
+        let none = std::ptr::null_mut();
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(q, WORK, 0, none, Some(note)),
+            S_OK
+        );
+        assert_eq!(XTaskQueueTerminate(q, true, none, Some(terminated)), S_OK);
+        assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         XTaskQueueCloseHandle(q);
     }
 
