@@ -1183,6 +1183,14 @@ fn stub_compute_shader() -> Result<&'static [u8], String> {
     }
 }
 
+fn stub_pixel_shader() -> Result<&'static [u8], String> {
+    static CODE: std::sync::OnceLock<Result<Vec<u8>, String>> = std::sync::OnceLock::new();
+    match CODE.get_or_init(|| compile_stub_shader("void main() {}", b"ps_5_1\\0")) {
+        Ok(code) => Ok(code),
+        Err(error) => Err(error.clone()),
+    }
+}
+
 fn note_stub_pipeline(shaders: &[Arc<Shader>]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static MADE: AtomicU64 = AtomicU64::new(0);
@@ -1232,7 +1240,8 @@ fn stub_pipeline(
             .map_err(|error| format!("no-op compute PSO refused: {error}"))?
     } else {
         let graphics = graphics.ok_or_else(|| "graphics state was not kept".to_owned())?;
-        let code = stub_vertex_shader()?;
+        let vs = stub_vertex_shader()?;
+        let ps = stub_pixel_shader()?;
         let mut depth = graphics.depth;
         depth.DepthEnable = false.into();
         depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -1242,8 +1251,12 @@ fn stub_pipeline(
             // the CreateGraphicsPipelineState call.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: code.as_ptr().cast(),
-                BytecodeLength: code.len(),
+                pShaderBytecode: vs.as_ptr().cast(),
+                BytecodeLength: vs.len(),
+            },
+            PS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ps.as_ptr().cast(),
+                BytecodeLength: ps.len(),
             },
             // No pixel shader or input layout: all generated vertices are
             // outside clip space, so this PSO cannot write a render target.
@@ -1341,6 +1354,13 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn diagnostic_stub_shaders_compile_as_d3d12_sm51() {
+        assert!(!stub_vertex_shader().expect("stub vertex shader").is_empty());
+        assert!(!stub_pixel_shader().expect("stub pixel shader").is_empty());
+        assert!(!stub_compute_shader().expect("stub compute shader").is_empty());
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
