@@ -1475,17 +1475,6 @@ mod page_batch_range_tests {
     }
 }
 
-/// The host queue has no separate Xbox scheduler suspend state: submissions
-/// have completed before the queue methods return, so these lifecycle calls
-/// are successful no-ops on the host.
-extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
-    S_OK
-}
-
-extern "system" fn resume_x(_: This) -> HRESULT {
-    S_OK
-}
-
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1533,10 +1522,9 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
-    if newer {
-        f[0xB8 / 8] = suspend_x as *const ();
-        f[0xC0 / 8] = resume_x as *const ();
-    }
+    // SuspendX/ResumeX are known Xbox methods, but their retail vtable slots
+    // and signatures are not established. Leave them unfilled so unknown calls
+    // remain diagnosable instead of risking a mismatched ABI.
     f
 }
 
@@ -1653,17 +1641,6 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
-    }
-
-    #[test]
-    fn newer_queues_implement_suspend_and_resume_slots() {
-        let (old, new) = (queue_table(false), queue_table(true));
-        assert_eq!(new[0xB8 / 8], suspend_x as *const ());
-        assert_eq!(new[0xC0 / 8], resume_x as *const ());
-        assert_ne!(old[0xB8 / 8], suspend_x as *const ());
-        assert_ne!(old[0xC0 / 8], resume_x as *const ());
-        assert_eq!(suspend_x(std::ptr::null(), u32::MAX), S_OK);
-        assert_eq!(resume_x(std::ptr::null()), S_OK);
     }
 
     #[test]
