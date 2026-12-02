@@ -103,7 +103,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         tracing::info!(
             previous_spare_blocks = previous,
             spare_blocks = limit,
-            spare_limit_mib = limit as u64 * (BLOCK >> 20),
+            spare_limit_blocks = limit,
             "texture pool empty-block retention limit changed"
         );
     }
