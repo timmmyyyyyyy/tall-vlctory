@@ -2804,7 +2804,7 @@ mod landed_reclamation_tests {
         let stamps = [AtomicU32::new(5)];
         let live = AtomicUsize::new(1);
         assert!(!forget_landed_piece(&stamps, &live, 1, 0));
-        assert!(forget_landed_piece(&stamps, &live, usize::MAX, usize::MAX));
+        assert!(!forget_landed_piece(&stamps, &live, usize::MAX, usize::MAX));
         assert_eq!(stamps[0].load(std::sync::atomic::Ordering::Relaxed), 5);
         assert_eq!(live.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
