@@ -190,7 +190,7 @@ impl ImageInfo {
             None => Vec::new(),
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
-        let exports = parse_exports(&file, opt.image_base())?;
+        let exports = parse_exports(&file, opt.image_base(), opt.size_of_image())?;
         let tls = parse_tls(&file, data, opt.image_base())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
@@ -349,7 +349,11 @@ fn entries<'data>(
     Ok(entries)
 }
 
-fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>, PeError> {
+fn parse_exports(
+    file: &PeFile64<'_>,
+    image_base: u64,
+    size_of_image: u32,
+) -> Result<Vec<ExportInfo>, PeError> {
     use object::read::{ExportFlags, ExportTarget as ReadTarget, NameOrOrdinal};
 
     // The PE-specific table keeps one name per address-table slot, so two
@@ -370,7 +374,16 @@ fn parse_exports(file: &PeFile64<'_>, image_base: u64) -> Result<Vec<ExportInfo>
             let (rva, forward) = match e.target() {
                 // The generic iterator adds the image base to an address.
                 ReadTarget::Address { address } => {
-                    (Some(address.wrapping_sub(image_base) as u32), None)
+                    let rva = address
+                        .checked_sub(image_base)
+                        .and_then(|rva| u32::try_from(rva).ok())
+                        .filter(|&rva| rva < size_of_image)
+                        .ok_or_else(|| {
+                            PeError::Malformed(format!(
+                                "export target {address:#x} is outside the image"
+                            ))
+                        })?;
+                    (Some(rva), None)
                 }
                 ReadTarget::Reexport { library, name } => {
                     let symbol = match name {
@@ -444,6 +457,22 @@ mod tests {
     /// The test binary itself is a real MSVC-linked PE32+ image.
     fn own_image() -> Vec<u8> {
         std::fs::read(std::env::current_exe().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn export_address_must_be_inside_the_image_and_above_its_base() {
+        fn convert(address: u64, base: u64, size: u32) -> Result<u32, PeError> {
+            address
+                .checked_sub(base)
+                .and_then(|rva| u32::try_from(rva).ok())
+                .filter(|&rva| rva < size)
+                .ok_or_else(|| PeError::Malformed("export target outside image".into()))
+        }
+
+        assert_eq!(convert(0x1_8000_1200, 0x1_8000_0000, 0x2000).unwrap(), 0x1200);
+        assert!(convert(0x17ff_ffff_ffff, 0x1_8000_0000, 0x2000).is_err());
+        assert!(convert(0x1_8000_2000, 0x1_8000_0000, 0x2000).is_err());
+        assert!(convert(0x2_8000_0000, 0x1_8000_0000, 0x2000).is_err());
     }
 
     #[test]
