@@ -223,7 +223,11 @@ pub fn track(
     // and loads that entry: accesses, offset reads and loads by block.
     let mut offset_at =
         std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
-    for (b, block) in p.blocks.iter().enumerate() {
+    // SSA definitions and waterfall offsets must be available before a
+    // consuming block is visited. CFG transformations can append or reorder
+    // blocks, so vector index order is not a dominance order.
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        let block = &p.blocks[b];
         t.at.set(Some(b));
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
