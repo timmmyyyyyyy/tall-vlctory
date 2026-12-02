@@ -541,7 +541,7 @@ impl Memory {
         // Root views can contain arbitrary GPU virtual addresses. A malformed
         // address near u64::MAX must be ignored, not overflow while computing
         // the exclusive end of the requested span.
-        let Some(limit) = address.checked_add(len) else {
+        let Some(limit) = checked_span_end(address, len) else {
             return;
         };
         let first = address / PAGE;
@@ -892,6 +892,11 @@ impl Memory {
         );
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// Exclusive end of a title-memory span, rejecting malformed addresses.
+fn checked_span_end(address: u64, len: u64) -> Option<u64> {
+    address.checked_add(len)
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
@@ -1405,9 +1410,9 @@ mod tests {
 
     #[test]
     fn address_span_end_rejects_u64_overflow() {
-        assert_eq!((0x1000u64).checked_add(0x1000), Some(0x2000));
-        assert_eq!((u64::MAX - 1).checked_add(1), Some(u64::MAX));
-        assert_eq!((u64::MAX - 1).checked_add(2), None);
+        assert_eq!(checked_span_end(0x1000, 0x1000), Some(0x2000));
+        assert_eq!(checked_span_end(u64::MAX - 1, 1), Some(u64::MAX));
+        assert_eq!(checked_span_end(u64::MAX - 1, 2), None);
     }
 
     #[test]

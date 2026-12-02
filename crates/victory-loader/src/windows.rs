@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -183,6 +183,25 @@ fn attach_dependencies<T>(
     Ok(())
 }
 
+/// Resolve a title-owned DLL without allowing an import name or a
+/// reparse point inside the package to escape `title_dir`. Import names
+/// are data from the PE image, not trusted filesystem paths.
+fn title_dll_path(title_dir: &Path, name: &str) -> Option<PathBuf> {
+    let relative = Path::new(name);
+    if name.is_empty()
+        || name.contains(':')
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+
+    let root = title_dir.canonicalize().ok()?;
+    let path = title_dir.join(relative).canonicalize().ok()?;
+    (path.is_file() && path.starts_with(root)).then_some(path)
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -191,10 +210,13 @@ fn map_dll(
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
     let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
+    let Some(path) = title_dll_path(dirs.0, &name) else {
+        tracing::warn!(dll = %name, "title DLL path is outside the package or is not a regular file");
+        return Ok(());
+    };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
@@ -499,6 +521,51 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod title_dll_path_tests {
+    use super::title_dll_path;
+
+    #[test]
+    fn imported_dll_paths_cannot_escape_the_title_package() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let nested = root.path().join("subdir");
+        std::fs::create_dir(&nested).unwrap();
+        let inside = nested.join("inside.dll");
+        let external = outside.path().join("outside.dll");
+        std::fs::write(&inside, b"inside").unwrap();
+        std::fs::write(&external, b"outside").unwrap();
+
+        assert_eq!(title_dll_path(root.path(), "subdir/inside.dll"), Some(inside.canonicalize().unwrap()));
+        assert!(title_dll_path(root.path(), "../outside.dll").is_none());
+        assert!(title_dll_path(root.path(), external.to_str().unwrap()).is_none());
+        assert!(title_dll_path(root.path(), "C:outside.dll").is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn imported_dll_path_cannot_escape_through_a_package_reparse_point() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("outside.dll"), b"outside").unwrap();
+        let link = root.path().join("linked");
+        if let Err(error) = symlink_dir(outside.path(), &link) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked package directory: {error}");
+        }
+
+        assert!(title_dll_path(root.path(), "linked/outside.dll").is_none());
     }
 }
 
