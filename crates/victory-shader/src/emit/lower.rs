@@ -8534,25 +8534,40 @@ impl<'a> Lower<'a> {
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]).
     fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
+        // Every leaf must name the shader-visible resource heap: table
+        // descriptors have their stride in the native used-resource record,
+        // while a descriptor selected by a phi, SCC, or lane mask has no
+        // single load site but still names an ordinary view-heap slot.
+        let leaves = src.leaves();
+        if leaves.is_empty() || !leaves.iter().all(|leaf| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                return false;
+            };
+            self.scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap)
+        }) {
             return Ok(None);
+        }
+
+        // Keep the cheap entry for a single fixed load. Compound sources
+        // are evaluated at their use site so each lane reads the metadata
+        // for the descriptor it actually selected.
+        let slot = if let Source::Loaded { load, first } = src {
+            let key = (self.cur, *load, *first);
+            if let Some(&v) = self.strides.get(&key) {
+                return Ok(Some(v));
+            }
+            self.heap_index(*load, *first, false)?
+        } else {
+            self.lane_heap_index(src, false)?
         };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
-            return Ok(None);
-        }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
-            return Ok(Some(v));
-        }
+
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
-        // Inside the table whatever the index (lanes that do not run
-        // compute one too): a root view has no bounds of its own.
+        // SLOT_STRIDES is a host-owned metadata buffer, not the descriptor
+        // heap itself. Clamp the index before its read; the last entry is a
+        // permanent zero/null slot.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
         let i32t = self.s.t.i32;
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
@@ -8573,7 +8588,9 @@ impl<'a> Lower<'a> {
         );
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
-        self.strides.insert(key, v);
+        if let Source::Loaded { load, first } = src {
+            self.strides.insert((self.cur, *load, *first), v);
+        }
         Ok(Some(v))
     }
 
@@ -8584,6 +8601,9 @@ impl<'a> Lower<'a> {
         match src {
             Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
             Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler),
+            Source::Phi { block, args } => {
+                self.descriptor_phi(*block, args, sampler, 8)
+            }
             Source::Lanes { mask, args } | Source::Select { scc: mask, args } => {
                 let [a, b] = &args[..] else {
                     return Err("a descriptor chosen per lane");
