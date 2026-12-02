@@ -3,7 +3,6 @@
 //! IUnknown's three slots. Our objects are static and never destroyed.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -459,12 +458,13 @@ mod tests {
     fn private_data_copy_and_hash_reservation_report_capacity_errors() {
         assert_eq!(copy_private_data(b"private bytes").unwrap(), b"private bytes");
         assert!(copy_private_data(&[]).is_ok());
-        assert!(std::collections::HashMap::<usize, usize>::new()
-            .try_reserve(usize::MAX)
-            .is_err());
+        assert!(Vec::<u8>::new().try_reserve(usize::MAX).is_err());
+        assert!(
+            std::collections::HashMap::<usize, usize>::new()
+                .try_reserve(usize::MAX)
+                .is_err()
+        );
     }
-
-    use super::*;
 
     const TAG: Iid = [1; 16];
     const OTHER_TAG: Iid = [2; 16];
@@ -587,9 +587,7 @@ mod tests {
             fn drop(&mut self) {
                 let address = std::ptr::from_ref(&self.0) as usize;
                 let data = private_data();
-                assert!(!data.contains_key(&(address, [u8::MIN; 16])));
-                assert!(!data.contains_key(&(address, TAG)));
-                assert!(!data.contains_key(&(address, [u8::MAX; 16])));
+                assert!(!data.contains_key(&address));
             }
         }
 
