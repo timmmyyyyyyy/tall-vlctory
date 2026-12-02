@@ -9318,7 +9318,7 @@ impl<'a> Lower<'a> {
 
     fn fetched_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
         const WHY: Why = "a per-lane descriptor load";
-        let a = self.descriptor_heap_address(load, first, sampler)?;
+        let _a = self.descriptor_heap_address(load, first, sampler)?;
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
@@ -9351,7 +9351,7 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
-        let a = self.descriptor_heap_address(load, first, sampler)?;
+        let _a = self.descriptor_heap_address(load, first, sampler)?;
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
