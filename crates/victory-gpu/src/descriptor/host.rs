@@ -4419,7 +4419,13 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     } else {
         crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let (start, end) = (first * element, ((first + u64::from(count)) * element).next_multiple_of(4));
+    let Some(start) = first.checked_mul(element) else {
+        return None;
+    };
+    let end = first
+        .checked_add(u64::from(count))?
+        .checked_mul(element)?
+        .checked_next_multiple_of(4)?;
     let end = end.min(width & !3);
     let from = start & !15;
     if end <= start {
@@ -6055,6 +6061,9 @@ mod tests {
         assert_eq!(twin_window(none, 1, 3, 24, false, 4096), Some((4, 20, 8)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4096), Some((0, 11, 4)));
         assert_eq!(twin_window(u32s, 1, 10, 0, false, 4), None);
+        assert_eq!(twin_window(u32s, u64::MAX, 1, 0, false, u64::MAX), None);
+        assert_eq!(twin_window(none, u64::MAX / 24, 1, 24, false, u64::MAX), None);
+        assert_eq!(twin_window(u32s, u64::MAX / 4, 1, 0, false, u64::MAX), None);
     }
 
     /// What a slot is made as is made beside the heap and copied in whole: the
