@@ -10,6 +10,8 @@ pub enum PrepareError {
     Pe(#[from] PeError),
     #[error("cannot patch image: {0}")]
     Patch(&'static str),
+    #[error("out of memory while preparing image")]
+    OutOfMemory,
 }
 
 /// A patched copy of an image plus everything we need from the original.
@@ -43,7 +45,7 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    let mut bytes = copy_image_bytes(original)?;
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -114,6 +116,40 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         bytes,
         original_hash: blake3::hash(original),
     })
+}
+
+/// Reserve output bytes fallibly before copying untrusted image data.
+fn reserve_image_bytes(bytes: &mut Vec<u8>, len: usize) -> Result<(), PrepareError> {
+    bytes.try_reserve_exact(len).map_err(|_| PrepareError::OutOfMemory)
+}
+
+/// Copy the caller-supplied image only after reserving its full size.
+fn copy_image_bytes(original: &[u8]) -> Result<Vec<u8>, PrepareError> {
+    let mut bytes = Vec::new();
+    reserve_image_bytes(&mut bytes, original.len())?;
+    bytes.extend_from_slice(original);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod image_copy_tests {
+    use super::{PrepareError, copy_image_bytes, reserve_image_bytes};
+
+    #[test]
+    fn copied_image_bytes_are_identical() {
+        let original = b"MZ\0\0image bytes";
+        assert_eq!(copy_image_bytes(original).unwrap(), original);
+    }
+
+    #[test]
+    fn impossible_image_copy_reservation_returns_out_of_memory() {
+        let mut bytes = Vec::<u8>::new();
+        assert!(matches!(
+            reserve_image_bytes(&mut bytes, usize::MAX),
+            Err(PrepareError::OutOfMemory)
+        ));
+        assert!(bytes.is_empty());
+    }
 }
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
