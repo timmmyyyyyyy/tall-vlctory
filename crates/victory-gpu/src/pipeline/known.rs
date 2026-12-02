@@ -651,7 +651,7 @@ mod tests {
         let entries = (0..MAX_BAD_KEYS + 32)
             .map(|n| format!("{n:032x} reason"))
             .collect::<Vec<_>>()
-            .join("\\n");
+            .join("\n");
         let keys = parse_bad_keys(&entries, "0000000000000000");
         assert_eq!(keys.len(), MAX_BAD_KEYS);
         assert!(keys.contains(&format!("{:032x}", 0)));
