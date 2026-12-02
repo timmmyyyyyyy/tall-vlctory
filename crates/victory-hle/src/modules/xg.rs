@@ -351,6 +351,11 @@ fn copy_args(
     let p = c.texture.planes.get(plane as usize)?;
     let l = &p.layout;
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
+    if (l.desc.dimension == Dimension::Tex3d && slice != 0)
+        || (l.desc.dimension != Dimension::Tex3d && slice >= l.slices)
+    {
+        return None;
+    }
     let m = l.mips.get(mip as usize)?;
     let bytes = usize::try_from(m.width)
         .ok()?
@@ -375,6 +380,7 @@ fn copy_args(
     let tiled_end = usize::try_from(p.offset.checked_add(l.size)?).ok()?;
     let tiled_len = tiled_end.checked_sub(tiled_offset)?;
     if linear > isize::MAX as usize
+        || tiled_end > isize::MAX as usize
         || tiled_offset > isize::MAX as usize
         || tiled_len > isize::MAX as usize
     {
