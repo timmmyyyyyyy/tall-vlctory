@@ -192,6 +192,7 @@ pub fn run(
         dlls: &dlls,
     };
     let with_dlls = victory_hle::bink::SkipMovies { inner: &with_dlls };
+    let with_dlls = victory_hle::bvh_probe::BuilderProbe { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
