@@ -1639,7 +1639,7 @@ fn video_memory_percent() -> u64 {
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
 /// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
 /// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
-/// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
+/// Scales the mip cap with measured local-memory pressure across adapter sizes.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2530,7 +2530,7 @@ pub(crate) fn room_lately() -> bool {
 /// The share of the card's budget, in percent, up to which host copies of
 /// textures picked by index are made ([`room`]). The default and maximum
 /// follow the adapter's local-VRAM admission watermark: 85% on ordinary
-/// adapters, or 95% of physical dedicated capacity on supported 16 GiB cards.
+/// adapters, or 95% of detected physical dedicated capacity on discrete GPUs.
 /// `VICTORY_TEXTURE_ROOM_PERCENT` may lower that threshold, but cannot
 /// raise it above the adapter-specific watermark.
 #[cfg(windows)]
