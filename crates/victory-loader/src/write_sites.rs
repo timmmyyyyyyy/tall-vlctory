@@ -218,6 +218,22 @@ fn or_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> {
     Some((len, out))
 }
 
+/// Resolve a recorded image offset without allowing integer wraparound.
+///
+/// The write-site file is generated at runtime, so its offsets are untrusted.
+/// `apply` reads up to sixteen bytes before it knows whether the
+/// instruction can be rewritten; validate both the image-relative and
+/// absolute address ranges before forming that pointer.
+fn site_address(base: usize, size: usize, offset: usize) -> Option<usize> {
+    let end = offset.checked_add(16)?;
+    if end > size {
+        return None;
+    }
+    let at = base.checked_add(offset)?;
+    at.checked_add(16)?;
+    Some(at)
+}
+
 /// Changes the places of `list` that are in the image called `name`, mapped at `base` with `size`
 /// bytes: how many.
 ///
@@ -238,10 +254,12 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         let Ok(offset) = usize::from_str_radix(offset.trim_start_matches("0x"), 16) else {
             continue;
         };
-        if !image.eq_ignore_ascii_case(name) || offset + 16 > size || !seen.insert(offset) {
+        if !image.eq_ignore_ascii_case(name) || !seen.insert(offset) {
             continue;
         }
-        let at = base + offset;
+        let Some(at) = site_address(base, size, offset) else {
+            continue;
+        };
         if room.is_none() {
             room = crate::console_insn::near(at).map(|place| (place, 0));
         }
@@ -299,6 +317,15 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_site_offsets_are_checked_before_forming_image_pointers() {
+        assert_eq!(site_address(0x1000, 0x100, 0x10), Some(0x1010));
+        assert_eq!(site_address(0x1000, 0x100, 0xf0), None);
+        assert_eq!(site_address(0x1000, 0x100, usize::MAX - 7), None);
+        assert_eq!(site_address(usize::MAX - 7, 0x100, 8), None);
+        assert_eq!(site_address(0x1000, 0, 0), None);
+    }
 
     #[test]
     fn what_can_be_looked_at_first() {
