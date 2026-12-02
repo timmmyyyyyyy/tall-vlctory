@@ -1393,8 +1393,39 @@ fn page_order_lock_for_test(enabled: bool) -> Option<MutexGuard<'static, ()>> {
 /// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-fn forget_low_reservation(reservations: &mut Vec<(usize, usize)>, base: usize) {
-    reservations.retain(|&(at, _)| at != base);
+fn forget_low_reservations_in(
+    reservations: &mut Vec<(usize, usize)>,
+    base: usize,
+    len: usize,
+) {
+    if len == 0 {
+        reservations.retain(|&(at, _)| at != base);
+        return;
+    }
+    let Some(end) = base.checked_add(len) else {
+        reservations.clear();
+        return;
+    };
+    reservations.retain(|&(at, size)| {
+        at.checked_add(size).is_none_or(|reservation_end| reservation_end <= base || at >= end)
+    });
+}
+
+#[cfg(test)]
+mod low_reservation_lifetime_tests {
+    use super::forget_low_reservations_in;
+
+    #[test]
+    fn releasing_a_parent_range_removes_nested_low_reservations() {
+        let mut reservations = vec![
+            (0x1000, 0x8000),
+            (0x3000, 0x1000),
+            (0x5000, 0x1000),
+            (0xb000, 0x1000),
+        ];
+        forget_low_reservations_in(&mut reservations, 0x1000, 0x8000);
+        assert_eq!(reservations, [(0xb000, 0x1000)]);
+    }
 }
 
 /// Pages given another place in their section so far by [`arrange`], and
@@ -2719,10 +2750,12 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         // The OS has released the reservation. No stale exact-base or
         // interior placeholder entries should survive a subsequent reuse
         // of this address range.
-        forget_holes_in(&mut physical().holes, base, released_size);
-        forget_low_reservation(
+        let mut physical = physical();
+        forget_holes_in(&mut physical.holes, base, released_size);
+        forget_low_reservations_in(
             &mut LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()),
             base,
+            released_size,
         );
         forget_xmem_allocations_in(
             &mut XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner()),
@@ -2772,7 +2805,7 @@ mod tests {
     #[test]
     fn released_low_reservation_is_removed_without_touching_neighbors() {
         let mut reservations = vec![(0x1000, 0x2000), (0x5000, 0x3000)];
-        forget_low_reservation(&mut reservations, 0x1000);
+        forget_low_reservations_in(&mut reservations, 0x1000, 0x2000);
         assert_eq!(reservations, [(0x5000, 0x3000)]);
     }
 
