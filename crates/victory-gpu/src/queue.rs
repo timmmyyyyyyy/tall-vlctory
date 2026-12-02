@@ -1228,6 +1228,8 @@ pub(crate) struct PageBatch {
 
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
+/// Generic failure returned when a validated page mapping cannot be applied.
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 /// Validate one page-batch range and compute its exclusive destination end
 /// and (when used) source address. The title supplies all three addresses
@@ -1288,6 +1290,14 @@ extern "system" fn copy_page_mappings(
     // may be passed to the page mapper.
     for batch in batches.into_iter().flatten() {
         if batch.ranges.is_null() {
+            if batch.count != 0 {
+                tracing::warn!(
+                    destination = format_args!("{:#x}", batch.destination),
+                    ranges = batch.count,
+                    "a page-mapping batch has a null range array"
+                );
+                return E_INVALIDARG;
+            }
             continue;
         }
         // SAFETY: each batch holds `count` ranges.
@@ -1347,6 +1357,7 @@ extern "system" fn copy_page_mappings(
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        return E_FAIL;
     }
     S_OK
 }
