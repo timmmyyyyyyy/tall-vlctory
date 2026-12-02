@@ -1055,11 +1055,13 @@ mod tests {
                 .map(|bits| spread(&bits));
             assert!(!layout.thick, "{swizzle:?} unexpectedly selected a thick layout");
             assert_eq!(layout.pattern, &direct, "{swizzle:?} cached a different address pattern");
-            assert!(
-                layout.pattern[2].is_empty(),
-                "{swizzle:?} in {:?} has an unexpected Z pattern: {:?}",
-                layout.desc.dimension,
-                layout.pattern[2]
+            // An axis without coordinate bits still has its sole
+            // valid offset, zero: spread([]) is [0], not an empty table.
+            assert_eq!(
+                layout.pattern[2],
+                [0],
+                "{swizzle:?} in {:?} has an unexpected Z pattern",
+                layout.desc.dimension
             );
             assert!(layout.offset(0, 72, 38, 0).is_ok());
         }
