@@ -215,13 +215,18 @@ fn run_batches(
                             .context("could not start warm worker")
                             .and_then(|process| child(process, &each));
                         match outcome {
-                            Ok(Some((made, why))) => {
-                                let remaining = &rest[made.min(rest.len())..];
-                                let Some((&n, after)) = remaining.split_first() else {
+                            Ok(Some((made, active, why))) => {
+                                // Prefer the exact pipeline announced immediately before
+                                // entering the driver. Completed-report counts alone can
+                                // misidentify a crash if an entry was skipped.
+                                let failed_at = active
+                                    .and_then(|n| rest.iter().position(|&candidate| candidate == n))
+                                    .unwrap_or_else(|| made.min(rest.len()));
+                                let Some(&n) = rest.get(failed_at) else {
                                     break;
                                 };
                                 bad(n, why);
-                                rest = after;
+                                rest = &rest[failed_at + 1..];
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -256,8 +261,8 @@ fn start_worker(these: &[usize]) -> Result<Child> {
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
 
-/// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+/// On abnormal exit, return completed reports, the active pipeline if known, and the exit reason.
+fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, Option<usize>, String)>> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
@@ -267,6 +272,7 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
+    let mut active = None;
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
@@ -280,13 +286,21 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
         });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             *lock(&heard) = Instant::now();
-            let mut words = line.split(' ');
-            if words.next() == Some("made")
-                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
-            {
-                made += 1;
-                each(n, ms, there == "1");
+            let mut words = line.split_whitespace();
+            match words.next() {
+                Some("at") => {
+                    active = words.next().and_then(|n| n.parse().ok());
+                }
+                Some("made")
+                    if let (Some(n), Some(ms), Some(there)) =
+                        (words.next(), words.next(), words.next())
+                    && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse()) =>
+                {
+                    made += 1;
+                    active = None;
+                    each(n, ms, there == "1");
+                }
+                _ => {}
             }
         }
         over.store(true, Ordering::Relaxed);
@@ -301,7 +315,7 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    Ok(Some((made, why)))
+    Ok(Some((made, active, why)))
 }
 
 /// What such a process does.
@@ -429,6 +443,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*lock(&done), [(7, 3.5, true), (9, 2.0, false)]);
+        let bad = lock(&bad);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].0, 8);
+        assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn worker_crash_uses_the_announced_active_pipeline_not_report_count() {
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            |rest| match rest {
+                [7, 8, 9] => fake_child("echo at 8&exit /b 7", Stdio::piped()),
+                [9] => fake_child("echo made 9 2.0 1", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, _, _| lock(&done).push(n),
+            |n, why| lock(&bad).push((n, why)),
+        )
+        .unwrap();
+        assert_eq!(*lock(&done), [9]);
         let bad = lock(&bad);
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
