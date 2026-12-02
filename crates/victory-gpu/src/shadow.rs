@@ -4040,6 +4040,8 @@ impl Shadow {
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
+}
+
 /// Title memory ranges whose CPU writes are write-combined (the CPU does not
 /// read them). The host maps them cacheably, but shader write-back must not
 /// overwrite them with stale bytes.
@@ -4171,6 +4173,7 @@ fn non_wc_subranges(start: u64, len: u64, min_region_bytes: u64) -> Option<Vec<(
     non_wc_ranges(&all, start, len, min_region_bytes)
 }
 
+impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
