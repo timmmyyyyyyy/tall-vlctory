@@ -870,20 +870,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_iat_outside_image() {
-        let mut data = own_image();
-        let dd = layout::data_directory_offset(&data, dir::IMPORT).unwrap();
-        let import_rva = layout::read_u32(&data, dd).unwrap();
-        let desc = ImageInfo::parse(&data)
+    fn rejects_iat_outside_image_headers_and_unaligned_ranges() {
+        let original = own_image();
+        let dd = layout::data_directory_offset(&original, dir::IMPORT).unwrap();
+        let import_rva = layout::read_u32(&original, dd).unwrap();
+        let desc = ImageInfo::parse(&original)
             .unwrap()
             .rva_to_file_offset(import_rva)
             .unwrap() as usize;
-        // First descriptor's FirstThunk, at the 4 GiB limit: used to overflow.
-        data[desc + 16..desc + 20].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
-        assert!(matches!(
-            ImageInfo::parse(&data),
-            Err(PeError::Malformed(_))
-        ));
+        let first_thunk = layout::read_u32(&original, desc + 16).unwrap();
+
+        // The IAT cannot be placed in the DOS/NT headers, outside the image,
+        // or at a byte address where write_volatile::<u64> would be unaligned.
+        for invalid in [0, 0x800, 0xFFFF_FFF8, first_thunk + 1] {
+            let mut data = original.clone();
+            data[desc + 16..desc + 20].copy_from_slice(&invalid.to_le_bytes());
+            assert!(
+                matches!(ImageInfo::parse(&data), Err(PeError::Malformed(_))),
+                "IAT RVA {invalid:#x} was accepted"
+            );
+        }
     }
     /// A minimal PE32+ image: one section at RVA 0x1000 holding `body`, with
     /// the export directory (RVA 0x1000, 0x80 bytes) pointing at it.
