@@ -97,9 +97,27 @@ impl FileScan {
 /// Reads at most one byte beyond the configured limit. Metadata is only
 /// a preflight: the file can grow between the metadata query and this read.
 fn read_bounded(mut file: impl Read, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    const CHUNK: usize = 64 * 1024;
     let mut data = Vec::new();
-    file.by_ref().take(limit.saturating_add(1)).read_to_end(&mut data)?;
-    Ok((u64::try_from(data.len()).unwrap_or(u64::MAX) <= limit).then_some(data))
+    let mut chunk = [0u8; CHUNK];
+    // Read at most one byte beyond the limit so a growing file is detected
+    // without asking `read_to_end` to perform infallible, unbounded growth.
+    let mut remaining = limit.saturating_add(1);
+    while remaining != 0 {
+        let count = usize::try_from(remaining.min(CHUNK as u64))
+            .expect("bounded by the fixed read buffer");
+        let read = file.read(&mut chunk[..count])?;
+        if read == 0 {
+            break;
+        }
+        data.try_reserve(read).map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+        data.extend_from_slice(&chunk[..read]);
+        if u64::try_from(data.len()).unwrap_or(u64::MAX) > limit {
+            return Ok(None);
+        }
+        remaining -= read as u64;
+    }
+    Ok(Some(data))
 }
 
 impl fmt::Display for FileScan {

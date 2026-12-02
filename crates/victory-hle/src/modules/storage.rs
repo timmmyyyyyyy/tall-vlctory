@@ -117,6 +117,20 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
 /// Recursively totals storage without following links/reparse points.
 /// An explicit worklist avoids consuming the call stack for deep trees.
 fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
+    // read_dir follows its root even though the traversal below rejects
+    // linked descendants. Validate the root itself before opening it.
+    let metadata =
+        std::fs::symlink_metadata(dir).map_err(|error| (dir.to_owned(), error))?;
+    if !metadata.is_dir() || is_reparse_point(&metadata) {
+        return Err((
+            dir.to_owned(),
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "persistent storage root is not a real directory",
+            ),
+        ));
+    }
+
     let mut pending = Vec::new();
     pending
         .try_reserve_exact(1)
@@ -272,6 +286,31 @@ mod tests {
         std::fs::write(dir.path().join("index"), b"abc").unwrap();
         std::fs::write(nested.join("data"), b"12345").unwrap();
         assert_eq!(used_bytes(dir.path()).unwrap(), 8);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn storage_quota_does_not_follow_a_linked_root_directory() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("external.dat"), [0u8; 4096]).unwrap();
+        let linked = root.path().join("storage");
+        if let Err(error) = symlink_dir(outside.path(), &linked) {
+            #[cfg(windows)]
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked storage root fixture: {error}");
+        }
+
+        let (path, error) = used_bytes(&linked).unwrap_err();
+        assert_eq!(path, linked);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[cfg(any(unix, windows))]
