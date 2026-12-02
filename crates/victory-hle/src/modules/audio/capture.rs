@@ -168,67 +168,6 @@ fn header(frames: u64) -> [u8; 44] {
     h
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{frames_at, write_silence};
-    use std::io::{self, Write};
-    use std::path::Path;
-
-    #[derive(Default)]
-    struct CountingWriter {
-        bytes: u64,
-        largest_write: usize,
-    }
-
-    impl Write for CountingWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            assert!(bytes.iter().all(|byte| *byte == 0));
-            self.bytes += bytes.len() as u64;
-            self.largest_write = self.largest_write.max(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn silence_is_streamed_in_fixed_size_chunks() {
-        let mut output = CountingWriter::default();
-        write_silence(&mut output, 1_000_000).unwrap();
-        assert_eq!(output.bytes, 4_000_000);
-        assert!(output.largest_write <= 4096);
-        assert!(write_silence(&mut output, 0).is_ok());
-    }
-
-    #[test]
-    fn process_wait_results_distinguish_exit_timeout_and_failure() {
-        assert!(super::process_wait_result(windows::Win32::Foundation::WAIT_OBJECT_0).unwrap());
-        assert!(!super::process_wait_result(windows::Win32::Foundation::WAIT_TIMEOUT).unwrap());
-        assert!(super::process_wait_result(windows::Win32::Foundation::WAIT_EVENT(0x80)).is_err());
-    }
-
-    #[test]
-    fn audio_capture_output_obeys_the_repository_asset_policy() {
-        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("capture.wav");
-        assert!(victory_core::ensure_outside_repo(&inside).is_err());
-
-        let outside = tempfile::tempdir().unwrap();
-        assert!(victory_core::ensure_outside_repo(&outside.path().join("capture.wav")).is_ok());
-    }
-
-    #[test]
-    fn timestamp_conversion_handles_backward_and_large_qpc_values() {
-        assert_eq!(frames_at(10_000_000, 0), 48_000);
-        assert_eq!(frames_at(50, 100), 0);
-        assert_eq!(
-            frames_at(u64::MAX, 0),
-            (u128::from(u64::MAX) * 48_000 / 10_000_000) as u64
-        );
-    }
-}
-
 fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Audio captures are title-derived data and must stay outside the source tree.
     victory_core::ensure_outside_repo(path)?;
@@ -343,5 +282,66 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{frames_at, write_silence};
+    use std::io::{self, Write};
+    use std::path::Path;
+
+    #[derive(Default)]
+    struct CountingWriter {
+        bytes: u64,
+        largest_write: usize,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(bytes.iter().all(|byte| *byte == 0));
+            self.bytes += bytes.len() as u64;
+            self.largest_write = self.largest_write.max(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn silence_is_streamed_in_fixed_size_chunks() {
+        let mut output = CountingWriter::default();
+        write_silence(&mut output, 1_000_000).unwrap();
+        assert_eq!(output.bytes, 4_000_000);
+        assert!(output.largest_write <= 4096);
+        assert!(write_silence(&mut output, 0).is_ok());
+    }
+
+    #[test]
+    fn process_wait_results_distinguish_exit_timeout_and_failure() {
+        assert!(super::process_wait_result(windows::Win32::Foundation::WAIT_OBJECT_0).unwrap());
+        assert!(!super::process_wait_result(windows::Win32::Foundation::WAIT_TIMEOUT).unwrap());
+        assert!(super::process_wait_result(windows::Win32::Foundation::WAIT_EVENT(0x80)).is_err());
+    }
+
+    #[test]
+    fn audio_capture_output_obeys_the_repository_asset_policy() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("capture.wav");
+        assert!(victory_core::ensure_outside_repo(&inside).is_err());
+
+        let outside = tempfile::tempdir().unwrap();
+        assert!(victory_core::ensure_outside_repo(&outside.path().join("capture.wav")).is_ok());
+    }
+
+    #[test]
+    fn timestamp_conversion_handles_backward_and_large_qpc_values() {
+        assert_eq!(frames_at(10_000_000, 0), 48_000);
+        assert_eq!(frames_at(50, 100), 0);
+        assert_eq!(
+            frames_at(u64::MAX, 0),
+            (u128::from(u64::MAX) * 48_000 / 10_000_000) as u64
+        );
     }
 }
