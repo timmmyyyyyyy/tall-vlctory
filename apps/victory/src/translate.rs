@@ -193,7 +193,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>, wave: Option<
     for root in &paths {
         let mut scan = FileScan::new(MAX_FILE, false);
         for (_, data) in scan.files(root) {
-            let jobs = sources(&data);
+            let jobs = sources(&data)?;
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -294,7 +294,7 @@ pub fn run(
     for root in &paths {
         let mut scan = FileScan::new(MAX_FILE, false);
         for (path, data) in scan.files(root) {
-            let jobs = sources(&data);
+            let jobs = sources(&data)?;
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -416,7 +416,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
     let mut scan = FileScan::new(MAX_FILE, false);
     for root in &paths {
         for (path, data) in scan.files(root) {
-            let jobs = sources(&data);
+            let jobs = sources(&data)?;
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
