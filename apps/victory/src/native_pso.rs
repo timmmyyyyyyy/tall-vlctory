@@ -21,7 +21,7 @@ const HASH_HEADER: &str = "# native_pso_hashes 1";
 const CODE_HEADER: &str = "# native_codes 1";
 const MAX_ARCHIVE_BYTES: u64 = 8 << 30;
 const MAX_STORED_BYTES: usize = 64 << 20;
-const MAX_CONTAINER_BYTES: usize = 256 << 20;
+const MAX_CONTAINER_BYTES: usize = 64 << 20;
 
 struct MappedFile {
     pointer: *const u8,
@@ -318,10 +318,10 @@ where
         let Some(unpacked) = next_u32(bytes, fields + 13).map(|n| n as usize) else {
             continue;
         };
-        if stored_a != stored_b || !(16..MAX_STORED_BYTES).contains(&stored_a) {
+        if stored_a != stored_b || !(17..MAX_STORED_BYTES).contains(&stored_a) {
             continue;
         }
-        if !(32..MAX_CONTAINER_BYTES).contains(&unpacked) {
+        if !(33..MAX_CONTAINER_BYTES).contains(&unpacked) {
             continue;
         }
         let compressed = fields.checked_add(17).ok_or_else(|| anyhow::anyhow!("RPF field offset overflow"))?;
