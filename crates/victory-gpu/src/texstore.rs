@@ -44,7 +44,7 @@ fn next_bounded_index_line<R: std::io::BufRead>(
             if buffer.is_empty() {
                 return Ok(read_any.then_some(valid));
             }
-            let newline = buffer.iter().position(|&byte| byte == b'\\n');
+            let newline = buffer.iter().position(|&byte| byte == b'\n');
             let consumed = newline.map_or(buffer.len(), |at| at + 1);
             let content = &buffer[..newline.unwrap_or(buffer.len())];
             if valid {
@@ -60,7 +60,7 @@ fn next_bounded_index_line<R: std::io::BufRead>(
         reader.consume(consumed);
         read_any = true;
         if complete {
-            if valid && line.last() == Some(&b'\\r') {
+            if valid && line.last() == Some(&b'\r') {
                 line.pop();
             }
             return Ok(Some(valid));
@@ -729,9 +729,9 @@ mod tests {
 
     #[test]
     fn index_reader_discards_oversized_rows_without_losing_following_rows() {
-        let mut bytes = b"valid row\\r\\n".to_vec();
+        let mut bytes = b"valid row\r\n".to_vec();
         bytes.extend(std::iter::repeat_n(b'x', MAX_INDEX_LINE_BYTES + 4096));
-        bytes.push(b'\\n');
+        bytes.push(b'\n');
         bytes.extend_from_slice(b"next row");
         let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
         let mut line = Vec::new();
