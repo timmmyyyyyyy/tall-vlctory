@@ -42,7 +42,7 @@ impl Slots {
 
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        use std::sync::atomic::Ordering::AcqRel;
         let bit = 1 << (slot % 64);
         self.0.get(slot as usize / 64).is_some_and(|bits| {
             bits.load(Acquire) & bit != 0 && bits.fetch_and(!bit, AcqRel) & bit != 0
