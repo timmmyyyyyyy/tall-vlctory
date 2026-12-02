@@ -1657,6 +1657,10 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+    pub(crate) fn pci_ids(&self) -> (u32, u32) {
+        self.adapter.as_ref().and_then(|a| a.GetDesc1().ok())
+            .map_or((0, 0), |d| (d.VendorId, d.DeviceId))
+    }
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
