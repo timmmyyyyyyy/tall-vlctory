@@ -5,6 +5,7 @@
 
 mod census;
 mod audio_cache;
+mod prepare;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -199,6 +200,16 @@ enum Command {
         /// Files or directories to scan (defaults to the configured game directory).
         paths: Vec<PathBuf>,
     },
+    /// Translate and cache all supported game assets in one pass before launching.
+    /// Builds shader/audio caches, native shader catalogs and (on Windows)
+    /// pipelines recorded by earlier runs. Unhandled assets still use runtime fallbacks.
+    Prepare {
+        /// Game/title directories or asset roots (defaults to configured game + test titles).
+        paths: Vec<PathBuf>,
+        /// Worker threads for shader translation and pipeline warming.
+        #[arg(long, value_parser = parse_jobs)]
+        jobs: Option<usize>,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -291,6 +302,7 @@ fn main() -> Result<()> {
             rpf_scan::run(&archive, &out, &find, all, labels)
         },
         Command::AudioCache { paths } => audio_cache::run(paths),
+        Command::Prepare { paths, jobs } => prepare::run(paths, jobs),
         Command::Config => show_config(),
     }
 }
