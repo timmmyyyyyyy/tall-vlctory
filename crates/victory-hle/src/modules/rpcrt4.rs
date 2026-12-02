@@ -225,8 +225,11 @@ fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
     let mut digits = [0u8; 32];
     let mut n = 0;
     let mut braced = false;
-    while let Some(c) = chars.next() {
-        let c = c.into();
+    loop {
+        let c = match chars.next() {
+            Some(c) => c.into(),
+            None => break,
+        };
         if n == 32 {
             // A closing brace is optional for unbraced text, but required
             // after an opening brace; nothing may follow the final brace.
