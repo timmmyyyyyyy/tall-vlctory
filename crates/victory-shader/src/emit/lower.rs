@@ -12748,16 +12748,18 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+                // Typed stores use the intrinsic's channel mask for format_x,
+                // format_xy and format_xyz; disabled value operands are unused.
+                // The intrinsic coordinates do not express MTBUF byte offsets.
+                if *offen || *offset != 0 {
+                    return Err("a typed buffer store at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
                     args.push(self.as_float(x));
                 }
+                args.resize(3 + 4, iu);
                 (69, "bufferStore.f32")
             } else {
                 match index {
@@ -12784,7 +12786,7 @@ impl<'a> Lower<'a> {
                 args.resize(3 + 4, iu);
                 (140, "rawBufferStore.i32")
             };
-            args.push(self.s.m.i8(if typed { 0xF } else { (1u8 << count) - 1 }));
+            args.push(self.s.m.i8((1u8 << count) - 1));
             if !typed {
                 args.push(self.s.m.i32(4));
             }
