@@ -1440,6 +1440,16 @@ pub extern "system" fn XMemMapPhysicalPages(
             return std::ptr::null_mut();
         }
     }
+    // Reserve the complete snapshot before arrange() mutates any page-table
+    // slice indices. A failed allocation must leave the existing mappings
+    // and the title's page-number-to-slice assignments unchanged.
+    let mut pinned = Vec::new();
+    if let Some(pages) = &pages
+        && pinned.try_reserve_exact(pages.len()).is_err()
+    {
+        tracing::warn!(pages = pages.len(), "XMemMapPhysicalPages could not reserve its page snapshot");
+        return std::ptr::null_mut();
+    }
     if let Some(pages) = &pages
         && _page_order.is_some()
     {
@@ -1450,11 +1460,6 @@ pub extern "system" fn XMemMapPhysicalPages(
     // complete remap and prevents DirectStorage from writing a stale snapshot.
     let slices = if let Some(pages) = &pages {
         let table = page_table();
-        let mut slices = Vec::new();
-        if slices.try_reserve_exact(pages.len()).is_err() {
-            tracing::warn!(pages = pages.len(), "XMemMapPhysicalPages could not pin its pages");
-            return std::ptr::null_mut();
-        }
         for page in pages {
             // XMemFreePhysicalPages may remove a page after the earlier
             // preflight check. The page-table read lock keeps each clone
@@ -1464,9 +1469,9 @@ pub extern "system" fn XMemMapPhysicalPages(
                 tracing::warn!(page, "XMemMapPhysicalPages: page was freed before it could be pinned");
                 return std::ptr::null_mut();
             };
-            slices.push(slice.clone());
+            pinned.push(slice.clone());
         }
-        Some(slices)
+        Some(pinned)
     } else {
         None
     };
