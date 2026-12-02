@@ -2435,8 +2435,8 @@ impl State {
             let state = match heap.handle(index).and_then(crate::descriptor::view) {
                 Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    match crate::resource::placed_known(address, &resource) {
-                        Some(texture) => crate::resource::copy_state(texture),
+                    match crate::resource::placed_copy_state(address, &resource) {
+                        Some(state) => Some(state),
                         // No title texture was made for it: the pass never
                         // got as far as making one.
                         None => Some((0, crate::resource::placed_bytes(&resource).unwrap_or(0), address)),
