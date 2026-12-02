@@ -1557,9 +1557,9 @@ mod pool_spawn_tests {
             })
             .expect("failed worker creation returns the queued task");
         assert!(lock(&pool.state).0.is_empty());
-        assert_eq!(*lock(&activity.count), 1);
+        assert_eq!(*lock(&activity.state).count, 1);
         fallback.run();
-        assert_eq!(*lock(&activity.count), 0);
+        assert_eq!(*lock(&activity.state).count, 0);
     }
 
     #[test]
@@ -1573,7 +1573,7 @@ mod pool_spawn_tests {
             activity: Some(activity.clone()),
         };
         drop(task);
-        assert_eq!(*lock(&activity.count), 0);
+        assert_eq!(*lock(&activity.state).count, 0);
     }
 }
 
@@ -1613,7 +1613,7 @@ mod tests {
             queue.submit(WORK, 0, Task::new(std::ptr::null_mut(), noop)),
             S_OK
         );
-        assert_eq!(*lock(&queue.activity.count), 0);
+        assert_eq!(*lock(&queue.activity.state).count, 0);
     }
 
 
@@ -1668,7 +1668,7 @@ mod tests {
         queue.finish_delivery(WORK, Some(task));
 
         assert_eq!(canceled.load(Ordering::SeqCst), 1);
-        assert_eq!(*lock(&queue.activity.count), 0);
+        assert_eq!(*lock(&queue.activity.state).count, 0);
     }
 
     #[test]
@@ -1688,7 +1688,7 @@ mod tests {
         task.run();
 
         assert_eq!(canceled.load(Ordering::SeqCst), 0);
-        assert_eq!(*lock(&queue.activity.count), 0);
+        assert_eq!(*lock(&queue.activity.state).count, 0);
     }
 
     #[test]
