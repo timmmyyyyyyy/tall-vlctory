@@ -2265,28 +2265,6 @@ mod read_buffer_tests {
 }
 
 #[cfg(test)]
-mod read_buffer_tests {
-    use super::with_read_buffer;
-
-    #[test]
-    fn oversized_read_buffer_returns_none_when_reservation_fails() {
-        let mut cache = Vec::new();
-        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
-    }
-
-    #[test]
-    fn ordinary_read_buffer_is_reused_and_zero_initialized() {
-        let mut cache = Vec::new();
-        let first = with_read_buffer(&mut cache, 32, |bytes| bytes.iter().all(|&byte| byte == 0));
-        assert_eq!(first, Some(true));
-        let capacity = cache.capacity();
-        let second = with_read_buffer(&mut cache, 16, |bytes| bytes.len());
-        assert_eq!(second, Some(16));
-        assert_eq!(cache.capacity(), capacity);
-    }
-}
-
-#[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
 
