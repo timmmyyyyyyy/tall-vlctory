@@ -23,6 +23,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(windows)]
+mod native_pso;
+#[cfg(windows)]
+pub(crate) use native_pso::deserialize_graphics_x;
+
 const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
