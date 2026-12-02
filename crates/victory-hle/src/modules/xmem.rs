@@ -2801,6 +2801,13 @@ mod tests {
         let what = [pages[5], pages[6], 0, 0, pages[7], pages[8]];
         assert_eq!(XMemMapPhysicalPagesScatter(to.as_ptr(), 6, what.as_ptr()), 1);
         assert_eq!(query(at(2)).host.State, MEM_RESERVE);
+        // A missing source in the batched alias path must not unmap its
+        // destination, whether mapping runs serially or in parallel.
+        // SAFETY: at(N) is still mapped from page 0.
+        let prior = unsafe { first(N).read() };
+        assert!(!map_aliases(&[(at(N) as u64, at(2) as u64, PAGE as u64)]));
+        // SAFETY: the failed alias left the prior mapping intact.
+        assert_eq!(unsafe { first(N).read() }, prior);
         // SAFETY: mapped read-write; the same page at both.
         unsafe {
             first(0).write(77);
