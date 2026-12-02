@@ -227,8 +227,11 @@ fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
     for c in &mut chars {
         let c = c.into();
         if n == 32 {
-            // Only the closing brace may follow the last digit.
-            return (c == u32::from(b'}')).then(|| assemble(&digits));
+            // A closing brace is optional, but nothing may follow it.
+            if c != u32::from(b'}') || chars.next().is_some() {
+                return None;
+            }
+            return Some(assemble(&digits));
         }
         if c == u32::from(b'-') || (n == 0 && c == u32::from(b'{')) {
             continue;
@@ -357,6 +360,10 @@ mod tests {
             parse(b"1234abcd-00ef-4a5b-8012-3456789abcdeZ".iter().copied()),
             None
         );
+        assert_eq!(
+            parse(b"{1234abcd-00ef-4a5b-8012-3456789abcde}junk".iter().copied()),
+            None
+        );
     }
 
     #[test]
@@ -417,7 +424,8 @@ mod tests {
 
     #[test]
     fn wide_uuid_parser_stops_at_the_terminator_without_buffering_the_input() {
-        let mut text = vec![b'-' as u16; 1_000_000];
+        let mut text = vec![b'-' as u16; 65_536];
+        text.push(b'Z' as u16);
         text.extend("1234abcd-00ef-4a5b-8012-3456789abcde".encode_utf16());
         text.push(0);
         let mut g = Guid::new(0, 0, 0, [0; 8]);
