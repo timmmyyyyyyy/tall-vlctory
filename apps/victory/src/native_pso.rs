@@ -387,7 +387,7 @@ fn inflate_zlib_block(input: &[u8]) -> Option<(Vec<u8>, usize)> {
 fn find_pipeline_library(archive: &[u8]) -> Option<Vec<u8>> {
     let mut cursor = 0usize;
     let mut library: Option<Vec<u8>> = None;
-    let mut expected = None;
+    let mut expected: Option<usize> = None;
     while cursor < archive.len() {
         let Some(relative) = memchr::memchr(0x78, &archive[cursor..]) else { break; };
         let start = cursor.checked_add(relative)?;
