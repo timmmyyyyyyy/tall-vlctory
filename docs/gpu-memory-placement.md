@@ -62,9 +62,7 @@ On discrete adapters, the aggregate L0 staging admission cap is 15 GiB,
 further bounded by 90% of the DXGI non-local budget and the per-allocation
 host physical-RAM/commit headroom checks. The 15 GiB cap is an upper bound,
 not a target or a guarantee that this much staging can be allocated. The
-constant is unconditional in `host.rs` today: despite the source comment
-calling it diagnostic-only, it also applies to ordinary release builds.
-This limit is independent of local VRAM; it never increases the local-segment
+limit is independent of local VRAM; it never increases the local-segment
 allocation budget.
 
 L0 remains appropriate where the CPU must directly inspect or update the
