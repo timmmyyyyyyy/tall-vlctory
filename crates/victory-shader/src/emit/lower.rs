@@ -11706,8 +11706,10 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
-        // A load or sample with no channel enabled returns the first.
-        let dmask = if *dmask == 0 { &1 } else { dmask };
+        let store = name.starts_with("image_store");
+        let Some(dmask) = image_dmask(store, *dmask) else {
+            return Ok(());
+        };
         let site = (b, i);
         let guard = self.memory_guard(b, i)?;
         let c = self.cur;
@@ -11757,7 +11759,6 @@ impl<'a> Lower<'a> {
             .get(&(site, false))
             .copied()
             .ok_or("an untracked image")?;
-        let store = name.starts_with("image_store");
         let uav = store
             || self
                 .used_kind(src)
@@ -11794,7 +11795,7 @@ impl<'a> Lower<'a> {
             }
             // Compare-exchange consumes a replacement followed by a comparand.
             let compare = code == u32::MAX;
-            let wide = match (compare, *dmask) {
+            let wide = match (compare, dmask) {
                 (false, 1) | (true, 3) => false,
                 (false, 3) | (true, 15) => true,
                 _ => return Err("an image atomic data mask"),
@@ -11878,7 +11879,7 @@ impl<'a> Lower<'a> {
                 return Err("an image store to a mip level");
             }
             // One channel goes into a view the program also counts in.
-            let counter = *dmask == 1 && self.is_counter(src);
+            let counter = dmask == 1 && self.is_counter(src);
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11917,7 +11918,7 @@ impl<'a> Lower<'a> {
             }
             let mut vals = vec![self.s.m.undef(self.s.t.f32); 4];
             for channel in 0..4u8 {
-                let Some(component) = image_store_component(*dmask, channel) else {
+                let Some(component) = image_store_component(dmask, channel) else {
                     continue;
                 };
                 // Source components are packed by enabled channel, not by
@@ -11942,7 +11943,7 @@ impl<'a> Lower<'a> {
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
-            args.push(self.s.m.i8(*dmask));
+            args.push(self.s.m.i8(dmask));
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
@@ -13711,6 +13712,15 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// A zero-channel store has no side effect; loads and samples default to channel zero.
+fn image_dmask(store: bool, dmask: u8) -> Option<u8> {
+    if store && dmask == 0 {
+        None
+    } else {
+        Some(if dmask == 0 { 1 } else { dmask })
+    }
+}
+
 /// The source VGPR component for an enabled image-store destination channel.
 fn image_store_component(dmask: u8, channel: u8) -> Option<u8> {
     if channel >= 4 || dmask & (1u8 << channel) == 0 {
@@ -13788,6 +13798,13 @@ mod tests {
             S_ENDPGM,
         ];
         assert!(lower_wave(&words, vec![], vec![], false).is_ok());
+    }
+
+    #[test]
+    fn zero_channel_image_stores_are_no_ops_but_loads_default_to_channel_zero() {
+        assert_eq!(super::image_dmask(true, 0), None);
+        assert_eq!(super::image_dmask(false, 0), Some(1));
+        assert_eq!(super::image_dmask(true, 0b1010), Some(0b1010));
     }
 
     #[test]
