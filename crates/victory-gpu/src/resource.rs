@@ -2507,17 +2507,21 @@ fn room_percent() -> u64 {
     })
 }
 
-/// For the card accounting line ([`card_accounting`]): the title texture
-/// made for a view of memory at `address` with the resource description
-/// `desc`, if there is one ([`texture_at`] makes it; this does not).
+/// For the card accounting line: the state of the placed texture at
+/// `address` with description `desc`, if one exists. Read it while the
+/// cache lock is held: idle reclamation may otherwise release the Resource
+/// immediately after returning its raw pointer.
 #[cfg(windows)]
-pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Without the filler words and with them: whichever `texture_at` keeps.
+pub(crate) fn placed_copy_state(address: u64, desc: &[u32; 14]) -> Option<(u8, u64, u64)> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|placed| placed.resource as This)
+    let placed = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let this = placed
+        .get(&(address, key))
+        .or_else(|| placed.get(&(address, *desc)))?
+        .resource as This;
+    copy_state(this)
 }
 
 /// For the card accounting line: whether title texture `this` has a host
