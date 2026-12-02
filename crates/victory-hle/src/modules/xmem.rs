@@ -1412,6 +1412,9 @@ fn map_alias_checked(to: usize, from: usize, len: usize) -> bool {
     // overlapping source/destination ranges stable while they are remapped.
     let mut slices = Vec::new();
     if from != 0 {
+        if slices.try_reserve_exact(len.div_ceil(PAGE)).is_err() {
+            return false;
+        }
         for k in (0..len).step_by(PAGE) {
             let Some(at) = from.checked_add(k) else {
                 return false;
