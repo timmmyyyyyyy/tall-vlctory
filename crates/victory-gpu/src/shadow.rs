@@ -34,14 +34,14 @@ mod write_combined_tests {
         merge_write_combined(&mut ranges, 100, 200);
         merge_write_combined(&mut ranges, 150, 250);
         merge_write_combined(&mut ranges, 250, 300);
-        assert_eq!(ranges, [(100, 300)]);
+        assert_eq!(ranges, vec![(100, 300)]);
     }
 
     #[test]
     fn freeing_a_subrange_preserves_both_sides() {
         let mut ranges = vec![(100, 300)];
         subtract_write_combined(&mut ranges, 150, 220);
-        assert_eq!(ranges, [(100, 150), (220, 300)]);
+        assert_eq!(ranges, vec![(100, 150), (220, 300)]);
     }
 
     #[test]
@@ -3421,6 +3421,22 @@ mod landing_tests {
         copy.take_landed(from, from + 100, false);
         copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+
+    #[test]
+    fn take_blocks_compares_unmarked_pages_too() {
+        const PAGES: usize = 3;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // No landing is noted for page 1; all-mode must still compare it.
+        // SAFETY: the address lies in the allocated room.
+        unsafe { ((title + KERNEL_PAGE + 9) as *mut u8).write_volatile(8) };
+        copy.take_landed(title, title + PAGES * KERNEL_PAGE, true);
+        assert_eq!(side[KERNEL_PAGE + 9], 8);
+        assert_eq!(copy.take_dirty(), vec![(KERNEL_PAGE, 2 * KERNEL_PAGE)]);
         drop(room);
     }
 }
