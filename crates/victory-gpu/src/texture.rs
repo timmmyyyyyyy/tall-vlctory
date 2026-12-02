@@ -2741,7 +2741,7 @@ mod allocation_costs {
 
 #[cfg(test)]
 mod staging_retention_tests {
-    use super::{local_staging_idle_ms, staging_idle_ms_with_local_used};
+    use super::{local_staging_idle_ms, staging_idle_ms, staging_idle_ms_with_local_used};
 
     #[test]
     fn local_staging_retention_uses_exact_vram_pressure_thresholds() {
