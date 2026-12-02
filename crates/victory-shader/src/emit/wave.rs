@@ -977,10 +977,14 @@ fn scalar_compare(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
                 };
                 Some(yes)
             }
-            (a, ah, b, bh) if a == b && ah == bh => match op {
-                "eq" | "ge" | "le" => Some(true),
-                "lg" | "gt" | "lt" => Some(false),
-                _ => None,
+            (a, ah, b, bh)
+                if a != Sym::Unknown && ah != Sym::Unknown && a == b && ah == bh =>
+            {
+                match op {
+                    "eq" | "ge" | "le" => Some(true),
+                    "lg" | "gt" | "lt" => Some(false),
+                    _ => None,
+                }
             },
             _ => None,
         }
@@ -998,7 +1002,7 @@ fn scalar_compare(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
                 };
                 Some(yes)
             }
-            (a, b) if a == b => match op {
+            (a, b) if a != Sym::Unknown && a == b => match op {
                 "eq" | "ge" | "le" => Some(true),
                 "lg" | "gt" | "lt" => Some(false),
                 _ => None,
@@ -1139,6 +1143,61 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
                 u64::from(a) < u64::from(b) + u64::from(carry & 1)
             };
             Sym::K(u32::from(overflow))
+        }
+        "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return Sym::Unknown;
+            };
+            let (Some(a), Some(b)) = (src.first(), src.get(1)) else {
+                return Sym::Unknown;
+            };
+            let shift = match name {
+                "s_lshl1_add_u32" => 1,
+                "s_lshl2_add_u32" => 2,
+                "s_lshl3_add_u32" => 3,
+                _ => 4,
+            };
+            match (
+                scalar_operand(inst, a, 0, false, uni),
+                scalar_operand(inst, b, 0, false, uni),
+            ) {
+                (Sym::K(a), Sym::K(b)) => {
+                    Sym::K(u32::from((u64::from(a) << shift) + u64::from(b) > u64::from(u32::MAX)))
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        "s_bitcmp0_b32" | "s_bitcmp1_b32" | "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return Sym::Unknown;
+            };
+            let (Some(data), Some(index)) = (src.first(), src.get(1)) else {
+                return Sym::Unknown;
+            };
+            let wide = name.ends_with("_b64");
+            let bit = match scalar_operand(inst, index, 0, false, uni) {
+                Sym::K(bit) => bit & if wide { 63 } else { 31 },
+                _ => return Sym::Unknown,
+            };
+            let lo = scalar_operand(inst, data, 0, wide, uni);
+            let hi = if wide {
+                scalar_operand(inst, data, 1, true, uni)
+            } else {
+                Sym::K(0)
+            };
+            let word = if wide && bit >= 32 {
+                match hi {
+                    Sym::K(value) => value,
+                    _ => return Sym::Unknown,
+                }
+            } else {
+                match lo {
+                    Sym::K(value) => value,
+                    _ => return Sym::Unknown,
+                }
+            };
+            let set = ((word >> (bit & 31)) & 1) != 0;
+            Sym::K(u32::from(if name.contains("bitcmp0") { !set } else { set }))
         }
         "s_addk_i32" => {
             let Fields::Sop { src, imm, .. } = &inst.fields else {
@@ -1970,6 +2029,50 @@ mod tests {
             .flat_map(u32::to_le_bytes)
             .collect();
         crate::ir::build(&code, wave64, 256).unwrap()
+    }
+
+    #[test]
+    fn unknown_scalar_compare_operands_do_not_become_equal() {
+        let unknown = build(&[0xBF06_0100], true); // s_cmp_eq_u32 s0, s1
+        let insts = &unknown.blocks[0].insts;
+        let scc = insts[0].write(Reg::Scc).unwrap();
+        let (_, uni) = simulate(insts, 64, Value(u32::MAX));
+        assert_eq!(uni.get(&scc), Some(&Sym::Unknown));
+
+        let same = build(&[0xBF06_0000], true); // s_cmp_eq_u32 s0, s0
+        let insts = &same.blocks[0].insts;
+        let scc = insts[0].write(Reg::Scc).unwrap();
+        let (_, uni) = simulate(insts, 64, Value(u32::MAX));
+        assert_eq!(uni.get(&scc), Some(&Sym::K(1)));
+    }
+
+    #[test]
+    fn scalar_bit_compare_and_shift_add_produce_scc() {
+        let bit = build(
+            &[
+                sop1(1, 0x03, 135), // s_mov_b32 s1, 7
+                0xBF0D_8201, // s_bitcmp1_b32 s1, 2
+            ],
+            false,
+        );
+        let insts = &bit.blocks[0].insts;
+        let scc = insts[1].write(Reg::Scc).unwrap();
+        let (_, uni) = simulate(insts, 32, Value(u32::MAX));
+        assert_eq!(uni.get(&scc), Some(&Sym::K(1)));
+
+        let shift_add = build(
+            &[
+                sop1(0, 0x03, 255), // s_mov_b32 s0, literal
+                0x8000_0000, // 0x80000000
+                sop1(1, 0x03, 128), // s_mov_b32 s1, 0
+                sop2(2, 0x02E, 0, 1), // s_lshl1_add_u32 s2, s0, s1
+            ],
+            false,
+        );
+        let insts = &shift_add.blocks[0].insts;
+        let scc = insts[3].write(Reg::Scc).unwrap();
+        let (_, uni) = simulate(insts, 32, Value(u32::MAX));
+        assert_eq!(uni.get(&scc), Some(&Sym::K(1)));
     }
 
     #[test]
