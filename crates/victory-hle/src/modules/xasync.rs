@@ -184,6 +184,22 @@ impl Drop for OwnedTask {
     }
 }
 
+/// Append only after capacity has been reserved. On failure return the
+/// still-owned callback so the caller can execute it instead of aborting or
+/// losing a submission that has already been accepted.
+fn enqueue_reserved(
+    tasks: &mut VecDeque<OwnedTask>,
+    task: OwnedTask,
+    reserve: impl FnOnce(&mut VecDeque<OwnedTask>) -> Result<(), std::collections::TryReserveError>,
+) -> Option<OwnedTask> {
+    if reserve(tasks).is_err() {
+        Some(task)
+    } else {
+        tasks.push_back(task);
+        None
+    }
+}
+
 struct Port {
     mode: Mode,
     tasks: Mutex<VecDeque<OwnedTask>>,
@@ -230,9 +246,14 @@ impl Port {
             Mode::Immediate => Some(task),
             Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
-                lock(&self.tasks).push_back(task);
-                self.ready.notify_one();
-                None
+                let mut tasks = lock(&self.tasks);
+                if let Some(task) = enqueue_reserved(&mut tasks, task, |tasks| tasks.try_reserve(1)) {
+                    tracing::warn!("XTaskQueue port queue growth failed; running callback on the submitting thread");
+                    Some(task)
+                } else {
+                    self.ready.notify_one();
+                    None
+                }
             }
         }
     }
@@ -1566,6 +1587,29 @@ mod pool_spawn_tests {
     use super::*;
 
     extern "system" fn noop(_: *mut c_void, _: bool) {}
+
+    #[test]
+    fn manual_queue_growth_failure_returns_the_callback_for_safe_fallback() {
+        extern "system" fn noop(_: *mut c_void, _: bool) {}
+        let queue = Queue::new([
+            Port::new(Mode::Manual).unwrap(),
+            Port::new(Mode::Manual).unwrap(),
+        ]);
+        queue.activity.add();
+        let task = OwnedTask {
+            owner: queue.id,
+            task: Task::new(std::ptr::null_mut(), noop),
+            canceled: false,
+            activity: Some(queue.activity.clone()),
+            keepalive: Some(queue.clone()),
+        };
+        let mut tasks = VecDeque::new();
+        let fallback = enqueue_reserved(&mut tasks, task, |tasks| tasks.try_reserve(usize::MAX))
+            .expect("capacity overflow returns the callback without enqueueing");
+        assert!(tasks.is_empty());
+        fallback.run();
+        assert_eq!(*lock(&queue.activity.state).count, 0);
+    }
 
     #[test]
     fn serialized_port_worker_creation_failure_is_reported() {
