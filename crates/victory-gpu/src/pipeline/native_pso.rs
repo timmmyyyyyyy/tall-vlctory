@@ -47,7 +47,7 @@ struct StageBlock {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct GraphicsDesc {
-    root_signature: This,
+    _root_signature: This,
     state_a: Pair,
     state_b: Pair,
     stages: [StageBlock; 7],
@@ -299,6 +299,37 @@ impl NativeIndex {
             .ok_or_else(|| "source container has no HASH part".to_owned())?;
         if hash.data.len() < 20 || hash.data[4..20] != digest[..] {
             return Err("source container HASH digest does not match the pipeline record".into());
+        }
+        let dxil = container
+            .part(victory_shader::FourCC::DXIL)
+            .or(container.part(victory_shader::FourCC::ACCC))
+            .ok_or_else(|| "source container has neither DXIL nor ACCC data".to_owned())?;
+        let programs = victory_shader::native_programs(dxil.data)
+            .map_err(|e| format!("cannot inspect source container native stage: {e}"))?;
+        let mut actual_stage: Option<&'static str> = None;
+        for program in &programs {
+            let stage = match program.stage {
+                victory_shader::HwStage::Vs => "vs",
+                victory_shader::HwStage::Ps => "ps",
+                victory_shader::HwStage::Gs => "gs",
+                victory_shader::HwStage::Ms => "ms",
+                victory_shader::HwStage::Hs => "hs",
+                victory_shader::HwStage::Ds => "ds",
+                victory_shader::HwStage::Cs => "cs",
+                victory_shader::HwStage::Ls => "ls",
+                victory_shader::HwStage::Es => "es",
+            };
+            if actual_stage.is_some_and(|previous| previous != stage) {
+                return Err("source container has more than one native stage".into());
+            }
+            actual_stage = Some(stage);
+        }
+        if actual_stage != Some(reference.stage.as_str()) {
+            return Err(format!(
+                "source container native stage does not match the catalog entry (catalog {}, source {})",
+                reference.stage,
+                actual_stage.unwrap_or("none")
+            ));
         }
         Ok((reference.stage.clone(), bytes))
     }
