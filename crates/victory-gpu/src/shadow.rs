@@ -2587,6 +2587,14 @@ fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
 
+/// Whether every dirty page of a card-backed copy is compared in 4 KiB blocks
+/// so only changed blocks are uploaded (`VICTORY_TAKE_BLOCKS=1`; off by default).
+/// Credit: ProjectLeonida/mandy 6d0ba44f, GPL-3.0-or-later.
+fn take_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TAKE_BLOCKS").is_some_and(|v| v == "1"))
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3360,7 +3368,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -3368,13 +3376,13 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -4978,8 +4986,9 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`, every
+    /// 4 KiB page is compared ([`take_blocks`]).
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -4993,11 +5002,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -5045,8 +5055,11 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                let blocks = take_blocks();
+                if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
+                    return self.take_landed(from, to, blocks);
+                }
             }
             return self.copy(from, to);
         };
