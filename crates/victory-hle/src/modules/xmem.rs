@@ -1463,7 +1463,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // until it is committed. A read of title memory in place must not fall
     // into that gap (victory_gpu::title_memory_remapping).
     let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, len);
+    if !unmap(&mut physical, base, len) {
+        tracing::warn!(address = format_args!("{base:#x}"), len, "physical-page unmapping or retained-view remapping failed");
+        return std::ptr::null_mut();
+    }
     let Some(slices) = slices else {
         return address;
     };
@@ -1618,7 +1621,10 @@ fn map_alias_checked(to: usize, from: usize, len: usize) -> bool {
     };
     // As in XMemMapPhysicalPages: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, to, len);
+    if !unmap(&mut physical, to, len) {
+        tracing::warn!(address = format_args!("{to:#x}"), len, "page-alias unmapping or retained-view remapping failed");
+        return false;
+    }
     if let Some(slices) = slices {
         for (i, slice) in slices.into_iter().enumerate() {
             if !map(&mut physical, to + i * PAGE, PAGE, slice) {
@@ -1927,7 +1933,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             // Part of a larger view.
             Some(_) => {
-                unmap(physical, op.at, PAGE);
+                if !unmap(physical, op.at, PAGE) {
+                    ok = false;
+                    continue;
+                }
             }
             None => {}
         }
@@ -2218,32 +2227,57 @@ fn commit_limit_message(
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
-        return;
+        return true;
     }
-    let end = base + len;
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let first = physical
         .views
         .range(..=base)
         .next_back()
-        .filter(|(at, (size, _))| *at + size > base)
+        .filter(|(at, (size, _))| at.checked_add(**size).is_some_and(|view_end| view_end > base))
         .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
+    let additional = physical.views.range(base + 1..end).count();
+    let Some(count) = additional.checked_add(usize::from(first.is_some())) else {
+        return false;
+    };
+    // Reserve the complete worklist before removing or remapping any view.
+    // A title-controlled unmap range can cover many thousands of mappings;
+    // Vec::collect used to make allocation failure abort the whole process.
+    let mut hit = Vec::new();
+    if hit.try_reserve_exact(count).is_err() {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            len,
+            mappings = count,
+            "could not allocate physical-page unmap worklist"
+        );
+        return false;
+    }
+    if let Some(first) = first {
+        hit.push(first);
+    }
+    hit.extend(physical.views.range(base + 1..end).map(|(at, _)| *at));
+
+    let mut ok = true;
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        let Some(view_end) = at.checked_add(size) else {
+            ok = false;
+            continue;
+        };
         shown_mut().forget(at, size, &slice);
-        if at < base || at + size > end {
+        if at < base || view_end > end {
             // Parts of it stay, and are mapped again below.
             victory_gpu::title_memory_splitting(at, size);
         }
@@ -2258,17 +2292,28 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
-        if gone != 0 && at >= base && at + size <= end {
+        if gone != 0 && at >= base && view_end <= end {
             physical.holes.insert(at, size);
         }
-        if at < base {
-            map(physical, at, base - at, slice.clone());
+        if at < base && !map(physical, at, base - at, slice.clone()) {
+            ok = false;
         }
-        if at + size > end {
-            let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice });
+        if view_end > end {
+            let Some(index) = slice.index.checked_add((end - at) / PAGE) else {
+                ok = false;
+                continue;
+            };
+            if !map(
+                physical,
+                end,
+                view_end - end,
+                Slice { index, ..slice },
+            ) {
+                ok = false;
+            }
         }
     }
+    ok
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
