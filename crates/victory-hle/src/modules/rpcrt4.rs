@@ -81,8 +81,14 @@ fn random(bytes: &mut [u8; 16]) -> bool {
 }
 
 extern "system" fn UuidFromStringA(text: *const c_char, uuid: *mut Guid) -> i32 {
-    if text.is_null() || uuid.is_null() {
+    if uuid.is_null() {
         return INVALID_STRING_UUID;
+    }
+    if text.is_null() {
+        // The RPC contract defines a null input string as the nil UUID.
+        // SAFETY: checked non-null; the caller passes a GUID to fill.
+        unsafe { uuid.write(Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }) };
+        return OK;
     }
     // SAFETY: a NUL-terminated string from the caller.
     let bytes = unsafe { std::ffi::CStr::from_ptr(text.cast()) }.to_bytes();
@@ -97,8 +103,14 @@ extern "system" fn UuidFromStringA(text: *const c_char, uuid: *mut Guid) -> i32 
 }
 
 extern "system" fn UuidFromStringW(text: *const u16, uuid: *mut Guid) -> i32 {
-    if text.is_null() || uuid.is_null() {
+    if uuid.is_null() {
         return INVALID_STRING_UUID;
+    }
+    if text.is_null() {
+        // As in the ANSI entry point, null denotes GUID_NULL.
+        // SAFETY: checked non-null; the caller passes a GUID to fill.
+        unsafe { uuid.write(Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }) };
+        return OK;
     }
     match parse(wide_chars(text)) {
         // SAFETY: the caller passes a GUID to fill.
@@ -470,6 +482,18 @@ mod tests {
         let mut none: *mut c_char = std::ptr::null_mut();
         assert_eq!(RpcStringFreeA(&mut none), OK);
         assert_eq!(RpcStringFreeA(std::ptr::null_mut()), OK);
+    }
+
+    #[test]
+    fn null_uuid_strings_return_the_nil_guid() {
+        let mut guid = Guid::new(1, 2, 3, [4; 8]);
+        assert_eq!(UuidFromStringA(std::ptr::null(), &mut guid), OK);
+        assert_eq!(guid, Guid::new(0, 0, 0, [0; 8]));
+
+        guid = Guid::new(1, 2, 3, [4; 8]);
+        assert_eq!(UuidFromStringW(std::ptr::null(), &mut guid), OK);
+        assert_eq!(guid, Guid::new(0, 0, 0, [0; 8]));
+        assert_eq!(UuidFromStringA(std::ptr::null(), std::ptr::null_mut()), INVALID_STRING_UUID);
     }
 
     #[test]
