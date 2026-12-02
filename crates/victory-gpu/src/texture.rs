@@ -642,10 +642,12 @@ fn staging_idle_ms(
     local_pressure: bool,
     host_ram_pressure: bool,
 ) -> u64 {
-    let local_used = video_memory.map(|[_, used, ..]| {
-        crate::shadow::local_vram_usage(used)
-            .saturating_add(crate::shadow::card_room_kept())
-            .saturating_add(crate::resource::targets_room_kept())
+    let local_used = video_memory.and_then(|[budget, used, ..]| {
+        (budget != 0).then(|| {
+            crate::shadow::local_vram_usage(used)
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(crate::resource::targets_room_kept())
+        })
     });
     staging_idle_ms_with_local_used(
         avail_phys,
