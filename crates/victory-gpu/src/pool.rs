@@ -82,7 +82,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     });
     let pressure = residency && crate::residency::pressured();
     let kept = kept_spares_for(
-        crate::host::local_vram_admission_percent() == 100,
+        crate::host::local_vram_admission_percent() >= 95,
         ahead(),
     );
     let limit = spares_with_keep(memory, crate::host::keep_freed() && !pressure, kept);
