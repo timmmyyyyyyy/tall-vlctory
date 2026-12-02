@@ -419,6 +419,14 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// Byte length of a physical-page mapping, rejecting multiplication or
+/// exclusive-end overflow before the range is used by the mapping code.
+fn physical_mapping_len(base: usize, pages: usize) -> Option<usize> {
+    let len = pages.checked_mul(PAGE)?;
+    base.checked_add(len)?;
+    Some(len)
+}
+
 struct Section {
     handle: HANDLE,
     pages: usize,
@@ -875,9 +883,12 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
 
 /// Whether the title owns every page under bytes `[offset, offset + len)`.
 pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
     let table = page_table();
     pages
-        .get(offset / PAGE..(offset + len).div_ceil(PAGE))
+        .get(offset / PAGE..end.div_ceil(PAGE))
         .is_some_and(|pages| pages.iter().all(|page| table.pages.contains_key(page)))
 }
 
@@ -885,7 +896,10 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
 /// in order (for the streaming trace: whether that changed while a request
 /// wrote them).
 pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
-    let numbers = pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or_default();
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let numbers = pages.get(offset / PAGE..end.div_ceil(PAGE)).unwrap_or_default();
     let slices: Vec<Slice> = {
         let table = page_table();
         numbers.iter().filter_map(|n| table.pages.get(n)).cloned().collect()
@@ -1265,6 +1279,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(len) = physical_mapping_len(base, n) else {
+        tracing::warn!(address = format_args!("{base:#x}"), n, "XMemMapPhysicalPages range overflows the host address space");
+        return std::ptr::null_mut();
+    };
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1286,7 +1304,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
     let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, len);
     let Some(pages) = pages else {
         return address;
     };
@@ -2925,4 +2943,14 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
+    #[test]
+    fn physical_page_ranges_reject_offset_and_length_overflow() {
+        assert_eq!(physical_mapping_len(0x1_0000, 2), Some(2 * PAGE));
+        assert_eq!(physical_mapping_len(usize::MAX, 0), Some(0));
+        assert_eq!(physical_mapping_len(0, usize::MAX), None);
+        assert_eq!(physical_mapping_len(usize::MAX - PAGE + 1, 1), None);
+        assert!(!pages_known(&[], usize::MAX, 1));
+        assert!(pages_shown(&[], usize::MAX, 1).is_empty());
+    }
+
 }
