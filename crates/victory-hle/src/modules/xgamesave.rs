@@ -158,28 +158,34 @@ impl Version {
     }
 
     fn sizes(&self) -> std::io::Result<Vec<(String, u64)>> {
-        self.blobs
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let path = self.blob(i);
-                let metadata = std::fs::symlink_metadata(&path)?;
-                if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("save blob is not a regular file: {}", path.display()),
-                    ));
-                }
-                let size = metadata.len();
-                if size > MAX_UPDATE as u64 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("save blob exceeds the 16 MiB XGameSave limit: {}", path.display()),
-                    ));
-                }
-                Ok((name.clone(), size))
-            })
-            .collect()
+        let mut sizes = Vec::new();
+        sizes
+            .try_reserve_exact(self.blobs.len())
+            .map_err(out_of_memory)?;
+        for (i, name) in self.blobs.iter().enumerate() {
+            let path = self.blob(i);
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("save blob is not a regular file: {}", path.display()),
+                ));
+            }
+            let size = metadata.len();
+            if size > MAX_UPDATE as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("save blob exceeds the 16 MiB XGameSave limit: {}", path.display()),
+                ));
+            }
+            let mut owned_name = String::new();
+            owned_name
+                .try_reserve_exact(name.len())
+                .map_err(out_of_memory)?;
+            owned_name.push_str(name);
+            sizes.push((owned_name, size));
+        }
+        Ok(sizes)
     }
 }
 
