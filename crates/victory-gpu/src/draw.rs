@@ -432,7 +432,7 @@ pub(crate) struct State {
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    dynamic: Vec<(std::sync::Arc<crate::descriptor::host::HostHeap>, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -449,8 +449,8 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for (host, first, n) in self.dynamic.drain(..) {
+            host.release(first, n);
         }
     }
 }
@@ -471,8 +471,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for (host, first, n) in self.dynamic.drain(..) {
+            host.release(first, n);
         }
         self.fresh_tables.clear();
         self.recording = 0;
@@ -2037,10 +2037,11 @@ impl State {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
         };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, owner)) = heap.and_then(|h| Some((h, h.host_owner()?))) else {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
+        let host = owner.as_ref();
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
@@ -2049,7 +2050,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((owner.clone(), index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2103,10 +2104,11 @@ impl State {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
         };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let Some((heap, owner)) = heap.and_then(|h| Some((h, h.host_owner()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
             return false;
         };
+        let host = owner.as_ref();
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
         let key = (
@@ -3644,9 +3646,10 @@ impl State {
             if heap.samplers() || (table - heap.start) % 32 != 0 {
                 continue;
             }
-            let Some(host) = heap.host() else {
+            let Some(owner) = heap.host_owner() else {
                 continue;
             };
+            let host = owner.as_ref();
             let mut selected: Vec<u32> = group
                 .indexed
                 .iter()
@@ -3741,8 +3744,7 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            self.dynamic.push((owner, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
