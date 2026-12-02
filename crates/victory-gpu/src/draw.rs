@@ -1708,6 +1708,31 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        if p.stub {
+            // No-op stages consume no title descriptors, buffers or roots.
+            let root = p.root.as_raw() as usize;
+            if self.host_roots[usize::from(compute)] != root {
+                // SAFETY: an open list and a live empty root signature.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    } else {
+                        l.SetGraphicsRootSignature(&p.root);
+                    }
+                }
+                self.host_roots[usize::from(compute)] = root;
+            }
+            if self.host_pipeline != p.pso.as_raw() as usize {
+                // SAFETY: an open list and a live no-op pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+                self.host_pipeline = p.pso.as_raw() as usize;
+                list.bind_pipeline(&p.name, &p.pso, &p.root);
+            }
+            let tested = if !compute && self.depth_state == DEPTH_READ { self.depth } else { 0 };
+            TESTED_DEPTH.set((tested, false));
+            STORES.set(false);
+            return true;
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -1806,10 +1831,6 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
-        }
-        if p.stub {
-            STORES.set(false);
-            return true;
         }
         for stage in &p.stages {
             let t = stage.translated();
