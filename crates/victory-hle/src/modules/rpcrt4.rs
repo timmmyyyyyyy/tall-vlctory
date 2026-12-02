@@ -217,17 +217,25 @@ fn wide_chars(mut text: *const u16) -> impl Iterator<Item = u32> {
     })
 }
 
-/// A GUID from its text, with or without braces and the dashes in place.
-fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
+/// A GUID in the RPC string form, with optional matching braces.
+fn parse(chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
+    let mut chars = chars.map(Into::into).peekable();
+    let braced = if chars.peek() == Some(&u32::from(b'{')) {
+        chars.next();
+        true
+    } else {
+        false
+    };
     let mut digits = [0u8; 32];
     let mut n = 0;
-    for c in &mut chars {
-        let c = c.into();
-        if n == 32 {
-            // Only the closing brace may follow the last digit.
-            return (c == u32::from(b'}')).then(|| assemble(&digits));
-        }
-        if c == u32::from(b'-') || (n == 0 && c == u32::from(b'{')) {
+    // RPC UUID strings have fixed field widths and hyphen positions:
+    // xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.
+    for position in 0..36 {
+        let c = chars.next()?;
+        if matches!(position, 8 | 13 | 18 | 23) {
+            if c != u32::from(b'-') {
+                return None;
+            }
             continue;
         }
         let digit = match c {
@@ -239,7 +247,11 @@ fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
         digits[n] = digit as u8;
         n += 1;
     }
-    (n == 32).then(|| assemble(&digits))
+    if braced && chars.next() != Some(u32::from(b'}')) {
+        return None;
+    }
+    // Do not accept a valid UUID prefix followed by an arbitrary suffix.
+    chars.next().is_none().then(|| assemble(&digits))
 }
 
 fn assemble(digits: &[u8; 32]) -> Guid {
@@ -363,6 +375,40 @@ mod tests {
         assert_eq!(
             parse(b"1234abcd-00ef-4a5b-8012-3456789abcdeZ".iter().copied()),
             None
+        );
+        assert_eq!(
+            parse(b"{1234abcd-00ef-4a5b-8012-3456789abcde}garbage".iter().copied()),
+            None
+        );
+        assert_eq!(
+            parse(b"1234abcd-00ef-4a5b-8012-3456789abcde}".iter().copied()),
+            None
+        );
+        assert_eq!(
+            parse(b"1234-abcd00ef-4a5b-8012-3456789abcde".iter().copied()),
+            None
+        );
+        assert_eq!(
+            parse(b"1234abcd00ef4a5b80123456789abcde".iter().copied()),
+            None
+        );
+    }
+
+    #[test]
+    fn plain_and_braced_rpc_uuid_forms_are_accepted_exactly() {
+        let expected = Guid::new(
+            0x1234_abcd,
+            0x00ef,
+            0x4a5b,
+            [0x80, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde],
+        );
+        assert_eq!(
+            parse(b"1234abcd-00ef-4a5b-8012-3456789abcde".iter().copied()),
+            Some(expected)
+        );
+        assert_eq!(
+            parse(b"{1234ABCD-00EF-4A5B-8012-3456789ABCDE}".iter().copied()),
+            Some(expected)
         );
     }
 
