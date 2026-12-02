@@ -1634,6 +1634,15 @@ pub fn set_thread_max_wave(lanes: Option<u32>) {
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
+    // SCC may itself be the scalar reduction of a lane mask. A cselect or
+    // another SOP/VALU instruction that consumes that SCC therefore depends
+    // on the whole guest wave even if no scalar operand directly names the
+    // mask SGPR.
+    if matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
+        && i.read(Reg::Scc).is_some_and(|s| st.scc_some.contains_key(&s))
+    {
+        return true;
+    }
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let ops: Vec<&Operand> = match &i.fields {
         // A mask operation (its result a mask) is no data use.
