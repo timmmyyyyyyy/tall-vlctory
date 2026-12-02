@@ -11226,9 +11226,9 @@ fn host_ram_allocation_fits(
 
 // Discrete L0 is system-memory staging, not extra VRAM. Keep its aggregate
 // working set bounded independently of the much larger non-local DXGI budget.
-// Diagnostic-only 15 GiB allowance for discrete L0 staging. Per-allocation
-// physical-RAM and commit-headroom checks remain in force; DXGI's non-local
-// budget can still impose a lower ceiling.
+// 15 GiB aggregate allowance for discrete L0 staging in every build
+// profile. Per-allocation physical-RAM and commit-headroom checks remain in
+// force; DXGI's non-local budget can still impose a lower ceiling.
 const DISCRETE_L0_STAGING_LIMIT: u64 = 15 * 1024 * 1024 * 1024;
 
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
