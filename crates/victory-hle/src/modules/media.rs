@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use super::files;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -184,10 +184,8 @@ fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
     // SAFETY: as above, `len` characters before the NUL.
     let wide = unsafe { std::slice::from_raw_parts(url, len) };
     local(wide).map_err(|(scheme, host)| {
-        static REFUSED: Mutex<RefusedUrls> = Mutex::new(RefusedUrls {
-            seen: HashSet::new(),
-            saturated: false,
-        });
+        static REFUSED: LazyLock<Mutex<RefusedUrls>> =
+            LazyLock::new(|| Mutex::new(RefusedUrls::default()));
         let event = REFUSED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
