@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -462,7 +462,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// the programs that walk them translate.
 #[cfg(windows)]
 struct Builder {
-    pipelines: Vec<Arc<make::Pending>>,
+    // Weak: the builder's bookkeeping must not keep every pipeline (and its
+    // shaders/translations) alive after the title releases the pipeline.
+    pipelines: Vec<Weak<make::Pending>>,
     /// Every one of `pipelines` has a host pipeline.
     whole: bool,
     /// One could not be made, of so many (0: none).
@@ -536,13 +538,24 @@ pub(crate) fn builder_runs() -> bool {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
+    if crate::frame::current() < b.rests {
         return false;
     }
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    // Dead title pipelines no longer participate in the all-or-none set.
+    // Dropping their Weak entries also keeps this bookkeeping bounded across
+    // streamed pipeline creation/destruction cycles.
+    b.pipelines.retain(|pipeline| pipeline.strong_count() != 0);
+    if b.off == b.pipelines.len() {
+        return false;
+    }
+    let missing: Vec<String> = b.pipelines.iter()
+        .filter_map(Weak::upgrade)
+        .filter(|pipeline| !make::now(pipeline))
+        .map(|pipeline| make::hashes(&pipeline))
+        .collect();
     if !missing.is_empty() {
         b.off = b.pipelines.len();
         tracing::warn!(
@@ -780,8 +793,10 @@ fn hand_out(
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-        b.pipelines.push(host.clone());
-        b.whole = false;
+        if !b.whole {
+            b.pipelines.retain(|pipeline| pipeline.strong_count() != 0);
+            b.pipelines.push(Arc::downgrade(&host));
+        }
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
