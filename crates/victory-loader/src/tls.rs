@@ -61,10 +61,18 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         // SAFETY: writable now, and no title code runs yet.
         let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len) };
         patched += patch(code, start, thunks);
-        // SAFETY: restoring the protection we changed; flushing our own code.
-        unsafe {
-            VirtualProtect(start as _, len, old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), start as _, len);
+        // SAFETY: restoring the protection we changed, then flushing the patched code.
+        if unsafe { VirtualProtect(start as _, len, old, &mut old) } == 0 {
+            bail!(
+                "VirtualProtect(restore code) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        if unsafe { FlushInstructionCache(GetCurrentProcess(), start as _, len) } == 0 {
+            bail!(
+                "FlushInstructionCache(code) failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
     }
     // SAFETY: see `index_at`; `.data` is writable.
@@ -132,6 +140,12 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
     if unsafe { VirtualProtect(block as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
         bail!(
             "VirtualProtect(TLS thunks) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    if unsafe { FlushInstructionCache(GetCurrentProcess(), block.cast(), 4096) } == 0 {
+        bail!(
+            "FlushInstructionCache(TLS thunks) failed: {}",
             std::io::Error::last_os_error()
         );
     }
