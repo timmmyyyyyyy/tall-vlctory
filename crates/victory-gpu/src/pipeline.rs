@@ -1493,7 +1493,7 @@ mod tests {
     fn derived_depth_record_overrides_an_omitted_stream_subobject() {
         // A root-signature subobject is enough to create a stream PSO whose
         // depth state comes from GraphicsState's effective default.
-        let mut stream = [0u8; 16];
+        let stream = [0u8; 16];
         let desc = StreamDesc {
             size: stream.len(),
             stream: stream.as_ptr(),
