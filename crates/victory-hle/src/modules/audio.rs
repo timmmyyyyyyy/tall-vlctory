@@ -265,6 +265,13 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         };
         (arrays[i], addresses[i]) = (ptr.cast(), apu);
     }
+    let voices = match new_voice_slots(counts[4] as usize) {
+        Ok(voices) => voices,
+        Err(hr) => {
+            arrays.iter().for_each(|&p| heap_free(p.cast()));
+            return hr;
+        }
+    };
     // SAFETY: as above.
     unsafe {
         std::ptr::addr_of_mut!((*contexts).arrays).write_unaligned(arrays);
@@ -273,7 +280,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     *allocated = Some(arrays.map(|p| p as usize));
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
-    xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.voices = voices;
     S_OK
 }
 
@@ -365,6 +372,17 @@ impl Xma {
         voices: Vec::new(),
     };
 }
+
+/// Allocate one optional voice slot per title XMA context. The count comes
+/// from the title, so fail with the console's allocation error instead of
+/// letting Vec's infallible growth abort the entire process.
+fn new_voice_slots(count: usize) -> Result<Vec<Mutex<Option<Voice>>>, HRESULT> {
+    let mut voices = Vec::new();
+    voices.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+    voices.extend((0..count).map(|_| Mutex::new(None)));
+    Ok(voices)
+}
+
 
 /// Written only when the context arrays are allocated or released.
 static XMA: RwLock<Xma> = RwLock::new(Xma::EMPTY);
@@ -698,21 +716,33 @@ fn dump_input(index: u32, context: Context) {
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("victory XMA decoder".into())
-                .spawn(|| {
-                    loop {
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
-                    }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+    static DECODER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
+    let mut decoder = lock(&DECODER);
+    if let Some(thread) = decoder.as_ref() {
+        thread.unpark();
+        return;
+    }
+    match std::thread::Builder::new()
+        .name("victory XMA decoder".into())
+        .spawn(|| {
+            loop {
+                xma().pump();
+                // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                std::thread::park_timeout(std::time::Duration::from_millis(2));
+            }
         })
-        .unpark();
+    {
+        Ok(handle) => {
+            let thread = handle.thread().clone();
+            *decoder = Some(thread.clone());
+            thread.unpark();
+        }
+        Err(error) => {
+            // Do not cache the calling thread as a fake worker: later voice
+            // commands must be able to retry creation after transient failure.
+            tracing::error!(%error, "could not start XMA decoder thread");
+        }
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -965,6 +995,15 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_slot_allocation_is_fallible_for_title_supplied_counts() {
+        assert!(new_voice_slots(usize::MAX).is_err());
+        let voices = new_voice_slots(2).unwrap();
+        assert_eq!(voices.len(), 2);
+        assert!(lock(&voices[0]).is_none());
+        assert!(lock(&voices[1]).is_none());
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
