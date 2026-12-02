@@ -1092,6 +1092,45 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
 /// The lanes' values of the VGPRs the section writes, and its scalars.
 type Left = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
 
+/// The SALU mask operation used by an EXEC save/replace instruction:
+/// (source op old EXEC). Keeping the ISA operation separate from the opcode
+/// suffix makes the save and non-save forms share exactly the same semantics.
+fn exec_mask_result(op: &str, source: u64, old: u64) -> Option<u64> {
+    Some(match op {
+        "and" => source & old,
+        "or" => source | old,
+        "xor" => source ^ old,
+        "andn2" => source & !old,
+        "orn2" => source | !old,
+        "nand" => !(source & old),
+        "nor" => !(source | old),
+        "xnor" => !(source ^ old),
+        "andn1" => !source & old,
+        "orn1" => !source | old,
+        _ => return None,
+    })
+}
+
+/// (operation, saves old EXEC, is wave64) for the GFX10 saveexec and wrexec
+/// SOP1 forms. The operation prefix in names such as s_andn2_wrexec_b64
+/// is semantically significant.
+fn exec_mask_instruction(name: &str) -> Option<(&str, bool, bool)> {
+    let name = name.strip_prefix("s_")?;
+    for (suffix, save, wide) in [
+        ("_saveexec_b64", true, true),
+        ("_saveexec_b32", true, false),
+        ("_wrexec_b64", false, true),
+        ("_wrexec_b32", false, false),
+    ] {
+        if let Some(op) = name.strip_suffix(suffix)
+            && !op.is_empty()
+        {
+            return Some((op, save, wide));
+        }
+    }
+    None
+}
+
 fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
     let all = if wave == 64 {
         u64::MAX
@@ -1115,21 +1154,19 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             uni.insert(v, Sym::K((exec >> 32) as u32));
         }
 
-        // Save-exec instructions write the old mask to their explicit
-        // destination and replace EXEC with a function of that mask and src0.
-        if name.contains("saveexec") {
-            let Fields::Sop {
-                dst: Some(Operand::Scalar { code, .. }),
-                src,
-                ..
-            } = &inst.fields else {
+        // GFX10 has both saveexec and wrexec forms for the scalar
+        // mask operations. The latter also carry the operation name
+        // (s_andn2_wrexec, s_or_wrexec, ...); treating them as a plain
+        // move loses the active-lane set and leaves later section values
+        // unknown.
+        if let Some((op, save, wide)) = exec_mask_instruction(name) {
+            let Fields::Sop { dst, src, .. } = &inst.fields else {
                 return (vec, uni);
             };
             let Some(source) = src.first() else {
                 return (vec, uni);
             };
             let old = exec;
-            let wide = name.ends_with("_b64");
             let src_lo = match scalar_operand(inst, source, 0, wide, &uni) {
                 Sym::K(value) => value,
                 _ => return (vec, uni),
@@ -1142,30 +1179,24 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             } else {
                 0
             };
-            if let Some(w) = inst.write(Reg::S(*code)) {
-                uni.insert(w, Sym::K(old as u32));
-                masked.push(w);
-            }
-            if wide
-                && let Some(w) = code.checked_add(1).and_then(|r| inst.write(Reg::S(r)))
-            {
-                uni.insert(w, Sym::K((old >> 32) as u32));
-                masked.push(w);
+            if save {
+                let Some(Operand::Scalar { code, .. }) = *dst else {
+                    return (vec, uni);
+                };
+                if let Some(w) = inst.write(Reg::S(code)) {
+                    uni.insert(w, Sym::K(old as u32));
+                    masked.push(w);
+                }
+                if wide
+                    && let Some(w) = code.checked_add(1).and_then(|r| inst.write(Reg::S(r)))
+                {
+                    uni.insert(w, Sym::K((old >> 32) as u32));
+                    masked.push(w);
+                }
             }
             let source_mask = u64::from(src_lo) | (u64::from(src_hi) << 32);
-            // RDNA2 ISA SOP1 saveexec semantics: f(src0, old EXEC).
-            let next = match name {
-                "s_and_saveexec_b32" | "s_and_saveexec_b64" => source_mask & old,
-                "s_or_saveexec_b32" | "s_or_saveexec_b64" => source_mask | old,
-                "s_xor_saveexec_b32" | "s_xor_saveexec_b64" => source_mask ^ old,
-                "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64" => source_mask & !old,
-                "s_orn2_saveexec_b32" | "s_orn2_saveexec_b64" => source_mask | !old,
-                "s_nand_saveexec_b32" | "s_nand_saveexec_b64" => !(source_mask & old),
-                "s_nor_saveexec_b32" | "s_nor_saveexec_b64" => !(source_mask | old),
-                "s_xnor_saveexec_b32" | "s_xnor_saveexec_b64" => !(source_mask ^ old),
-                "s_andn1_saveexec_b32" | "s_andn1_saveexec_b64" => !source_mask & old,
-                "s_orn1_saveexec_b32" | "s_orn1_saveexec_b64" => !source_mask | old,
-                _ => return (vec, uni),
+            let Some(next) = exec_mask_result(op, source_mask, old) else {
+                return (vec, uni);
             };
             exec = if wide {
                 next & all
@@ -1173,33 +1204,8 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 (old & !u64::from(u32::MAX)) | (next & u64::from(u32::MAX))
             };
             if let Some(scc) = inst.write(Reg::Scc) {
-                uni.insert(scc, Sym::K(u32::from(exec != 0)));
+                uni.insert(scc, Sym::K(u32::from(next != 0)));
             }
-            continue;
-        }
-
-        // s_wrexec replaces EXEC without saving the old mask.
-        if name == "s_wrexec_b32" || name == "s_wrexec_b64" {
-            let Fields::Sop { src, .. } = &inst.fields else {
-                return (vec, uni);
-            };
-            let Some(source) = src.first() else {
-                return (vec, uni);
-            };
-            let wide = name.ends_with("_b64");
-            let low = match scalar_operand(inst, source, 0, wide, &uni) {
-                Sym::K(value) => value,
-                _ => return (vec, uni),
-            };
-            let high = if wide {
-                match scalar_operand(inst, source, 1, true, &uni) {
-                    Sym::K(value) => value,
-                    _ => return (vec, uni),
-                }
-            } else {
-                0
-            };
-            exec = (u64::from(low) | (u64::from(high) << 32)) & all;
             continue;
         }
 
