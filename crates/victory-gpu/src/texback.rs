@@ -150,8 +150,18 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
     let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
-    let n = subresources as usize;
+    // D3D12 counts a 3D texture's depth as texel depth, not array slices.
+    // GetCopyableFootprints exposes the whole volume in each mip footprint;
+    // asking for mips * depth addresses nonexistent subresources and can
+    // produce invalid copy locations. 1D/2D arrays still have one subresource
+    // per mip per array slice.
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize.max(1))
+    };
+    let subresources = mips.checked_mul(slices)?;
+    let n = usize::try_from(subresources).ok()?;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
     let mut rows = vec![0u32; n];
     let mut total = 0u64;
