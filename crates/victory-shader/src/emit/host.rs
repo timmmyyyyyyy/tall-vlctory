@@ -1,8 +1,6 @@
 //! Host D3D12 checks for emitted shaders: pipeline creation and, for
 //! tests, drawing a full-screen triangle and reading the target back.
 
-use std::ffi::CString;
-
 use windows::Win32::Graphics::Direct3D::*;
 /// Pack semantic names into one stable NUL-terminated byte buffer.
 /// DXBC strings may contain embedded NULs even though the host API cannot
@@ -458,13 +456,22 @@ impl Host {
             for i in 0..queue.GetNumStoredMessages() {
                 let mut len = 0usize;
                 let _ = queue.GetMessage(i, None, &mut len);
-                let mut buffer = vec![0u64; len.div_ceil(8)];
+                let words = len.div_ceil(8);
+                let mut buffer = Vec::new();
+                if buffer.try_reserve_exact(words).is_err() {
+                    text.push_str(" | D3D12 debug message unavailable (allocation failed)");
+                    break;
+                }
+                buffer.resize(words, 0);
                 let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
                 if queue.GetMessage(i, Some(message), &mut len).is_ok() {
                     let m = &*message;
-                    let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
-                    text.push_str(" | ");
-                    text.push_str(&String::from_utf8_lossy(bytes));
+                    let bytes_len = m.DescriptionByteLength.saturating_sub(1);
+                    if !m.pDescription.is_null() && bytes_len != 0 {
+                        let bytes = std::slice::from_raw_parts(m.pDescription, bytes_len);
+                        text.push_str(" | ");
+                        text.push_str(&String::from_utf8_lossy(bytes));
+                    }
                 }
             }
             queue.ClearStoredMessages();
