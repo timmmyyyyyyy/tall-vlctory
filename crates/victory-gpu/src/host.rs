@@ -11226,7 +11226,9 @@ fn host_ram_allocation_fits(
 
 // Discrete L0 is system-memory staging, not extra VRAM. Keep its aggregate
 // working set bounded independently of the much larger non-local DXGI budget.
-const DISCRETE_L0_STAGING_LIMIT: u64 = 2560 * 1024 * 1024;
+// Four GiB permits large shader-write readbacks on 64 GiB hosts while the
+// per-allocation physical-RAM and commit-headroom checks remain in force.
+const DISCRETE_L0_STAGING_LIMIT: u64 = 4096 * 1024 * 1024;
 
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
     if budget == 0 || total_physical == 0 {
@@ -11783,7 +11785,8 @@ impl Host {
             let host_limit = if uma { total_physical / 2 } else { DISCRETE_L0_STAGING_LIMIT };
             let effective_limit = host_visible_memory_limit(budget, total_physical, uma).unwrap_or(0);
             tracing::warn!(
-                requested_mib = size >> 20,
+                requested_bytes = size,
+                requested_mib = size.div_ceil(1 << 20),
                 budget_mib = budget >> 20,
                 used_mib = used >> 20,
                 admission_used_mib = projected_used >> 20,
@@ -13330,7 +13333,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         const MIB: u64 = 1 << 20;
         assert_eq!(
             super::host_visible_memory_limit(32 * GIB, 64 * GIB, false),
-            Some(u128::from(2_560 * MIB)),
+            Some(u128::from(4_096 * MIB)),
         );
         // A smaller DXGI budget remains the tighter ceiling.
         assert_eq!(
