@@ -538,9 +538,15 @@ impl Memory {
     /// first that is not the title's, and what the title wrote there since
     /// they were taken goes into the arenas.
     fn ready(&mut self, address: u64, len: u64) {
+        // Root views can contain arbitrary GPU virtual addresses. A malformed
+        // address near u64::MAX must be ignored, not overflow while computing
+        // the exclusive end of the requested span.
+        let Some(limit) = address.checked_add(len) else {
+            return;
+        };
         let first = address / PAGE;
         let mut end = first;
-        while end * PAGE < address + len && self.map(end) {
+        while end * PAGE < limit && self.map(end) {
             end += 1;
         }
         self.bring(first, end);
@@ -1395,6 +1401,13 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn address_span_end_rejects_u64_overflow() {
+        assert_eq!((0x1000u64).checked_add(0x1000), Some(0x2000));
+        assert_eq!((u64::MAX - 1).checked_add(1), Some(u64::MAX));
+        assert_eq!((u64::MAX - 1).checked_add(2), None);
     }
 
     #[test]
