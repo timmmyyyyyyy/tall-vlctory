@@ -103,6 +103,38 @@ fn root_wide(root: &Path) -> Vec<u16> {
 const SEPARATORS: [u16; 2] = [b'\\' as u16, b'/' as u16];
 const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
 
+/// Normalize the title's path components without allowing `..` to
+/// escape the mounted drive. Keep the caller's separator style for ordinary
+/// paths; verbatim paths always use backslashes.
+fn normalized_tail(tail: &[u16], separator: u16) -> Vec<u16> {
+    let rooted = tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    let trailing = tail.last().is_some_and(|c| SEPARATORS.contains(c));
+    let dot = u16::from(b'.');
+    let mut parts: Vec<&[u16]> = Vec::new();
+    for part in tail.split(|c| SEPARATORS.contains(c)) {
+        match part {
+            [] => {}
+            [d] if *d == dot => {}
+            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    let mut out = Vec::new();
+    if rooted {
+        out.push(separator);
+    }
+    for part in parts {
+        if !out.is_empty() && out.last() != Some(&separator) {
+            out.push(separator);
+        }
+        out.extend_from_slice(part);
+    }
+    if trailing && !out.is_empty() && out.last() != Some(&separator) {
+        out.push(separator);
+    }
+    out
+}
+
 /// Host paths from this length on take the `\\?\` form, which lifts the
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
@@ -125,20 +157,11 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     while out.last() == Some(&backslash) {
         out.pop();
     }
-    let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
-    for part in tail.split(|c| SEPARATORS.contains(c)) {
-        match part {
-            [] => {}
-            [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
-        }
+    let mut tail = normalized_tail(tail, backslash);
+    if !tail.is_empty() && tail[0] != backslash {
+        tail.insert(0, backslash);
     }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
-    }
+    out.extend(tail);
     out
 }
 
@@ -165,20 +188,24 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         out.push(0);
         return Some(out);
     }
+    let separator = if prefix.is_empty() {
+        tail.iter()
+            .find(|c| SEPARATORS.contains(c))
+            .copied()
+            .unwrap_or(u16::from(b'\\'))
+    } else {
+        u16::from(b'\\')
+    };
+    let normalized = normalized_tail(tail, separator);
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
+    // `X:` and `X:name` are relative to the root. Normalize even short
+    // paths: otherwise Windows resolves `..` against the host's parent of
+    // the mounted folder, allowing a title to escape its virtual drive.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(b'\\'.into());
     }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
+    out.extend(normalized);
     out.push(0);
     Some(out)
 }
@@ -837,6 +864,24 @@ mod tests {
         assert_eq!(
             tr(format!("{letter}:/a/b.txt")),
             Some(format!("{root}/a/b.txt"))
+        );
+        // Parent components must stop at the mounted root for ordinary and
+        // already-verbatim paths, not escape into the host's parent.
+        assert_eq!(
+            tr(format!("{letter}:\\..\\outside")),
+            Some(format!("{root}\\outside"))
+        );
+        assert_eq!(
+            tr(format!("{letter}:\\a\\..\\..\\outside")),
+            Some(format!("{root}\\outside"))
+        );
+        assert_eq!(
+            tr(format!(r"\\?\{letter}:\..\outside")),
+            Some(format!(r"\\?\{root}\outside"))
+        );
+        assert_eq!(
+            tr(format!("{letter}:/../outside")),
+            Some(format!("{root}/outside"))
         );
         let lower = letter.to_ascii_lowercase();
         assert_eq!(tr(format!("{lower}:\\a")), Some(format!("{root}\\a")));
