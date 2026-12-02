@@ -395,12 +395,12 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
         },
         "s_add_u32" | "s_add_i32" => scalar_binary(Op::AddU, a, b),
         "s_addk_i32" => {
-            let k = Sym::K(u32::from(imm.unwrap_or(0) as i16 as i32 as u32));
+            let k = Sym::K(imm.unwrap_or(0) as i16 as i32 as u32);
             scalar_binary(Op::AddU, a, k)
         }
         "s_sub_u32" | "s_sub_i32" => match (a, b) {
             (Sym::K(x), Sym::K(y)) => Sym::K(x.wrapping_sub(y)),
-            (Sym::Red { op, src, mask, ident, lanes: left },
+            (Sym::Red { op: _, src, mask, ident, lanes: left },
              Sym::Red { src: right_src, mask: right_mask, ident: right_ident, lanes: right, .. })
                 if src == right_src && mask == right_mask && ident == right_ident
                     && left & right == right =>
