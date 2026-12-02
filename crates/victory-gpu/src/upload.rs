@@ -143,15 +143,27 @@ impl Drop for Reservation {
 /// address reaches, `MEMORY_PAGES`), write-watched as the title's own
 /// pools are (copies then take only written pages).
 pub(crate) fn reserve(len: usize) -> Option<usize> {
+    reserve_aligned(len, BLOCK)
+}
+
+/// Fresh zeroed memory in the console-addressable range, with the requested
+/// alignment. The directory in `memory.rs` covers [4 GiB, 2^37), so keeping
+/// ordinary resource backing here makes GetGPUVirtualAddress usable by raw
+/// address shader paths as well as by descriptor-based paths.
+pub(crate) fn reserve_aligned(len: usize, alignment: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
         PAGE_READWRITE, VirtualAlloc2,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    let alignment = alignment.max(BLOCK);
+    if !alignment.is_power_of_two() || !alignment.is_multiple_of(BLOCK) {
+        return None;
+    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 32) as *mut _,
         HighestEndingAddress: ((1usize << 37) - 1) as *mut _,
-        Alignment: 0,
+        Alignment: alignment,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
@@ -162,7 +174,7 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
         VirtualAlloc2(
             std::ptr::null_mut(),
             std::ptr::null(),
-            len,
+            len.max(1),
             MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
             PAGE_READWRITE,
             &mut parameter,
