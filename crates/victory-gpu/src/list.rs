@@ -1782,7 +1782,7 @@ mod state {
                     // SAFETY: the shadow and its reservation are retained by the list.
                     unsafe {
                         list.list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
-                        list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, Some(&host_resource), values, rects.as_deref().unwrap_or(&[]));
+                        list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, Some(&host_resource), values, rects.unwrap_or(&[]));
                         list.list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     }
                     shadow.gpu_writes(list, data as u64, len);
@@ -1795,7 +1795,7 @@ mod state {
                     // SAFETY: both descriptors and the host resource remain alive.
                     unsafe {
                         list.list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
-                        list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, Some(&host_resource), values, rects.as_deref().unwrap_or(&[]));
+                        list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, Some(&host_resource), values, rects.unwrap_or(&[]));
                         list.list.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     }
                     list.texture_written(resource);
