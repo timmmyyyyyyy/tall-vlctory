@@ -446,6 +446,9 @@ static NATIVE_INDEX: OnceLock<Result<NativeIndex, String>> = OnceLock::new();
 
 /// The low 16 bits of a DXIL program-version word carry the D3D shader kind.
 fn dxil_program_stage(dxil: &[u8]) -> Option<&'static str> {
+    if dxil.get(8..12)? != b"DXIL" {
+        return None;
+    }
     let version = u32::from_le_bytes(dxil.get(..4)?.try_into().ok()?);
     Some(match version >> 16 {
         0 => "ps",
