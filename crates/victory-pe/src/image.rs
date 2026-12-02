@@ -488,7 +488,13 @@ fn parse_tls(
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
-        callback_rvas = parse_tls_callbacks(array, array_rva, image_base, size_of_image)?;
+        callback_rvas = parse_tls_callbacks(
+            array,
+            array_rva,
+            image_base,
+            size_of_image,
+            sections,
+        )?;
     }
     Ok(Some(TlsInfo {
         directory_rva,
@@ -502,6 +508,7 @@ fn parse_tls_callbacks(
     array_rva: u32,
     image_base: u64,
     size_of_image: u32,
+    sections: &[SectionInfo],
 ) -> Result<Vec<u32>, PeError> {
     let mut callbacks = Vec::new();
     for (index, slot) in array
@@ -529,11 +536,32 @@ fn parse_tls_callbacks(
                 "TLS callback array exceeds the limit of {MAX_TLS_CALLBACKS}"
             )));
         }
-        callbacks.push(va_to_rva(va, image_base, size_of_image)?);
+        let callback_rva = va_to_rva(va, image_base, size_of_image)?;
+        if !is_executable_rva(callback_rva, sections) {
+            return Err(PeError::Malformed(format!(
+                "TLS callback RVA {callback_rva:#x} is not in an executable section"
+            )));
+        }
+        callbacks.push(callback_rva);
     }
     Err(PeError::Malformed(
         "TLS callback array is not terminated within the supported limit".into(),
     ))
+}
+
+fn is_executable_rva(rva: u32, sections: &[SectionInfo]) -> bool {
+    const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    sections.iter().any(|section| {
+        let span = if section.virtual_size == 0 {
+            section.file_size
+        } else {
+            section.virtual_size
+        };
+        section.characteristics & SCN_MEM_EXECUTE != 0
+            && rva
+                .checked_sub(section.rva)
+                .is_some_and(|offset| offset < span)
+    })
 }
 
 fn va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Result<u32, PeError> {
@@ -574,24 +602,52 @@ mod tests {
     #[test]
     fn tls_callback_array_requires_a_terminator_and_preserves_all_entries() {
         let base = 0x1_8000_0000;
+        let executable_sections = [SectionInfo {
+            name: ".text".into(),
+            rva: 0x1000,
+            virtual_size: 0x1000,
+            file_offset: 0,
+            file_size: 0,
+            characteristics: 0x2000_0000,
+        }];
         let mut array = Vec::new();
         array.extend_from_slice(&(base + 0x1000).to_le_bytes());
         array.extend_from_slice(&(base + 0x1200).to_le_bytes());
         array.extend_from_slice(&0u64.to_le_bytes());
         assert_eq!(
-            parse_tls_callbacks(&array, 0x1000, base, 0x2000).unwrap(),
+            parse_tls_callbacks(&array, 0x1000, base, 0x2000, &executable_sections).unwrap(),
             [0x1000, 0x1200]
         );
 
         let unterminated = array[..16].to_vec();
-        assert!(parse_tls_callbacks(&unterminated, 0x1000, base, 0x2000).is_err());
+        assert!(parse_tls_callbacks(&unterminated, 0x1000, base, 0x2000, &executable_sections).is_err());
 
         let mut too_many = vec![0u8; (MAX_TLS_CALLBACKS + 1) * 8];
         for slot in too_many.chunks_exact_mut(8) {
             slot.copy_from_slice(&(base + 0x1000).to_le_bytes());
         }
         let image_size = u32::try_from(0x1000 + too_many.len()).unwrap();
-        assert!(parse_tls_callbacks(&too_many, 0x1000, base, image_size).is_err());
+        assert!(parse_tls_callbacks(&too_many, 0x1000, base, image_size, &executable_sections).is_err());
+    }
+
+    #[test]
+    fn tls_callbacks_must_point_into_executable_sections() {
+        let sections = [SectionInfo {
+            name: ".data".into(),
+            rva: 0x1000,
+            virtual_size: 0x1000,
+            file_offset: 0,
+            file_size: 0,
+            characteristics: 0x4000_0000,
+        }];
+        assert!(!is_executable_rva(0x1100, &sections));
+        assert!(is_executable_rva(
+            0x1100,
+            &[SectionInfo {
+                characteristics: 0x2000_0000,
+                ..sections[0].clone()
+            }]
+        ));
     }
 
     #[test]
