@@ -164,29 +164,67 @@ pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
         .ok_or(ShaderError::Malformed("truncated"))
 }
 
-/// Builds a container from parts (test helper).
-#[cfg(test)]
-pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
-    let table = HEADER_SIZE + 4 * parts.len();
-    let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(total);
+/// Builds a DXBC container without allowing untrusted section sizes to
+/// overflow the header or trigger an infallible allocation.
+pub fn build_checked(parts: &[(FourCC, &[u8])]) -> Result<Vec<u8>, ShaderError> {
+    if parts.len() > MAX_PARTS {
+        return Err(ShaderError::Malformed("implausible part count"));
+    }
+    let table = HEADER_SIZE
+        .checked_add(
+            parts
+                .len()
+                .checked_mul(4)
+                .ok_or(ShaderError::Malformed("part offset table size overflow"))?,
+        )
+        .ok_or(ShaderError::Malformed("container size overflow"))?;
+    let total = parts.iter().try_fold(table, |total, (_, data)| {
+        u32::try_from(data.len()).map_err(|_| ShaderError::Malformed("part exceeds DXBC size"))?;
+        total
+            .checked_add(8)
+            .and_then(|size| size.checked_add(data.len()))
+            .ok_or(ShaderError::Malformed("container size overflow"))
+    })?;
+    let total_u32 =
+        u32::try_from(total).map_err(|_| ShaderError::Malformed("container exceeds DXBC size"))?;
+    let count_u32 =
+        u32::try_from(parts.len()).map_err(|_| ShaderError::Malformed("implausible part count"))?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| ShaderError::Allocation("DXBC container"))?;
     out.extend_from_slice(b"DXBC");
     out.extend_from_slice(&[0; 16]);
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(total as u32).to_le_bytes());
-    out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    out.extend_from_slice(&total_u32.to_le_bytes());
+    out.extend_from_slice(&count_u32.to_le_bytes());
+
     let mut offset = table;
-    for (_, d) in parts {
-        out.extend_from_slice(&(offset as u32).to_le_bytes());
-        offset += 8 + d.len();
+    for (_, data) in parts {
+        let offset_u32 =
+            u32::try_from(offset).map_err(|_| ShaderError::Malformed("part offset exceeds DXBC"))?;
+        out.extend_from_slice(&offset_u32.to_le_bytes());
+        offset = offset
+            .checked_add(8)
+            .and_then(|size| size.checked_add(data.len()))
+            .ok_or(ShaderError::Malformed("container size overflow"))?;
     }
-    for (fourcc, d) in parts {
+    for (fourcc, data) in parts {
+        let size =
+            u32::try_from(data.len()).map_err(|_| ShaderError::Malformed("part exceeds DXBC size"))?;
         out.extend_from_slice(&fourcc.0);
-        out.extend_from_slice(&(d.len() as u32).to_le_bytes());
-        out.extend_from_slice(d);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(data);
     }
-    out
+    debug_assert_eq!(out.len(), total);
+    Ok(out)
+}
+
+/// Builds a container from parts (test helper).
+#[cfg(test)]
+pub fn build(parts: &[(FourCC, &[u8])]) -> Vec<u8> {
+    build_checked(parts).expect("valid test container")
 }
 
 #[cfg(test)]
