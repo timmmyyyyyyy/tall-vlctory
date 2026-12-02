@@ -1400,7 +1400,17 @@ pub extern "system" fn XMemMapPhysicalPages(
             tracing::warn!(pages = pages.len(), "XMemMapPhysicalPages could not pin its pages");
             return std::ptr::null_mut();
         }
-        slices.extend(pages.iter().map(|page| table.pages[page].clone()));
+        for page in pages {
+            // XMemFreePhysicalPages may remove a page after the earlier
+            // preflight check. The page-table read lock keeps each clone
+            // stable, but a missing key here must fail the mapping rather
+            // than panic through HashMap indexing.
+            let Some(slice) = table.pages.get(page) else {
+                tracing::warn!(page, "XMemMapPhysicalPages: page was freed before it could be pinned");
+                return std::ptr::null_mut();
+            };
+            slices.push(slice.clone());
+        }
         Some(slices)
     } else {
         None
