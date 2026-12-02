@@ -26,6 +26,34 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+/// Missing state files represent a fresh cache. Any other read/decoding error
+/// must be surfaced: in particular, ignoring an unreadable bad-pipeline list
+/// would retry pipelines previously recorded as crashing or hanging.
+fn read_state_file(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("reading pipeline state {}", path.display())),
+    }
+}
+
+/// Preserve the first state-file write failure across all worker callbacks.
+fn remember_state_write_error(
+    first_error: &Mutex<Option<anyhow::Error>>,
+    path: &Path,
+    result: std::io::Result<()>,
+) {
+    if let Err(error) = result {
+        let mut first_error = lock(first_error);
+        if first_error.is_none() {
+            *first_error = Some(
+                anyhow::Error::new(error)
+                    .context(format!("writing pipeline state {}", path.display())),
+            );
+        }
+    }
+}
+
 fn select_pipelines(
     keys: &[String],
     done: &HashSet<&str>,
@@ -34,19 +62,22 @@ fn select_pipelines(
     again: bool,
     used: bool,
     limit: Option<usize>,
-) -> Vec<usize> {
+) -> Result<Vec<usize>> {
+    let selected = |n: usize| {
+        let key = keys[n].as_str();
+        (again || !done.contains(key))
+            && (again || !bad.contains(key))
+            && (!used || early.contains(key))
+    };
+    let count = (0..keys.len()).filter(|&n| selected(n)).count();
+    let mut all = Vec::new();
+    all.try_reserve_exact(count)
+        .context("allocating the selected pipeline list")?;
     // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            (again || !done.contains(key))
-                && (again || !bad.contains(key))
-                && (!used || early.contains(key))
-        })
-        .collect();
+    all.extend((0..keys.len()).filter(|&n| selected(n)));
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
-    all
+    Ok(all)
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -60,7 +91,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join(known::WARM_BAD_FILE);
     let keys = known::keys(&dir);
-    let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let listed = read_state_file(&done_file)?;
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
         if let Some((of, key)) = line.split_once(' ')
@@ -72,12 +103,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad: HashSet<String> = if known::bad_list_disabled() {
         HashSet::new()
     } else {
-        let text = std::fs::read_to_string(&bad_file).unwrap_or_default();
+        let text = read_state_file(&bad_file)?;
         known::parse_bad_keys(&text, &fingerprint)
     };
-    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early_file = dir.join("early-pipelines.txt");
+    let early = read_state_file(&early_file)?;
     let early: HashSet<&str> = early.lines().collect();
-    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
+    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit)?;
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
@@ -90,15 +122,18 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
+    let slow_file = dir.join("slow-pipelines.txt");
+    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&slow_file)?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
-    run_batches(
+    let write_error = Mutex::new(None);
+    let workers = run_batches(
         &all,
         jobs,
         start_worker,
         |n, ms, there| {
             if ms >= SLOW_MS {
-                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                let result = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                remember_state_write_error(&write_error, &slow_file, result);
             }
             let mut state = lock(&state);
             state.0.push(ms);
@@ -108,14 +143,24 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
             }
             drop(state);
-            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            let result = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+            remember_state_write_error(&write_error, &done_file, result);
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
+            let result = writeln!(
+                lock(&bad_out),
+                "{}",
+                known::format_bad_entry(&keys[n], &fingerprint, &why)
+            );
+            remember_state_write_error(&write_error, &bad_file, result);
             lock(&state).2 += 1;
         },
-    )?;
+    );
+    if let Some(error) = lock(&write_error).take() {
+        return Err(error);
+    }
+    workers?;
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -283,6 +328,39 @@ mod tests {
     }
 
     #[test]
+    fn missing_pipeline_state_files_are_fresh_but_corrupt_files_fail() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing-state.txt");
+        assert_eq!(read_state_file(&missing).unwrap(), "");
+
+        let state = root.path().join("state.txt");
+        std::fs::write(&state, "fingerprint pipeline-key\n").unwrap();
+        assert_eq!(read_state_file(&state).unwrap(), "fingerprint pipeline-key\n");
+
+        std::fs::write(&state, [0xff, 0xfe]).unwrap();
+        let error = read_state_file(&state).unwrap_err();
+        assert!(format!("{error:#}").contains("reading pipeline state"));
+    }
+
+    #[test]
+    fn pipeline_state_write_errors_are_not_discarded() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.txt");
+        let errors = Mutex::new(None);
+        remember_state_write_error(
+            &errors,
+            &path,
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        );
+        let error = lock(&errors).take().unwrap();
+        assert!(format!("{error:#}").contains("writing pipeline state"));
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
     fn missing_executable_leaves_the_batch_pending() {
         let missing = std::env::temp_dir().join(format!("victory-missing-worker-{}.exe", std::process::id()));
         assert!(!missing.try_exists().unwrap());
@@ -398,13 +476,13 @@ mod tests {
         assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad]));
 
         // Early non-done/non-bad first (k_fresh = 4), then stale-fingerprint k_bad_old (2).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None), vec![4, 2]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None).unwrap(), vec![4, 2]);
         // --again retries done and bad pipelines (early indices 1, 4 first, then 0, 2, 3).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None), vec![1, 4, 0, 2, 3]);
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None), vec![1, 4]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None).unwrap(), vec![1, 4, 0, 2, 3]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None).unwrap(), vec![1, 4]);
         // Simulating VICTORY_WARM_BAD=0 clears bad while still honoring done.
         assert_eq!(
-            select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None),
+            select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None).unwrap(),
             vec![1, 4, 2, 3]
         );
     }
