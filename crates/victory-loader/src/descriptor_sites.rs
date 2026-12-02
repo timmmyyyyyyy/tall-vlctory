@@ -110,10 +110,19 @@ fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hooked {
     Done,
+    /// The jump is installed, but Windows could not fully finalize it.
+    InstalledWithWarning(&'static str),
     /// Its bytes are not the ones expected: left alone.
     Differs,
     /// Outside the image, no room for code near it, or Windows refused.
     Failed(&'static str),
+}
+
+/// The next 16-byte-aligned offset in the fixed-size executable stub page.
+fn checked_stub_end(used: usize, body_len: usize, capacity: usize) -> Option<usize> {
+    let padded = body_len.checked_next_multiple_of(16)?;
+    let end = used.checked_add(padded)?;
+    (end <= capacity).then_some(end)
 }
 
 /// Hooks `sites` in the image of `size` bytes at `base`; the stubs read the
@@ -131,7 +140,12 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
     let mut out = Vec::new();
     for site in sites {
         let done = (|| {
-            if site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size) || site.store + site.len > site.bytes.len() {
+            let Some(store_end) = site.store.checked_add(site.len) else {
+                return Hooked::Failed("store range overflows");
+            };
+            if site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size)
+                || store_end > site.bytes.len()
+            {
                 return Hooked::Failed("outside the image");
             }
             let window = base + site.window;
@@ -152,29 +166,51 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             let (Some(body), Some(jump)) = (stub(store, at, to, marks), crate::console_insn::jump(at, to)) else {
                 return Hooked::Failed("not a store of the expected form, or out of reach");
             };
-            if *used + body.len() > crate::console_insn::STUBS_LEN {
+            let Some(next_used) = checked_stub_end(
+                *used,
+                body.len(),
+                crate::console_insn::STUBS_LEN,
+            ) else {
                 return Hooked::Failed("no room for code near the title's");
-            }
+            };
             let mut old = 0;
             // SAFETY: our own code memory, which nothing runs yet; then the
             // store, whose page is made writable for it and put back, and
             // which nothing runs either.
             unsafe {
                 std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
+                // Publish the jump only after Windows has been told that the
+                // newly written target bytes must be visible to instruction
+                // fetch. Flushing the title site does not flush this stub.
+                if FlushInstructionCache(GetCurrentProcess(), to as *const _, body.len()) == 0 {
+                    return Hooked::Failed("Windows would not flush generated code");
+                }
                 if VirtualProtect(at as *const _, site.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
                     return Hooked::Failed("Windows would not make it writable");
                 }
                 std::ptr::write_bytes(at as *mut u8, 0x90, site.len);
                 std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
-                VirtualProtect(at as *const _, site.len, old, &mut old);
-                FlushInstructionCache(GetCurrentProcess(), at as *const _, site.len);
+                let restored = VirtualProtect(at as *const _, site.len, old, &mut old) != 0;
+                let flushed = FlushInstructionCache(GetCurrentProcess(), at as *const _, site.len) != 0;
+                *used = next_used;
+                match (restored, flushed) {
+                    (true, true) => Hooked::Done,
+                    (false, false) => Hooked::InstalledWithWarning(
+                        "the jump is installed, but page protection restore and instruction-cache flush failed",
+                    ),
+                    (false, true) => Hooked::InstalledWithWarning(
+                        "the jump is installed, but page protection restore failed",
+                    ),
+                    (true, false) => Hooked::InstalledWithWarning(
+                        "the jump is installed, but instruction-cache flush failed",
+                    ),
+                }
             }
-            *used += body.len().next_multiple_of(16);
-            Hooked::Done
         })();
         let offset = format_args!("{:#x}", site.window + site.store);
         match done {
             Hooked::Done => tracing::info!(site = %offset, "renderer port 2: the title's descriptor record store at title+site patched to tell the layer its slot (VICTORY_PORT_DESCRIPTORS)"),
+            Hooked::InstalledWithWarning(why) => tracing::warn!(site = %offset, why, "renderer port 2: descriptor store patched, but finalization was incomplete"),
             Hooked::Differs => tracing::warn!(site = %offset, "renderer port 2: not patched, the title's bytes there are not the ones expected (another build?)"),
             Hooked::Failed(why) => tracing::warn!(site = %offset, why, "renderer port 2: not patched"),
         }
@@ -186,6 +222,30 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stub_capacity_includes_alignment_padding() {
+        assert_eq!(checked_stub_end(0, 1, 64), Some(16));
+        assert_eq!(checked_stub_end(48, 1, 64), Some(64));
+        assert_eq!(checked_stub_end(49, 1, 64), None);
+        assert_eq!(checked_stub_end(56, 1, 64), None);
+        assert_eq!(checked_stub_end(usize::MAX - 8, usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn rejects_overflowing_store_ranges_before_reading_the_image() {
+        let sites = [Site {
+            window: 0,
+            store: usize::MAX,
+            len: 1,
+            bytes: &[0],
+        }];
+        // SAFETY: the malformed site is rejected before base is dereferenced.
+        assert_eq!(
+            unsafe { apply(0, 1, 0, &sites) },
+            [Hooked::Failed("store range overflows")]
+        );
+    }
 
     #[test]
     fn the_sites_lea_their_stores_address() {
