@@ -836,14 +836,18 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 masked.push(w);
             }
             let source_mask = u64::from(src_lo) | (u64::from(src_hi) << 32);
+            // RDNA2 ISA SOP1 saveexec semantics: f(src0, old EXEC).
             let next = match name {
-                "s_and_saveexec_b32" | "s_and_saveexec_b64" => old & source_mask,
-                "s_or_saveexec_b32" | "s_or_saveexec_b64" => old | source_mask,
-                "s_xor_saveexec_b32" | "s_xor_saveexec_b64" => old ^ source_mask,
-                "s_nand_saveexec_b32" | "s_nand_saveexec_b64" => !(old & source_mask),
-                "s_nor_saveexec_b32" | "s_nor_saveexec_b64" => !(old | source_mask),
-                "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64" => old & !source_mask,
-                "s_orn2_saveexec_b32" | "s_orn2_saveexec_b64" => old | !source_mask,
+                "s_and_saveexec_b32" | "s_and_saveexec_b64" => source_mask & old,
+                "s_or_saveexec_b32" | "s_or_saveexec_b64" => source_mask | old,
+                "s_xor_saveexec_b32" | "s_xor_saveexec_b64" => source_mask ^ old,
+                "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64" => source_mask & !old,
+                "s_orn2_saveexec_b32" | "s_orn2_saveexec_b64" => source_mask | !old,
+                "s_nand_saveexec_b32" | "s_nand_saveexec_b64" => !(source_mask & old),
+                "s_nor_saveexec_b32" | "s_nor_saveexec_b64" => !(source_mask | old),
+                "s_xnor_saveexec_b32" | "s_xnor_saveexec_b64" => !(source_mask ^ old),
+                "s_andn1_saveexec_b32" | "s_andn1_saveexec_b64" => !source_mask & old,
+                "s_orn1_saveexec_b32" | "s_orn1_saveexec_b64" => !source_mask | old,
                 _ => return (vec, uni),
             };
             exec = if wide {
