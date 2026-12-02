@@ -11,6 +11,8 @@ mod run;
 mod shader;
 mod translate;
 #[cfg(windows)]
+mod native_pso;
+#[cfg(windows)]
 mod warm;
 
 use std::num::NonZeroUsize;
