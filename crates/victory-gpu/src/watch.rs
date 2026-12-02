@@ -3797,6 +3797,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
     if end > at {
+        crate::shadow::write_combined_freed(at, end - at);
+    }
+    if end > at {
         forget_writes(at, end - at);
     }
     if len != 0 {
