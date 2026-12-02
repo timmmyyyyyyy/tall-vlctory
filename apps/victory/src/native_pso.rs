@@ -1105,6 +1105,14 @@ mod tests {
         for (index, digest) in digests.iter().enumerate() {
             let graphics_record = graphics_table + index * PIPELINE_GRAPHICS_RECORD;
             let stage_pair = graphics_record + 56; // slot 0 = pixel
+            // Unused stage pairs are UINT32_MAX in a real pipeline record.
+            // Zero is a valid index for the first blob/program and would make
+            // the parser count the same fixture entries as VS, GS, HS, etc.
+            for slot in 0..7 {
+                let pair = stage_pair + slot * 8;
+                put_u32(&mut library, pair, PIPELINE_NONE);
+                put_u32(&mut library, pair + 4, PIPELINE_NONE);
+            }
             put_u32(&mut library, stage_pair, index as u32);
             put_u32(&mut library, stage_pair + 4, index as u32);
 
