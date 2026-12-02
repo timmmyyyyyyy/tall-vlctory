@@ -1596,7 +1596,30 @@ impl State {
         // Graphics stubs only need the empty root signature and off-screen VS.
         // Do not inspect the title's buffers or resource bindings.
         if p.stub {
-            return self.bind(list, p, false);
+            if !self.bind(list, p, false) {
+                return false;
+            }
+            // Keep the command-list attachment states valid even though
+            // the off-screen stub shader will not modify the attachments.
+            const RENDER_TARGET: u32 = 0x4;
+            for &target in &self.targets {
+                crate::list::ensure_state(list, target as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                list.twin_use(self.depth as This, false, true);
+                let state = if self.depth_state == DEPTH_READ {
+                    let (tested, read) = TESTED_DEPTH.get();
+                    if read && tested == self.depth {
+                        DEPTH_READ | SHADER_RESOURCE
+                    } else {
+                        DEPTH_READ
+                    }
+                } else {
+                    DEPTH_WRITE
+                };
+                crate::list::ensure_state(list, self.depth as This, state);
+            }
+            return true;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
