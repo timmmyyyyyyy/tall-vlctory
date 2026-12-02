@@ -256,9 +256,9 @@ impl OpCensus {
         let mut rows: Vec<_> = self.by.iter().collect();
         rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(out, "uses\\tprograms\\texample\\tsignature")?;
+        writeln!(out, "uses\tprograms\texample\tsignature")?;
         for (sig, (uses, programs, example)) in &rows {
-            writeln!(out, "{uses}\\t{programs}\\t{example}\\t{sig}")?;
+            writeln!(out, "{uses}\t{programs}\t{example}\t{sig}")?;
         }
         out.flush()?;
         Ok(rows.len())
