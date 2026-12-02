@@ -165,6 +165,9 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// CPU-only descriptor mirror for ClearUnorderedAccessView*.
+    /// D3D12 forbids using a CPU handle from a shader-visible heap here.
+    clear_heap: Option<ID3D12DescriptorHeap>,
     /// The diagnostic GPU range registered while this host heap is live.
     gpu_range: (u64, u64, u64, bool),
     cpu: usize,
@@ -2102,6 +2105,26 @@ impl HostHeap {
                 }
             }
         };
+        // ClearUnorderedAccessView requires its CPU descriptor to come from
+        // a non-shader-visible heap. Keep an index-matched CPU-only mirror.
+        let clear_heap = if sampler {
+            None
+        } else {
+            match unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: count.max(1),
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            } {
+                Ok(heap) => Some(heap),
+                Err(error) => {
+                    tracing::warn!(%error, count, "CPU-only UAV clear descriptor heap unavailable");
+                    None
+                }
+            }
+        };
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
             (
@@ -2160,6 +2183,7 @@ impl HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
+            clear_heap,
             gpu_range,
             cpu,
             step,
@@ -3663,6 +3687,53 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// Use the mirrored UAV descriptor while its slot is locked. The title
+    /// can rewrite its descriptor record concurrently with another list; the
+    /// generation check prevents clearing a stale host mirror, and the lock
+    /// keeps the CPU-only copy stable through the native ClearUAV call.
+    pub(crate) fn with_cpu_uav_handle<T>(
+        &self,
+        index: u32,
+        title_handle: u64,
+        clear: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource) -> T,
+    ) -> Option<T> {
+        if self.sampler || index >= self.count {
+            return None;
+        }
+        let _slot = self.made.lock(index);
+        // The guest descriptor record is (tag, view index, generation).
+        // Refuse to use a host slot if the title has rewritten it but its
+        // mirror has not yet caught up.
+        let [tag, view_index, generation] = unsafe {
+            (title_handle as *const [u32; 3]).read_unaligned()
+        };
+        let key = u64::from(generation) << 32 | u64::from(view_index);
+        if tag != VIEW_TAG || self.made.get(index) != Some(key) {
+            return None;
+        }
+        let resource = self.kept.get(index as usize)?
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref()?.resource.clone()?;
+        let clear_heap = self.clear_heap.as_ref()?;
+        let offset = usize::try_from(index).ok()?.checked_mul(self.step as usize)?;
+        // SAFETY: a live CPU-only descriptor heap.
+        let start = unsafe { clear_heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let destination = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.checked_add(offset)? };
+        let source = self.cpu(index);
+        let host = host()?;
+        // SAFETY: both handles name live CBV/SRV/UAV heaps; the source slot
+        // and its kept resource are protected by the per-slot lock.
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                1,
+                destination,
+                source,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        Some(clear(destination, resource))
     }
 
     /// The shader-visible handle of slot `index`.
