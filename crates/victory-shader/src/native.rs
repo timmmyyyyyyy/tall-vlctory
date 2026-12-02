@@ -484,15 +484,22 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if u32_at(part, 4)? != FSPX_VERSION {
         return Err(Malformed("unknown FSPX version"));
     }
+    if u32_at(part, 12)? as usize != part.len() {
+        return Err(Malformed("FSPX size disagrees with part"));
+    }
     let count = u32_at(part, 8)? as usize;
     if count > MAX_XDAT_ENTRIES {
         return Err(Malformed("implausible FSPX entry count"));
     }
+    let entries_end = FSPX_HEADER + count * 16;
     let entry = |kind: u32| -> Result<&[u8], ShaderError> {
         for i in 0..count {
             let at = FSPX_HEADER + 16 * i;
             if u32_at(part, at)? == kind {
                 let (offset, size) = (u32_at(part, at + 4)?, u32_at(part, at + 8)?);
+                if offset as usize < entries_end {
+                    return Err(Malformed("FSPX payload overlaps its entry table"));
+                }
                 return bytes(part, offset.into(), size.into())
                     .ok_or(Malformed("FSPX entry out of bounds"));
             }
@@ -1145,6 +1152,26 @@ mod tests {
             part.extend_from_slice(bytes);
         }
         part
+    }
+
+    #[test]
+    fn rejects_fspx_size_mismatches_and_entries_overlapping_the_index() {
+        let mut part = fspx_with_metadata(&vec![0; FSPX_RECORDS]);
+        let declared = (part.len() - 1) as u32;
+        part[12..16].copy_from_slice(&declared.to_le_bytes());
+        assert!(matches!(
+            fspx_program(&part),
+            Err(ShaderError::Malformed("FSPX size disagrees with part"))
+        ));
+
+        let mut part = fspx_with_metadata(&vec![0; FSPX_RECORDS]);
+        let packet_entry = FSPX_HEADER;
+        part[packet_entry + 4..packet_entry + 8]
+            .copy_from_slice(&(FSPX_HEADER as u32).to_le_bytes());
+        assert!(matches!(
+            fspx_program(&part),
+            Err(ShaderError::Malformed("FSPX payload overlaps its entry table"))
+        ));
     }
 
     #[test]
