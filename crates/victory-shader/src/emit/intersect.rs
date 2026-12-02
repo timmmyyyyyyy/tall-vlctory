@@ -191,12 +191,16 @@ impl<'a> Lower<'a> {
         let is_box = self.s.m.cmp(self.cur, pred::EQ, pair, k4);
         let (box_block, triangle_block) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(is_box, box_block, triangle_block));
+        // Both box and triangle nodes consume the first 64 bytes. Fetch
+        // those 16 dwords once before diverging so mixed waves and triangle
+        // leaves do not repeat the non-uniform directory/view lookup.
+        let first_all = self.bvh_node_words(at, None, 0, 16);
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let boxes = self.bvh_boxes(at, &first_all, kind, &ray, sort);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = self.bvh_triangle(&first_all, kind, &ray);
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
@@ -382,74 +386,72 @@ impl<'a> Lower<'a> {
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+    fn bvh_test_box(
+        &mut self,
+        bx: [V; 6],
+        child: V,
+        mapped: Option<V>,
+        ray: &Ray,
+        inverse: [V; 3],
+        none: V,
+        infinity: V,
+        fzero: V,
+        sort: bool,
+    ) -> (V, V) {
+        let c = self.cur;
+        let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
+        for a in 0..3 {
+            // Keep `(b - origin) * inverse` exact: when `dir[a] == 0`,
+            // `inverse[a]` is `±f32::MAX` and `origin * inverse` overflows
+            // to `±inf` for `|origin| > 1`, making `fma(b, inv, -inf)` NaN.
+            let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
+            let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
+            let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
+            let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+            near[a] = self.binary(36, low, high);
+            far[a] = self.binary(35, low, high);
+        }
+        let enter = self.binary(35, near[0], near[1]);
+        let enter = self.binary(35, enter, near[2]);
+        let leave = self.binary(36, far[0], far[1]);
+        let leave = self.binary(36, leave, far[2]);
+        let from = self.binary(35, enter, fzero);
+        // Ordered compares: a NaN anywhere is a miss.
+        let through = self.s.m.cmp(c, pred::OGE, leave, from);
+        let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
+        let off = self.is_nan_f32(bx[0]);
+        let on = self.s.m.bool(true);
+        let on = self.s.m.bin(c, Bin::Xor, off, on);
+        let hit = self.s.m.bin(c, Bin::And, through, before);
+        let hit = self.s.m.bin(c, Bin::And, hit, on);
+        let has_child = self.s.m.cmp(c, pred::NE, child, none);
+        let hit = self.s.m.bin(c, Bin::And, hit, has_child);
+        let hit = match mapped {
+            Some(there) => self.s.m.bin(c, Bin::And, hit, there),
+            None => hit,
+        };
+        let id = self.s.m.select(c, hit, child, none);
+        let dist = if sort {
+            self.s.m.select(c, hit, enter, infinity)
+        } else {
+            infinity
+        };
+        (id, dist)
+    }
+
+    /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
+    /// current block and leaves `self.cur` at the block it ends in.
+    ///
+    /// Tests boxes one at a time inside each branch (consuming boxes 0-1
+    /// before loading the second 64 bytes of a 32-bit node, and unpacking
+    /// only 6 `f16` coordinates at a time for a 16-bit node) so only the 4
+    /// child IDs (+ 4 distances when sorting) cross the join block instead of
+    /// 24 float PHIs.
+
+    fn bvh_boxes(&mut self, at: NodeAt, first_all: &[V], kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
-        let children = self.bvh_node_words(at, None, 0, 4);
-        let k5 = self.s.m.i32(5);
-        let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
-        let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let join = self.s.m.new_block();
-        self.s
-            .m
-            .terminate(head, Term::CondBr(wide, wide_block, half_block));
-        // 32-bit floats: 24 dwords from byte 16.
-        self.cur = wide_block;
-        let k16 = self.s.m.i32(16);
-        let mut words = self.bvh_node_words(at, None, 16, 12);
-        let (second_words, second_mapped) = self.bvh_second_words(at);
-        words.extend(second_words);
-        let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
-        let wide_there = match (at, second_mapped) {
-            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
-                Some(self.s.m.bin(self.cur, Bin::And, first, last))
-            }
-            _ => None,
-        };
-        let wide_block = self.cur;
-        self.s.m.terminate(wide_block, Term::Br(join));
-        // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
-        // of a dword first.
-        self.cur = half_block;
-        let words = self.bvh_node_words(at, None, 16, 12);
-        let f32t = self.s.t.f32;
-        let mut halves = Vec::with_capacity(24);
-        for n in 0..24 {
-            let mut h = words[n / 2];
-            if n % 2 == 1 {
-                h = self.s.m.bin(half_block, Bin::LShr, h, k16);
-            }
-            // The conversion reads the low 16 bits.
-            halves.push(self.s.op(
-                half_block,
-                "legacyF16ToF32",
-                Attr::ReadNone,
-                f32t,
-                131,
-                &[h],
-            ));
-        }
-        self.s.m.terminate(half_block, Term::Br(join));
-        self.cur = join;
-        // A page that is not there reads zeros, which are a child and a box:
-        // no child of it is hit. (The last two boxes of a 128-byte node are in
-        // its second half.)
-        let there = match at {
-            NodeAt::Memory { mapped: first, .. } => {
-                let i1t = self.s.m.type_of(first);
-                let both = self.s.m.phi(join, i1t);
-                self.s.m.set_phi(both, vec![(wide_there.unwrap_or(first), wide_block), (first, half_block)]);
-                Some([first, first, both, both])
-            }
-            NodeAt::Buffer { .. } => None,
-        };
-        let mut coords = Vec::with_capacity(24);
-        for n in 0..24 {
-            let phi = self.s.m.phi(join, f32t);
-            self.s
-                .m
-                .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
-            coords.push(phi);
-        }
+        let children = &first_all[0..4];
+        let first_words = &first_all[4..16];
         // The inverse direction held finite ([`bvh::boxes`]).
         let (most, least) = (
             self.s.m.f32(f32::MAX.to_bits()),
@@ -459,48 +461,125 @@ impl<'a> Lower<'a> {
             let x = self.binary(35, x, least);
             self.binary(36, x, most)
         });
-        let c = join;
         let (none, infinity, fzero) = (
             self.s.m.i32(bvh::NONE),
             self.s.m.f32(f32::INFINITY.to_bits()),
             self.s.m.f32(0),
         );
-        let mut ids = [none; 4];
-        let mut distances = [infinity; 4];
+        // A page that is not there reads zeros, which are a child and a box:
+        // no child of it is hit. (The last two boxes of a 128-byte node are in
+        // its second half.)
+        let first_mapped = match at {
+            NodeAt::Memory { mapped, .. } => Some(mapped),
+            NodeAt::Buffer { .. } => None,
+        };
+        let k5 = self.s.m.i32(5);
+        let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
+        let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
+        let join = self.s.m.new_block();
+        self.s
+            .m
+            .terminate(head, Term::CondBr(wide, wide_block, half_block));
+
+        // 32-bit floats: test boxes 0 and 1 from `first_words` BEFORE fetching
+        // the second 64 bytes so those 12 VGPRs are free across `bvh_second_words`.
+        self.cur = wide_block;
+        let mut wide_ids = [none; 4];
+        let mut wide_dists = [infinity; 4];
+        for n in 0..2 {
+            let bx = std::array::from_fn(|k| self.as_float(first_words[6 * n + k]));
+            (wide_ids[n], wide_dists[n]) = self.bvh_test_box(
+                bx,
+                children[n],
+                first_mapped,
+                ray,
+                inverse,
+                none,
+                infinity,
+                fzero,
+                sort,
+            );
+        }
+        let (rest, second_mapped) = self.bvh_second_words(at);
+        let both_mapped = match (first_mapped, second_mapped) {
+            (Some(first), Some(last)) => Some(self.s.m.bin(self.cur, Bin::And, first, last)),
+            _ => None,
+        };
+        for n in 0..2 {
+            let bx = std::array::from_fn(|k| self.as_float(rest[6 * n + k]));
+            (wide_ids[2 + n], wide_dists[2 + n]) = self.bvh_test_box(
+                bx,
+                children[2 + n],
+                both_mapped,
+                ray,
+                inverse,
+                none,
+                infinity,
+                fzero,
+                sort,
+            );
+        }
+        let wide_end = self.cur;
+        self.s.m.terminate(wide_end, Term::Br(join));
+
+        // 16-bit floats: unpack only one box (6 halves from 3 dwords) at a time
+        // and run its slab test immediately so peak live floats stay at 6.
+        self.cur = half_block;
+        let f32t = self.s.t.f32;
+        let k16 = self.s.m.i32(16);
+        let mut half_ids = [none; 4];
+        let mut half_dists = [infinity; 4];
         for n in 0..4 {
-            let bx = &coords[6 * n..6 * n + 6];
-            let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
-            for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
-                near[a] = self.binary(36, low, high);
-                far[a] = self.binary(35, low, high);
-            }
-            let enter = self.binary(35, near[0], near[1]);
-            let enter = self.binary(35, enter, near[2]);
-            let leave = self.binary(36, far[0], far[1]);
-            let leave = self.binary(36, leave, far[2]);
-            let from = self.binary(35, enter, fzero);
-            // Ordered compares: a NaN anywhere is a miss.
-            let through = self.s.m.cmp(c, pred::OGE, leave, from);
-            let before = self.s.m.cmp(c, pred::OLT, enter, ray.extent);
-            let off = self.is_nan_f32(bx[0]);
-            let on = self.s.m.bool(true);
-            let on = self.s.m.bin(c, Bin::Xor, off, on);
-            let hit = self.s.m.bin(c, Bin::And, through, before);
-            let hit = self.s.m.bin(c, Bin::And, hit, on);
-            let child = self.s.m.cmp(c, pred::NE, children[n], none);
-            let hit = self.s.m.bin(c, Bin::And, hit, child);
-            let hit = match there {
-                Some(there) => self.s.m.bin(c, Bin::And, hit, there[n]),
-                None => hit,
-            };
-            ids[n] = self.s.m.select(c, hit, children[n], none);
-            distances[n] = self.s.m.select(c, hit, enter, infinity);
+            let bx = std::array::from_fn(|k| {
+                let mut h = first_words[3 * n + k / 2];
+                if k % 2 == 1 {
+                    h = self.s.m.bin(half_block, Bin::LShr, h, k16);
+                }
+                // The conversion reads the low 16 bits.
+                self.s.op(
+                    half_block,
+                    "legacyF16ToF32",
+                    Attr::ReadNone,
+                    f32t,
+                    131,
+                    &[h],
+                )
+            });
+            (half_ids[n], half_dists[n]) = self.bvh_test_box(
+                bx,
+                children[n],
+                first_mapped,
+                ray,
+                inverse,
+                none,
+                infinity,
+                fzero,
+                sort,
+            );
+        }
+        let half_end = self.cur;
+        self.s.m.terminate(half_end, Term::Br(join));
+
+        self.cur = join;
+        let c = join;
+        let i32t = self.s.t.i32;
+        let mut ids = [none; 4];
+        for n in 0..4 {
+            let phi = self.s.m.phi(c, i32t);
+            self.s
+                .m
+                .set_phi(phi, vec![(wide_ids[n], wide_end), (half_ids[n], half_end)]);
+            ids[n] = phi;
         }
         if sort {
+            let mut distances = [infinity; 4];
+            for n in 0..4 {
+                let phi = self.s.m.phi(c, f32t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(wide_dists[n], wide_end), (half_dists[n], half_end)]);
+                distances[n] = phi;
+            }
             for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
                 let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
                 let (da, db) = (distances[a], distances[b]);
@@ -514,15 +593,24 @@ impl<'a> Lower<'a> {
         ids
     }
 
-    /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
-    /// four result dwords, made in the current block.
-    fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
+    /// Extracts the 9 vertex dwords (`3 x 3` floats) of triangle `kind` (`0..=3`)
+    /// directly from the already-fetched 64-byte node (`first_all[0..16]`),
+    /// avoiding a dependent `id -> vertex` load stall and extra waterfalls.
+
+    fn bvh_triangle_words(&mut self, first_all: &[V], kind: V) -> Vec<V> {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        // The triangle's byte of the dword at byte 60: which of its
-        // vertices barycentric I and J weigh.
-        let id = self.bvh_node_words(at, None, 60, 1)[0];
-        let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
+        // The triangle's byte of the dword at byte 60 (`first_all[15]`): which
+        // of its vertices barycentric I and J weigh.
+        let id = first_all[15];
+        let (k0, k1, k2, k3, k4, k15) = (
+            k(self, 0),
+            k(self, 1),
+            k(self, 2),
+            k(self, 3),
+            k(self, 4),
+            k(self, 15),
+        );
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
         let i = self.s.m.bin(c, Bin::And, id, k3);
@@ -531,8 +619,7 @@ impl<'a> Lower<'a> {
         let first = self.s.m.bin(c, Bin::Sub, k3, i);
         let first = self.s.m.bin(c, Bin::Sub, first, j);
         let first = self.s.m.bin(c, Bin::And, first, k3);
-        // The node's vertices the triangle is made of, four bits each.
-        let (k0, k1) = (k(self, 0), k(self, 1));
+        // The node's vertices the triangle is made of, four bits each (`0..=4`).
         let maps: [V; 4] = std::array::from_fn(|n| k(self, bvh::vertex_map(n as u32)));
         let (is0, is1, is2) = (
             self.s.m.cmp(c, pred::EQ, kind, k0),
@@ -542,17 +629,38 @@ impl<'a> Lower<'a> {
         let map = self.s.m.select(c, is2, maps[2], maps[3]);
         let map = self.s.m.select(c, is1, maps[1], map);
         let map = self.s.m.select(c, is0, maps[0], map);
-        let mut p = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(9);
         for n in [first, i, j] {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            let v1 = self.s.m.cmp(c, pred::EQ, vertex, k1);
+            let v2 = self.s.m.cmp(c, pred::EQ, vertex, k2);
+            let v3 = self.s.m.cmp(c, pred::EQ, vertex, k3);
+            let v4 = self.s.m.cmp(c, pred::EQ, vertex, k4);
+            for a in 0..3 {
+                let w = self.s.m.select(c, v1, first_all[3 + a], first_all[a]);
+                let w = self.s.m.select(c, v2, first_all[6 + a], w);
+                let w = self.s.m.select(c, v3, first_all[9 + a], w);
+                let w = self.s.m.select(c, v4, first_all[12 + a], w);
+                out.push(w);
+            }
+        }
+        out
+    }
+
+    /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
+    /// four result dwords, made in the current block.
+
+    fn bvh_triangle(&mut self, first_all: &[V], kind: V, ray: &Ray) -> [V; 4] {
+        let verts = self.bvh_triangle_words(first_all, kind);
+        let c = self.cur;
+        let mut p = Vec::with_capacity(3);
+        for v in verts.chunks_exact(3) {
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {
-                    let f = self.as_float(words[a]);
+                    let f = self.as_float(v[a]);
                     self.s.m.bin(c, Bin::Sub, f, ray.origin[a])
                 })
                 .collect();
@@ -648,4 +756,5 @@ impl<'a> Lower<'a> {
             self.as_int(f)
         })
     }
+
 }
