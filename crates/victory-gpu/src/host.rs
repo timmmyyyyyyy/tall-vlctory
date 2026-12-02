@@ -1316,10 +1316,9 @@ fn device_is_uma(device: &ID3D12Device) -> bool {
     !query_succeeded || architecture.UMA.as_bool()
 }
 
-/// Admit up to 95% of detected physical VRAM on every discrete adapter.
-/// DXGI's per-process Budget remains telemetry for discrete cards: it can be
-/// lower than physical capacity when Windows limits this process. UMA devices
-/// continue to use the shared DXGI budget because their local segment is
+/// Admit up to 95% of the live DXGI local-memory budget on every discrete
+/// adapter, with detected physical VRAM as an additional hard ceiling. UMA
+/// devices use the shared local-segment budget because their local memory is
 /// system memory rather than a separate pool of dedicated VRAM.
 /// CurrentUsage and the shared reservation ledger still account for existing
 /// local allocations; D3D12 allocation failures remain authoritative.
@@ -1431,9 +1430,9 @@ fn create() -> windows::core::Result<Host> {
             && let Some(target_reservation) = local_vram_physical_ceiling(dedicated_vram as u64)
             && let Some(adapter) = adapter.as_ref()
         {
-            // Scale the reservation hint to 95% of detected dedicated VRAM
-            // on every discrete adapter. DXGI's live AvailableForReservation
-            // value below remains the authoritative per-process limit.
+            // Scale the reservation target to detected dedicated VRAM, but
+            // cap the actual request by both the live DXGI Budget and
+            // AvailableForReservation. A reservation cannot raise that budget.
             let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             let queried = adapter.QueryVideoMemoryInfo(
                 0,
@@ -1476,7 +1475,7 @@ fn create() -> windows::core::Result<Host> {
                                             available_after_mb = if verified.is_ok() { after.AvailableForReservation >> 20 } else { 0 },
                                             budget_after_mb = if verified.is_ok() { after.Budget >> 20 } else { 0 },
                                             usage_after_mb = if verified.is_ok() { after.CurrentUsage >> 20 } else { 0 },
-                                            "DXGI accepted the maximum reservation currently available to this process, which is below the adapter-safe target; this is an OS reservation limit, not the adapter's physical VRAM capacity"
+                                            "DXGI accepted a partial reservation because the process budget or reservation availability is below the physical-capacity target"
                                         );
                                     } else {
                                         tracing::info!(
@@ -11434,10 +11433,10 @@ impl Drop for NonLocalAdmission {
     }
 }
 
-/// DXGI working-set reservation target for any discrete adapter with
-/// detected dedicated VRAM. Scale the target with physical capacity rather
-/// than imposing a card-size band or a fixed MiB ceiling. The OS-reported
-/// AvailableForReservation value remains the per-process limit.
+/// Physical upper target for the DXGI working-set reservation on any
+/// discrete adapter. The actual request is further bounded by the live
+/// process Budget and AvailableForReservation; there is no card-size band
+/// or fixed MiB ceiling.
 fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
     const PERCENT: u128 = 95;
     (dedicated_vram > 0).then(|| {
@@ -11634,7 +11633,7 @@ impl Host {
                 dxgi_budget_mb = dxgi.Budget >> 20,
                 admission_capacity_mb = memory[0] >> 20,
                 dedicated_vram_mb = dedicated_vram >> 20,
-                "using detected physical dedicated VRAM for discrete-adapter admission; DXGI budget remains telemetry"
+                "clamping the live DXGI local budget to detected physical dedicated capacity"
             );
         }
         memory
@@ -13250,7 +13249,7 @@ mod local_vram_budget_tests {
     }
 
     #[test]
-    fn reservation_request_never_exceeds_physical_target_or_dxgi_availability() {
+    fn reservation_request_never_exceeds_physical_target_dxgi_budget_or_reservation_availability() {
         const GIB: u64 = 1 << 30;
         let target = super::local_vram_physical_ceiling(16 * GIB).unwrap();
         assert_eq!(super::reservation_request_bytes(target, 0, 16 * GIB), 0);
