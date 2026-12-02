@@ -107,7 +107,6 @@ fn stage_name(stage: HwStage) -> Option<&'static str> {
         HwStage::Gs => "gs",
         HwStage::Ms => "ms",
         HwStage::Hs => "hs",
-        HwStage::Ds => "ds",
         HwStage::Cs => "cs",
         HwStage::Ls => "ls",
         HwStage::Es => "es",
