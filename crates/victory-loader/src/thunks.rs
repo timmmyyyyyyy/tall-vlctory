@@ -172,7 +172,6 @@ impl ThunkBlock {
         }
         Ok(())
     }
-}
 
     /// Transfers ownership to process-lifetime storage once all IAT slots
     /// are ready to be called.
@@ -180,6 +179,7 @@ impl ThunkBlock {
         self.base = std::ptr::null_mut();
         self.len = 0;
     }
+}
 
 impl Drop for ThunkBlock {
     fn drop(&mut self) {
