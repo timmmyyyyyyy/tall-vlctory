@@ -339,31 +339,31 @@ fn decode_with(
             lanes,
             dst,
             block,
-            plain(&t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            plain(&t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack)?,
         ),
         3 => blocks(
             t,
             lanes,
             dst,
             block,
-            plain(&t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            plain(&t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack)?,
         ),
         4 => blocks(
             t,
             lanes,
             dst,
             block,
-            plain(&t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            plain(&t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack)?,
         ),
         5 => blocks(
             t,
             lanes,
             dst,
             block,
-            plain(&t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            plain(&t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack)?,
         ),
-        6 => blocks(t, lanes, dst, block, bc6(&t.bc6)),
-        _ => blocks(t, lanes, dst, block, bc7(t)),
+        6 => blocks(t, lanes, dst, block, bc6(&t.bc6)?),
+        _ => blocks(t, lanes, dst, block, bc7(t)?),
     }
 }
 
@@ -784,14 +784,14 @@ fn plain<'a>(
     w: &'a Widths,
     residual: impl Fn(&[u8]) -> Plain + 'a,
     pack: fn(&Plain, &mut [u8]),
-) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a {
+) -> Result<impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a, Error> {
     let mut history = history(Plain::default())?;
     let zero = Plain::default();
     let (ep_mask, ix_mask) = (
         w.ep.map(|bits| ((1u16 << bits) - 1) as u8),
         w.ix.map(|bits| (1u8 << bits) - 1),
     );
-    move |i, s, block| {
+    Ok(move |i: usize, s: &[u8], block: &mut [u8]| {
         let (ep_ref, ix_ref) = references(s, w.paired);
         let ep_ref = pick(i, ep_ref, &history, dictionary, &zero).ep;
         let ix_ref = pick(i, ix_ref, &history, dictionary, &zero).ix;
@@ -805,7 +805,7 @@ fn plain<'a>(
         history[i % HISTORY] = v;
         pack(&v, block);
         Ok(())
-    }
+    })
 }
 
 /// 2-bit index residuals: one symbol per 2x2 quad.
@@ -1036,10 +1036,10 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
 }
 
 /// Makes the blocks of BC7 (block `i` from its record).
-fn bc7(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
+fn bc7(t: &Tables) -> Result<impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_, Error> {
     let mut history = history((Bc7Ep::default(), Bc7Ix::default()))?;
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    move |i, s, block| {
+    Ok(move |i: usize, s: &[u8], block: &mut [u8]| {
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
@@ -1338,13 +1338,13 @@ fn bc6_index_bits(mode: u8) -> u8 {
         1..=10 => 3,
         11..=14 => 4,
         _ => 0,
-    }
+    })
 }
 
 /// Makes the blocks of BC6H (block `i` from its record).
 fn bc6(
     dictionary: &[(Bc6Ep, Bc6Ix)],
-) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
+) -> Result<impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_, Error> {
     let mut history = history((Bc6Ep::default(), Bc6Ix::default()))?;
     let zero = (
         Bc6Ep::default(),
@@ -1359,7 +1359,7 @@ fn bc6(
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    move |i, s, block| {
+    Ok(move |i: usize, s: &[u8], block: &mut [u8]| {
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
@@ -1450,7 +1450,7 @@ fn bc6(
         w.put(all, n);
         block.copy_from_slice(&w.v.to_le_bytes());
         Ok(())
-    }
+    })
 }
 
 #[cfg(test)]
