@@ -386,6 +386,8 @@ fn step() {
 enum Source<'a> {
     Data(&'a [u8]),
     Kept(PathBuf),
+    /// A legacy file that must be copied through a validated open handle.
+    Streamed(PathBuf),
 }
 
 /// Writes version `number` of the container in `dir` and commits it.
@@ -416,11 +418,20 @@ fn commit(
                     // Hard-link limits are platform-specific. Fall back to a
                     // bounded-memory copy rather than reading an entire save
                     // blob into a temporary Vec before writing it.
-                    let mut source = std::fs::File::open(from)?;
+                    let mut source = open_regular_file(from)?;
                     let mut destination = std::fs::File::create(path)?;
                     std::io::copy(&mut source, &mut destination)?;
                     destination.sync_all()?;
                 }
+            }
+            Source::Streamed(from) => {
+                // Legacy migration validates the opened file handle instead
+                // of hard-linking a path that could be swapped for a reparse
+                // point after the directory scan.
+                let mut source = open_regular_file(from)?;
+                let mut destination = std::fs::File::create(path)?;
+                std::io::copy(&mut source, &mut destination)?;
+                destination.sync_all()?;
             }
         }
         step();
@@ -496,7 +507,7 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
         blobs.sort_by(|a, b| a.0.cmp(&b.0));
         let sources: Vec<_> = blobs
             .iter()
-            .map(|(n, path)| (n.as_str(), Source::Kept(path.clone())))
+            .map(|(n, path)| (n.as_str(), Source::Streamed(path.clone())))
             .collect();
         commit(&dir, 1, name, &display, &sources)?;
     }
