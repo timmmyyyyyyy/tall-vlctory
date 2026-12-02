@@ -1248,6 +1248,9 @@ fn exec_mask_instruction(name: &str) -> Option<(&str, bool, bool)> {
     None
 }
 
+/// The lanes' VGPR values and the uniform scalar values left by a whole-wave section.
+type Left = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
+
 fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
     let all = if wave == 64 {
         u64::MAX
