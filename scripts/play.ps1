@@ -42,7 +42,7 @@ $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $path
 foreach ($entry in $inherited) { Remove-Item "Env:$($entry.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $discarded = $inherited | Where-Object {
-    $_.Name -notin $More.Keys -and -not $_.Value.Equals([Environment]::GetEnvironmentVariable($_.Name))
+    $_.Name -notin $More.Keys
 } | Sort-Object Name
 if ($discarded) {
     Write-Host "Discarded inherited values for $($discarded.Name -join ', '). Use -More to pass them explicitly."
