@@ -159,7 +159,7 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
                 }
                 _ if ranges.is_empty() => (false, 0),
                 &Step::Copy(_, src, len) => (Placed::touches_len(&ranges, src, len), 1),
-                &Step::Fill(_, src, len, _) => (touches(&ranges, src, src + len), 2),
+                &Step::Fill(_, src, len, _) => (Placed::touches_len(&ranges, src, len), 2),
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
                     (Placed::touches_len(&ranges, at, len), 3)
@@ -358,9 +358,6 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
-    /// What copies with two sides cost to make (ignored: a measurement for
-    /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
-    /// memory.
     #[test]
     fn overflowing_ranges_are_conservatively_treated_as_overlapping() {
         let ranges = [(usize::MAX - 8, usize::MAX)];
@@ -369,6 +366,9 @@ mod tests {
         assert!(!super::Placed::touches_len(&ranges, 100, 4));
     }
 
+    /// What copies with two sides cost to make (ignored: a measurement for
+    /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
+    /// memory.
     #[test]
     #[ignore]
     fn small_buffers_cost() {
