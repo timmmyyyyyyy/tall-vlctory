@@ -644,6 +644,9 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
+        let samples = self.channels * FRAME_SAMPLES;
+        out.try_reserve(samples)
+            .map_err(|_| Error("cannot allocate XMA decoded samples"))?;
         let mut b = Bits {
             data,
             pos: 0,
@@ -673,13 +676,17 @@ impl Decoder {
 
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
-    pub fn flush(&mut self, out: &mut Vec<i16>) {
+    pub fn flush(&mut self, out: &mut Vec<i16>) -> Result<(), Error> {
+        let samples = self.channels * (FRAME_SAMPLES / 2);
+        out.try_reserve(samples)
+            .map_err(|_| Error("cannot allocate XMA overlap samples"))?;
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
                 out.push(to_i16(self.ch[c].out[i]));
             }
         }
         self.reset();
+        Ok(())
     }
 
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
@@ -1639,7 +1646,7 @@ mod tests {
                     // A clean stream: every frame is walked.
                     assert_eq!(frames, written, "round {round}");
                 }
-                decoder.flush(&mut pcm);
+                decoder.flush(&mut pcm).unwrap();
                 assert_eq!(pcm.len(), frames * per_frame + per_frame / 2);
             }
         }
@@ -1673,7 +1680,7 @@ mod tests {
                     }
                 }
                 pcm.clear();
-                decoder.flush(&mut pcm);
+                decoder.flush(&mut pcm).unwrap();
                 assert_eq!(pcm.len(), FRAME_SAMPLES / 2 * channels);
             }
         }

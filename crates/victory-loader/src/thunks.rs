@@ -117,12 +117,6 @@ impl ThunkBlock {
     }
 
     /// Emits a stub for `site` and returns its address.
-    /// Emits a stub for an import site whose lifetime is already static.
-    /// Kept as a compatibility wrapper for the original publication path.
-    pub(crate) fn emit(&mut self, site: &'static ImportSite) -> Result<usize> {
-        self.emit_pending(site)
-    }
-
     pub(crate) fn emit_pending(&mut self, site: &ImportSite) -> Result<usize> {
         if self.used + THUNK_SIZE > self.len {
             bail!("import stub block is full");
@@ -144,15 +138,8 @@ impl ThunkBlock {
         Ok(at as usize)
     }
 
-    /// Makes the block read+execute. The block is intentionally leaked:
-    /// title code may hold these addresses for the life of the process.
-    /// Retains the original consuming API for callers that publish immediately.
-    pub(crate) fn seal(mut self) -> Result<()> {
-        self.seal_pending()?;
-        self.publish();
-        Ok(())
-    }
-
+    /// Makes the block read+execute while retaining ownership until
+    /// `publish` confirms all IAT writes have succeeded.
     pub(crate) fn seal_pending(&mut self) -> Result<()> {
         let mut old = 0;
         // SAFETY: `base..base+len` is the allocation made in `new`.
