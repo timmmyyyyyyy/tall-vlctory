@@ -597,7 +597,7 @@ mod tests {
         archive.extend_from_slice(&rpf_entry(
             b"PS_test_shader",
             0,
-            b"DXBCsynthetic shader payload",
+            b"DXBC synthetic shader payload with enough bytes for a container",
         ));
         archive.extend_from_slice(&[0x42; 24]);
         archive.extend_from_slice(&rpf_entry(b"VS_second", 1, b"not a DXBC payload"));
