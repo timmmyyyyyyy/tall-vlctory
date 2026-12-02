@@ -1195,7 +1195,9 @@ impl<'a> Tracer<'a> {
         // loaded descriptor for resource binding regardless of whether the
         // access is byte-addressed or format-addressed. The lowering path
         // still decides separately whether a raw host twin is appropriate.
-        if let Some(original) = self.made_raw(&words) {
+        if matches!(&inst.fields, Fields::Buffer { .. })
+            && let Some(original) = self.made_raw(&words)
+        {
             words = original.to_vec();
         }
         // Only lanes that reach and run the access read the descriptor.
