@@ -725,6 +725,18 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     };
+    // Page numbers are monotonic and never recycled. Reject a request
+    // that cannot fit the title's 21-bit physical-page encoding before
+    // reserving the section or allocating its bitmap; a second check under
+    // the write lock below handles concurrent allocations.
+    let next_page = page_table().next_page;
+    if page_number_range(next_page, n).is_none() {
+        tracing::warn!(n, next_page, MAX_PAGE_NUMBER, "XMemAllocatePhysicalPages exhausted the title's physical page-number range");
+        // SAFETY: count was checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    }
+
     // Allocate the per-page commit bitmap fallibly before creating or
     // publishing any section. A title-controlled large request must fail
     // cleanly rather than letting Vec::collect abort the process on OOM.
@@ -841,6 +853,7 @@ fn page_number_range(next_page: usize, count: usize) -> Option<(usize, usize)> {
     Some((next_page, last.checked_add(FRAMES)?))
 }
 
+#[cfg(test)]
 fn allocate_page_numbers(table: &mut Pages, count: usize) -> Option<usize> {
     let (first, next) = page_number_range(table.next_page, count)?;
     table.next_page = next;
