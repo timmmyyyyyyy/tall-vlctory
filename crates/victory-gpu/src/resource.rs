@@ -1193,6 +1193,10 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// This allocation came from VirtualAlloc2 in the console's address
+    /// window and must be released with VirtualFree, not the Rust allocator.
+    #[cfg(windows)]
+    low_address: bool,
     /// Admission is held for the allocation's full lifetime, not merely
     /// until the allocator call returns.
     #[cfg(windows)]
@@ -1256,6 +1260,18 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     GRAPHICS_ALLOCATOR | pages << 14 | alignment << 24 | memory << 29
 }
 
+/// The directory used for raw shader addresses covers [4 GiB, 2^37).
+/// Resources outside this window can still appear to work through descriptors,
+/// but raw-address shader paths cannot resolve them.
+fn console_gpu_range(address: u64, size: u64, alignment: u64) -> bool {
+    const FIRST: u64 = 1 << 32;
+    const END: u64 = 1 << 37;
+    address >= FIRST
+        && address.checked_add(size).is_some_and(|end| end <= END)
+        && alignment.is_power_of_two()
+        && address.is_multiple_of(alignment)
+}
+
 impl Memory {
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
@@ -1271,12 +1287,28 @@ impl Memory {
         let attributes = resource_attributes(info, heap_kind);
         let ptr =
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+        if !console_gpu_range(ptr.as_ptr() as u64, layout.size() as u64, layout.align() as u64) {
+            // An ordinary process-heap address cannot be dereferenced by the
+            // console's raw 40-bit shader-address path.
+            free(ptr.as_ptr().cast(), attributes);
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    address = format_args!("{:#x}", ptr.as_ptr() as usize),
+                    "title allocator returned memory outside the console GPU-address window; using low-address backing"
+                );
+            });
+            drop(_admission);
+            return Memory::new(info);
+        }
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
         Ok(Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            #[cfg(windows)]
+            low_address: false,
             #[cfg(windows)]
             _admission,
         })
@@ -1300,11 +1332,18 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
-        // SAFETY: the size is non-zero.
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
-        // The big ones are named in the log: the memory line counts our own
-        // allocations by size, and these are the title's memory given out
-        // of ours (a heap it made through the device, a descriptor heap).
+        #[cfg(windows)]
+        let (ptr, low_address) = {
+            let at = crate::upload::reserve_aligned(layout.size(), layout.align())
+                .ok_or(E_OUTOFMEMORY)?;
+            let ptr = NonNull::new(at as *mut u8).ok_or(E_OUTOFMEMORY)?;
+            (ptr, true)
+        };
+        #[cfg(not(windows))]
+        let (ptr, low_address) = (
+            NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?,
+            false,
+        );
         if info.size >= 32 << 20 {
             tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
@@ -1313,6 +1352,8 @@ impl Memory {
             layout,
             attributes: None,
             #[cfg(windows)]
+            low_address,
+            #[cfg(windows)]
             _admission,
         })
     }
@@ -1320,11 +1361,25 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        match (self.attributes, ALLOCATOR.get()) {
-            (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
-            // SAFETY: allocated in `new` with this layout.
-            _ => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
+        if let (Some(attributes), Some(&(_, free))) = (self.attributes, ALLOCATOR.get()) {
+            free(self.ptr.as_ptr().cast(), attributes);
+            return;
         }
+        #[cfg(windows)]
+        if self.low_address {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: this is the exact base returned by reserve_aligned.
+            if unsafe { VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE) } == 0 {
+                tracing::error!(
+                    address = format_args!("{:#x}", self.ptr.as_ptr() as usize),
+                    error = unsafe { windows_sys::Win32::Foundation::GetLastError() },
+                    "failed to release low-address resource backing"
+                );
+            }
+            return;
+        }
+        // SAFETY: allocated in `new` with this layout.
+        unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
     }
 }
 
@@ -5866,5 +5921,36 @@ mod texture_memory_ref_tests {
         assert!(!texture_memory_ref_remove(&mut refs, 0x3000));
         assert!(!texture_memory_ref_remove(&mut refs, 0));
         assert_eq!(refs.get(&0x2000), Some(&1));
+    }
+}
+
+
+#[cfg(test)]
+mod console_gpu_range_tests {
+    use super::console_gpu_range;
+
+    #[test]
+    fn resource_memory_must_fit_the_raw_address_directory() {
+        const FIRST: u64 = 1 << 32;
+        const END: u64 = 1 << 37;
+        const ALIGN: u64 = 64 << 10;
+
+        assert!(console_gpu_range(FIRST, ALIGN, ALIGN));
+        assert!(console_gpu_range(END - ALIGN, ALIGN, ALIGN));
+        assert!(!console_gpu_range(FIRST - ALIGN, ALIGN, ALIGN));
+        assert!(!console_gpu_range(END - ALIGN + 1, ALIGN, ALIGN));
+        assert!(!console_gpu_range(FIRST, u64::MAX, ALIGN));
+        assert!(!console_gpu_range(FIRST + 1, ALIGN, ALIGN));
+        assert!(!console_gpu_range(FIRST, ALIGN, 3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owned_resource_memory_is_allocated_where_raw_shaders_can_reach_it() {
+        let memory = super::Memory::new(super::AllocationInfo {
+            size: 64 << 10,
+            alignment: 64 << 10,
+        }).expect("low-address resource allocation");
+        assert!(console_gpu_range(memory.address(), 64 << 10, 64 << 10));
     }
 }
