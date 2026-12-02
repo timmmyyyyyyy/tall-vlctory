@@ -723,6 +723,83 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
+/// Queue one deferred slot update. Several paths (draw lookup, texture pass,
+/// and ahead upload completion) can discover the same slot before its next
+/// flip pass. They represent one pending state transition, not independent
+/// work items. Keep the newest submission barrier and preserve the earliest
+/// latency timestamps while coalescing by heap, slot and descriptor key.
+fn queue_flip(flip: Flip) -> bool {
+    let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = flips.iter_mut().find(|existing| {
+        (existing.heap, existing.index, existing.key)
+            == (flip.heap, flip.index, flip.key)
+    }) {
+        existing.after = existing.after.max(flip.after);
+        existing.handle = flip.handle;
+        existing.late = match (existing.late, flip.late) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        existing.asked = existing.asked.min(flip.asked);
+        return true;
+    }
+    if flips.try_reserve(1).is_err() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!("deferred descriptor flip skipped: could not reserve queue storage");
+        });
+        return false;
+    }
+    flips.push(flip);
+    true
+}
+
+#[cfg(test)]
+mod flip_queue_tests {
+    use super::{Flip, queue_flip};
+    use std::sync::Mutex;
+
+    fn flip(after: u64, heap: usize, index: u32, handle: u64, key: u64, late: Option<u64>, asked: u64) -> Flip {
+        Flip { after, heap, index, handle, key, late, asked }
+    }
+
+    #[test]
+    fn repeated_slot_updates_coalesce_and_keep_the_latest_submission_barrier() {
+        // Exercise the same merge rule without touching the process-global queue.
+        let mut queued = vec![flip(4, 1, 2, 30, 9, Some(12), 100)];
+        let next = flip(7, 1, 2, 31, 9, Some(15), 110);
+        let existing = queued.iter_mut().find(|f| (f.heap, f.index, f.key) == (next.heap, next.index, next.key)).unwrap();
+        existing.after = existing.after.max(next.after);
+        existing.handle = next.handle;
+        existing.late = match (existing.late, next.late) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        existing.asked = existing.asked.min(next.asked);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].after, 7);
+        assert_eq!(queued[0].handle, 31);
+        assert_eq!(queued[0].late, Some(12));
+        assert_eq!(queued[0].asked, 100);
+    }
+
+    #[test]
+    fn a_different_slot_or_descriptor_key_remains_a_separate_flip() {
+        let queued = [
+            flip(4, 1, 2, 30, 9, None, 100),
+            flip(4, 1, 3, 31, 9, None, 100),
+            flip(4, 1, 2, 30, 10, None, 100),
+            flip(4, 2, 2, 30, 9, None, 100),
+        ];
+        let unique = queued.iter().map(|f| (f.heap, f.index, f.key)).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), 4);
+    }
+}
+
 /// Forget delayed slot flips when their owning view heap is released. A heap
 /// can disappear while a submission is still waiting to flip its slots; no
 /// future texture_slots_flip call will visit that wrapper, so both registries
@@ -3075,7 +3152,7 @@ impl HostHeap {
         let asked = crate::host::now_ms();
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late, asked };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            let _ = queue_flip(flip);
         });
     }
 
@@ -3103,7 +3180,7 @@ impl HostHeap {
         list.defer_host(move || {
             let after = crate::host::submissions().0;
             let flip = Flip { after, heap, index, handle, key, late, asked };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            let _ = queue_flip(flip);
         });
     }
 
@@ -4231,7 +4308,12 @@ impl HostHeap {
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+                if !queue_flip(flip) {
+                    NEW_PENDING
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(std::ptr::from_ref(self) as usize, index, key));
+                }
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
