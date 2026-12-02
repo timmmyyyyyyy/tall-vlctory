@@ -246,6 +246,13 @@ fn trim_unused_shader_entries(
 pub(crate) fn trim_unused_shaders() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
 
+    // Run this from the periodic host-memory sweep as well as on insertion:
+    // if a title finishes creating pipelines and then drops them, no later
+    // shader insertion may arrive to trigger the insertion-side trim.
+    if KEPT[1].load(Relaxed) <= SHADER_CACHE_SOFT_LIMIT_BYTES {
+        return [0; 4];
+    }
+
     let mut cache = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(shaders) = cache.as_mut() else {
         return [0; 4];
