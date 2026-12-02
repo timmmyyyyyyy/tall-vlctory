@@ -2236,16 +2236,13 @@ pub(crate) fn host_made<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
-/// Host-texture floor for a reported local VRAM budget: up to 2 GiB, capped
-/// at a quarter of the budget so 4–6 GiB cards do not bypass the budget check early.
+/// Host-texture priority floor for a reported local VRAM budget: 25% of
+/// detected capacity, with no fixed 2 GiB ceiling. This is a priority
+/// threshold, not permission to pass the hard local-memory admission ceiling.
 /// The allocation gate separately refuses admission when local telemetry is missing.
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
-    const MAX_FLOOR: u64 = 2 << 30;
-    match vram_budget {
-        Some(budget) => MAX_FLOOR.min(budget / 4),
-        None => MAX_FLOOR,
-    }
+    vram_budget.map_or(2 << 30, |budget| budget / 4)
 }
 
 /// The inputs to the texture-copy admission decision.
@@ -6113,15 +6110,17 @@ float4 lit() : SV_Target { return 1.0; }
     }
 
     #[test]
-    fn texture_floor_scales_with_vram_budget() {
+    fn texture_floor_scales_to_all_detected_vram_sizes() {
         const GIB: u64 = 1 << 30;
         assert_eq!(texture_floor_bytes(None), 2 * GIB);
-        assert_eq!(texture_floor_bytes(Some(4 * GIB)), GIB);
-        assert_eq!(texture_floor_bytes(Some(6 * GIB)), 6 * GIB / 4);
-        assert_eq!(texture_floor_bytes(Some(8 * GIB)), 2 * GIB);
-        assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
-        assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
-        assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+        for (gib, expected) in [
+            (2, GIB / 2), (4, GIB), (6, 6 * GIB / 4),
+            (8, 2 * GIB), (12, 3 * GIB), (16, 4 * GIB),
+            (24, 6 * GIB), (32, 8 * GIB), (48, 12 * GIB),
+            (64, 16 * GIB),
+        ] {
+            assert_eq!(texture_floor_bytes(Some(gib * GIB)), expected, "{gib} GiB");
+        }
     }
 
     /// A placed texture viewed from a later level has a host copy of that
