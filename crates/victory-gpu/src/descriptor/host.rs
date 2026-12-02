@@ -7,8 +7,10 @@
 
 use std::sync::Mutex;
 
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::Threading::CreateEventW;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
@@ -574,10 +576,44 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                 list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
-                queue.Signal(&fence, 1).ok()?;
-                // (Without an event: this waits.)
-                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+                let command_list = windows::core::Interface::cast(&list).ok()?;
+                let event = CreateEventW(None, false, false, None).ok()?;
+                queue.ExecuteCommandLists(&[Some(command_list)]);
+                let waited = queue.Signal(&fence, 1).and_then(|()| {
+                    crate::host::wait_d3d12_fence(
+                        device,
+                        &fence,
+                        1,
+                        event,
+                        std::time::Duration::from_secs(30),
+                    )
+                });
+                if let Err(error) = waited {
+                    let completed = fence.GetCompletedValue();
+                    if completed == u64::MAX || completed < 1 {
+                        tracing::error!(
+                            %error,
+                            completed,
+                            "neutral texture upload may still be in flight; retaining its D3D12 objects until process exit"
+                        );
+                        std::mem::forget((
+                            device.clone(),
+                            queue,
+                            allocator,
+                            list,
+                            fence,
+                            from,
+                            made,
+                            reservation,
+                            event,
+                        ));
+                    } else {
+                        let _ = CloseHandle(event);
+                        tracing::warn!(%error, "neutral texture upload could not be confirmed");
+                    }
+                    return None;
+                }
+                let _ = CloseHandle(event);
                 Some((made, reservation))
             }
         })
@@ -1952,6 +1988,7 @@ mod gpu_range_tests {
 
 /// Grow a last-seen descriptor snapshot without aborting the renderer on
 /// an oversized heap or host memory pressure.
+#[cfg(test)]
 fn reserve_snapshot(bytes: &mut Vec<u8>, len: usize) -> bool {
     if len <= bytes.len() {
         return true;

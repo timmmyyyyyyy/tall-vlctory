@@ -848,7 +848,7 @@ pub fn format(dxgi: u32) -> Option<Format> {
         19..=22 | 44..=47 => (4, 1, true),
         23..=43 | 67 | 87..=93 | 116 | 117 => (4, 1, false),
         48..=59 | 85 | 86 | 115 => (2, 1, false),
-        118..=120 => (2, 1, true),
+        118..=120 => (2, 1, true), // Xbox 16-bit depth + 8-bit stencil (resource/plane formats)
         60..=65 => (1, 1, false),
         70..=72 | 79..=81 => (8, 4, false),
         73..=78 | 82..=84 | 94..=99 => (16, 4, false),
@@ -1399,6 +1399,28 @@ mod tests {
         // Slices each hold their chain: the whole texture.
         let l = Layout::new(&Desc { depth: 2, block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
         assert_eq!(l.bytes_from(4), l.size);
+    }
+
+    #[test]
+    fn xbox_depth_stencil_resource_and_plane_formats_keep_two_plane_layouts() {
+        for value in 118..=120 {
+            assert_eq!(
+                format(value),
+                Some(Format { bytes: 2, block: 1, stencil: true })
+            );
+            let texture = Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 32,
+                height: 32,
+                depth_or_array: 1,
+                mips: 1,
+                format: value,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_Z_X,
+            })
+            .unwrap();
+            assert_eq!(texture.planes.len(), 2, "Xbox format {value}");
+        }
     }
 
     #[test]

@@ -104,11 +104,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
             .directory_rva
             .checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32)
             .ok_or(PrepareError::Patch("TLS callback field RVA overflow"))?;
-        for (entry, target) in dir64_relocations(&bytes, &info)? {
-            if target == field_rva {
-                write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
-            }
-        }
+        clear_dir64_relocations(&mut bytes, &info, field_rva)?;
     }
 
     Ok(PreparedImage {
@@ -249,6 +245,76 @@ fn parse_dir64_relocations(
         at += block;
     }
     Ok(out)
+}
+
+/// Clears DIR64 entries targeting one field while validating the full
+/// relocation table in place. This avoids a temporary vector proportional
+/// to the image's relocation count during TLS preparation.
+fn clear_dir64_relocations(
+    bytes: &mut [u8],
+    info: &ImageInfo,
+    target_rva: u32,
+) -> Result<(), PrepareError> {
+    const DIR64: u16 = 10;
+    let Some(directory) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
+        return Ok(());
+    };
+    let rva = layout::read_u32(bytes, directory)
+        .ok_or(PrepareError::Patch("no base relocation RVA"))?;
+    let size = layout::read_u32(
+        bytes,
+        directory
+            .checked_add(4)
+            .ok_or(PrepareError::Patch("base relocation directory offset overflow"))?,
+    )
+    .ok_or(PrepareError::Patch("no base relocation size"))?;
+    if size == 0 {
+        return Ok(());
+    }
+    if !rva.is_multiple_of(4) {
+        return Err(PrepareError::Patch("base relocation directory RVA is not DWORD-aligned"));
+    }
+    let range = file_backed_range(info, bytes.len(), rva, size)
+        .ok_or(PrepareError::Patch("base relocation directory is not wholly file-backed"))?;
+    if range.start > range.end
+        || range.end > bytes.len()
+        || !range.start.is_multiple_of(4)
+        || !(range.end - range.start).is_multiple_of(4)
+    {
+        return Err(PrepareError::Patch("base relocation table is not DWORD-aligned"));
+    }
+    let mut at = range.start;
+    while at < range.end {
+        let remaining = range.end - at;
+        if remaining < 8 {
+            return Err(PrepareError::Patch("truncated base relocation block"));
+        }
+        let page = layout::read_u32(bytes, at)
+            .ok_or(PrepareError::Patch("truncated base relocation page RVA"))?;
+        let block_size = layout::read_u32(bytes, at + 4)
+            .ok_or(PrepareError::Patch("truncated base relocation block size"))?;
+        let block = usize::try_from(block_size)
+            .map_err(|_| PrepareError::Patch("base relocation block size overflow"))?;
+        if page & 0xFFF != 0 || block < 8 || block % 4 != 0 || block > remaining {
+            return Err(PrepareError::Patch("invalid base relocation block"));
+        }
+        for entry in (at + 8..at + block).step_by(2) {
+            let value = read_u16(bytes, entry)
+                .ok_or(PrepareError::Patch("truncated base relocation entry"))?;
+            if value >> 12 == DIR64 {
+                let target = relocation_target(page, value & 0x0FFF)
+                    .ok_or(PrepareError::Patch("base relocation target RVA overflow"))?;
+                if target.checked_add(8).is_none_or(|end| end > info.size_of_image) {
+                    return Err(PrepareError::Patch("base relocation target lies outside the image"));
+                }
+                if target == target_rva {
+                    write_u16(bytes, entry, 0)?;
+                }
+            }
+        }
+        at += block;
+    }
+    Ok(())
 }
 
 fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Result<Vec<(usize, u32)>, PrepareError> {

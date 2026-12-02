@@ -344,20 +344,31 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             "it offers no upscaler for the host GPU (code {code})"
         ));
     }
-    let (mut names, mut ids) = version_query_buffers(count)?;
+    let capacity = count;
+    let (mut names, mut ids) = version_query_buffers(capacity)?;
     query.names = names.as_mut_ptr();
     query.ids = ids.as_mut_ptr();
-    // SAFETY: as above, with room for `count` names.
+    // The count is an in/out parameter; restore the allocated capacity before
+    // asking the SDK to fill the arrays.
+    count = capacity;
+    // SAFETY: as above, with room for the reported capacity of names and ids.
     let code = unsafe { query_fn(null_mut(), &mut query.header) };
     if code != OK {
         return Err(format!(
             "upscaler version names could not be queried (code {code})"
         ));
     }
+    if count > capacity {
+        return Err(format!(
+            "the SDK returned {count} upscaler versions for a buffer of {capacity}"
+        ));
+    }
+    let reported = usize::try_from(count)
+        .map_err(|_| "the SDK's upscaler version count is too large".to_owned())?;
     let mut offered = Vec::new();
-    offered.try_reserve_exact(names.len())
-        .map_err(|error| format!("allocating FidelityFX version results: {error}"))?;
-    for (id, name) in ids.into_iter().zip(names).take(count as usize) {
+    offered.try_reserve_exact(reported)
+        .map_err(|error| format!("allocating {reported} FidelityFX version results: {error}"))?;
+    for (id, name) in ids.into_iter().zip(names).take(reported) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
             let name = unsafe { CStr::from_ptr(name) }

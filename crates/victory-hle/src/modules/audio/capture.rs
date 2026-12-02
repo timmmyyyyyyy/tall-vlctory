@@ -69,18 +69,18 @@ impl TargetProcess {
 impl Drop for TargetProcess {
     fn drop(&mut self) {
         // SAFETY: this type owns the handle returned by OpenProcess.
-        unsafe { CloseHandle(self.0) };
+        let _ = unsafe { CloseHandle(self.0) };
     }
 }
 
 /// Interpret a process-handle wait without treating API failure as "still running".
-fn process_wait_result(result: u32) -> io::Result<bool> {
+fn process_wait_result(result: windows::Win32::Foundation::WAIT_EVENT) -> io::Result<bool> {
     match result {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
         WAIT_FAILED => Err(io::Error::last_os_error()),
         other => Err(io::Error::other(format!(
-            "waiting for audio capture target returned {other:#x}"
+            "waiting for audio capture target returned {:#x}", other.0
         ))),
     }
 }
@@ -209,6 +209,15 @@ mod tests {
     }
 
     #[test]
+    fn audio_capture_output_obeys_the_repository_asset_policy() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("capture.wav");
+        assert!(victory_core::ensure_outside_repo(&inside).is_err());
+
+        let outside = tempfile::tempdir().unwrap();
+        assert!(victory_core::ensure_outside_repo(&outside.path().join("capture.wav")).is_ok());
+    }
+
+    #[test]
     fn timestamp_conversion_handles_backward_and_large_qpc_values() {
         assert_eq!(frames_at(10_000_000, 0), 48_000);
         assert_eq!(frames_at(50, 100), 0);
@@ -220,6 +229,8 @@ mod tests {
 }
 
 fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Audio captures are title-derived data and must stay outside the source tree.
+    victory_core::ensure_outside_repo(path)?;
     // SAFETY: COM calls with parameters built here; buffers are used only
     // between `GetBuffer` and `ReleaseBuffer`.
     unsafe {
@@ -256,14 +267,10 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             &handler,
         )?;
         let client = loop {
-            // Activation may remain pending while the audio service/device is
-            // unavailable. Do not leave a child recorder orphaned after its
-            // target title has already exited.
             if target.has_exited()? {
                 return Ok(());
             }
             let (mut hr, mut client) = (HRESULT(0), None::<IUnknown>);
-            // Fails (`E_ILLEGAL_METHOD_CALL`) until activation completes.
             if operation.GetActivateResult(&mut hr, &mut client).is_ok() {
                 hr.ok()?;
                 break client.ok_or("no audio client")?.cast::<IAudioClient>()?;
@@ -301,7 +308,6 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                // Where this packet belongs, from its time stamp (100 ns).
                 let at = frames_at(qpc, *first.get_or_insert(qpc));
                 if at > written.saturating_add(u64::from(RATE / 500)) {
                     tracing::debug!(
@@ -327,7 +333,6 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 capture.ReleaseBuffer(frames)?;
             }
             if ended || patched.elapsed() >= Duration::from_secs(1) {
-                // Valid sizes at any time: runs end by being killed.
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(&header(written))?;
                 file.seek(SeekFrom::End(0))?;

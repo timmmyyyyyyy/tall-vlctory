@@ -156,7 +156,7 @@ struct OwnedTask {
     activity: Option<Arc<Activity>>,
     /// The accepted callback keeps its queue alive until it is invoked or
     /// discarded. Closing the caller's handle must not drop queued callbacks.
-    keepalive: Option<Arc<Queue>>,
+    _keepalive: Option<Arc<Queue>>,
 }
 
 impl OwnedTask {
@@ -255,12 +255,6 @@ impl Port {
                     None
                 }
             }
-        }
-    }
-
-    fn submit(&self, task: OwnedTask) {
-        if let Some(task) = self.enqueue(task) {
-            task.run();
         }
     }
 
@@ -447,7 +441,7 @@ impl Queue {
                 task,
                 canceled: false,
                 activity: Some(self.activity.clone()),
-                keepalive: Some(self.clone()),
+                _keepalive: Some(self.clone()),
             };
             if delay_ms == 0 {
                 (None, self.ports[port as usize].enqueue(owned))
@@ -793,8 +787,9 @@ pub fn XTaskQueueTerminate(
         schedule(queue, callback, context as usize, done);
         let _ = finished.expect("wait=true has a completion receiver").recv();
     } else {
+        let finish = queue.clone();
         queue.activity.when_idle(Box::new(move || {
-            schedule(queue, callback, context, done);
+            schedule(finish, callback, context, done);
         }));
     }
     S_OK
