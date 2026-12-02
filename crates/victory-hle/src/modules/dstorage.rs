@@ -1686,6 +1686,11 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // Renderer port 1 may exchange section slices while they are still
+    // uncommitted. Hold the same opt-in lock as XMemMapPhysicalPages from
+    // the page-table snapshot through the write/commit notification, so a
+    // DirectStorage writer cannot publish bytes through a stale Slice.
+    let _page_order = super::xmem::port_page_order();
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
