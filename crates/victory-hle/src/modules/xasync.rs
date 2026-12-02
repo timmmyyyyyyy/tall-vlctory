@@ -626,7 +626,7 @@ pub fn XTaskQueueTerminate(
             context,
             done,
         });
-        let immediate = queue.ports[COMPLETION].enqueue(OwnedTask {
+        let immediate = queue.ports[COMPLETION as usize].enqueue(OwnedTask {
             owner: queue.id,
             task: Task::new(Box::into_raw(termination).cast(), terminated),
             canceled: false,
