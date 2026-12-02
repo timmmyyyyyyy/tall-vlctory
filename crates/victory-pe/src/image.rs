@@ -412,6 +412,10 @@ fn parse_exports(
         .collect()
 }
 
+fn image_range_fits(rva: u32, len: u32, size_of_image: u32) -> bool {
+    rva.checked_add(len).is_some_and(|end| end <= size_of_image)
+}
+
 fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
@@ -425,6 +429,11 @@ fn parse_tls(
     if directory_rva == 0 {
         return Ok(None);
     }
+    // IMAGE_TLS_DIRECTORY64 is 40 bytes. Keep every field, including the
+    // callback pointer and index, inside SizeOfImage before the loader patches it.
+    if !image_range_fits(directory_rva, 40, size_of_image) {
+        return Err(PeError::Malformed("TLS directory extends beyond the image".into()));
+    }
     let sections = file.section_table();
     let tls = sections
         .pe_data_at(data, directory_rva)
@@ -435,10 +444,13 @@ fn parse_tls(
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
         let array_rva = va_to_rva(callbacks_va, image_base, size_of_image)?;
+        if !image_range_fits(array_rva, 8, size_of_image) {
+            return Err(PeError::Malformed("TLS callback array starts outside the image".into()));
+        }
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
-        callback_rvas = parse_tls_callbacks(array, image_base, size_of_image)?;
+        callback_rvas = parse_tls_callbacks(array, array_rva, image_base, size_of_image)?;
     }
     Ok(Some(TlsInfo {
         directory_rva,
@@ -449,11 +461,27 @@ fn parse_tls(
 
 fn parse_tls_callbacks(
     array: &[u8],
+    array_rva: u32,
     image_base: u64,
     size_of_image: u32,
 ) -> Result<Vec<u32>, PeError> {
     let mut callbacks = Vec::new();
-    for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS + 1) {
+    for (index, slot) in array
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .take(MAX_TLS_CALLBACKS + 1)
+        .enumerate()
+    {
+        let offset = u32::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_mul(8))
+            .ok_or_else(|| PeError::Malformed("TLS callback array offset overflow".into()))?;
+        let slot_rva = array_rva
+            .checked_add(offset)
+            .filter(|&rva| image_range_fits(rva, 8, size_of_image))
+            .ok_or_else(|| PeError::Malformed("TLS callback array extends beyond the image".into()))?;
+        let _ = slot_rva;
         let va = u64::from_le_bytes(*slot);
         if va == 0 {
             return Ok(callbacks);
@@ -513,18 +541,27 @@ mod tests {
         array.extend_from_slice(&(base + 0x1200).to_le_bytes());
         array.extend_from_slice(&0u64.to_le_bytes());
         assert_eq!(
-            parse_tls_callbacks(&array, base, 0x2000).unwrap(),
+            parse_tls_callbacks(&array, 0x1000, base, 0x2000).unwrap(),
             [0x1000, 0x1200]
         );
 
         let unterminated = array[..16].to_vec();
-        assert!(parse_tls_callbacks(&unterminated, base, 0x2000).is_err());
+        assert!(parse_tls_callbacks(&unterminated, 0x1000, base, 0x2000).is_err());
 
         let mut too_many = vec![0u8; (MAX_TLS_CALLBACKS + 1) * 8];
         for slot in too_many.chunks_exact_mut(8) {
             slot.copy_from_slice(&(base + 0x1000).to_le_bytes());
         }
-        assert!(parse_tls_callbacks(&too_many, base, 0x2000).is_err());
+        assert!(parse_tls_callbacks(&too_many, 0x1000, base, 0x2000).is_err());
+    }
+
+    #[test]
+    fn tls_directory_and_callback_array_ranges_must_fit_the_image() {
+        assert!(image_range_fits(0x1000, 40, 0x2000));
+        assert!(!image_range_fits(0x1ff0, 40, 0x2000));
+        assert!(!image_range_fits(u32::MAX - 3, 8, u32::MAX));
+        let bytes = 0u64.to_le_bytes();
+        assert!(parse_tls_callbacks(&bytes, 0x1ff8, 0x1_8000_0000, 0x2000).is_err());
     }
 
     #[test]
