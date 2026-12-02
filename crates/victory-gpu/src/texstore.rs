@@ -236,7 +236,7 @@ fn cache_blob(
     let Some(next) = kept_bytes.load(Relaxed).checked_add(size) else {
         return;
     };
-    if next > limit {
+    if next > limit || entries.try_reserve(1).is_err() {
         return;
     }
     kept_bytes.store(next, Relaxed);
@@ -428,10 +428,17 @@ fn insert_index_bounded(
     if limit == 0 {
         return;
     }
-    if !index.contains_key(&key) && index.len() >= limit
-        && let Some(oldest) = index.keys().next().copied()
-    {
-        index.remove(&oldest);
+    if !index.contains_key(&key) {
+        if index.len() >= limit
+            && let Some(oldest) = index.keys().next().copied()
+        {
+            index.remove(&oldest);
+        }
+        // Index population is optional cache work. Do not process-abort if
+        // the bounded map cannot grow under host-memory pressure.
+        if index.try_reserve(1).is_err() {
+            return;
+        }
     }
     index.insert(key, entry);
 }
@@ -526,7 +533,7 @@ fn load_index(folder: &Path) -> HashMap<Key, Entry> {
             Some(&exists) => exists,
             None => {
                 let exists = folder.join(format!("{:032x}.lv", entry.blob)).is_file();
-                if blobs.len() < INDEX_MAX_ENTRIES {
+                if blobs.len() < INDEX_MAX_ENTRIES && blobs.try_reserve(1).is_ok() {
                     blobs.insert(entry.blob, exists);
                 }
                 exists
