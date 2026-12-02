@@ -25,6 +25,50 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Read as _, Write as _};
+
+const MAX_INDEX_LINE_BYTES: usize = 512;
+
+/// Read one index row while bounding memory even when the append-only file
+/// contains a corrupted or maliciously long line. Overlong rows are drained
+/// through their newline and reported as invalid; later rows remain readable.
+fn next_bounded_index_line<R: std::io::BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    line.clear();
+    let mut read_any = false;
+    let mut valid = true;
+    loop {
+        let (consumed, complete) = {
+            let buffer = reader.fill_buf()?;
+            if buffer.is_empty() {
+                return Ok(read_any.then_some(valid));
+            }
+            let newline = buffer.iter().position(|&byte| byte == b'\\n');
+            let consumed = newline.map_or(buffer.len(), |at| at + 1);
+            let content = &buffer[..newline.unwrap_or(buffer.len())];
+            if valid {
+                let take = content.len().min(MAX_INDEX_LINE_BYTES.saturating_sub(line.len()));
+                line.extend_from_slice(&content[..take]);
+                if take != content.len() {
+                    line.clear();
+                    valid = false;
+                }
+            }
+            (consumed, newline.is_some())
+        };
+        reader.consume(consumed);
+        read_any = true;
+        if complete {
+            if valid && line.last() == Some(&b'\\r') {
+                line.pop();
+            }
+            return Ok(Some(valid));
+        }
+    }
+}
+
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -370,10 +414,25 @@ fn load_index(folder: &Path) -> HashMap<Key, Entry> {
     };
     let mut blobs = HashMap::<u128, bool>::new();
     let mut index = HashMap::new();
-    // Stream the append-only index: never allocate a String proportional to
-    // the entire history of a texture-store folder.
-    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-        let Some((key, entry)) = parse_line(&line) else {
+    // Stream the append-only index with a per-row bound: a damaged file
+    // must not make one `lines()` allocation grow without limit.
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    if line.try_reserve_exact(MAX_INDEX_LINE_BYTES).is_err() {
+        return index;
+    }
+    loop {
+        let valid = match next_bounded_index_line(&mut reader, &mut line) {
+            Ok(Some(valid)) => valid,
+            Ok(None) | Err(_) => break,
+        };
+        if !valid {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        let Some((key, entry)) = parse_line(line) else {
             continue;
         };
         let exists = match blobs.get(&entry.blob) {
@@ -530,13 +589,22 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
         JOBS_SKIPPED.fetch_add(1, Relaxed);
         return;
     }
+    // Keep the reservation alive across the private copy: if allocation
+    // fails, this optional cache job is skipped and its RAM budget is released.
+    let budget = JobBudget(requested);
+    let mut tiled_copy = Vec::new();
+    if tiled_copy.try_reserve_exact(tiled.len()).is_err() {
+        JOBS_SKIPPED.fetch_add(1, Relaxed);
+        return;
+    }
+    tiled_copy.extend_from_slice(tiled);
     let job = Job {
         shape,
         layout: layout.clone(),
-        tiled: tiled.to_vec(),
+        tiled: tiled_copy,
         parts,
         blob,
-        _budget: JobBudget(requested),
+        _budget: budget,
     };
     match store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job) {
         Ok(()) => {}
@@ -579,8 +647,15 @@ fn kept(
         }
         missing
     };
-    // Levels `0..top`, the ones a key can stand for.
-    let mut levels = vec![0u8; end];
+    // Levels `0..top`, the ones a key can stand for. This is optional
+    // background work; a failed allocation must skip caching, not abort the
+    // rendering process.
+    let mut levels = Vec::new();
+    if levels.try_reserve_exact(end).is_err() {
+        JOBS_SKIPPED.fetch_add(1, Relaxed);
+        return None;
+    }
+    levels.resize(end, 0u8);
     for (i, &(at, pitch, rows)) in parts.iter().take(top as usize).enumerate() {
         let (at, pitch, rows) = (at as usize, pitch as usize, rows as usize);
         let len = (pitch * rows).min(end.saturating_sub(at));
@@ -651,6 +726,25 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_reader_discards_oversized_rows_without_losing_following_rows() {
+        let mut bytes = b"valid row\\r\\n".to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', MAX_INDEX_LINE_BYTES + 4096));
+        bytes.push(b'\\n');
+        bytes.extend_from_slice(b"next row");
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
+        let mut line = Vec::new();
+
+        assert_eq!(next_bounded_index_line(&mut reader, &mut line).unwrap(), Some(true));
+        assert_eq!(line, b"valid row");
+        assert_eq!(next_bounded_index_line(&mut reader, &mut line).unwrap(), Some(false));
+        assert!(line.is_empty());
+        assert_eq!(next_bounded_index_line(&mut reader, &mut line).unwrap(), Some(true));
+        assert_eq!(line, b"next row");
+        assert_eq!(next_bounded_index_line(&mut reader, &mut line).unwrap(), None);
+        assert!(line.len() <= MAX_INDEX_LINE_BYTES);
+    }
 
     #[test]
     fn texture_store_index_is_bounded() {
