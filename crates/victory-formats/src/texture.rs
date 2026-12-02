@@ -1048,8 +1048,19 @@ mod tests {
             Swizzle::SW_4KB_S,
             Swizzle::SW_64KB_S,
         ] {
-            let layout = Layout::new(&desc(73, 39, 1, 4, swizzle)).unwrap();
-            assert!(layout.pattern[2].is_empty());
+            let desc = desc(73, 39, 1, 4, swizzle);
+            let layout = Layout::new(&desc).unwrap();
+            let kind = usize::from(swizzle.display());
+            let direct = pattern(kind, desc.element_bytes.trailing_zeros(), swizzle.block_log2().unwrap())
+                .map(|bits| spread(&bits));
+            assert!(!layout.thick, "{swizzle:?} unexpectedly selected a thick layout");
+            assert_eq!(layout.pattern, &direct, "{swizzle:?} cached a different address pattern");
+            assert!(
+                layout.pattern[2].is_empty(),
+                "{swizzle:?} in {:?} has an unexpected Z pattern: {:?}",
+                layout.desc.dimension,
+                layout.pattern[2]
+            );
             assert!(layout.offset(0, 72, 38, 0).is_ok());
         }
     }
