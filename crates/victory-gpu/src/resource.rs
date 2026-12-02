@@ -4284,12 +4284,15 @@ mod tests {
         assert_eq!(slot::<Release>(r, 0x10)(r), 0);
         // The title's memory is still there after the release.
         assert_eq!(memory[0xffff], 0);
-        assert_ne!(
+        r = std::ptr::null();
+        assert_eq!(
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
-            0
+            E_INVALIDARG
         );
+        assert!(r.is_null());
         // The console footprint of this buffer is 64 KiB. It must fit in
         // the title address range before the host registers its shadow.
+        r = std::ptr::null();
         assert_eq!(
             create(
                 device,
