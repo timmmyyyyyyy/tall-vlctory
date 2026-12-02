@@ -14,7 +14,7 @@ use victory_pe::ImageInfo;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_RELEASE, VirtualAlloc, VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -23,6 +23,24 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
+
+/// Owns the executable page used by TLS thunks. It is intentionally leaked
+/// only after every image patch and instruction-cache flush succeeds.
+struct ThunkPage(*mut u8);
+
+impl Drop for ThunkPage {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this is the exact base returned by VirtualAlloc.
+            if unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) } == 0 {
+                tracing::warn!(
+                    error = unsafe { windows_sys::Win32::Foundation::GetLastError() },
+                    "failed to release an unused TLS thunk page"
+                );
+            }
+        }
+    }
+}
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
@@ -41,7 +59,8 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if index == 0 {
         return Ok(0);
     }
-    let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
+    let thunk_page = ThunkPage(near(base, info.size_of_image as usize)?);
+    let thunks = thunks(thunk_page.0, index)?;
     let mut patched = 0;
     for section in info
         .sections
@@ -83,6 +102,9 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
+    // The mapped image now contains calls into this page; keep it alive for
+    // the process lifetime. On every earlier error, the guard releases it.
+    std::mem::forget(thunk_page);
     tracing::info!(index, patched, "static TLS redirected");
     Ok(patched)
 }
@@ -231,8 +253,9 @@ mod tests {
 
     #[test]
     fn loads_become_calls_that_yield_the_title_slot() {
-        let page = near(tls_array as *const () as usize, 0).unwrap();
-        let thunks = thunks(near(page as usize, 4096).unwrap(), 3).unwrap();
+        let page = ThunkPage(near(tls_array as *const () as usize, 0).unwrap());
+        let thunk_page = ThunkPage(near(page.0 as usize, 4096).unwrap());
+        let thunks = thunks(thunk_page.0, 3).unwrap();
         // (before the load, REX, ModRM, after the load): each case returns
         // the loaded register in rax; r12 is saved, being callee-saved.
         let cases: [(&[u8], u8, u8, &[u8]); 3] = [
@@ -250,14 +273,14 @@ mod tests {
             code.extend([0x65, rex, 0x8B, modrm, 0x25, 0x58, 0, 0, 0]);
             code.extend(after);
             // SAFETY: the page is ours and writable.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(page, code.len()) };
+            let bytes = unsafe { std::slice::from_raw_parts_mut(page.0, code.len()) };
             bytes.copy_from_slice(&code);
-            assert_eq!(patch(bytes, page as usize, thunks), 1);
+            assert_eq!(patch(bytes, page.0 as usize, thunks), 1);
             let mut old = 0;
             // SAFETY: our page, made executable to run the patched code.
-            unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+            unsafe { VirtualProtect(page.0 as _, 4096, PAGE_EXECUTE_READ, &mut old) };
             // SAFETY: the page holds the patched load and a return.
-            let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page) };
+            let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page.0) };
             assert_eq!(f(), tls_array() + 3 * 8, "REX {rex:#x} ModRM {modrm:#x}");
             // SAFETY: our page again.
             unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
