@@ -20,7 +20,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CString, c_char, c_void};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -594,17 +594,18 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 }
 
 /// Reads the named blobs (all of them for `None`) of a container.
+#[cfg(test)]
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
-        .map_err(|e| io_error(&c.dir, &e))?
+        .map_err(|error| io_error(&c.dir, &error))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
     names
         .into_iter()
         .map(|name| {
-            let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let index = version.blobs.iter().position(|blob| *blob == name).ok_or(BLOB_NOT_FOUND)?;
+            let data = std::fs::read(version.blob(index)).map_err(|error| io_error(&c.dir, &error))?;
             Ok((name, data))
         })
         .collect()
@@ -612,23 +613,86 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
 
 /// One blob as the public API lays it out: name, size, data.
 const BLOB: usize = 24;
+const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 
-/// Blobs laid out as the title reads them: the blob array, then each name
-/// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
-    let mut out = vec![0u8; blobs.len() * BLOB];
-    for (i, (name, data)) in blobs.iter().enumerate() {
-        let name_at = base + out.len();
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-        let data_at = base + out.len();
-        out.extend_from_slice(data);
-        let entry = &mut out[i * BLOB..(i + 1) * BLOB];
-        entry[..8].copy_from_slice(&name_at.to_le_bytes());
-        entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        entry[16..].copy_from_slice(&data_at.to_le_bytes());
+struct ReadEntry {
+    name: String,
+    path: PathBuf,
+    size: usize,
+    size_u32: u32,
+}
+
+/// Builds the title's contiguous result layout directly from the saved files.
+/// The caller's capacity is checked before any blob contents are read; only
+/// the final layout buffer is allocated, avoiding a second full copy of the
+/// entire save payload.
+fn read_layout(
+    container: &Container,
+    names: Option<Vec<String>>,
+    base: usize,
+    capacity: Option<usize>,
+) -> Result<(Vec<u8>, u32), HRESULT> {
+    let _saves = saves_lock();
+    let version = current_named(&container.dir, &container.name)
+        .map_err(|error| io_error(&container.dir, &error))?
+        .ok_or(BLOB_NOT_FOUND)?;
+    let names = names.unwrap_or_else(|| version.blobs.clone());
+    let count = u32::try_from(names.len()).map_err(|_| UPDATE_TOO_BIG)?;
+
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(names.len()).map_err(|_| E_OUTOFMEMORY)?;
+    let mut total = names.len().checked_mul(BLOB).ok_or(UPDATE_TOO_BIG)?;
+    for name in names {
+        let index = version.blobs.iter().position(|blob| *blob == name).ok_or(BLOB_NOT_FOUND)?;
+        let path = version.blob(index);
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| io_error(&version.dir, &error))?;
+        if !metadata.file_type().is_file() {
+            return Err(NO_ACCESS);
+        }
+        let size_u32 = u32::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
+        let size = usize::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
+        total = total
+            .checked_add(name.len())
+            .and_then(|bytes| bytes.checked_add(1))
+            .and_then(|bytes| bytes.checked_add(size))
+            .ok_or(UPDATE_TOO_BIG)?;
+        entries.push(ReadEntry { name, path, size, size_u32 });
     }
-    out
+
+    if capacity.is_some_and(|capacity| total > capacity) {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    base.checked_add(total).ok_or(E_INVALIDARG)?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| E_OUTOFMEMORY)?;
+    out.resize(total, 0);
+
+    let mut cursor = entries.len() * BLOB;
+    for (index, entry) in entries.iter().enumerate() {
+        let name_at = base.checked_add(cursor).ok_or(E_INVALIDARG)?;
+        let name_end = cursor.checked_add(entry.name.len()).ok_or(UPDATE_TOO_BIG)?;
+        out[cursor..name_end].copy_from_slice(entry.name.as_bytes());
+        cursor = name_end;
+        out[cursor] = 0;
+        cursor += 1;
+
+        let data_at = base.checked_add(cursor).ok_or(E_INVALIDARG)?;
+        let data_end = cursor.checked_add(entry.size).ok_or(UPDATE_TOO_BIG)?;
+        let mut file = std::fs::File::open(&entry.path)
+            .map_err(|error| io_error(&version.dir, &error))?;
+        file.read_exact(&mut out[cursor..data_end])
+            .map_err(|error| io_error(&version.dir, &error))?;
+        cursor = data_end;
+
+        let start = index * BLOB;
+        out[start..start + 8].copy_from_slice(&name_at.to_le_bytes());
+        out[start + 8..start + 12].copy_from_slice(&entry.size_u32.to_le_bytes());
+        out[start + 16..start + 24].copy_from_slice(&data_at.to_le_bytes());
+    }
+    debug_assert_eq!(cursor, total);
+    Ok((out, count))
 }
 
 /// The names a title passes (`count` strings, or all blobs if null).
@@ -902,17 +966,16 @@ extern "system" fn read_blobs(
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
-    let blobs = match read(c, names(blob_names, wanted)) {
-        Ok(blobs) => blobs,
-        Err(hr) => return hr,
-    };
-    let bytes = layout(&blobs, out as usize);
-    if out.is_null() || size < bytes.len() {
+    if out.is_null() {
         return BUFFER_TOO_SMALL;
     }
-    // SAFETY: the buffer holds `size` bytes, checked above.
+    let (bytes, blobs) = match read_layout(c, names(blob_names, wanted), out as usize, Some(size)) {
+        Ok(layout) => layout,
+        Err(error) => return error,
+    };
+    // SAFETY: read_layout validated the complete destination range against size.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    put(count, blobs.len() as u32)
+    put(count, blobs)
 }
 
 /// Read at once; the result holds the layout with pointers relative to the
@@ -925,7 +988,7 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read_layout(c, names(blob_names, count), 0, None).map(|(layout, _)| layout),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -1600,6 +1663,28 @@ mod tests {
 
     /// With no readable version at all, reads and updates fail and nothing
     /// is removed.
+    #[test]
+    fn read_layout_checks_capacity_before_loading_blob_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            update(root, "one", &[("a", Some("payload")), ("b", Some("two"))]),
+            S_OK
+        );
+        let container = Provider { root: root.into() }.container("Slot");
+        let (layout, count) = read_layout(&container, None, 0, None).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(layout.len(), 2 * BLOB + "a".len() + 1 + 7 + "b".len() + 1 + 3);
+        assert_eq!(u64::from_le_bytes(layout[0..8].try_into().unwrap()) as usize, 2 * BLOB);
+        assert_eq!(u32::from_le_bytes(layout[8..12].try_into().unwrap()), 7);
+        assert!(layout.windows(7).any(|bytes| bytes == b"payload"));
+        assert!(layout.windows(3).any(|bytes| bytes == b"two"));
+        assert_eq!(
+            read_layout(&container, None, 0, Some(layout.len() - 1)).err(),
+            Some(BUFFER_TOO_SMALL)
+        );
+    }
+
     #[test]
     fn no_readable_version_is_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
