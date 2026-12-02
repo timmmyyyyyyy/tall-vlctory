@@ -2120,9 +2120,9 @@ mod tests {
     fn queued_file_request_retains_its_source_object_until_released() {
         let (_dir, source) = file_with(&pattern(16));
         let instance = source.cast::<Instance<File>>();
-        let request = request(0, std::ptr::null_mut(), 16, source, 0, 16);
+        let req = request(0, std::ptr::null_mut(), 16, source, 0, 16);
 
-        let file = FileRef::for_request(&request).expect("file-backed request");
+        let file = FileRef::for_request(&req).expect("file-backed request");
         // The title owns one reference and this pending request owns another.
         assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 2);
         assert_eq!(release(instance), 1, "the title may release its reference");
