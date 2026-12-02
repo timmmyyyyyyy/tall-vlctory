@@ -5292,7 +5292,9 @@ fn make_twinned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                // Keep the caller's retryability state and any paired
+                // descriptor handle while building the resource-backed view.
+                return make_twinned(&view, at, twin, retryable);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
