@@ -1783,6 +1783,37 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// The title slots mirrored before the dynamic range, leaving `extra` slots
+/// for draws and the final null slot within the host heap.
+fn fitted_views(count: u32, extra: u32, null: u32) -> u32 {
+    if count.saturating_add(extra) <= null {
+        count
+    } else {
+        null.saturating_sub(extra)
+    }
+}
+
+#[cfg(test)]
+mod fitted_views_tests {
+    use super::fitted_views;
+
+    #[test]
+    fn title_heap_larger_than_host_limit_does_not_underflow() {
+        assert_eq!(fitted_views(1_100_000, 262_144, 999_999), 737_855);
+    }
+
+    #[test]
+    fn dynamic_range_fits_below_null_slot() {
+        assert_eq!(fitted_views(900_000, 262_144, 999_999), 737_855);
+        assert_eq!(fitted_views(500_000, 262_144, 999_999), 500_000);
+    }
+
+    #[test]
+    fn oversized_dynamic_range_is_clamped_to_host_heap() {
+        assert_eq!(fitted_views(100, 1_100_000, 999_999), 0);
+    }
+}
+
 /// Whether a descriptor slot must remain pending until a later
 /// mirror pass. Texture views that lack a host copy wait even when first
 /// encountered by a draw; buffer views are still made only by draws.
@@ -1872,7 +1903,14 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        // Keep the dynamic range below the finite null slot, even if the
+        // title heap itself exceeds the host limit.
+        let extra = if sampler {
+            0
+        } else {
+            let extra = dynamic_slots(count, null);
+            if null == 0 { extra } else { extra.min(null) }
+        };
         let (heap, count, size) = if sampler {
             let fitted = count.min(SAMPLERS - 1);
             match make(SAMPLERS) {
@@ -1892,14 +1930,12 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
-                count
-            } else {
+            let fitted = fitted_views(count, extra, null);
+            if fitted != count {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
-            };
+            }
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
