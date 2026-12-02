@@ -2622,7 +2622,9 @@ fn forget_landed_piece(
 ) -> bool {
     use std::sync::atomic::Ordering::{AcqRel, Relaxed};
     let mut removed = 0usize;
-    for stamp in stamps.get(first.min(stamps.len())..last.min(stamps.len())).into_iter().flatten() {
+    let start = first.min(stamps.len());
+    let end = last.min(stamps.len()).max(start);
+    for stamp in &stamps[start..end] {
         if stamp.swap(0, Relaxed) != 0 {
             removed += 1;
         }
