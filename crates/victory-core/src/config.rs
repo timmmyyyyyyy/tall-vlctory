@@ -1,7 +1,7 @@
 //! Where the user's files live.
 //!
 //! Resolution order for each value: environment variable, then the config
-//! file (`VICTORY_CONFIG`, else `victory.toml` beside the executable), then the default.
+//! file (`VICTORY_CONFIG`, else `./victory.toml`), then the default.
 //! See `victory.example.toml` at the repository root.
 
 use std::path::{Component, Path, PathBuf};
@@ -81,9 +81,10 @@ impl Config {
         let exe_dir = std::env::current_exe()
             .context("locating the victory executable")?
             .parent().context("victory executable has no parent directory")?.to_path_buf();
-        let explicit = explicit_config_path(|k| std::env::var_os(k))
-            .map(|p| resolve_from(&exe_dir, p));
-        let path = explicit.clone().unwrap_or_else(|| exe_dir.join("victory.toml"));
+        let explicit = explicit_config_path(|k| std::env::var_os(k));
+        // The config file is discovered as before (cwd or VICTORY_CONFIG);
+        // only the relative values inside it are anchored to the executable.
+        let path = explicit.clone().unwrap_or_else(|| PathBuf::from("victory.toml"));
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
