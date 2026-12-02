@@ -2330,6 +2330,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 }
 
 #[cfg(test)]
+mod placed_texture_reclaim_tests {
+    use super::placed_texture_reclaimable;
+
+    #[test]
+    fn only_idle_unmapped_exclusively_owned_placed_textures_are_reclaimed() {
+        assert!(placed_texture_reclaimable(true, false, true, true));
+        assert!(!placed_texture_reclaimable(false, false, true, true));
+        assert!(!placed_texture_reclaimable(true, true, true, true));
+        assert!(!placed_texture_reclaimable(true, false, false, true));
+        assert!(!placed_texture_reclaimable(true, false, true, false));
+    }
+}
+
+#[cfg(test)]
 mod texture_room_admission_tests {
     use super::{texture_room_admitted, texture_sweep_effective_usage, TextureRoomAdmission};
 
@@ -2863,6 +2877,18 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+
+    // Placed-texture Resource objects are cache-owned rather than released by
+    // the title. When streaming decommits their backing page and no list or
+    // descriptor still owns either the object or its host resources, retire
+    // the whole record instead of retaining it for the process lifetime.
+    let pruned = prune_unmapped_placed_textures();
+    if pruned != 0 {
+        tracing::info!(
+            textures = pruned,
+            "released stale placed-texture records whose title-memory backing was unmapped"
+        );
     }
 }
 
@@ -3866,9 +3892,9 @@ pub(crate) extern "system" fn create_at_address(
     )
 }
 
-/// One process-lifetime placed-texture record. Retain only the first distinct
-/// non-zero filler pair and whether another was observed. The old second tree
-/// stored every raw descriptor variant for the same normalized resource.
+/// A placed-texture record. Retain only the first distinct non-zero filler
+/// pair and whether another was observed. Unmapped records are retired after
+/// an idle grace period when neither a list nor a descriptor still owns them.
 #[derive(Clone, Copy)]
 struct PlacedTexture {
     resource: usize,
@@ -3913,6 +3939,83 @@ impl PlacedTexture {
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), PlacedTexture>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Only reclaim a placed resource after its backing memory has been
+/// decommitted, it has been idle for 30 seconds / 60 frames, and the cache is
+/// its only remaining COM owner. The host-resource checks below additionally
+/// protect descriptor slots, lists and in-flight work.
+fn placed_texture_reclaimable(placed: bool, mapped: bool, idle: bool, unreferenced: bool) -> bool {
+    placed && !mapped && idle && unreferenced
+}
+
+#[cfg(windows)]
+fn placed_texture_is_stale(entry: &PlacedTexture, address: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const IDLE_MS: u64 = 30_000;
+    const IDLE_FRAMES: u64 = 60;
+
+    let this = entry.resource as This;
+    if this.is_null() || object::references(this) != 1 {
+        return false;
+    }
+    let r = resource(this);
+    if r.data() as u64 != address {
+        return false;
+    }
+
+    let placed = r.host.placed.load(Relaxed);
+    let mapped = crate::texture::committed(r.data().cast_const(), 1);
+    let idle = r.host.used.load(Relaxed) != 0
+        && crate::host::long_ago(r.host.used.load(Relaxed), IDLE_MS, IDLE_FRAMES);
+
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let unreferenced = made.as_ref().is_none_or(|(host, twin)| {
+        let host_unused = std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1;
+        let twin_unused = twin.as_ref().is_none_or(|twin| {
+            let colour_unused = std::sync::Arc::strong_count(&twin.colour) == 1
+                && crate::host::references(&twin.colour.texture) == 1;
+            let plane_unused = twin.plane.as_ref().is_none_or(|plane| {
+                std::sync::Arc::strong_count(plane) == 1
+                    && crate::host::references(&plane.texture) == 1
+            });
+            let through_unused = twin.through.as_ref().is_none_or(|buffer| {
+                crate::host::references(buffer) == 1
+            });
+            colour_unused && plane_unused && through_unused
+        });
+        host_unused && twin_unused
+    });
+
+    placed_texture_reclaimable(placed, mapped, idle, unreferenced)
+}
+
+/// Remove stale placed-texture entries before releasing their owning COM
+/// references. Releasing outside the cache lock is important: Resource::drop
+/// updates the global texture tables and may retire its host resources.
+#[cfg(windows)]
+fn prune_unmapped_placed_textures() -> usize {
+    let retired: Vec<This> = {
+        let mut placed = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = Vec::new();
+        placed.retain(|(address, _), entry| {
+            if placed_texture_is_stale(entry, *address) {
+                retired.push(entry.resource as This);
+                false
+            } else {
+                true
+            }
+        });
+        retired
+    };
+
+    let count = retired.len();
+    for resource in retired {
+        object::release_boxed::<Resource>(resource);
+    }
+    count
+}
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
@@ -4018,7 +4121,12 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         if raw != key && placed.note_filler(&raw) {
             PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        return Some(placed.resource as This);
+        let this = placed.resource as This;
+        // Looking up the texture itself is a use even before its host copy
+        // is requested. This closes the cache-pruning race between descriptor
+        // decoding and the first host-resource lookup.
+        resource(this).host.used.store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
+        return Some(this);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -4038,12 +4146,16 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), PlacedTexture::new(out as usize, &raw, raw != key));
-    crate::texture::placed_in_host_written(address, desc);
+    resource(out)
+        .host
+        .used
+        .store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
     resource(out)
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    map.insert((address, *desc), PlacedTexture::new(out as usize, &raw, raw != key));
+    crate::texture::placed_in_host_written(address, desc);
     Some(out)
 }
 
