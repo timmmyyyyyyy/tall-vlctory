@@ -706,7 +706,7 @@ fn walls_trace() -> u8 {
 
 /// A file name for the optional walls trace. Only the read path supplies one;
 /// requests that never reached a file read are labelled unknown.
-fn walls_file_name(request: &Request, source_name: Option<&str>) -> &str {
+fn walls_file_name<'a>(request: &Request, source_name: Option<&'a str>) -> &'a str {
     if request.options & MEMORY_SOURCE != 0 {
         "memory"
     } else {
