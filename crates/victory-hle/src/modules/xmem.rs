@@ -935,10 +935,6 @@ impl Drop for View {
     }
 }
 
-/// The pages behind bytes `[offset, offset + len)` of `pages` (64 KiB
-/// each), as runs of consecutive slices of one section: each run's first
-/// slice and its length in pages. One look at the page table. `None`
-/// if a page is unknown or `pages` ends early.
 /// Append a page to its run, returning false when the run count overflows
 /// or its metadata cannot be reserved.
 fn append_run_with(
@@ -963,6 +959,10 @@ fn append_run_with(
     true
 }
 
+/// The pages behind bytes `[offset, offset + len)` of `pages` (64 KiB
+/// each), as runs of consecutive slices of one section: each run's first
+/// slice and its length in pages. One look at the page table. `None`
+/// if a page is unknown, metadata cannot be reserved, or `pages` ends early.
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
@@ -1301,18 +1301,6 @@ fn forget_low_reservation(reservations: &mut Vec<(usize, usize)>, base: usize) {
 /// the times it found a page that was not fresh.
 static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Before `pages` are mapped at `base`: if `base` lies in a 32-bit graphics
-/// reservation ([`LOW_RESERVATIONS`]) whose pages are all one section of
-/// the same size, the page numbers are given the slices of that section in
-/// the reservation's address order (each page at its offset in the
-/// reservation), so that the reservation becomes one stretch of the section
-/// and the GPU side can open it as one heap.
-///
-/// Grand Theft Auto VI takes all the pages of its 185 MB heap in one call
-/// and maps its five pieces in another order than their addresses (run
-/// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
-/// never written (no commit bit), so every page still reads as zeros and
-/// which slice a number names is not observable by the title.
 /// Indexes the physical page number currently owning each slice in one
 /// section. Reserving all entries first keeps OOM from interrupting a reorder.
 fn section_owners(
@@ -1337,6 +1325,18 @@ fn section_owners(
     Some(owner)
 }
 
+/// Before `pages` are mapped at `base`: if `base` lies in a 32-bit graphics
+/// reservation ([`LOW_RESERVATIONS`]) whose pages are all one section of
+/// the same size, the page numbers are given the slices of that section in
+/// the reservation's address order (each page at its offset in the
+/// reservation), so that the reservation becomes one stretch of the section
+/// and the GPU side can open it as one heap.
+///
+/// Grand Theft Auto VI takes all the pages of its 185 MB heap in one call
+/// and maps its five pieces in another order than their addresses (run
+/// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
+/// never written (no commit bit), so every page still reads as zeros and
+/// which slice a number names is not observable by the title.
 fn arrange(base: usize, pages: &[usize]) {
     let Some((first, bytes)) = LOW_RESERVATIONS
         .lock()
