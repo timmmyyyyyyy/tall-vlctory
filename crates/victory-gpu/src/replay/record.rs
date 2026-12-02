@@ -137,6 +137,7 @@ pub(super) struct Heap {
     cpu: usize,
     gpu: u64,
     step: usize,
+    layout: std::alloc::Layout,
     slots: *mut Slot,
 }
 
@@ -148,15 +149,28 @@ unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
 
 impl Heap {
-    fn new(id: u32, desc: &D3D12_DESCRIPTOR_HEAP_DESC, cpu: usize, gpu: u64, step: usize) -> Heap {
-        let layout = Self::layout(desc.NumDescriptors);
-        // SAFETY: a layout of at least one slot; a zeroed slot is an empty
-        // one.
-        let slots = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Slot>();
+    fn new(id: u32, desc: &D3D12_DESCRIPTOR_HEAP_DESC, cpu: usize, gpu: u64, step: usize) -> Option<Heap> {
+        Self::new_with_allocator(id, desc, cpu, gpu, step, |layout| {
+            // SAFETY: the validated layout is stored and reused on Drop.
+            unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Slot>()
+        })
+    }
+
+    fn new_with_allocator(
+        id: u32,
+        desc: &D3D12_DESCRIPTOR_HEAP_DESC,
+        cpu: usize,
+        gpu: u64,
+        step: usize,
+        allocate: impl FnOnce(std::alloc::Layout) -> *mut Slot,
+    ) -> Option<Heap> {
+        let layout =
+            std::alloc::Layout::array::<Slot>(desc.NumDescriptors.max(1) as usize).ok()?;
+        let slots = allocate(layout);
         if slots.is_null() {
-            std::alloc::handle_alloc_error(layout);
+            return None;
         }
-        Heap {
+        Some(Heap {
             id,
             kind: desc.Type.0,
             count: desc.NumDescriptors,
@@ -164,13 +178,9 @@ impl Heap {
             cpu,
             gpu,
             step,
+            layout,
             slots,
-        }
-    }
-
-    fn layout(count: u32) -> std::alloc::Layout {
-        std::alloc::Layout::array::<Slot>(count.max(1) as usize)
-            .unwrap_or(std::alloc::Layout::new::<Slot>())
+        })
     }
 
     pub(super) fn visible(&self) -> bool {
@@ -206,8 +216,8 @@ impl Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        // SAFETY: as allocated.
-        unsafe { std::alloc::dealloc(self.slots.cast(), Self::layout(self.count)) };
+        // SAFETY: this is the exact layout used for the successful allocation.
+        unsafe { std::alloc::dealloc(self.slots.cast(), self.layout) };
     }
 }
 
@@ -1596,7 +1606,14 @@ unsafe extern "system" fn create_descriptors(
             let step = own!(this, ID3D12Device_Vtbl.GetDescriptorHandleIncrementSize)(this, d.Type)
                 as usize;
             let id = r.id();
-            write(&r.descriptors).add(Arc::new(Heap::new(id, d, cpu, gpu, step.max(1))));
+            if let Some(heap) = Heap::new(id, d, cpu, gpu, step.max(1)) {
+                write(&r.descriptors).add(Arc::new(heap));
+            } else {
+                // The host heap already exists. Keep the process alive, but
+                // mark the capture incomplete rather than aborting on a
+                // shadow allocation failure or recording an undersized heap.
+                r.problem("a descriptor heap could not be mirrored because its shadow allocation failed");
+            }
             r.ids.set(p as usize, id);
             r.tell_gone(
                 &*heap,
@@ -2744,6 +2761,18 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_heap_shadow_allocation_failure_is_reported() {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            NumDescriptors: 16,
+            ..Default::default()
+        };
+        let heap = Heap::new_with_allocator(1, &desc, 0, 0, 32, |_| {
+            std::ptr::null_mut()
+        });
+        assert!(heap.is_none(), "allocation failure must not abort the process");
+    }
+
+    #[test]
     fn descriptor_heaps_are_found_by_address() {
         let heap = |id, cpu, gpu, count| {
             let d = D3D12_DESCRIPTOR_HEAP_DESC {
@@ -2751,7 +2780,9 @@ mod tests {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
-            Arc::new(Heap::new(id, &d, cpu, gpu, 32))
+            Arc::new(Heap::new(id, &d, cpu, gpu, 32).unwrap_or_else(|| {
+                panic!("small descriptor heap allocation should succeed")
+            }))
         };
         let mut all = Heaps::default();
         all.add(heap(1, 0x1000, 0x10_0000, 4));
