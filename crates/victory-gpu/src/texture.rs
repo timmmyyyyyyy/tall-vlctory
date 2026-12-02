@@ -539,6 +539,9 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
     })
 }
 
+/// Whether title-memory reads use the kernel copy instead of a direct
+/// mapped slice (`VICTORY_TEXTURE_COPY=1`). This remains an opt-in diagnostic
+/// path because prior device-loss runs made it slower and unstable.
 fn through_copy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COPY").is_some_and(|v| v == "1"))
@@ -1548,8 +1551,6 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let Some(changed) = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
@@ -1563,9 +1564,14 @@ impl Staging {
                 self.detile(read);
                 true
             }) else {
+                // Allocation failure is temporary; do not apply the normal
+                // 30-frame partial-texture retry delay to a read never made.
                 last.asked = 0;
+                last.partial = None;
                 return 0;
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
