@@ -332,9 +332,8 @@ unsafe impl Send for Worker {}
 
 #[cfg(test)]
 mod byte_admission_tests {
-    use super::reserve_bytes;
-    use std::sync::Arc;
-    use std::sync::Barrier;
+    use super::{reserve_bytes, wait_until_removed};
+    use std::sync::{Arc, Barrier, Condvar, Mutex};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     #[test]
