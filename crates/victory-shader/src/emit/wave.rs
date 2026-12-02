@@ -1066,10 +1066,8 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
                 scalar_result(inst, 1, uni),
             )
         }
-        "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32" => {
-            nonzero(scalar_result(inst, 0, uni))
-        }
-        "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" => {
+        "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32" | "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64"
+        | "s_ff0_i32_b32" | "s_ff0_i32_b64" | "s_ff1_i32_b32" | "s_ff1_i32_b64" => {
             nonzero(scalar_result(inst, 0, uni))
         }
         "s_min_i32" | "s_min_u32" | "s_max_i32" | "s_max_u32" => {
@@ -1085,11 +1083,10 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
             ) else {
                 return Sym::Unknown;
             };
-            let signed = name.ends_with("_i32");
             let set = match name {
-                "s_min_i32" if signed => (a as i32) < (b as i32),
+                "s_min_i32" => (a as i32) < (b as i32),
                 "s_min_u32" => a < b,
-                "s_max_i32" if signed => (a as i32) > (b as i32),
+                "s_max_i32" => (a as i32) > (b as i32),
                 "s_max_u32" => a > b,
                 _ => return Sym::Unknown,
             };
@@ -1112,12 +1109,12 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
                 "s_add_u32" => u64::from(a) + u64::from(b) > u64::from(u32::MAX),
                 "s_sub_u32" => a < b,
                 "s_add_i32" => {
-                    let r = a.wrapping_add(b);
-                    ((a ^ r) & (b ^ r) & 0x8000_0000) != 0
+                    let result = a.wrapping_add(b);
+                    ((a ^ result) & (b ^ result) & 0x8000_0000) != 0
                 }
                 "s_sub_i32" => {
-                    let r = a.wrapping_sub(b);
-                    ((a ^ b) & (a ^ r) & 0x8000_0000) != 0
+                    let result = a.wrapping_sub(b);
+                    ((a ^ b) & (a ^ result) & 0x8000_0000) != 0
                 }
                 _ => unreachable!(),
             };
@@ -1213,64 +1210,9 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
             let result = a.wrapping_add(b);
             Sym::K(u32::from(((a ^ result) & (b ^ result) & 0x8000_0000) != 0))
         }
-        "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
-            let Fields::Sop { src, .. } = &inst.fields else {
-                return Sym::Unknown;
-            };
-            let (Some(a), Some(b)) = (src.first(), src.get(1)) else {
-                return Sym::Unknown;
-            };
-            let shift = match name {
-                "s_lshl1_add_u32" => 1,
-                "s_lshl2_add_u32" => 2,
-                "s_lshl3_add_u32" => 3,
-                _ => 4,
-            };
-            match (
-                scalar_operand(inst, a, 0, false, uni),
-                scalar_operand(inst, b, 0, false, uni),
-            ) {
-                (Sym::K(a), Sym::K(b)) => {
-                    Sym::K(u32::from((u64::from(a) << shift) + u64::from(b) > u64::from(u32::MAX)))
-                }
-                _ => Sym::Unknown,
-            }
-        }
-        "s_bitcmp0_b32" | "s_bitcmp1_b32" | "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
-            let Fields::Sop { src, .. } = &inst.fields else {
-                return Sym::Unknown;
-            };
-            let (Some(data), Some(index)) = (src.first(), src.get(1)) else {
-                return Sym::Unknown;
-            };
-            let wide = name.ends_with("_b64");
-            let bit = match scalar_operand(inst, index, 0, false, uni) {
-                Sym::K(bit) => bit & if wide { 63 } else { 31 },
-                _ => return Sym::Unknown,
-            };
-            let (Sym::K(lo), hi) = (
-                scalar_operand(inst, data, 0, wide, uni),
-                if wide { scalar_operand(inst, data, 1, true, uni) } else { Sym::K(0) },
-            ) else {
-                return Sym::Unknown;
-            };
-            let word = if wide && bit >= 32 {
-                match hi { Sym::K(value) => value, _ => return Sym::Unknown }
-            } else {
-                lo
-            };
-            let set = ((word >> (bit & 31)) & 1) != 0;
-            Sym::K(u32::from(if name.contains("bitcmp0") { !set } else { set }))
-        }
         _ => Sym::Unknown,
     }
 }
-/// The lanes' values of the VGPRs the section writes, and its scalars.
-type Left = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
-
-/// The SALU mask operation used by an EXEC save/replace instruction:
-/// (source op old EXEC). Keeping the ISA operation separate from the opcode
-/// suffix makes the save and non-save forms share exactly the same semantics.
 fn exec_mask_result(op: &str, source: u64, old: u64) -> Option<u64> {
     Some(match op {
         "and" => source & old,
