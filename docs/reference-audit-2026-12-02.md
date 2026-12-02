@@ -82,3 +82,14 @@ Notable findings:
 ## Status
 
 This is a documented reconnaissance and targeted comparison, **not a completed full-repository audit or completed porting operation**. The most clearly evidenced port candidate is the BCPack SIMD path, but it remains unimplemented pending executable validation. Other reference-only subsystems remain candidates for caller-level investigation rather than presumed missing features.
+
+
+## Follow-up implementation — 2026-12-02
+
+A second review of the reference's `crates/victory-gpu/src/host.rs` found a concrete resource-state translation defect not recorded in the initial comparison: the reference explicitly strips the Xbox/GDK Gen9 `PRESENT` bit (`0x10_0000`) because the host D3D12 representation uses COMMON (`0`) and treats that bit as an internal/invalid host state. The target previously masked compression bits but passed `0x10_0000` through unchanged.
+
+**Implemented on `Tall-vlctory-main`:** commit `4ae417912f27a16c1a52a90ecd8ad37194b150d9` (`Fix Xbox PRESENT resource-state translation`). In `crates/victory-gpu/src/host.rs`, `pc_state` now masks out `CONSOLE_PRESENT` while preserving the target's existing compression-bit mask. Added `console_resource_state_tests::console_present_is_translated_to_host_common` covering PRESENT-only, PRESENT combined with a valid state, compression-bit removal, and texture-state conversion. The target-specific host implementation was edited surgically; no reference file was copied over it.
+
+**Remote verification:** the updated file was fetched from the target branch and its blob SHA matched the commit's resulting blob (`4c4b564fb74312429f915de0f88f24d0e5545950`). The branch head is the implementation commit. GitHub Actions CI run `46965305420` was created for that exact commit and was queued at the time of this addendum; its result is not yet known. No local Rust compiler or runtime was available through the remote GitHub-only workflow, so the Rust test has not been executed locally.
+
+**Still outstanding:** the BCPack AVX2 decoder remains a promising adapted port, but it was not transplanted because its unsafe SIMD path requires differential testing against the target's newer fallible-allocation/error model and a Windows x64 build. Reference-only RPF9, GPU scheduling/streaming, HLE title helpers, loader hooks, and shader-emitter additions also remain candidates requiring subsystem-specific caller/dependency analysis; they are not claimed as ported. This is therefore a partial, source-level remote audit with one verified remote source change, not a claim that every reference subsystem has been exhausted or that runtime behaviour has been validated.
