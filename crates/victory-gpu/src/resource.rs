@@ -153,6 +153,9 @@ impl ResourceDesc {
         if base > 0 {
             d.width = d.width.checked_shr(base).unwrap_or(0).max(1);
             d.height = d.height.checked_shr(base).unwrap_or(0).max(1);
+            if d.dimension == TEXTURE_3D {
+                d.depth_or_array_size = d.depth_or_array_size.checked_shr(base).unwrap_or(0).max(1);
+            }
             d.mip_levels = mips.saturating_sub(base).max(1) as u16;
         }
         d
@@ -4322,6 +4325,23 @@ mod tests {
         assert_eq!(rgba.shape().mips, 9);
         let smaller = rgba.from_level(3);
         assert_eq!((smaller.width, smaller.height, smaller.mip_levels), (32, 32, 6));
+
+        let volume = ResourceDesc {
+            dimension: TEXTURE_3D,
+            depth_or_array_size: 64,
+            ..texture(128, 64, 28, 0)
+        };
+        let smaller_volume = volume.from_level(3);
+        assert_eq!(
+            (
+                smaller_volume.width,
+                smaller_volume.height,
+                smaller_volume.depth_or_array_size,
+                smaller_volume.mip_levels,
+            ),
+            (16, 8, 8, 5),
+            "3D mip dimensions must shrink on all three axes",
+        );
         assert_eq!(size(&rgba), Some(layout(&rgba).next_multiple_of(4096)));
         let bc7 = footprint(&texture(512, 512, 98, 10));
         let console = AllocationInfo {
