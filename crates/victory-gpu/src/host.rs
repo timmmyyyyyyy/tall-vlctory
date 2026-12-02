@@ -1252,16 +1252,16 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-/// Use the full live DXGI budget on 15-17 GiB adapters. The physical
-/// adapter ceiling already leaves 512 MiB below dedicated capacity for
-/// Windows, the display, and driver allocations; applying another percentage
-/// reduction here double-counted safety margin and unnecessarily reduced the
-/// application's usable local-memory budget. DXGI's live Budget remains the
-/// hard ceiling and is never overridden.
+/// Admit up to 95% of physical dedicated VRAM on 15-17 GiB adapters.
+/// DXGI's per-process Budget is retained as telemetry, but it is not used as
+/// the capacity ceiling for this adapter class: on this machine it was
+/// shrinking a 16 GiB card to an approximately 11 GiB admission pool.
+/// CurrentUsage and the shared reservation ledger still account for existing
+/// local allocations; D3D12 allocation failures remain authoritative.
 fn local_vram_admission_percent_for(dedicated_vram: u64) -> u64 {
     const GIB: u64 = 1 << 30;
     if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
-        100
+        95
     } else {
         crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT
     }
@@ -1278,10 +1278,11 @@ mod local_vram_admission_tests {
     use super::local_vram_admission_percent_for;
 
     #[test]
-    fn sixteen_gib_adapters_use_full_live_budget_with_physical_driver_reserve() {
+    fn sixteen_gib_adapters_admit_ninety_five_percent_of_physical_vram() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(local_vram_admission_percent_for(16 * GIB), 100);
-        assert_eq!(local_vram_admission_percent_for(15 * GIB), 100);
+        assert_eq!(local_vram_admission_percent_for(16 * GIB), 95);
+        assert_eq!(local_vram_admission_percent_for(15 * GIB), 95);
+        assert_eq!(local_vram_admission_percent_for(16 * GIB + (512 << 20)), 95);
         assert_eq!(local_vram_admission_percent_for(17 * GIB), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
         assert_eq!(local_vram_admission_percent_for(8 * GIB), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
     }
@@ -11347,9 +11348,8 @@ fn reservation_request_bytes(target: u64, available_for_reservation: u64) -> u64
     target.min(available_for_reservation)
 }
 
-/// The local admission ceiling is bounded by BOTH the OS's live DXGI
-/// budget and the adapter's physical capacity. A smaller WDDM process
-/// budget remains authoritative for allocations, regardless of reservation.
+/// Grow the DXGI working-set reservation when the OS exposes more reservable
+/// capacity. This reservation is a hint and does not define admission.
 fn local_reservation_growth_request(
     target: u64,
     available_for_reservation: u64,
@@ -11359,13 +11359,17 @@ fn local_reservation_growth_request(
     (desired > current_reservation).then_some(desired)
 }
 
+/// The admission budget for the supported 15-17 GiB discrete-adapter band.
+/// Use physical dedicated capacity as the denominator and apply the 95%
+/// admission watermark separately. DXGI Budget is still sampled and exposed
+/// in diagnostics, but must not silently turn a 16 GiB card into an 11 GiB
+/// card-wide capacity limit. Other adapters retain the live DXGI budget.
 fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
-    // The 15.5 GiB value is the physical/reservation ceiling, not a replacement
-    // for WDDM's per-process Budget. Over-budget use can stall while Windows
-    // pages other applications' memory, so admission must honor the live DXGI
-    // budget even when the adapter has more physical VRAM available.
-    local_vram_physical_ceiling(dedicated_vram)
-        .map_or(dxgi_budget, |physical_ceiling| dxgi_budget.min(physical_ceiling))
+    if local_vram_physical_ceiling(dedicated_vram).is_some() {
+        dedicated_vram
+    } else {
+        dxgi_budget
+    }
 }
 
 fn video_memory_from_segments(
@@ -11514,7 +11518,7 @@ impl Host {
                 dxgi_budget_mb = dxgi.Budget >> 20,
                 admission_budget_mb = memory[0] >> 20,
                 dedicated_vram_mb = dedicated_vram >> 20,
-                "using the lower of the live DXGI budget and 16 GiB-card physical VRAM ceiling"
+                "using 95% of physical dedicated VRAM for 16 GiB-class admission; DXGI budget remains telemetry"
             );
         }
         memory
@@ -13107,20 +13111,17 @@ mod local_vram_budget_tests {
     use super::local_vram_budget;
 
     #[test]
-    fn sixteen_gib_card_admission_never_exceeds_the_live_dxgi_budget() {
+    fn sixteen_gib_card_uses_physical_capacity_not_the_smaller_dxgi_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        let physical_ceiling = 15 * GIB + (512 << 20);
-        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 11 * GIB);
-        assert_eq!(local_vram_budget(12_443 * MIB, 16 * GIB), 12_443 * MIB);
-        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 15 * GIB);
-        assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), physical_ceiling);
-        // The physical cap still accounts for adapters reporting slightly
-        // below marketed capacity (15,679 MiB after the reserve).
-        assert_eq!(
-            local_vram_budget(16 * GIB, 16_191 * MIB),
-            15_679 * MIB
-        );
+        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 16 * GIB);
+        assert_eq!(local_vram_budget(12_443 * MIB, 16 * GIB), 16 * GIB);
+        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 16 * GIB);
+        assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), 16 * GIB);
+        assert_eq!(local_vram_budget(11 * GIB, 16_191 * MIB), 16_191 * MIB);
+
+        // The separate admission watermark is 95% of physical capacity.
+        assert_eq!((16 * GIB) * 95 / 100 / MIB, 15_564);
     }
 
     #[test]
