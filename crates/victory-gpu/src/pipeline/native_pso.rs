@@ -314,7 +314,6 @@ impl NativeIndex {
                 victory_shader::HwStage::Gs => "gs",
                 victory_shader::HwStage::Ms => "ms",
                 victory_shader::HwStage::Hs => "hs",
-                victory_shader::HwStage::Ds => "ds",
                 victory_shader::HwStage::Cs => "cs",
                 victory_shader::HwStage::Ls => "ls",
                 victory_shader::HwStage::Es => "es",
