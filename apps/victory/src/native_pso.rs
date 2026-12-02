@@ -100,8 +100,8 @@ struct CarveStats {
     native_programs: usize,
 }
 
-fn stage_name(stage: HwStage) -> Option<&'static str> {
-    Some(match stage {
+fn stage_name(stage: HwStage) -> &'static str {
+    match stage {
         HwStage::Vs => "vs",
         HwStage::Ps => "ps",
         HwStage::Gs => "gs",
@@ -110,7 +110,7 @@ fn stage_name(stage: HwStage) -> Option<&'static str> {
         HwStage::Cs => "cs",
         HwStage::Ls => "ls",
         HwStage::Es => "es",
-    })
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -378,9 +378,7 @@ fn add_container(
     };
     let mut stages = HashSet::new();
     for program in &programs {
-        if let Some(stage) = stage_name(program.stage) {
-            stages.insert(stage);
-        }
+        stages.insert(stage_name(program.stage));
     }
     if stages.len() != 1 {
         // A digest must resolve to one host-translatable stage. A combined
@@ -427,9 +425,7 @@ fn add_container(
     // lacks a usable HASH match. It maps to the same original container,
     // keeping Tall's translator and stage I/O metadata intact.
     for program in &programs {
-        let Some(program_stage) = stage_name(program.stage) else {
-            continue;
-        };
+        let program_stage = stage_name(program.stage);
         if program_stage != stage {
             continue;
         }
