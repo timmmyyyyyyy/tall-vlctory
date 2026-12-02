@@ -1550,11 +1550,12 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// The words of a buffer descriptor that `words` makes raw, as the
-    /// FidelityFX upscaler's compiler does before byte accesses: the stride
-    /// (dword 1 bits 16-29) cleared, the record count times max(stride, 1),
-    /// out-of-bounds checking by bytes (dword 3 bits 28-29 set). The bounds
-    /// are then the view's size in bytes either way.
+    /// The original words of a buffer descriptor that `words` rewrites
+    /// into its raw-view form, as the FidelityFX upscaler's compiler does:
+    /// stride (dword 1 bits 16-29) cleared, record count multiplied by
+    /// max(stride, 1), and out-of-bounds checking by bytes (dword 3 bits
+    /// 28-29 set). This rewrite retains the same heap resource identity;
+    /// lowering separately chooses the host view and typed/raw operation.
     fn made_raw(&self, words: &[Term]) -> Option<[Term; 4]> {
         let [w0, Term::Value(w1), Term::Value(w2), Term::Value(w3)] = *words else {
             return None;
