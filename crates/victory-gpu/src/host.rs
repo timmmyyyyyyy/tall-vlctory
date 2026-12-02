@@ -45,6 +45,8 @@ pub(crate) struct Host {
     pub(crate) dxr_device: Option<ID3D12Device5>,
     /// Numeric D3D12_RAYTRACING_TIER value reported by OPTIONS5 (0 if unavailable).
     pub(crate) raytracing_tier: u32,
+    /// Cached gate for native acceleration-structure builds and RayQuery.
+    pub(crate) native_dxr_11: bool,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -1439,8 +1441,15 @@ fn create() -> windows::core::Result<Host> {
         };
         let raytracing_tier = if options5_ok { options5.RaytracingTier.0 } else { 0 };
         let dxr_11 = dxr_device.is_some() && raytracing_tier >= D3D12_RAYTRACING_TIER_1_1.0;
+        let tier_name = match raytracing_tier {
+            0 => "unsupported",
+            1 => "1.0",
+            2 => "1.1",
+            _ => "newer",
+        };
         tracing::info!(
-            tier = raytracing_tier,
+            tier = tier_name,
+            tier_value = raytracing_tier,
             device5 = dxr_device.is_some(),
             dxr_1_1 = dxr_11,
             "host D3D12 ray-tracing capability"
@@ -1648,6 +1657,7 @@ fn create() -> windows::core::Result<Host> {
             device,
             dxr_device,
             raytracing_tier,
+            native_dxr_11: dxr_11,
             queue,
             fence,
             submitted: Mutex::new(0),
@@ -1677,9 +1687,8 @@ fn create() -> windows::core::Result<Host> {
 
 impl Host {
     /// Whether the host supports the DXR 1.1 interfaces required by this fork.
-    pub(crate) fn native_dxr_11(&self) -> bool {
-        self.dxr_device.is_some()
-            && self.raytracing_tier >= D3D12_RAYTRACING_TIER_1_1.0
+    pub(crate) fn supports_native_dxr_11(&self) -> bool {
+        self.native_dxr_11 && self.dxr_device.is_some()
     }
 
     /// The driver's version, as the system counts it (0: not known).
@@ -7499,7 +7508,7 @@ impl HostList {
     /// Query the host list for ID3D12GraphicsCommandList4 when DXR 1.1 is
     /// available. The returned COM interface keeps the host list alive.
     pub(crate) fn raytracing_list4(&self) -> Option<ID3D12GraphicsCommandList4> {
-        if !host().is_some_and(Host::native_dxr_11) {
+        if !host().is_some_and(Host::supports_native_dxr_11) {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList4>().ok()
