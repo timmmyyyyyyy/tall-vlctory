@@ -138,8 +138,41 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A title can submit arbitrary rejected URL schemes and hosts. Keep
+/// de-duplication bounded so refusals cannot grow process memory forever.
+const MAX_REFUSED_URLS: usize = 256;
+
+#[derive(Default)]
+struct RefusedUrls {
+    seen: HashSet<(String, String)>,
+    saturated: bool,
+}
+
+enum RefusalLog {
+    Entry,
+    Saturated,
+    None,
+}
+
+impl RefusedUrls {
+    fn remember(&mut self, scheme: String, host: String) -> RefusalLog {
+        if self.seen.contains(&(scheme.clone(), host.clone())) {
+            return RefusalLog::None;
+        }
+        if self.seen.len() < MAX_REFUSED_URLS {
+            self.seen.insert((scheme, host));
+            return RefusalLog::Entry;
+        }
+        if !self.saturated {
+            self.saturated = true;
+            return RefusalLog::Saturated;
+        }
+        RefusalLog::None
+    }
+}
+
 /// The URL to give the host, or the refusal (logged once per scheme and
-/// host).
+/// host, with bounded memory).
 fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
     if url.is_null() {
         return Err(E_POINTER);
@@ -151,17 +184,24 @@ fn checked(url: *const u16) -> Result<Vec<u16>, HRESULT> {
     // SAFETY: as above, `len` characters before the NUL.
     let wide = unsafe { std::slice::from_raw_parts(url, len) };
     local(wide).map_err(|(scheme, host)| {
-        static REFUSED: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
-        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-        if refused
-            .get_or_insert_with(HashSet::new)
-            .insert((scheme.clone(), host.clone()))
-        {
-            tracing::warn!(
+        static REFUSED: Mutex<RefusedUrls> = Mutex::new(RefusedUrls {
+            seen: HashSet::new(),
+            saturated: false,
+        });
+        let event = REFUSED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(scheme.clone(), host.clone());
+        match event {
+            RefusalLog::Entry => tracing::warn!(
                 scheme,
                 host,
                 "media: refused a URL that is not a local file"
-            );
+            ),
+            RefusalLog::Saturated => {
+                tracing::warn!("media: further unique refused URLs will not be logged")
+            }
+            RefusalLog::None => {}
         }
         UNSUPPORTED_SCHEME
     })
@@ -494,6 +534,32 @@ mod tests {
 
     fn text(v: &[u16]) -> String {
         String::from_utf16_lossy(v.strip_suffix(&[0]).unwrap_or(v))
+    }
+
+    #[test]
+    fn refused_url_log_deduplication_has_a_fixed_memory_bound() {
+        let mut refused = RefusedUrls::default();
+        for index in 0..MAX_REFUSED_URLS {
+            assert!(matches!(
+                refused.remember("https".into(), format!("host-{index}.invalid")),
+                RefusalLog::Entry
+            ));
+        }
+        assert_eq!(refused.seen.len(), MAX_REFUSED_URLS);
+        assert!(matches!(
+            refused.remember("https".into(), "overflow.invalid".into()),
+            RefusalLog::Saturated
+        ));
+        assert!(refused.saturated);
+        assert!(matches!(
+            refused.remember("https".into(), "another.invalid".into()),
+            RefusalLog::None
+        ));
+        assert!(matches!(
+            refused.remember("https".into(), "host-0.invalid".into()),
+            RefusalLog::None
+        ));
+        assert_eq!(refused.seen.len(), MAX_REFUSED_URLS);
     }
 
     #[test]

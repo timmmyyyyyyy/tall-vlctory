@@ -168,6 +168,59 @@ struct Store {
     seen: Mutex<std::collections::HashSet<u128>>,
 }
 
+/// A blob identity reserved while a background cache job is prepared.
+/// Failed admission/allocation/queueing removes the reservation so a later
+/// frame can retry; successfully queued work remains deduplicated.
+struct SeenReservation<'a> {
+    seen: &'a Mutex<std::collections::HashSet<u128>>,
+    blob: u128,
+    queued: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeenError {
+    AlreadySeen,
+    AtCapacity,
+    Allocation,
+}
+
+impl<'a> SeenReservation<'a> {
+    fn reserve(
+        seen: &'a Mutex<std::collections::HashSet<u128>>,
+        blob: u128,
+    ) -> Result<Self, SeenError> {
+        let mut entries = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.contains(&blob) {
+            return Err(SeenError::AlreadySeen);
+        }
+        if entries.len() >= INDEX_MAX_ENTRIES {
+            return Err(SeenError::AtCapacity);
+        }
+        entries.try_reserve(1).map_err(|_| SeenError::Allocation)?;
+        entries.insert(blob);
+        Ok(Self {
+            seen,
+            blob,
+            queued: false,
+        })
+    }
+
+    fn queued(&mut self) {
+        self.queued = true;
+    }
+}
+
+impl Drop for SeenReservation<'_> {
+    fn drop(&mut self) {
+        if !self.queued {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.blob);
+        }
+    }
+}
+
 /// Since the start: entries found at startup, textures kept, keys asked,
 /// found, blobs read from the folder, bytes written.
 pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -190,7 +243,7 @@ fn cache_blob(
     let Some(next) = kept_bytes.load(Relaxed).checked_add(size) else {
         return;
     };
-    if next > limit {
+    if next > limit || entries.try_reserve(1).is_err() {
         return;
     }
     kept_bytes.store(next, Relaxed);
@@ -252,6 +305,7 @@ fn blob_id(shape: Shape, tiled: &[u8]) -> u128 {
     u128::from_le_bytes(digest.as_bytes()[..16].try_into().expect("BLAKE3 digest is 32 bytes"))
 }
 
+#[cfg(test)]
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
         "v3 {} {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
@@ -270,6 +324,32 @@ fn line_of(key: &Key, entry: &Entry) -> String {
         entry.blob,
         entry.levels
     )
+}
+/// Append cache-index rows without assembling a multi-megabyte temporary
+/// String. Bounded buffering keeps the worker's peak working set independent
+/// of the number of keys being persisted.
+fn write_index_rows(writer: &mut impl std::io::Write, entries: &[(Key, Entry)]) -> std::io::Result<()> {
+    for (key, entry) in entries {
+        writeln!(
+            writer,
+            "v3 {} {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
+            key.shape.dimension,
+            key.shape.alignment,
+            key.shape.width,
+            key.shape.height,
+            key.shape.depth,
+            key.shape.mips,
+            key.shape.format,
+            key.shape.samples,
+            key.shape.layout,
+            key.shape.flags,
+            key.level,
+            key.digest,
+            entry.blob,
+            entry.levels
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_line(line: &str) -> Option<(Key, Entry)> {
@@ -350,9 +430,17 @@ fn insert_index_bounded(index: &mut Index, key: Key, entry: Entry, limit: usize)
     if limit == 0 {
         return;
     }
-    if let Some(existing) = index.entries.get_mut(&key) {
-        *existing = entry;
-        return;
+    if !index.contains_key(&key) {
+        if index.len() >= limit
+            && let Some(oldest) = index.keys().next().copied()
+        {
+            index.remove(&oldest);
+        }
+        // Index population is optional cache work. Do not process-abort if
+        // the bounded map cannot grow under host-memory pressure.
+        if index.try_reserve(1).is_err() {
+            return;
+        }
     }
     while index.entries.len() >= limit {
         let Some(oldest) = index.order.pop_front() else {
@@ -456,7 +544,7 @@ fn load_index(folder: &Path) -> Index {
             Some(&exists) => exists,
             None => {
                 let exists = folder.join(format!("{:032x}.lv", entry.blob)).is_file();
-                if blobs.len() < INDEX_MAX_ENTRIES {
+                if blobs.len() < INDEX_MAX_ENTRIES && blobs.try_reserve(1).is_ok() {
                     blobs.insert(entry.blob, exists);
                 }
                 exists
@@ -487,11 +575,12 @@ fn store() -> Option<&'static Store> {
             std::thread::Builder::new()
                 .name("texture store".into())
                 .spawn(move || {
-                    let Ok(mut index) =
+                    let Ok(index_file) =
                         std::fs::OpenOptions::new().create(true).append(true).open(to.join("index.txt"))
                     else {
                         return;
                     };
+                    let mut index = std::io::BufWriter::new(index_file);
                     for job in receive {
                         // (The store is made before this thread's first job.)
                         let Some(store) = store() else {
@@ -539,9 +628,11 @@ fn store() -> Option<&'static Store> {
                         ) {
                             continue;
                         }
-                        let text: String = keys.iter().map(|(k, e)| line_of(k, e) + "\n").collect();
-                        let _ = index.write_all(text.as_bytes());
-                        let _ = index.flush();
+                        if let Err(error) =
+                            write_index_rows(&mut index, &keys).and_then(|()| index.flush())
+                        {
+                            tracing::warn!(%error, "texture store: could not append cache index rows");
+                        }
                     }
                 })
                 .ok()?;
@@ -584,29 +675,32 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
     let Some(store) = store() else {
         return;
     };
-    let blob = blob_id(shape, tiled);
-    {
-        let mut seen = store.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.contains(&blob) {
-            return;
-        }
-        if seen.len() >= INDEX_MAX_ENTRIES {
-            JOBS_SKIPPED.fetch_add(1, Relaxed);
-            return;
-        }
-        seen.insert(blob);
-    }
-    // The worker holds both a private copy of the tiled input and the
-    // detiled prefix at once. The latter is sized by the D3D12 footprint
-    // offset of the largest eligible mip, not by the console tiled size:
-    // row-pitch alignment can make it substantially larger than the input.
-    let Some((top, _)) = key_levels(layout, shape.mips).into_iter().max_by_key(|(level, _)| *level) else {
+    // Check whether this layout can produce a cache job before reserving its
+    // content identity. A texture with no eligible larger levels must not
+    // consume one of the per-run deduplication slots.
+    let Some((top, _)) = key_levels(layout, shape.mips)
+        .into_iter()
+        .max_by_key(|(level, _)| *level)
+    else {
         return;
     };
     let Some(detiled_bytes) = parts.get(top as usize).map(|(offset, _, _)| *offset) else {
         JOBS_SKIPPED.fetch_add(1, Relaxed);
         return;
     };
+
+    // Reserve the identity while work is prepared so concurrent uploads do
+    // not enqueue duplicate copies. Until try_send succeeds the reservation
+    // rolls back on every failure, allowing a later frame to retry.
+    let mut seen = match SeenReservation::reserve(&store.seen, blob_id(shape, tiled)) {
+        Ok(seen) => seen,
+        Err(SeenError::AlreadySeen) => return,
+        Err(SeenError::AtCapacity | SeenError::Allocation) => {
+            JOBS_SKIPPED.fetch_add(1, Relaxed);
+            return;
+        }
+    };
+    let blob = seen.blob;
     let Some(requested) = job_budget_bytes(tiled.len() as u64, detiled_bytes) else {
         JOBS_SKIPPED.fetch_add(1, Relaxed);
         return;
@@ -635,7 +729,7 @@ pub(crate) fn keep(shape: Shape, layout: &victory_formats::texture::Layout, tile
         _budget: budget,
     };
     match store.jobs.lock().unwrap_or_else(|e| e.into_inner()).try_send(job) {
-        Ok(()) => {}
+        Ok(()) => seen.queued(),
         Err(mpsc::TrySendError::Full(_job) | mpsc::TrySendError::Disconnected(_job)) => {
             JOBS_SKIPPED.fetch_add(1, Relaxed);
         }
@@ -754,6 +848,47 @@ pub(crate) static PREFILLED: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unqueued_blob_identity_reservations_roll_back() {
+        let seen = Mutex::new(std::collections::HashSet::new());
+        {
+            let reservation = SeenReservation::reserve(&seen, 0x1234).unwrap();
+            assert!(seen.lock().unwrap().contains(&0x1234));
+            assert!(matches!(
+                SeenReservation::reserve(&seen, 0x1234),
+                Err(SeenError::AlreadySeen)
+            ));
+            drop(reservation);
+        }
+        assert!(!seen.lock().unwrap().contains(&0x1234));
+    }
+
+    #[test]
+    fn queued_blob_identity_reservations_remain_deduplicated() {
+        let seen = Mutex::new(std::collections::HashSet::new());
+        let mut reservation = SeenReservation::reserve(&seen, 0x5678).unwrap();
+        reservation.queued();
+        drop(reservation);
+        assert!(seen.lock().unwrap().contains(&0x5678));
+        assert!(matches!(
+            SeenReservation::reserve(&seen, 0x5678),
+            Err(SeenError::AlreadySeen)
+        ));
+    }
+
+    #[test]
+    fn blob_identity_reservations_fail_cleanly_at_the_limit() {
+        let seen = Mutex::new(std::collections::HashSet::new());
+        {
+            let mut entries = seen.lock().unwrap();
+            entries.extend(0..INDEX_MAX_ENTRIES as u128);
+        }
+        assert!(matches!(
+            SeenReservation::reserve(&seen, u128::MAX),
+            Err(SeenError::AtCapacity)
+        ));
+    }
 
     #[test]
     fn index_reader_discards_oversized_rows_without_losing_following_rows() {
@@ -971,6 +1106,26 @@ mod tests {
         assert_eq!(loaded.entries.get(&present).map(|entry| entry.blob), Some(present_entry.blob));
         assert_eq!(loaded.order, vec![present]);
         assert!(!loaded.entries.contains_key(&missing));
+    }
+
+    #[test]
+    fn index_rows_stream_without_changing_the_persisted_format() {
+        let key = Key {
+            shape: Shape {
+                dimension: 3, alignment: 0, width: 64, height: 64, depth: 1,
+                mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0,
+            },
+            level: 2,
+            digest: 0x1234,
+        };
+        let entry = Entry { blob: 0x5678, levels: 2 };
+        let mut output = Vec::new();
+
+        write_index_rows(&mut output, &[(key, entry)]).unwrap();
+
+        assert_eq!(output, format!("{}\n", line_of(&key, &entry)).as_bytes());
+        let line = std::str::from_utf8(&output).unwrap().trim_end();
+        assert_eq!(parse_line(line), Some((key, entry)));
     }
 
     #[test]

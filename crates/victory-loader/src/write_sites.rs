@@ -234,6 +234,13 @@ fn site_address(base: usize, size: usize, offset: usize) -> Option<usize> {
     Some(at)
 }
 
+/// The end of a stub after reserving its 16-byte alignment padding.
+fn checked_stub_end(used: usize, body_len: usize, capacity: usize) -> Option<usize> {
+    let padded = body_len.checked_next_multiple_of(16)?;
+    let end = used.checked_add(padded)?;
+    (end <= capacity).then_some(end)
+}
+
 /// Changes the places of `list` that are in the image called `name`, mapped at `base` with `size`
 /// bytes: how many.
 ///
@@ -276,24 +283,47 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         let Some(jump) = crate::console_insn::jump(at, to) else {
             continue;
         };
-        if *used + body.len() > crate::console_insn::STUBS_LEN {
+        let Some(next_used) = checked_stub_end(
+            *used,
+            body.len(),
+            crate::console_insn::STUBS_LEN,
+        ) else {
             return done;
-        }
+        };
         let mut old = 0;
         // SAFETY: our own code memory, which nothing runs yet; then the instruction, whose page is
         // made writable for it and put back, and which nothing runs either.
         unsafe {
             std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
+            // Publish the jump only after Windows has been told that the new target bytes must be
+            // visible to instruction fetch.
+            if FlushInstructionCache(GetCurrentProcess(), to as *const _, body.len()) == 0 {
+                tracing::warn!(
+                    image,
+                    offset = format_args!("{offset:#x}"),
+                    "generated write-site stub was not flushed; site left unchanged"
+                );
+                continue;
+            }
             if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
                 continue;
             }
             std::ptr::write_bytes(at as *mut u8, 0x90, len);
             std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
-            VirtualProtect(at as *const _, len, old, &mut old);
-            FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
+            let restored = VirtualProtect(at as *const _, len, old, &mut old) != 0;
+            let flushed = FlushInstructionCache(GetCurrentProcess(), at as *const _, len) != 0;
+            *used = next_used;
+            done += 1;
+            if !restored || !flushed {
+                tracing::warn!(
+                    image,
+                    offset = format_args!("{offset:#x}"),
+                    protection_restored = restored,
+                    instruction_cache_flushed = flushed,
+                    "write-site jump is installed, but finalization was incomplete"
+                );
+            }
         }
-        *used += body.len().next_multiple_of(16);
-        done += 1;
     }
     done
 }
@@ -317,6 +347,13 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stub_capacity_includes_alignment_padding() {
+        assert_eq!(checked_stub_end(16, 8, 32), Some(32));
+        assert_eq!(checked_stub_end(16, 8, 31), None);
+        assert_eq!(checked_stub_end(usize::MAX - 15, 8, usize::MAX), None);
+    }
 
     #[test]
     fn write_site_offsets_are_checked_before_forming_image_pointers() {

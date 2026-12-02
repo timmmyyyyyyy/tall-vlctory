@@ -39,10 +39,114 @@ pub(crate) struct HeapDesc {
 /// bytes, or a null address to have the heap allocate (inferred from the
 /// title's call sites; older titles pass the plain description).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Placement {
     address: u64,
     size: u64,
+}
+
+/// The console title sometimes appends a placement pair after HeapDesc,
+/// while other callers pass only the documented 16-byte structure. Do not
+/// dereference beyond that structure in Rust on Windows: read the optional
+/// adjacent ABI extension through the OS so an inaccessible next page is a
+/// normal "not extended" result rather than an access violation.
+#[cfg(windows)]
+fn read_heap_placement(desc_ptr: *const HeapDesc) -> Option<Placement> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let address = (desc_ptr as usize).checked_add(std::mem::size_of::<HeapDesc>())?;
+    let mut placement = Placement { address: 0, size: 0 };
+    let mut read = 0usize;
+    // SAFETY: ReadProcessMemory copies from this process into our initialized
+    // local value and reports inaccessible/incomplete source ranges.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const std::ffi::c_void,
+            (&mut placement as *mut Placement).cast(),
+            std::mem::size_of::<Placement>(),
+            &mut read,
+        )
+    };
+    (ok != 0 && read == std::mem::size_of::<Placement>()).then_some(placement)
+}
+
+/// Non-Windows unit tests construct the extended value directly. The
+/// application runtime is Windows-only; retain that test representation.
+#[cfg(not(windows))]
+fn read_heap_placement(desc_ptr: *const HeapDesc) -> Option<Placement> {
+    let address = (desc_ptr as usize).checked_add(std::mem::size_of::<HeapDesc>())?;
+    // SAFETY: callers in the non-Windows test harness pass an Extended value.
+    Some(unsafe { (address as *const Placement).read_unaligned() })
+}
+
+/// Descriptor writes made before the lazily-created host heap exists.
+/// Keep only distinct slots: replay reads the title's current record, so an
+/// earlier write to the same slot is already superseded.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Pending {
+    indices: Vec<u32>,
+    overflowed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Pending {
+    fn queue(&mut self, index: u32) {
+        self.queue_with(index, |indices| indices.try_reserve(1).is_ok());
+    }
+
+    fn queue_with(
+        &mut self,
+        index: u32,
+        reserve: impl FnOnce(&mut Vec<u32>) -> bool,
+    ) {
+        if self.overflowed || self.indices.contains(&index) {
+            return;
+        }
+        if !reserve(&mut self.indices) {
+            // Discard the partial queue. An owned, zeroed heap can be
+            // reconstructed later; a placed heap must fail closed instead
+            // of interpreting uninitialized title memory as descriptors.
+            self.indices = Vec::new();
+            self.overflowed = true;
+            return;
+        }
+        self.indices.push(index);
+    }
+
+    fn replay(
+        &mut self,
+        count: u32,
+        full_replay_is_safe: bool,
+        mut mirror: impl FnMut(u32),
+    ) -> bool {
+        if self.overflowed {
+            // A non-placed heap's backing store was zeroed by us, so scanning
+            // every slot reconstructs exactly the current initialized views.
+            // A placed heap belongs to the title and may contain arbitrary
+            // bytes in slots it never initialized: do not interpret those as
+            // descriptors after losing the write list.
+            if !full_replay_is_safe {
+                return false;
+            }
+            for index in 0..count {
+                mirror(index);
+            }
+        } else {
+            self.indices.sort_unstable();
+            self.indices.dedup();
+            for &index in &self.indices {
+                if index < count {
+                    mirror(index);
+                }
+            }
+        }
+        self.indices.clear();
+        self.overflowed = false;
+        true
+    }
 }
 
 #[repr(C)]
@@ -58,7 +162,7 @@ pub(crate) struct Heap {
     #[cfg(windows)]
     host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
     #[cfg(windows)]
-    pending: std::sync::Mutex<Vec<u32>>,
+    pending: std::sync::Mutex<Pending>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
@@ -95,8 +199,14 @@ impl Heap {
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
+                if !pending.replay(h.count(), self.memory.is_some(), |i| {
                     h.mirror(i, self.start + u64::from(i) * step, false);
+                }) {
+                    tracing::warn!(
+                        count = self.desc.count,
+                        "host descriptor heap unavailable: pending writes could not be retained"
+                    );
+                    return None;
                 }
                 Some(std::sync::Arc::new(h))
             })
@@ -177,7 +287,7 @@ fn mirror(handle: u64) {
     crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending.queue(index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -1738,16 +1848,13 @@ pub(crate) extern "system" fn create_heap(
     else {
         return E_INVALIDARG;
     };
-    // SAFETY: read only as a hint: a title that passes the plain
-    // description has its own stack or data after it.
-    let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };
-    // shortcut: a placement is recognised by its size matching the count,
-    // since the plain and extended descriptions share the slot and the
-    // interface version; find the flag that tells them apart if a title
-    // trips over this.
-    let placed = placement.address != 0 && placement.size == size;
+    // The optional console ABI extension is only accepted when the
+    // adjacent memory can be read in full and its size matches this heap.
+    let placement = read_heap_placement(desc_ptr)
+        .filter(|placement| placement.address != 0 && placement.size == size);
+    let placed = placement.is_some();
     tracing::debug!(?desc, placed, "descriptor heap");
-    let (start, memory) = if placed {
+    let (start, memory) = if let Some(placement) = placement {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;
         }
@@ -1854,6 +1961,60 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
+mod pending_replay_tests {
+    use super::Pending;
+
+    #[test]
+    fn repeated_writes_replay_each_current_slot_once() {
+        let mut pending = Pending::default();
+        pending.queue(7);
+        pending.queue(2);
+        pending.queue(7);
+        pending.queue(2);
+
+        let mut replayed = Vec::new();
+        assert!(pending.replay(10, true, |index| replayed.push(index)));
+        assert_eq!(replayed, [2, 7]);
+    }
+
+    #[test]
+    fn failed_queue_growth_does_not_replay_uninitialized_placed_slots() {
+        let mut pending = Pending::default();
+        pending.queue(3);
+        pending.queue_with(4, |_| false);
+        pending.queue(5);
+
+        assert!(pending.overflowed);
+        assert!(pending.indices.is_empty());
+        let mut replayed = Vec::new();
+        assert!(!pending.replay(4, false, |index| replayed.push(index)));
+        assert!(replayed.is_empty());
+        assert!(pending.overflowed);
+    }
+
+    #[test]
+    fn failed_queue_growth_can_recover_only_for_zeroed_owned_heaps() {
+        let mut pending = Pending::default();
+        pending.queue_with(4, |_| false);
+
+        let mut replayed = Vec::new();
+        assert!(pending.replay(3, true, |index| replayed.push(index)));
+        assert_eq!(replayed, [0, 1, 2]);
+        assert!(!pending.overflowed);
+    }
+
+    #[test]
+    fn replay_skips_slots_outside_a_capped_host_heap() {
+        let mut pending = Pending::default();
+        pending.queue(1);
+        pending.queue(8);
+        let mut replayed = Vec::new();
+        assert!(pending.replay(4, true, |index| replayed.push(index)));
+        assert_eq!(replayed, [1]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
@@ -1919,6 +2080,19 @@ mod tests {
         assert_eq!(descriptor_index(start, start + 96, count, step), None);
         assert_eq!(descriptor_index(start, start - 1, count, step), None);
         assert_eq!(descriptor_index(start, start, count, 0), None);
+    }
+
+    #[test]
+    fn heap_placement_reader_recognizes_only_a_complete_extension() {
+        let extended = Extended(
+            HeapDesc { kind: 0, count: 4, flags: 1, nodes: 0 },
+            Placement { address: 0x1000, size: 128 },
+        );
+        assert_eq!(read_heap_placement(&extended.0), Some(extended.1));
+        assert_eq!(
+            read_heap_placement((usize::MAX - 8) as *const HeapDesc),
+            None
+        );
     }
 
     #[test]

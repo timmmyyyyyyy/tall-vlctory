@@ -601,6 +601,25 @@ impl Drop for StagingPiece {
     }
 }
 
+/// Align a staging allocation to the copyable-footprint placement boundary.
+fn aligned_staging_bytes(bytes: u64) -> Option<u64> {
+    bytes.checked_next_multiple_of(512)
+}
+
+#[cfg(test)]
+mod staging_alignment_tests {
+    use super::aligned_staging_bytes;
+
+    #[test]
+    fn staging_alignment_rejects_overflow() {
+        assert_eq!(aligned_staging_bytes(0), Some(0));
+        assert_eq!(aligned_staging_bytes(1), Some(512));
+        assert_eq!(aligned_staging_bytes(512), Some(512));
+        assert_eq!(aligned_staging_bytes(u64::MAX), None);
+        assert_eq!(aligned_staging_bytes(u64::MAX - 511), None);
+    }
+}
+
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
@@ -608,7 +627,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         return None;
     }
     // Copies from a buffer begin at multiples of 512.
-    let bytes = bytes.next_multiple_of(512);
+    let bytes = aligned_staging_bytes(bytes)?;
     let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), |_| {
         // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
         // while commit is short; those a draw samples now still get one.)
