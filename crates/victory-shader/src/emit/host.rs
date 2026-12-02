@@ -527,8 +527,8 @@ impl Host {
             }
             layout.push(D3D12_INPUT_ELEMENT_DESC {
                 SemanticName: PCSTR(name.as_ptr()),
-                SemanticIndex: e.index,
-                Format: format(e),
+                SemanticIndex: element.index,
+                Format: format(element),
                 InputSlot: 0,
                 AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
                 InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
