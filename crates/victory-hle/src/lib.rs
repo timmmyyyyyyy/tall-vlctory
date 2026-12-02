@@ -23,6 +23,23 @@ pub mod bvh_probe;
 #[cfg(windows)]
 pub mod native_as {
     pub use victory_gpu::raytracing::{NATIVE_AS, NativeAs, NativeAsRegistry, lookup};
+
+    /// Resolve a console GPUVA through the same path used by shader binding.
+    pub fn resolve(console_gpuva: u64) -> Option<std::sync::Arc<NativeAs>> {
+        victory_gpu::resource::native_acceleration_structure(console_gpuva)
+    }
+
+    /// Whether the host exposes the required DXR 1.1 capability.
+    pub fn supported() -> bool {
+        victory_gpu::native_dxr_11_supported()
+    }
+
+    /// Query the host command list for ID3D12GraphicsCommandList4.
+    pub fn command_list4(
+        title_list: usize,
+    ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList4> {
+        victory_gpu::list::native_command_list4(title_list)
+    }
 }
 pub mod modules;
 mod registry;
