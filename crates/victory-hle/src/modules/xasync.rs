@@ -1239,6 +1239,31 @@ struct PendingData {
     call: Mutex<Weak<Call>>,
 }
 
+
+/// Starts pending provider work without allowing an OS thread creation
+/// failure to unwind across the provider ABI and strand the async call.
+fn spawn_pending_work(
+    call: Arc<Call>,
+    block: usize,
+    state: usize,
+    work: Option<PendingWork>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    spawn(Box::new(move || {
+        let result = work.map_or(Err(E_ABORT), |work| work());
+        let (hr, len) = match &result {
+            Ok(bytes) => (S_OK, bytes.len()),
+            Err(hr) => (*hr, 0),
+        };
+        if let Ok(bytes) = result {
+            // SAFETY: the worker retains the Call and its state.
+            let state = unsafe { &*(state as *const PendingData) };
+            lock(&state.work_and_result).1 = bytes;
+        }
+        complete_call(&call, block as *mut AsyncBlock, hr, len);
+    }))
+}
+
 pub fn pending_with(
     block: *mut AsyncBlock,
     identity: *const c_void,
@@ -1262,19 +1287,12 @@ pub fn pending_with(
                 };
                 let work = lock(&state_ref.work_and_result).0.take();
                 let (block, state) = (data.block as usize, state as usize);
-                std::thread::spawn(move || {
-                    let result = work.map_or(Err(E_ABORT), |work| work());
-                    let (hr, len) = match &result {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
-                    };
-                    if let Ok(bytes) = result {
-                        // SAFETY: the worker retains the Call and its state.
-                        let state = unsafe { &*(state as *const PendingData) };
-                        lock(&state.work_and_result).1 = bytes;
-                    }
-                    complete_call(&call, block as *mut AsyncBlock, hr, len);
-                });
+                if let Err(error) = spawn_pending_work(call, block, state, work, |worker| {
+                    std::thread::Builder::new().spawn(worker).map(drop)
+                }) {
+                    tracing::warn!(%error, "XAsync pending worker creation failed");
+                    return E_OUTOFMEMORY;
+                }
             }
             // SAFETY: the runtime checked the result buffer's size.
             OP_GET_RESULT => unsafe {
