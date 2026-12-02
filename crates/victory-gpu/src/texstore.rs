@@ -267,6 +267,40 @@ fn insert_index_bounded(
     index.insert(key, entry);
 }
 
+/// Write a blob to a process-unique temporary file before atomically publishing it.
+///
+/// A shared texture-store directory may be used by more than one emulator
+/// process. A single `.part` name per blob lets one process truncate or write
+/// another process's temporary file while the first is renaming it.
+fn write_blob_part(folder: &Path, blob: u128, bytes: &[u8]) -> Option<PathBuf> {
+    use std::io::ErrorKind;
+
+    static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let serial = NEXT_PART.fetch_add(1, Relaxed);
+        let path = folder.join(format!(
+            "{blob:032x}.{}.{}.part",
+            std::process::id(),
+            serial
+        ));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if file.write_all(bytes).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        return Some(path);
+    }
+}
+
 /// Publish keys only after their content-addressed blob is available.
 /// This keeps concurrent lookups from observing an index entry whose file
 /// is still being written by the background worker.
@@ -347,11 +381,9 @@ fn store() -> Option<&'static Store> {
                         };
                         let path = to.join(format!("{blob:032x}.lv"));
                         if !path.is_file() {
-                            let part = to.join(format!("{blob:032x}.part"));
-                            if std::fs::write(&part, &bytes[..]).is_err() {
-                                let _ = std::fs::remove_file(&part);
+                            let Some(part) = write_blob_part(&to, blob, &bytes) else {
                                 continue;
-                            }
+                            };
                             match std::fs::rename(&part, &path) {
                                 Ok(()) => {
                                     STATS[5].fetch_add(bytes.len() as u64, Relaxed);
@@ -587,6 +619,17 @@ mod tests {
         );
         assert_eq!(index.len(), 2);
         assert_eq!(index.get(&Key { shape, level: 3, digest: 3 }).unwrap().blob, 99);
+    }
+
+    #[test]
+    fn blob_part_files_are_unique_for_concurrent_writers() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = write_blob_part(folder.path(), 0x1234, b"same content").unwrap();
+        let second = write_blob_part(folder.path(), 0x1234, b"same content").unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"same content");
+        assert_eq!(std::fs::read(second).unwrap(), b"same content");
     }
 
     #[test]
