@@ -667,6 +667,53 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
+/// Forget delayed slot flips when their owning view heap is released. A heap
+/// can disappear while a submission is still waiting to flip its slots; no
+/// future texture_slots_flip call will visit that wrapper, so both registries
+/// must be cleared at heap destruction rather than retaining its address.
+fn forget_heap_pending(
+    heap: usize,
+    flips: &mut Vec<Flip>,
+    pending: &mut std::collections::HashSet<(usize, u32, u64)>,
+) {
+    flips.retain(|flip| flip.heap != heap);
+    pending.retain(|&(owner, _, _)| owner != heap);
+}
+
+fn release_heap_pending(heap: usize) {
+    let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    forget_heap_pending(heap, &mut flips, &mut pending);
+}
+
+#[cfg(test)]
+mod pending_heap_lifetime_tests {
+    use super::{Flip, forget_heap_pending};
+    use std::collections::HashSet;
+
+    fn flip(heap: usize, index: u32, key: u64) -> Flip {
+        Flip {
+            after: 10,
+            heap,
+            index,
+            handle: 0,
+            key,
+            late: None,
+            asked: 0,
+        }
+    }
+
+    #[test]
+    fn dropping_a_heap_removes_its_deferred_flips_and_pending_keys() {
+        let mut flips = vec![flip(1, 2, 3), flip(2, 4, 5), flip(1, 6, 7)];
+        let mut pending = HashSet::from([(1, 2, 3), (2, 4, 5), (1, 6, 7)]);
+        forget_heap_pending(1, &mut flips, &mut pending);
+        assert_eq!(flips.len(), 1);
+        assert_eq!(flips[0].heap, 2);
+        assert_eq!(pending, HashSet::from([(2, 4, 5)]));
+    }
+}
+
 /// Makes the slots whose new texture's upload has run
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
@@ -1972,7 +2019,9 @@ mod mirror_later_tests {
 
 impl Drop for HostHeap {
     fn drop(&mut self) {
-        crate::memory::forget_heap(self as *const Self as usize);
+        let address = self as *const Self as usize;
+        release_heap_pending(address);
+        crate::memory::forget_heap(address);
         if self.page_writes_kept.load(std::sync::atomic::Ordering::Acquire) {
             PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.page_write_id);
         }
