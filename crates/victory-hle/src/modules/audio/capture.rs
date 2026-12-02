@@ -209,6 +209,15 @@ mod tests {
     }
 
     #[test]
+    fn audio_capture_output_obeys_the_repository_asset_policy() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("capture.wav");
+        assert!(victory_core::ensure_outside_repo(&inside).is_err());
+
+        let outside = tempfile::tempdir().unwrap();
+        assert!(victory_core::ensure_outside_repo(&outside.path().join("capture.wav")).is_ok());
+    }
+
+    #[test]
     fn timestamp_conversion_handles_backward_and_large_qpc_values() {
         assert_eq!(frames_at(10_000_000, 0), 48_000);
         assert_eq!(frames_at(50, 100), 0);
@@ -220,6 +229,8 @@ mod tests {
 }
 
 fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Audio captures are title-derived data and must stay outside the source tree.
+    victory_core::ensure_outside_repo(path)?;
     // SAFETY: COM calls with parameters built here; buffers are used only
     // between `GetBuffer` and `ReleaseBuffer`.
     unsafe {
