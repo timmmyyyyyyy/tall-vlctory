@@ -307,6 +307,22 @@ fn is_fsr_4_1_2(name: &str) -> bool {
         .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Allocate the two arrays requested by the external SDK without aborting
+/// the process if its version count is corrupt or too large.
+fn version_query_buffers(count: u64) -> Result<(Vec<*const c_char>, Vec<u64>), String> {
+    let count = usize::try_from(count)
+        .map_err(|_| format!("the SDK's version count does not fit this process: {count}"))?;
+    let mut names = Vec::new();
+    names.try_reserve_exact(count)
+        .map_err(|error| format!("allocating {count} FidelityFX version names: {error}"))?;
+    names.resize(count, null());
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(count)
+        .map_err(|error| format!("allocating {count} FidelityFX version ids: {error}"))?;
+    ids.resize(count, 0);
+    Ok((names, ids))
+}
+
 /// The SDK supplies the version id to put in the context creation chain.
 fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
     let mut count = 0u64;
@@ -328,8 +344,7 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             "it offers no upscaler for the host GPU (code {code})"
         ));
     }
-    let mut names = vec![null::<c_char>(); count as usize];
-    let mut ids = vec![0u64; names.len()];
+    let (mut names, mut ids) = version_query_buffers(count)?;
     query.names = names.as_mut_ptr();
     query.ids = ids.as_mut_ptr();
     // SAFETY: as above, with room for `count` names.
@@ -340,6 +355,8 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
         ));
     }
     let mut offered = Vec::new();
+    offered.try_reserve_exact(names.len())
+        .map_err(|error| format!("allocating FidelityFX version results: {error}"))?;
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
@@ -861,6 +878,19 @@ mod tests {
             resolver.classify("amd_fidelityfx_loader_xbox.dll", &symbol),
             None
         );
+    }
+
+    #[test]
+    fn version_query_buffers_have_the_requested_lengths() {
+        let (names, ids) = version_query_buffers(3).unwrap();
+        assert_eq!(names.len(), 3);
+        assert!(names.iter().all(|name| name.is_null()));
+        assert_eq!(ids, [0; 3]);
+    }
+
+    #[test]
+    fn impossible_version_count_returns_an_error_instead_of_aborting() {
+        assert!(version_query_buffers(u64::MAX).is_err());
     }
 
     fn offered(names: &[&str]) -> Vec<(u64, String)> {
