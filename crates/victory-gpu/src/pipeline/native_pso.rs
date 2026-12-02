@@ -44,7 +44,7 @@ struct StageBlock {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct GraphicsDesc {
+pub(crate) struct GraphicsDesc {
     root_signature: This,
     state_a: Pair,
     state_b: Pair,
@@ -373,14 +373,6 @@ fn record_digests(records: &[u8]) -> Vec<[u8; 16]> {
     result
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlanFailure {
-    Malformed(&'static str),
-    Missing,
-    Ambiguous,
-    Unsupported(&'static str),
-}
-
 fn fixed_graphics_state(state: &FixedState) -> Result<Box<GraphicsState>, &'static str> {
     let mut graphics = Box::new(GraphicsState::default());
 
@@ -665,7 +657,9 @@ mod tests {
         records[4..8].copy_from_slice(&0x43u32.to_le_bytes());
         records[8..24].copy_from_slice(&digest);
         assert_eq!(record_digests(&records), vec![digest]);
-        records[5..9].copy_from_slice(&0x43u32.to_le_bytes());
-        assert_eq!(record_digests(&records), vec![digest]);
+        let mut misaligned = vec![0u8; 24];
+        misaligned[5..9].copy_from_slice(&0x43u32.to_le_bytes());
+        misaligned[9..24].copy_from_slice(&digest[..15]);
+        assert!(record_digests(&misaligned).is_empty());
     }
 }
