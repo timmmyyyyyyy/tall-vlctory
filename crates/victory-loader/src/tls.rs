@@ -88,10 +88,14 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     Ok(patched)
 }
 
-/// Size of the section span mapped into the image. PE images may have a
-/// zero or undersized VirtualSize while raw section bytes are still mapped.
+/// Size of the executable section span. Match the PE parser's interpretation:
+/// VirtualSize is authoritative when nonzero; zero uses the raw size fallback.
 fn mapped_section_len(virtual_size: u32, file_size: u32) -> usize {
-    virtual_size.max(file_size) as usize
+    if virtual_size == 0 {
+        file_size as usize
+    } else {
+        virtual_size as usize
+    }
 }
 
 #[cfg(test)]
@@ -99,9 +103,9 @@ mod mapped_section_len_tests {
     use super::mapped_section_len;
 
     #[test]
-    fn includes_raw_bytes_when_virtual_size_is_zero_or_smaller() {
+    fn falls_back_to_raw_size_only_when_virtual_size_is_zero() {
         assert_eq!(mapped_section_len(0, 4096), 4096);
-        assert_eq!(mapped_section_len(1024, 4096), 4096);
+        assert_eq!(mapped_section_len(1024, 4096), 1024);
     }
 
     #[test]
