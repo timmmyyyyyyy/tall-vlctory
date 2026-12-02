@@ -1,8 +1,8 @@
 //! Xbox native graphics PSO deserialization (device slot 0x1c8).
 //!
 //! The description layout, state-B decoder, 0x43/HASH relationship, and
-//! seven-stage planner are adapted from Rain156/leonida-contrib commit
-//! 817b4be0b9dbea4045a0a07470bd01f109fe3d67 (ProjectLeonida/mandy PR #1592),
+//! seven-stage planning rules are adapted from ProjectLeonida/mandy PR #1592
+//! at immutable source commit 817b4be0b9dbea4045a0a07470bd01f109fe3d67.
 //! GPL-3.0-or-later. The upstream implementation was C++; this is a Rust
 //! port into VIctory's existing shader and host-pipeline path.
 //!
@@ -27,6 +27,7 @@ const MAX_PAIR_BYTES: usize = 16 << 20;
 const MAX_INDEX_BYTES: usize = 64 << 20;
 const MAX_CONTAINER_BYTES: u64 = 64 << 20;
 const NATIVE_HASHES_HEADER: &str = "# native_pso_hashes 1";
+const NATIVE_CODES_HEADER: &str = "# native_codes 1";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -223,6 +224,7 @@ struct NativeIndex {
     base_dir: PathBuf,
     workspace: PathBuf,
     entries: HashMap<[u8; 16], ShaderRef>,
+    codes: HashMap<[u8; 32], [u8; 16]>,
 }
 
 impl NativeIndex {
@@ -247,12 +249,23 @@ impl NativeIndex {
         let text = std::fs::read_to_string(&index_file)
             .map_err(|e| format!("cannot read native_hashes.txt: {e}"))?;
         let entries = parse_hash_map(&text)?;
+        let codes = match std::fs::read_to_string(base_dir.join("native_codes.txt")) {
+            Ok(text) => parse_code_map(&text, &entries)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => return Err(format!("cannot read native_codes.txt: {error}")),
+        };
         Ok(Self {
             index_file,
             base_dir,
             workspace,
             entries,
+            codes,
         })
+    }
+
+    fn digest_for_code(&self, code: &[u8]) -> Option<[u8; 16]> {
+        let hash = *blake3::hash(code).as_bytes();
+        self.codes.get(&hash).copied()
     }
 
     fn source(&self, digest: &[u8; 16]) -> Result<(String, Vec<u8>), String> {
@@ -333,6 +346,54 @@ fn parse_hash_map(text: &str) -> Result<HashMap<[u8; 16], ShaderRef>, String> {
         }
     }
     Ok(map)
+}
+
+fn parse_code_map(
+    text: &str,
+    entries: &HashMap<[u8; 16], ShaderRef>,
+) -> Result<HashMap<[u8; 32], [u8; 16]>, String> {
+    let mut lines = text.lines();
+    if lines.next().is_none_or(|line| line.trim_end_matches('\r') != NATIVE_CODES_HEADER) {
+        return Err("native_codes.txt has an unknown or missing header".into());
+    }
+    let mut map = HashMap::new();
+    for (line_index, line) in lines.enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((code_text, digest_text)) = line.split_once('\t') else {
+            return Err(format!("native_codes.txt line {} must contain two fields", line_index + 2));
+        };
+        let Some(code_hash) = parse_digest32(code_text) else {
+            return Err(format!("native_codes.txt line {} has an invalid 32-byte code hash", line_index + 2));
+        };
+        let Some(digest) = parse_digest(digest_text) else {
+            return Err(format!("native_codes.txt line {} has an invalid 16-byte HASH digest", line_index + 2));
+        };
+        if !entries.contains_key(&digest) {
+            return Err(format!("native_codes.txt line {} names a digest absent from native_hashes.txt", line_index + 2));
+        }
+        if let Some(previous) = map.insert(code_hash, digest) {
+            if previous != digest {
+                return Err(format!("native_codes.txt line {} conflicts with an earlier code hash", line_index + 2));
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn parse_digest32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut result = [0u8; 32];
+    for (i, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+        let high = (chunk[0] as char).to_digit(16)? as u8;
+        let low = (chunk[1] as char).to_digit(16)? as u8;
+        result[i] = (high << 4) | low;
+    }
+    Some(result)
 }
 
 fn parse_digest(text: &str) -> Option<[u8; 16]> {
@@ -532,11 +593,38 @@ pub(crate) extern "system" fn deserialize_graphics_x(
             }
             found = Some(digest);
         }
-        let Some(digest) = found else {
+
+        // Prefer the HASH identity, exactly as Mandy does. When that identity
+        // is absent from the catalog, fall back to an exact native-code match
+        // from the same carved DXBC corpus. This retains the source container's
+        // DXIL metadata and I/O signatures; raw Xbox machine code is never
+        // handed to the host D3D12 compiler.
+        let mut resolved_by_code = false;
+        let digest = if let Some(digest) = found {
+            digest
+        } else if code_state == PairState::Present {
+            let code = match copy_title_bytes(block.code.data, block.code.size as usize) {
+                Ok(bytes) => bytes,
+                Err(reason) => {
+                    tracing::warn!(block = block_index, reason, "slot 0x1c8 native code pair is unreadable");
+                    return E_INVALIDARG;
+                }
+            };
+            match index.digest_for_code(&code) {
+                Some(digest) => {
+                    resolved_by_code = true;
+                    digest
+                }
+                None => {
+                    tracing::debug!(block = block_index, "slot 0x1c8 stage has no matching HASH or native-code identity");
+                    return E_NOTIMPL;
+                }
+            }
+        } else {
             tracing::debug!(block = block_index, "slot 0x1c8 stage has no matching source HASH record");
             return E_NOTIMPL;
         };
-        let reference = index.entries.get(&digest).expect("catalog match was found");
+        let reference = index.entries.get(&digest).expect("resolved digest is in the catalog");
         let host_stage = match reference.stage.as_str() {
             "vs" => "vertex",
             "ps" => "pixel",
@@ -564,6 +652,9 @@ pub(crate) extern "system" fn deserialize_graphics_x(
         if verified_stage != reference.stage {
             tracing::warn!(block = block_index, "slot 0x1c8 source stage changed while loading the catalog");
             return E_INVALIDARG;
+        }
+        if resolved_by_code {
+            tracing::debug!(block = block_index, stage = reference.stage, "resolved native graphics stage by exact machine-code hash");
         }
         shaders.push(shader(host_stage, &bytes));
     }
