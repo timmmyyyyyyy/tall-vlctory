@@ -3245,6 +3245,23 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// Native DXR acceleration structure registered for a title GPU virtual address.
+/// This is the resolver used by shader binding; it deliberately does not
+/// reinterpret the opaque host acceleration-structure resource as title memory.
+#[cfg(windows)]
+pub fn native_acceleration_structure(
+    console_gpuva: u64,
+) -> Option<std::sync::Arc<crate::raytracing::NativeAs>> {
+    crate::raytracing::lookup(console_gpuva)
+}
+
+/// Record a console acceleration-structure destination before its native
+/// replacement has been built.
+#[cfg(windows)]
+pub fn note_native_acceleration_structure(console_gpuva: u64) {
+    crate::raytracing::NATIVE_AS.note_destination(console_gpuva);
+}
+
 /// Whether `this` is a valid title resource created by this runtime.
 #[cfg(windows)]
 pub(crate) fn is_resource(this: This) -> bool {
