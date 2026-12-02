@@ -140,7 +140,7 @@ impl ThunkBlock {
 
     /// Makes the block read+execute. The block is intentionally leaked:
     /// title code may hold these addresses for the life of the process.
-    pub(crate) fn seal(self) -> Result<()> {
+    pub(crate) fn seal(mut self) -> Result<()> {
         let mut old = 0;
         // SAFETY: `base..base+len` is the allocation made in `new`.
         let ok = unsafe { VirtualProtect(self.base as _, self.len, PAGE_EXECUTE_READ, &mut old) };
