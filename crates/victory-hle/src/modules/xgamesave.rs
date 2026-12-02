@@ -25,9 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
-use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
-};
+use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put};
+#[cfg(test)]
+use super::xgameruntime::text;
 use super::{storage, xuser};
 use crate::runtime;
 
@@ -1035,7 +1035,9 @@ extern "system" fn initialize_async(
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
+        fallible_text(config).and_then(|config| {
+            Provider::open(&saves, config.as_deref()).map(|provider| xasync::bytes(give(provider)))
+        })
     };
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
@@ -1070,10 +1072,14 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
+    let hr = match get(provider) {
+        Some(provider) => match fallible_text(name) {
+            Ok(Some(name)) if valid_container(&name) => delete(&provider.root, &name),
+            Ok(Some(_)) => INVALID_CONTAINER_NAME,
+            Ok(None) => E_INVALIDARG,
+            Err(error) => error,
+        },
+        None => E_INVALIDARG,
     };
     xasync::finished(block, (&raw const DELETE).cast(), hr)
 }
@@ -1091,8 +1097,16 @@ extern "system" fn container_info(
     context: *mut c_void,
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
-    let (Some(p), Some(name), Some(callback)) = (get(provider), text(name), callback) else {
+    let Some(p) = get(provider) else {
         return E_INVALIDARG;
+    };
+    let Some(callback) = callback else {
+        return E_INVALIDARG;
+    };
+    let name = match fallible_text(name) {
+        Ok(Some(name)) => name,
+        Ok(None) => return E_INVALIDARG,
+        Err(error) => return error,
     };
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
@@ -1125,8 +1139,13 @@ extern "system" fn create_container(
     name: *const c_char,
     out: *mut *mut Container,
 ) -> HRESULT {
-    let (Some(p), Some(name)) = (get(provider), text(name)) else {
+    let Some(p) = get(provider) else {
         return E_INVALIDARG;
+    };
+    let name = match fallible_text(name) {
+        Ok(Some(name)) => name,
+        Ok(None) => return E_INVALIDARG,
+        Err(error) => return error,
     };
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
@@ -1147,7 +1166,11 @@ extern "system" fn enumerate_blobs(
     let (Some(c), Some(callback)) = (get(container), callback) else {
         return E_INVALIDARG;
     };
-    let prefix = text(prefix).unwrap_or_default();
+    let prefix = match fallible_text(prefix) {
+        Ok(Some(prefix)) => prefix,
+        Ok(None) => String::new(),
+        Err(error) => return error,
+    };
     let blobs = {
         let _saves = saves_lock();
         let version = match current_named(&c.dir, &c.name) {
@@ -1265,12 +1288,16 @@ extern "system" fn create_update(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
+    let display = match fallible_text(display) {
+        Ok(display) => display,
+        Err(error) => return error,
+    };
     put(
         out,
         give(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
-            display: text(display),
+            display,
             changes: Vec::new(),
         }),
     )
@@ -1287,8 +1314,13 @@ extern "system" fn write_blob(
     size: usize,
 ) -> HRESULT {
     // SAFETY: a handle we gave out; the title does not use it concurrently.
-    let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
+    let Some(update) = (unsafe { update.as_mut() }) else {
         return E_INVALIDARG;
+    };
+    let name = match fallible_text(name) {
+        Ok(Some(name)) => name,
+        Ok(None) => return E_INVALIDARG,
+        Err(error) => return error,
     };
     if name.is_empty() || (data.is_null() && size > 0) {
         return E_INVALIDARG;
@@ -1331,11 +1363,15 @@ fn copy_blob_data(data: *const u8, size: usize) -> Result<Vec<u8>, HRESULT> {
 
 extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
-    match (unsafe { update.as_mut() }, text(name)) {
-        (Some(update), Some(name)) if !name.is_empty() => {
+    let Some(update) = (unsafe { update.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    match fallible_text(name) {
+        Ok(Some(name)) if !name.is_empty() => {
             set_change(update, name, None).map_or_else(|error| error, |_| S_OK)
         }
-        _ => E_INVALIDARG,
+        Ok(_) => E_INVALIDARG,
+        Err(error) => error,
     }
 }
 
