@@ -1456,6 +1456,13 @@ fn bc6(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn history_ring_is_initialized_and_bounded() {
+        let values = history(7u32).unwrap();
+        assert_eq!(values.len(), HISTORY);
+        assert!(values.iter().all(|&value| value == 7));
+    }
+
+    #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
     }
