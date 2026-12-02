@@ -108,6 +108,11 @@ struct CarveStats {
     non_dxbc: usize,
     container_parse_rejected: usize,
     invalid_hash: usize,
+    missing_hash: usize,
+    missing_shader_part: usize,
+    unsupported_stage: usize,
+    hash_conflicts: usize,
+    container_parse_examples: Vec<String>,
     containers: usize,
     native_programs: usize,
     pipeline_programs: usize,
@@ -650,13 +655,17 @@ fn add_container(
 ) -> Result<()> {
     let container = match Container::parse(bytes) {
         Ok(container) => container,
-        Err(_) => {
+        Err(error) => {
             stats.rejected += 1;
             stats.container_parse_rejected += 1;
+            if stats.container_parse_examples.len() < 3 {
+                stats.container_parse_examples.push(error.to_string());
+            }
             return Ok(());
         }
     };
     let Some(hash_part) = container.part(FourCC::HASH) else {
+        stats.missing_hash += 1;
         return Ok(());
     };
     if hash_part.data.len() < 20 {
@@ -674,6 +683,7 @@ fn add_container(
     } else if let Some(accc) = accc_part {
         (accc, None)
     } else {
+        stats.missing_shader_part += 1;
         return Ok(());
     };
     let programs = native_programs(part.data).unwrap_or_default();
@@ -682,6 +692,7 @@ fn add_container(
         .or_else(|| (program_stages.len() == 1).then(|| *program_stages.iter().next().expect("one stage")))
         .or_else(|| (programs.len() == 1).then(|| stage_name(programs[0].stage)));
     let Some(stage) = stage else {
+        stats.unsupported_stage += 1;
         return Ok(());
     };
     let container_hash = *blake3::hash(bytes).as_bytes();
@@ -696,6 +707,7 @@ fn add_container(
             entries.remove(&digest);
             ambiguous_hashes.insert(digest);
             stats.rejected += 1;
+            stats.hash_conflicts += 1;
             return Ok(());
         }
     } else {
@@ -887,7 +899,12 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
             inflate_rejected = total.inflate_rejected,
             non_dxbc = total.non_dxbc,
             container_parse_rejected = total.container_parse_rejected,
+            parse_examples = ?total.container_parse_examples,
             invalid_hash = total.invalid_hash,
+            missing_hash = total.missing_hash,
+            missing_shader_part = total.missing_shader_part,
+            unsupported_stage = total.unsupported_stage,
+            hash_conflicts = total.hash_conflicts,
             "shaders.rpf yielded no indexed DXBC source containers; raw FSPX graphics code still requires a matching source-container index in this runtime path"
         );
         return Ok(None);
@@ -900,6 +917,10 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
         code_hashes = code_map.len(),
         fspx_gfx_programs = total.pipeline_programs,
         fspx_gfx_code_hashes = total.pipeline_code_hashes,
+        missing_hash = total.missing_hash,
+        missing_shader_part = total.missing_shader_part,
+        unsupported_stage = total.unsupported_stage,
+        hash_conflicts = total.hash_conflicts,
         ambiguous_hashes = ambiguous_hashes.len(),
         ambiguous_code_hashes = ambiguous_codes.len(),
         "native graphics shader catalog ready"
