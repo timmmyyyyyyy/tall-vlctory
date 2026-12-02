@@ -350,9 +350,9 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
     }
     let reported = count as usize;
     let mut offered = Vec::new();
-    offered
-        .try_reserve_exact(reported)
-        .map_err(|error| format!("could not allocate {reported} upscaler provider entries: {error}"))?;
+    offered.try_reserve_exact(reported).map_err(|error| {
+        format!("could not allocate {reported} upscaler provider entries: {error}")
+    })?;
     for (id, name) in ids.into_iter().zip(names).take(reported) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
@@ -372,14 +372,15 @@ fn version_buffers(count: u64) -> Result<(Vec<*const c_char>, Vec<u64>), String>
         .map_err(|_| "the SDK's upscaler version count is too large".to_owned())?;
 
     let mut names = Vec::new();
-    names
-        .try_reserve_exact(capacity)
-        .map_err(|error| format!("could not allocate {capacity} upscaler version names: {error}"))?;
+    names.try_reserve_exact(capacity).map_err(|error| {
+        format!("could not allocate {capacity} upscaler version names: {error}")
+    })?;
     names.resize(capacity, null());
 
     let mut ids = Vec::new();
-    ids.try_reserve_exact(capacity)
-        .map_err(|error| format!("could not allocate {capacity} upscaler version ids: {error}"))?;
+    ids.try_reserve_exact(capacity).map_err(|error| {
+        format!("could not allocate {capacity} upscaler version ids: {error}")
+    })?;
     ids.resize(capacity, 0);
 
     Ok((names, ids))
