@@ -388,16 +388,10 @@ fn add_container(
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
-        if file.is_file() {
-            let existing = fs::read(&file)?;
-            if existing != bytes {
-                ambiguous_hashes.insert(digest);
-                stats.rejected += 1;
-                return Ok(());
-            }
-        } else {
-            write_atomic(&file, bytes)?;
-        }
+        // The source archive may have changed since the previous cache
+        // generation. Replace stale content for this digest; conflicting
+        // records in the current scan are detected by the in-memory map.
+        write_atomic(&file, bytes)?;
         entries.insert(
             digest,
             CatalogEntry {
