@@ -985,16 +985,32 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Upper bound on temporary heap storage a request can hold while it
+/// runs. File-backed compressed reads keep their source buffer; zlib followed
+/// by BCPack also keeps the intermediate output; page destinations may need
+/// a full destination staging buffer when their physical pages are not one
+/// writable window. Raw page reads use that same source-sized staging buffer
+/// directly, including for memory sources.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
+    let options = request.options;
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let mut bytes = 0u64;
+
+    if compressed && options & MEMORY_SOURCE == 0 {
+        bytes += u64::from(request.source_size);
     }
+    if options & (ZLIB | BCPACK) == (ZLIB | BCPACK) {
+        bytes += u64::from(request.intermediate_size);
+    }
+    if options & PAGE_DESTINATION != 0 {
+        let staging = if compressed {
+            request.destination_size
+        } else {
+            request.source_size
+        };
+        bytes += u64::from(staging);
+    }
+    bytes
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -2370,6 +2386,40 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    #[test]
+    fn staging_accounts_for_every_simultaneous_temporary_buffer() {
+        let mut request = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        request.source_size = 17;
+        request.intermediate_size = 23;
+        request.destination_size = 31;
+
+        assert_eq!(staging_bytes(&request), 0, "raw address reads write in place");
+
+        request.options = PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 17, "raw page writes use one source-sized staging buffer");
+
+        request.options = MEMORY_SOURCE | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 17, "raw memory-to-page writes still need page staging");
+
+        request.options = ZLIB;
+        assert_eq!(staging_bytes(&request), 17, "compressed file source");
+
+        request.options = MEMORY_SOURCE | ZLIB;
+        assert_eq!(staging_bytes(&request), 0, "compressed memory source is borrowed");
+
+        request.options = ZLIB | BCPACK;
+        assert_eq!(staging_bytes(&request), 40, "file source plus zlib intermediate");
+
+        request.options = MEMORY_SOURCE | ZLIB | BCPACK;
+        assert_eq!(staging_bytes(&request), 23, "memory source plus zlib intermediate");
+
+        request.options = ZLIB | BCPACK | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 71, "file source, intermediate, and page output");
+
+        request.options = MEMORY_SOURCE | ZLIB | BCPACK | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 54, "intermediate plus page output, no source copy");
     }
 
     #[test]
