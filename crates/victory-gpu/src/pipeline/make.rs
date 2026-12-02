@@ -247,7 +247,7 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
                 let mut listed = String::new();
                 std::io::Read::read_to_string(&mut reader, &mut listed).ok()?;
                 if size > MAX_BAD_LIST_BYTES || reader.limit() == 0 {
-                    let complete = listed.rfind('\\n').map_or(0, |at| at + 1);
+                    let complete = listed.rfind('\n').map_or(0, |at| at + 1);
                     listed.truncate(complete);
                 }
                 Some(listed)
