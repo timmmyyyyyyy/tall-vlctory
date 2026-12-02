@@ -267,6 +267,24 @@ fn insert_index_bounded(
     index.insert(key, entry);
 }
 
+/// Publish keys only after their content-addressed blob is available.
+/// This keeps concurrent lookups from observing an index entry whose file
+/// is still being written by the background worker.
+fn publish_entries_if_blob_exists(
+    index: &Mutex<HashMap<Key, Entry>>,
+    blob_path: &Path,
+    entries: &[(Key, Entry)],
+) -> bool {
+    if !blob_path.is_file() {
+        return false;
+    }
+    let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, entry) in entries {
+        insert_index_bounded(&mut index, *key, *entry, INDEX_MAX_ENTRIES);
+    }
+    true
+}
+
 fn load_index(folder: &Path) -> HashMap<Key, Entry> {
     let Ok(file) = std::fs::File::open(folder.join("index.txt")) else {
         return HashMap::new();
@@ -328,12 +346,34 @@ fn store() -> Option<&'static Store> {
                             continue;
                         };
                         let path = to.join(format!("{blob:032x}.lv"));
-                        if !path.exists() {
+                        if !path.is_file() {
                             let part = to.join(format!("{blob:032x}.part"));
-                            if std::fs::write(&part, &bytes[..]).is_err() || std::fs::rename(&part, &path).is_err() {
+                            if std::fs::write(&part, &bytes[..]).is_err() {
+                                let _ = std::fs::remove_file(&part);
                                 continue;
                             }
-                            STATS[5].fetch_add(bytes.len() as u64, Relaxed);
+                            match std::fs::rename(&part, &path) {
+                                Ok(()) => {
+                                    STATS[5].fetch_add(bytes.len() as u64, Relaxed);
+                                }
+                                // Another process using this store may have
+                                // published the same content-addressed blob.
+                                Err(_) if path.is_file() => {
+                                    let _ = std::fs::remove_file(&part);
+                                }
+                                Err(_) => {
+                                    let _ = std::fs::remove_file(&part);
+                                    continue;
+                                }
+                            }
+                        }
+                        // Do not make a cache key visible to find() until its
+                        // blob is on disk. Otherwise a concurrent lookup can
+                        // observe the key, miss the not-yet-published file (or
+                        // an over-budget in-memory copy), and lose the only
+                        // opportunity to prefill this texture.
+                        if !publish_entries_if_blob_exists(&store.index, &path, &keys) {
+                            continue;
                         }
                         let text: String = keys.iter().map(|(k, e)| line_of(k, e) + "\n").collect();
                         let _ = index.write_all(text.as_bytes());
@@ -471,12 +511,8 @@ fn kept(
     }
     let bytes = Arc::new(levels);
     let entries: Vec<(Key, Entry)> = made.into_iter().map(|k| (k, Entry { blob, levels: k.level })).collect();
-    {
-        let mut index = store.index.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, e) in &entries {
-            insert_index_bounded(&mut index, *k, *e, INDEX_MAX_ENTRIES);
-        }
-    }
+    // Keep the bytes available to this process, but defer publishing the
+    // keys until the worker has committed the blob file.
     cache_blob(&store.kept, &store.kept_bytes, blob, bytes.clone(), KEPT);
     STATS[1].fetch_add(1, Relaxed);
     Some((blob, bytes, entries, _budget))
@@ -551,6 +587,24 @@ mod tests {
         );
         assert_eq!(index.len(), 2);
         assert_eq!(index.get(&Key { shape, level: 3, digest: 3 }).unwrap().blob, 99);
+    }
+
+    #[test]
+    fn cache_keys_are_not_published_before_their_blob_file_exists() {
+        let folder = tempfile::tempdir().unwrap();
+        let blob_path = folder.path().join("blob.lv");
+        let index = Mutex::new(HashMap::new());
+        let shape = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
+        let key = Key { shape, level: 2, digest: 0x1234 };
+        let entry = Entry { blob: 0x5678, levels: 2 };
+        let entries = [(key, entry)];
+
+        assert!(!publish_entries_if_blob_exists(&index, &blob_path, &entries));
+        assert!(index.lock().unwrap().is_empty());
+
+        std::fs::write(&blob_path, b"complete blob").unwrap();
+        assert!(publish_entries_if_blob_exists(&index, &blob_path, &entries));
+        assert_eq!(index.lock().unwrap().get(&key).map(|entry| entry.blob), Some(entry.blob));
     }
 
     #[test]
