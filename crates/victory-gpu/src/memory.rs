@@ -109,16 +109,23 @@ const FAULTS: usize = 128;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
-/// Takes at most `limit` queued fault pages, preserving the remainder.
-fn take_fault_batch(pending: &mut VecDeque<u64>, limit: usize) -> Vec<u64> {
-    let mut batch = Vec::with_capacity(limit.min(pending.len()));
-    while batch.len() < limit {
+/// Takes at most `limit` queued fault pages without allocating. Faults are
+/// processed while memory may already be under pressure, so use a fixed-size
+/// stack batch and preserve every page that does not fit in this frame.
+fn take_fault_batch(
+    pending: &mut VecDeque<u64>,
+    limit: usize,
+) -> ([u64; FAULTS], usize) {
+    let mut batch = [0; FAULTS];
+    let mut count = 0;
+    while count < limit.min(FAULTS) {
         let Some(page) = pending.pop_front() else {
             break;
         };
-        batch.push(page);
+        batch[count] = page;
+        count += 1;
     }
-    batch
+    (batch, count)
 }
 
 /// What a draw or dispatch does with title memory by address.
@@ -758,9 +765,9 @@ impl Memory {
             unsafe { self.faults.1.add(slot).write_volatile(0) };
         }
 
-        let batch = take_fault_batch(&mut self.pending_faults, FAULTS);
+        let (batch, batch_len) = take_fault_batch(&mut self.pending_faults, FAULTS);
         let mut made = 0;
-        for page in batch {
+        for page in batch.into_iter().take(batch_len) {
             self.pending.remove(&page);
             if self.copy_of(page).is_some() {
                 continue;
@@ -1433,14 +1440,26 @@ mod tests {
     }
 
     #[test]
-    fn fault_batch_limit_preserves_unprocessed_pages() {
+    fn fault_batch_limit_preserves_unprocessed_pages_without_allocating() {
         let mut pending: VecDeque<u64> = (1..=FAULTS as u64 + 3).collect();
-        let first = take_fault_batch(&mut pending, FAULTS);
-        assert_eq!(first, (1..=FAULTS as u64).collect::<Vec<_>>());
+        let (first, first_len) = take_fault_batch(&mut pending, FAULTS);
+        assert_eq!(first_len, FAULTS);
+        assert_eq!(&first[..first_len], (1..=FAULTS as u64).collect::<Vec<_>>());
         assert_eq!(pending.iter().copied().collect::<Vec<_>>(), vec![129, 130, 131]);
-        let second = take_fault_batch(&mut pending, FAULTS);
-        assert_eq!(second, vec![129, 130, 131]);
+
+        let (second, second_len) = take_fault_batch(&mut pending, FAULTS);
+        assert_eq!(&second[..second_len], &[129, 130, 131]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn fault_batch_never_exceeds_its_fixed_stack_capacity() {
+        let mut pending: VecDeque<u64> = (1..=FAULTS as u64 + 1).collect();
+        let (batch, count) = take_fault_batch(&mut pending, usize::MAX);
+        assert_eq!(count, FAULTS);
+        assert_eq!(pending.front(), Some(&(FAULTS as u64 + 1)));
+        assert_eq!(batch[0], 1);
+        assert_eq!(batch[count - 1], FAULTS as u64);
     }
 }
 
