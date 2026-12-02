@@ -426,6 +426,22 @@ fn checked_raw_array_bytes<T>(count: usize) -> Option<usize> {
     (bytes <= isize::MAX as usize).then_some(bytes)
 }
 
+/// Takes a stable copy of the title's page-number array before mapping locks
+/// are acquired. Allocation failure is reported to the caller instead of
+/// allowing Vec's infallible allocation path to abort the process.
+fn copy_page_numbers(pages: *const usize, count: usize) -> Option<Option<Vec<usize>>> {
+    if pages.is_null() {
+        return Some(None);
+    }
+    checked_raw_array_bytes::<usize>(count)?;
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(count).ok()?;
+    // SAFETY: the checked byte length satisfies slice size requirements;
+    // the title owns the source array and it is read before mapping locks.
+    copy.extend_from_slice(unsafe { std::slice::from_raw_parts(pages, count) });
+    Some(Some(copy))
+}
+
 /// Byte length of a physical-page mapping, rejecting multiplication or
 /// exclusive-end overflow before the range is used by the mapping code.
 fn physical_mapping_len(base: usize, pages: usize) -> Option<usize> {
@@ -1328,14 +1344,13 @@ pub extern "system" fn XMemMapPhysicalPages(
         tracing::warn!(address = format_args!("{base:#x}"), n, "XMemMapPhysicalPages range overflows or is not 64 KiB aligned");
         return std::ptr::null_mut();
     };
-    if !pages.is_null() && checked_raw_array_bytes::<usize>(n).is_none() {
-        tracing::warn!(n, "XMemMapPhysicalPages page array is too large");
+    // Take a stable copy before any mapping lock: a fault in title memory
+    // may wait for the mapping call that holds those locks. Do not use
+    // slice::to_vec here: an allocation failure must be returned, not abort.
+    let Some(pages) = copy_page_numbers(pages, n) else {
+        tracing::warn!(n, "XMemMapPhysicalPages could not copy its page-number array");
         return std::ptr::null_mut();
-    }
-    // Read before any lock is taken: a fault in title memory may wait for
-    // the mapping call that holds them.
-    // SAFETY: the title passes n page numbers, or null.
-    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    };
     if port_on()
         && let Some(pages) = &pages
     {
@@ -1352,7 +1367,17 @@ pub extern "system" fn XMemMapPhysicalPages(
             }
             return std::ptr::null_mut();
         }
-        Some(pages.iter().map(|page| table.pages[page].clone()).collect::<Vec<_>>())
+        let mut slices = Vec::new();
+        if slices.try_reserve_exact(pages.len()).is_err() {
+            tracing::warn!(n, "XMemMapPhysicalPages could not retain its physical-page references");
+            return std::ptr::null_mut();
+        }
+        for page in pages {
+            // The preflight and table guard keep each entry present while
+            // its section reference is cloned.
+            slices.push(table.pages[page].clone());
+        }
+        Some(slices)
     } else {
         None
     };
@@ -3118,6 +3143,17 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
+    #[test]
+    fn page_number_snapshots_are_optional_stable_copies() {
+        let source = [0x10_0000usize, 0x20_0000];
+        assert_eq!(
+            copy_page_numbers(source.as_ptr(), source.len()),
+            Some(Some(source.to_vec()))
+        );
+        assert_eq!(copy_page_numbers(std::ptr::null(), source.len()), Some(None));
+        assert!(copy_page_numbers(source.as_ptr(), usize::MAX).is_none());
+    }
+
     #[test]
     fn raw_physical_page_arrays_must_fit_slice_addressing_rules() {
         assert_eq!(checked_raw_array_bytes::<usize>(0), Some(0));
