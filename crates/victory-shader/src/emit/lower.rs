@@ -4066,9 +4066,15 @@ impl<'a> Lower<'a> {
         } else {
             return None;
         };
-        let wide = name.ends_with("_b64");
-        let op = name.strip_prefix("s_")?
-            .strip_suffix(if wide { "_b64" } else { "_b32" })?;
+        let suffix = if name.ends_with("_b64") {
+            "_b64"
+        } else if name.ends_with("_i64") {
+            "_i64"
+        } else {
+            "_b32"
+        };
+        let wide = suffix != "_b32";
+        let op = name.strip_prefix("s_")?.strip_suffix(suffix)?;
 
         // A dword of a scalar source. For a 64-bit operation each source
         // is a pair of SGPRs; inline constants are sign-extended exactly
@@ -4103,7 +4109,7 @@ impl<'a> Lower<'a> {
         let not = |l: &mut Self, a: V| l.s.m.bin(c, Bin::Xor, a, ones);
 
         if matches!(op, "cselect" | "cmov") {
-            let scc = self.get(inst.read(Reg::Scc)?)?;
+            let scc = self.get(inst.read(Reg::Scc)?).ok()?;
             let Val::Bit(cond) = scc else { return None };
             let set = source(self, src.first()?, part)?;
             let clear = if op == "cmov" {
