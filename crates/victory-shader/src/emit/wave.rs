@@ -757,17 +757,108 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
     if name.starts_with("s_cmp_") || name.starts_with("s_cmpk_") {
         return scalar_compare(inst, uni);
     }
-    if name == "s_bcnt1_i32_b32" || name == "s_bcnt1_i32_b64" {
-        return match scalar_result(inst, 0, uni) {
-            Sym::K(n) => Sym::K(u32::from(n != 0)),
-            _ => Sym::Unknown,
-        };
-    }
-    if name == "s_ff1_i32_b32" || name == "s_ff1_i32_b64" {
-        return match scalar_result(inst, 0, uni) {
-            Sym::K(n) => Sym::K(u32::from(n != u32::MAX)),
-            _ => Sym::Unknown,
-        };
+
+    // The ISA reference used by Mandy's control-flow model: SOP2 logic sets
+    // SCC when the result is nonzero; unsigned add/sub set carry/borrow;
+    // signed add/sub set signed overflow. Do not conflate these with a
+    // generic "result != 0" test.
+    match name {
+        "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
+        | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
+            return match scalar_result(inst, 0, uni) {
+                Sym::K(v) => Sym::K(u32::from(v != 0)),
+                _ => Sym::Unknown,
+            };
+        }
+        "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64" | "s_orn2_b64"
+        | "s_nand_b64" | "s_nor_b64" | "s_xnor_b64" => {
+            return match (
+                scalar_result(inst, 0, uni),
+                scalar_result(inst, 1, uni),
+            ) {
+                (Sym::K(lo), Sym::K(hi)) => Sym::K(u32::from((lo | hi) != 0)),
+                _ => Sym::Unknown,
+            };
+        }
+        "s_bcnt1_i32_b32" => {
+            return match scalar_result(inst, 0, uni) {
+                Sym::K(v) => Sym::K(u32::from(v != 0)),
+                _ => Sym::Unknown,
+            };
+        }
+        "s_bcnt1_i32_b64" => {
+            return match scalar_result(inst, 0, uni) {
+                Sym::K(v) => Sym::K(u32::from(v != 0)),
+                _ => Sym::Unknown,
+            };
+        }
+        "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32" => {
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return Sym::Unknown;
+            };
+            let (Some(a), Some(b)) = (src.first(), src.get(1)) else {
+                return Sym::Unknown;
+            };
+            let (Sym::K(a), Sym::K(b)) = (
+                scalar_operand(inst, a, 0, false, uni),
+                scalar_operand(inst, b, 0, false, uni),
+            ) else {
+                return Sym::Unknown;
+            };
+            let result = match name {
+                "s_add_u32" => {
+                    let sum = u64::from(a) + u64::from(b);
+                    Some(sum > u64::from(u32::MAX))
+                }
+                "s_sub_u32" => Some(a < b),
+                "s_add_i32" => {
+                    let r = a.wrapping_add(b);
+                    Some(((a ^ r) & (b ^ r) & 0x8000_0000) != 0)
+                }
+                "s_sub_i32" => {
+                    let r = a.wrapping_sub(b);
+                    Some(((a ^ b) & (a ^ r) & 0x8000_0000) != 0)
+                }
+                _ => None,
+            };
+            return result.map_or(Sym::Unknown, |v| Sym::K(u32::from(v)));
+        }
+        "s_addk_i32" => {
+            let Fields::Sop { src, imm, .. } = &inst.fields else {
+                return Sym::Unknown;
+            };
+            let (Some(source), Some(imm)) = (src.first(), *imm) else {
+                return Sym::Unknown;
+            };
+            let Sym::K(a) = scalar_operand(inst, source, 0, false, uni) else {
+                return Sym::Unknown;
+            };
+            let b = i32::from(imm as i16) as u32;
+            let r = a.wrapping_add(b);
+            return Sym::K(u32::from(((a ^ r) & (b ^ r) & 0x8000_0000) != 0));
+        }
+        "s_addc_u32" | "s_subb_u32" => {
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return Sym::Unknown;
+            };
+            let (Some(a), Some(b), Some(scc)) = (src.first(), src.get(1), inst.read(Reg::Scc)) else {
+                return Sym::Unknown;
+            };
+            let (Sym::K(a), Sym::K(b), Sym::K(carry)) = (
+                scalar_operand(inst, a, 0, false, uni),
+                scalar_operand(inst, b, 0, false, uni),
+                uni.get(&scc).copied().unwrap_or(Sym::Unknown),
+            ) else {
+                return Sym::Unknown;
+            };
+            let result = if name == "s_addc_u32" {
+                u64::from(a) + u64::from(b) + u64::from(carry & 1) > u64::from(u32::MAX)
+            } else {
+                u64::from(a) < u64::from(b) + u64::from(carry & 1)
+            };
+            return Sym::K(u32::from(result));
+        }
+        _ => {}
     }
     Sym::Unknown
 }
