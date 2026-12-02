@@ -224,16 +224,22 @@ fn format(g: &Guid) -> [u8; 36] {
 fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
     let mut digits = [0u8; 32];
     let mut n = 0;
+    let mut braced = false;
     while let Some(c) = chars.next() {
         let c = c.into();
         if n == 32 {
-            // A closing brace is optional, but nothing may follow it.
-            if c != u32::from(b'}') || chars.next().is_some() {
+            // A closing brace is optional for unbraced text, but required
+            // after an opening brace; nothing may follow the final brace.
+            if c != u32::from(b'}') || !braced || chars.next().is_some() {
                 return None;
             }
             return Some(assemble(&digits));
         }
-        if c == u32::from(b'-') || (n == 0 && c == u32::from(b'{')) {
+        if c == u32::from(b'-') {
+            continue;
+        }
+        if n == 0 && c == u32::from(b'{') && !braced {
+            braced = true;
             continue;
         }
         let digit = match c {
@@ -245,7 +251,7 @@ fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
         digits[n] = digit as u8;
         n += 1;
     }
-    (n == 32).then(|| assemble(&digits))
+    (n == 32 && !braced).then(|| assemble(&digits))
 }
 
 fn assemble(digits: &[u8; 32]) -> Guid {
@@ -362,6 +368,14 @@ mod tests {
         );
         assert_eq!(
             parse(b"{1234abcd-00ef-4a5b-8012-3456789abcde}junk".iter().copied()),
+            None
+        );
+        assert_eq!(
+            parse(b"1234abcd-00ef-4a5b-8012-3456789abcde}".iter().copied()),
+            None
+        );
+        assert_eq!(
+            parse(b"{1234abcd-00ef-4a5b-8012-3456789abcde".iter().copied()),
             None
         );
     }
