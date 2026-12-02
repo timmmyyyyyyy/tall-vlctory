@@ -854,6 +854,12 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
         u32::from(desc.depth_or_array_size).max(1)
     };
     let mip = index % mips;
+    // The dimensions are u64, but malformed or unusual mip counts can
+    // request levels beyond their shift width. Never let a title-controlled
+    // mip index panic the loader in debug builds.
+    if mip >= u64::BITS {
+        return None;
+    }
     let plane = index / mips / slices;
     let depth_stencil = matches!(desc.format, 19..=22 | 44..=47);
     // Each plane contains all the mip levels and array slices. Depth and
@@ -870,7 +876,7 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
         .max(1)
         .checked_next_multiple_of(block)?;
     let depth = if desc.dimension == TEXTURE_3D {
-        (u32::from(desc.depth_or_array_size) >> mip).max(1)
+        u32::from(desc.depth_or_array_size).checked_shr(mip).unwrap_or(0).max(1)
     } else {
         1
     };
@@ -4420,6 +4426,63 @@ mod tests {
         assert_eq!(rows, [u32::MAX; 2]);
         assert_eq!(sizes, [u64::MAX; 2]);
         assert_eq!(total, u64::MAX);
+    }
+
+    #[test]
+    fn texture_mip_shifts_handle_3d_depth_and_reject_unrepresentable_levels() {
+        let mut layouts = [NO_FOOTPRINT; 1];
+        let (mut rows, mut sizes, mut total) = ([0], [0], 0);
+        let wide_3d = ResourceDesc {
+            dimension: TEXTURE_3D,
+            width: 1 << 40,
+            height: 1,
+            depth_or_array_size: 8,
+            mip_levels: 0,
+            format: 60,
+            sample_count: 1,
+            ..buffer(1)
+        };
+        copyable_footprints(
+            std::ptr::null(),
+            &wide_3d,
+            32,
+            1,
+            0,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            &mut total,
+        );
+        assert_eq!((layouts[0].width, layouts[0].height, layouts[0].depth), (256, 1, 1));
+        assert_eq!((layouts[0].row_pitch, rows[0], sizes[0], total), (256, 1, 256, 256));
+
+        let too_many_mips = ResourceDesc {
+            dimension: TEXTURE_3D,
+            width: 1,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 65,
+            format: 60,
+            sample_count: 1,
+            ..buffer(1)
+        };
+        layouts = [NO_FOOTPRINT; 1];
+        rows = [0];
+        sizes = [0];
+        total = 0;
+        copyable_footprints(
+            std::ptr::null(),
+            &too_many_mips,
+            64,
+            1,
+            0,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            &mut total,
+        );
+        assert_eq!(layouts[0], NO_FOOTPRINT);
+        assert_eq!((rows[0], sizes[0], total), (u32::MAX, u64::MAX, u64::MAX));
     }
 
     #[test]
