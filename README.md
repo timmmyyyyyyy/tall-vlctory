@@ -90,50 +90,25 @@ files are stored in this repository. See
 Command-line options are available through `victory --help` and each
 `VICTORY_...` switch is documented beside the code that reads it.
 
-## What is different here
+## Why this is a shim
 
-This fork has several host/GPU fast paths and diagnostics that address the
-CPU/GPU synchronization costs described in
-[docs/findings.md](docs/findings.md). **The measurements there are historical
-measurements from one RX 7900 XTX system (2026-11-23 to 2026-11-25), not
-benchmarks for every GPU or a promise of current performance.** Some paths
-are opt-in, and their defaults differ; the switches below are noted so this
-list does not imply that every optimization is always active.
+This project is evolving beyond a conventional compatibility layer that
+translates every game operation while the game is running. The long-term goal
+is to inspect the game's files ahead of launch, translate and convert everything
+that can be handled offline, and save the results in a persistent, organized
+cache under `target/paths/`.
 
-- **Deferred command-list translation** (`VICTORY_THIN=1`): records supported
-  list calls on the title's threads and translates them on a worker pool
-  (eight workers by default). This path is opt-in.
-- **Submission preparation and joining**: submission work can be prepared on
-  our own thread (`VICTORY_SEND_OWN`, on by default), and list work can be
-  joined in parts (`VICTORY_JOIN_PARTS`; the default is one part, so joining
-  is not enabled by default). The old `VICTORY_ASYNC_SUBMIT` name is not the
-  current switch.
-- **Shader-write read-back**: the relay and landing paths bring shader-written
-  data back to title memory, with landing work handled by worker threads.
-  Relay stages are selected with `VICTORY_RELAY` and are off by default;
-  `VICTORY_LAND` is on by default when its required safety paths are
-  available.
-- **GPU-side buffer operations** (`VICTORY_CARD_STEPS`): supported fills and
-  copies can be performed on the GPU rather than waiting to perform them on
-  the CPU. This path is opt-in.
-- **Cheaper title-write tracking**: the write-watch/guard path avoids repeatedly
-  opening and resetting guards for unchanged memory, and checks relevant
-  title-code write sites before they store.
-- **Texture uploads and read-back**: texture upload visibility is coordinated
-  with completion, and shader-written textures that the title's CPU needs
-  (such as the ocean displacement data) can be brought back to title memory.
-  This read-back is the fix credited to fxceless/Geckomacabre. The earlier
-  device-loss report was associated with a texture being exposed before its
-  upload completed; the findings document records that the issue stopped
-  appearing in later sessions, but does not establish a definitive fix or
-  prove it cannot recur.
-- **Frame recording and replay**: captures a frame's D3D12 work for repeatable
-  experiments, per-pass timing, and shader-variant comparisons. See
-  [docs/replay.md](docs/replay.md).
+When finished, the shim will primarily load and use those prepared native
+artifacts instead of repeatedly translating the same work at runtime. Anything
+that cannot be identified or translated ahead of time will still have a lazy
+runtime fallback: it will be translated when first needed, saved to the cache,
+and reused on later encounters. As the cache fills, fewer operations should
+need live translation, reducing runtime work, thread pressure, and repeated
+conversion.
 
-See the findings document for the test conditions, measurements, known
-limitations, and experiments that did not help. These results should be read
-as observations from the recorded test setup, not universal claims.
+The central `victory prepare` command is intended to run the available offline
+translation and preparation stages before launching the game. New translators
+should integrate with that command so preparation remains a single step.
 
 ## Credits
 
