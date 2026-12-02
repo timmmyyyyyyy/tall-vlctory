@@ -317,7 +317,7 @@ fn has_flag(value: u16, flag: u16) -> bool {
     value & flag != 0
 }
 
-fn utf8(bytes: &[u8]) -> Result<String, PeError> {
+pub(crate) fn utf8(bytes: &[u8]) -> Result<String, PeError> {
     // Match String::from_utf8_lossy, but make each growth fallible so a PE
     // containing large names cannot abort the host on allocation failure.
     let mut output = String::new();
