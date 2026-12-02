@@ -1015,10 +1015,10 @@ mod tests {
             .try_reserve_exact(xma::FRAME_SAMPLES * 2)
             .unwrap();
         assert!(scratch.capacity() >= xma::FRAME_SAMPLES * 2);
-        scratch.extend(0..xma::FRAME_SAMPLES * 2);
+        scratch.resize(xma::FRAME_SAMPLES * 2, 0);
         scratch.clear();
         let capacity = scratch.capacity();
-        scratch.extend(0..xma::FRAME_SAMPLES * 2);
+        scratch.resize(xma::FRAME_SAMPLES * 2, 0);
         assert_eq!(scratch.len(), xma::FRAME_SAMPLES * 2);
         assert_eq!(scratch.capacity(), capacity);
     }
