@@ -197,6 +197,16 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Query a title command-list wrapper for its host ID3D12GraphicsCommandList4.
+/// Returns None when no host list exists or the host lacks DXR 1.1.
+#[cfg(windows)]
+pub fn native_command_list4(
+    title_list: usize,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList4> {
+    let this = title_list as This;
+    host_list(this)?.raytracing_list4()
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
