@@ -1,7 +1,7 @@
 //! Where the user's files live.
 //!
 //! Resolution order for each value: environment variable, then the config
-//! file (`VICTORY_CONFIG`, else `./victory.toml`), then the default.
+//! file (`VICTORY_CONFIG`, else `victory.toml` beside the executable), then the default.
 //! See `victory.example.toml` at the repository root.
 
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +17,8 @@ pub struct Config {
     pub game_dir: Option<PathBuf>,
     /// Folder containing the PC FidelityFX upscaler for the optional FSR profile.
     pub fidelityfx_dir: Option<PathBuf>,
+    /// Persistent pre-decoded audio, normally target/paths/audio.
+    pub audio_dir: PathBuf,
     /// Root for all derived data. Always outside the repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep (persistent local storage). Never
@@ -41,31 +43,58 @@ struct FilePaths {
     game_dir: Option<PathBuf>,
     fidelityfx_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    audio_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     #[serde(default)]
     test_titles: Vec<PathBuf>,
 }
 
+impl FilePaths {
+    fn resolve_relative(&mut self, base: &Path) {
+        fn resolve(base: &Path, path: &mut Option<PathBuf>) {
+            if let Some(value) = path.take() { *path = Some(resolve_from(base, value)); }
+        }
+        resolve(base, &mut self.game_dir);
+        resolve(base, &mut self.fidelityfx_dir);
+        resolve(base, &mut self.cache_dir);
+        resolve(base, &mut self.audio_dir);
+        resolve(base, &mut self.data_dir);
+        for path in &mut self.test_titles {
+            if path.is_relative() { *path = base.join(&*path); }
+        }
+    }
+}
+
+fn resolve_from(base: &Path, path: PathBuf) -> PathBuf {
+    if path.is_absolute() { path } else { base.join(path) }
+}
+
+fn default_audio_dir() -> PathBuf {
+    std::env::current_exe().ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.join("../paths/audio")))
+        .unwrap_or_else(|| PathBuf::from("../paths/audio"))
+}
+
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
-        let explicit = explicit_config_path(|k| std::env::var_os(k));
-        let path = explicit
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("victory.toml"));
+        let exe_dir = std::env::current_exe()
+            .context("locating the victory executable")?
+            .parent().context("victory executable has no parent directory")?.to_path_buf();
+        let explicit = explicit_config_path(|k| std::env::var_os(k))
+            .map(|p| resolve_from(&exe_dir, p));
+        let path = explicit.clone().unwrap_or_else(|| exe_dir.join("victory.toml"));
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {}", path.display()))?;
             Some((path, text))
         } else if let Some(p) = explicit {
-            anyhow::bail!(
-                "VICTORY_CONFIG points at {}, which does not exist",
-                p.display()
-            );
+            anyhow::bail!("VICTORY_CONFIG points at {}, which does not exist", p.display());
         } else {
-            None
+            Some((PathBuf::from("<embedded victory.toml>"),
+                include_str!("../../../victory.example.toml").to_owned()))
         };
-        let (source, parsed) = match file {
+        let (source, mut parsed) = match file {
             Some((path, text)) => {
                 let parsed: FileConfig =
                     toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -73,6 +102,7 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
+        parsed.paths.resolve_relative(&exe_dir);
         Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
     }
 
@@ -88,6 +118,7 @@ impl Config {
                 .collect(),
             _ => file.test_titles,
         };
+        let audio_dir = env_path("VICTORY_AUDIO_DIR").or(file.audio_dir).unwrap_or_else(default_audio_dir);
         let cache_dir = env_path("VICTORY_CACHE_DIR")
             .or(file.cache_dir)
             .map_or_else(|| default_dir("cache"), Ok)?;
@@ -97,6 +128,7 @@ impl Config {
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            audio_dir,
             cache_dir,
             data_dir,
             test_titles,
@@ -110,6 +142,13 @@ impl Config {
             "no game directory configured: set VICTORY_GAME_DIR or [paths].game_dir in \
              victory.toml (see victory.example.toml)",
         )
+    }
+
+    /// Returns the executable-relative audio cache, creating it if needed.
+    pub fn audio_cache_dir(&self) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.audio_dir)
+            .with_context(|| format!("creating audio cache {}", self.audio_dir.display()))?;
+        Ok(self.audio_dir.clone())
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking the asset policy.
@@ -347,7 +386,8 @@ mod tests {
     fn example_config_parses() {
         let text = include_str!("../../../victory.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
-        assert!(parsed.paths.game_dir.is_some());
+        assert!(parsed.paths.game_dir.is_none());
+        assert_eq!(parsed.paths.audio_dir.as_deref(), Some(Path::new("../paths/audio")));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod audio_cache;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -193,6 +194,11 @@ enum Command {
         #[arg(long)]
         labels: bool,
     },
+    /// Pre-decode XMA2 streams from game audio/WAVE resources into the persistent audio cache.
+    AudioCache {
+        /// Files or directories to scan (defaults to the configured game directory).
+        paths: Vec<PathBuf>,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -284,6 +290,7 @@ fn main() -> Result<()> {
             victory_core::ensure_outside_repo(&out)?;
             rpf_scan::run(&archive, &out, &find, all, labels)
         },
+        Command::AudioCache { paths } => audio_cache::run(paths),
         Command::Config => show_config(),
     }
 }
@@ -302,6 +309,7 @@ fn show_config() -> Result<()> {
             .map_or("(none)".into(), |p| p.display().to_string())
     );
     println!("game_dir    : {}", status(&cfg.game_dir));
+    println!("audio_dir   : {}", cfg.audio_dir.display());
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
     for t in &cfg.test_titles {

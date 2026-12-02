@@ -639,6 +639,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-core",
+ "victory-formats",
  "victory-game",
  "victory-hle",
  "victory-loader",
@@ -664,6 +665,10 @@ dependencies = [
 [[package]]
 name = "victory-formats"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+]
 
 [[package]]
 name = "victory-game"

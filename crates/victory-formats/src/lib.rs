@@ -1,10 +1,9 @@
 //! Platform-level data formats, shared by every Xbox Series title.
 //!
-//! Each module is pure (bytes in, bytes out, no I/O): [`texture`] (the
-//! GPU's tiled texture layouts and copies to and from linear rows). Planned:
-//! BCPack textures, audio codecs (XMA2, Opus), and the zlib streams used by
-//! hardware decompression.
+//! The modules cover GPU texture layouts and BCPack, XMA2 decoding, and the
+//! persistent PCM cache shared by the offline pre-decoder and runtime.
 
 pub mod bcpack;
 pub mod texture;
 pub mod xma;
+pub mod audio_cache;

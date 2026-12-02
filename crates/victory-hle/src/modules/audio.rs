@@ -350,7 +350,8 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // buffer is ignored (titles copy it between consecutive contexts of one
 // voice); keep decoder state there if a title's seams turn out audible.
 
-use victory_formats::xma;
+use victory_core::Config;
+use victory_formats::{audio_cache, xma};
 
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
@@ -372,6 +373,13 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// A complete cached stream bypasses the live XMA decoder entirely.
+    cached: bool,
+    cache_key: Option<String>,
+    cache_dir: Option<std::path::PathBuf>,
+    cache_channels: usize,
+    cache_rate: u32,
+    cache_pcm: Vec<i16>,
     trace: Trace,
 }
 
@@ -484,12 +492,22 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        let channels = context.channels();
+        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+        let rate = RATES[context.field(1, 27, 2) as usize];
+        let (cache_dir, cache_key, cached_pcm, cached) = cached_audio(context, channels, rate);
         *slot = Some(Voice {
             decoder: None,
             scratch,
-            pcm: VecDeque::new(),
+            pcm: cached_pcm,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            cached,
+            cache_key,
+            cache_dir,
+            cache_channels: channels,
+            cache_rate: rate,
+            cache_pcm: Vec::new(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -649,6 +667,16 @@ fn xma_refill() -> bool {
 }
 
 fn decode(context: Context, voice: &mut Voice) -> bool {
+    if voice.cached {
+        if voice.pcm.is_empty() {
+            context.set_field(0, 20, 2, 0);
+            context.set_field(2, 26, 5, INPUT_INVALID);
+            context.set_field(2, 31, 1, 1);
+            return false;
+        }
+        voice.ended = true;
+        return true;
+    }
     if voice.ended {
         // (`VICTORY_XMA_REFILL=1`: the title can refill either input while
         // the context stays enabled; the voice goes on once a valid buffer is
@@ -679,7 +707,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
                     return !voice.pcm.is_empty();
                 }
                 voice.pcm.extend(voice.scratch.iter().copied());
+                append_cache_pcm(&mut voice.cache_key, &mut voice.cache_pcm, &voice.scratch);
             }
+            persist_voice_cache(voice);
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
@@ -746,6 +776,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
+    // Persist the complete decoded stream; the cache-hit path applies the
+    // title's initial subframe skip exactly once during playback.
+    append_cache_pcm(&mut voice.cache_key, &mut voice.cache_pcm, &voice.scratch);
     let skip = (voice.skip * channels).min(voice.scratch.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(voice.scratch[skip..].iter().copied());
@@ -759,6 +792,71 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     context.set_field(2, 0, 26, next as u32);
     true
+}
+
+/// Resolve a stream's content hash when its voice is enabled. Cache hits
+/// preload PCM and never construct an XMA decoder; misses retain the key so
+/// the live decoder can publish a persistent WAV when the stream ends.
+fn cached_audio(
+    context: Context,
+    channels: usize,
+    rate: u32,
+) -> (Option<std::path::PathBuf>, Option<String>, VecDeque<i16>, bool) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| Config::load().ok().and_then(|cfg| cfg.audio_cache_dir().ok())).clone();
+    let Some(dir) = dir else { return (None, None, VecDeque::new(), false) };
+    let can_cache_hit = context.field(0, 12, 8) == 0 && context.field(4, 0, 26) == 0;
+    let valid = context.field(0, 20, 2);
+    let current = context.field(4, 31, 1) as usize;
+    let mut compressed = Vec::new();
+    for input in [current, 1 - current] {
+        if valid & (1 << input) == 0 { continue; }
+        let (address, packets) = if input == 0 {
+            (context.get(5), context.field(0, 0, 12))
+        } else {
+            (context.get(6), context.field(1, 0, 12))
+        };
+        let Some(bytes) = heap_bytes(address & !0x7ff, (packets as usize).saturating_mul(xma::PACKET_BYTES)) else {
+            return (Some(dir), None, VecDeque::new(), false);
+        };
+        compressed.extend_from_slice(&bytes);
+    }
+    if compressed.is_empty() { return (Some(dir), None, VecDeque::new(), false); }
+    let hash = audio_cache::stream_hash(&compressed, channels, rate);
+    let path = audio_cache::wav_path(&dir, &hash);
+    if can_cache_hit && let Ok((cached_channels, cached_rate, mut samples)) = audio_cache::load_wav(&path)
+        && cached_channels == channels && cached_rate == rate
+    {
+        let skip = context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES * channels;
+        let remove = skip.min(samples.len());
+        samples.drain(..remove);
+        tracing::debug!(%hash, samples = samples.len() / channels, "XMA PCM cache hit");
+        return (Some(dir), Some(hash), VecDeque::from(samples), true);
+    }
+    tracing::debug!(%hash, "XMA PCM cache miss; enabling live decoder fallback");
+    (Some(dir), Some(hash), VecDeque::new(), false)
+}
+
+fn append_cache_pcm(key: &mut Option<String>, cache: &mut Vec<i16>, samples: &[i16]) {
+    if key.is_none() { return; }
+    if cache.try_reserve(samples.len()).is_ok() {
+        cache.extend_from_slice(samples);
+    } else {
+        tracing::warn!("could not grow persistent XMA cache buffer; disabling cache write for this voice");
+        *key = None;
+        cache.clear();
+    }
+}
+
+fn persist_voice_cache(voice: &mut Voice) {
+    let (Some(dir), Some(hash)) = (voice.cache_dir.as_ref(), voice.cache_key.as_ref()) else { return };
+    if voice.cache_pcm.is_empty() { return; }
+    match audio_cache::save_wav(dir, hash, voice.cache_channels, voice.cache_rate, &voice.cache_pcm) {
+        Ok(path) => tracing::debug!(%hash, path = %path.display(), "saved decoded XMA PCM cache"),
+        Err(error) => tracing::warn!(%hash, %error, "could not persist decoded XMA PCM"),
+    }
+    voice.cache_key = None;
+    voice.cache_pcm.clear();
 }
 
 /// `VICTORY_XMA_DUMP=<dir>`: saves the context words (`<n>-<index>.ctx`)
@@ -809,7 +907,7 @@ fn wake_decoder() {
         return;
     }
     match std::thread::Builder::new()
-        .name("victory XMA decoder".into())
+        .name("victory audio worker".into())
         .spawn(|| {
             loop {
                 xma().pump();
