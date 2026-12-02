@@ -54,19 +54,11 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
     for path in &files {
-        let content = if staged {
-            let out = Command::new("git")
-                .args(["show", &format!(":{path}")])
-                .current_dir(root)
-                .output()?;
-            if !out.status.success() {
-                continue; // deleted in the index
-            }
-            out.stdout
-        } else {
-            match std::fs::read(root.join(path)) {
-                Ok(c) => c,
-                Err(_) => continue,
+        let content = match read_file(root, path, staged) {
+            Ok(content) => content,
+            Err(error) => {
+                violations.push(format!("{path}: cannot inspect file: {error:#}"));
+                continue;
             }
         };
         if let Some((_, expected_blob)) = EXCEPTIONS.iter().find(|(exception_path, _)| *exception_path == path) {
@@ -94,6 +86,25 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
          see docs/asset-policy.md",
         violations.len()
     )
+}
+
+/// Reads the exact content selected by the policy mode. An unreadable
+/// candidate is an error: silently skipping it would make the allowlist fail
+/// open when a tracked file disappears or cannot be inspected.
+fn read_file(root: &Path, path: &str, staged: bool) -> Result<Vec<u8>> {
+    if staged {
+        let output = Command::new("git")
+            .args(["show", &format!(":{path}")])
+            .current_dir(root)
+            .output()
+            .with_context(|| format!("reading staged file {path}"))?;
+        if !output.status.success() {
+            bail!("git show could not read staged file {path}");
+        }
+        Ok(output.stdout)
+    } else {
+        std::fs::read(root.join(path)).with_context(|| format!("reading {}", root.join(path).display()))
+    }
 }
 
 pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
@@ -353,6 +364,13 @@ mod tests {
     #[test]
     fn repository_passes_policy() {
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn missing_policy_candidate_is_an_error_not_a_silent_skip() {
+        let root = tempfile::tempdir().unwrap();
+        let error = read_file(root.path(), "missing.rs", false).unwrap_err();
+        assert!(error.to_string().contains("reading"));
     }
 
     #[test]
