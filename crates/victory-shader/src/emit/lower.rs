@@ -5510,6 +5510,11 @@ impl<'a> Lower<'a> {
             return Err("GDS");
         }
         let name = inst.name();
+        // DS_NOP has no address or LDS dependency; it is an instruction
+        // scheduling placeholder and has no observable result.
+        if name == "ds_nop" {
+            return Ok(());
+        }
         // (a shuffle reads other lanes: it is not memory)
         let guard = if name == "ds_swizzle_b32" || name.contains("permute") {
             self.guard(b, i)?
@@ -13695,6 +13700,16 @@ mod tests {
     mod size_handles;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn ds_nop_does_not_require_an_lds_address_or_allocation() {
+        let words = [
+            0xD850_0000, // ds_nop
+            0,
+            S_ENDPGM,
+        ];
+        assert!(lower_wave(&words, vec![], vec![], false).is_ok());
+    }
 
     #[test]
     fn scalar_bfm64_and_bitreplicate_lower() {
