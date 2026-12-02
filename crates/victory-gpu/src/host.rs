@@ -1444,6 +1444,7 @@ fn create() -> windows::core::Result<Host> {
                 Ok(()) => {
                     if let Some(request) = local_reservation_growth_request(
                         target_reservation,
+                        before.Budget,
                         before.AvailableForReservation,
                         before.CurrentReservation,
                     ) {
@@ -11444,37 +11445,42 @@ fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
     })
 }
 
-/// Cap the physical target by DXGI's OS-reported per-process reservation limit.
-/// AvailableForReservation is the maximum total reservation the process may set
-/// for this segment, not an additional increment to add to CurrentReservation.
-/// This is intentionally distinct from DXGI Budget and CurrentUsage.
-fn reservation_request_bytes(target: u64, available_for_reservation: u64) -> u64 {
-    target.min(available_for_reservation)
+/// Bound a reservation by all three relevant quantities:
+/// physical adapter capacity, the OS-provided per-process Budget, and the
+/// amount DXGI says is available for reservation. A reservation is only a
+/// minimum-working-set hint; it cannot raise the application's DXGI Budget.
+fn reservation_request_bytes(
+    physical_target: u64,
+    dxgi_budget: u64,
+    available_for_reservation: u64,
+) -> u64 {
+    physical_target.min(dxgi_budget).min(available_for_reservation)
 }
 
 /// Grow the DXGI working-set reservation when the OS exposes more reservable
-/// capacity. This reservation is a hint and does not define admission.
+/// capacity. This reservation is a hint and does not define allocation admission.
 fn local_reservation_growth_request(
-    target: u64,
+    physical_target: u64,
+    dxgi_budget: u64,
     available_for_reservation: u64,
     current_reservation: u64,
 ) -> Option<u64> {
-    let desired = reservation_request_bytes(target, available_for_reservation);
+    let desired = reservation_request_bytes(
+        physical_target,
+        dxgi_budget,
+        available_for_reservation,
+    );
     (desired > current_reservation).then_some(desired)
 }
 
-/// Use detected physical dedicated capacity as the local-VRAM denominator
-/// for every discrete adapter. DXGI Budget is still sampled for telemetry,
-/// but can be lower than physical capacity when Windows limits this process.
-/// UMA adapters retain their live DXGI budget because local memory is shared.
+/// Use the live DXGI process budget, bounded by detected physical capacity,
+/// as the local-VRAM admission denominator for discrete adapters. DXGI Budget
+/// is the amount the application should target; physical VRAM is an upper
+/// bound, not a substitute for the OS budget. UMA and unknown adapters use
+/// the live DXGI budget directly.
 fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64, uma: bool) -> u64 {
-    // A zero DXGI budget means the OS has not granted this process a usable
-    // local-memory budget. Physical capacity must never turn that into an
-    // allocation grant; keep the admission path fail-closed until DXGI recovers.
-    if dxgi_budget == 0 {
-        0
-    } else if !uma && dedicated_vram > 0 {
-        dedicated_vram
+    if !uma && dedicated_vram > 0 {
+        dxgi_budget.min(dedicated_vram)
     } else {
         dxgi_budget
     }
@@ -11675,6 +11681,7 @@ impl Host {
         };
         if local_reservation_growth_request(
             target,
+            info.Budget,
             info.AvailableForReservation,
             info.CurrentReservation,
         ).is_none() {
@@ -11704,6 +11711,7 @@ impl Host {
         }
         let Some(request) = local_reservation_growth_request(
             target,
+            fresh.Budget,
             fresh.AvailableForReservation,
             fresh.CurrentReservation,
         ) else {
@@ -13212,10 +13220,11 @@ mod local_vram_budget_tests {
     use super::local_vram_budget;
 
     #[test]
-    fn every_discrete_card_uses_detected_physical_vram_instead_of_a_smaller_process_budget() {
+    fn every_discrete_card_is_bounded_by_both_dxgi_budget_and_physical_vram() {
         const GIB: u64 = 1 << 30;
         for gib in [2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 80] {
-            assert_eq!(local_vram_budget(1 * GIB, gib * GIB, false), gib * GIB, "{gib} GiB");
+            assert_eq!(local_vram_budget(GIB, gib * GIB, false), GIB, "{gib} GiB budget");
+            assert_eq!(local_vram_budget(2 * gib * GIB, gib * GIB, false), gib * GIB, "{gib} GiB physical");
         }
     }
 
@@ -13244,13 +13253,14 @@ mod local_vram_budget_tests {
     fn reservation_request_never_exceeds_physical_target_or_dxgi_availability() {
         const GIB: u64 = 1 << 30;
         let target = super::local_vram_physical_ceiling(16 * GIB).unwrap();
-        assert_eq!(super::reservation_request_bytes(target, 0), 0);
-        assert_eq!(super::reservation_request_bytes(target, 7 * GIB), 7 * GIB);
-        assert_eq!(super::reservation_request_bytes(target, 16 * GIB), target);
-        assert_eq!(super::local_reservation_growth_request(target, 7 * GIB, 0), Some(7 * GIB));
-        assert_eq!(super::local_reservation_growth_request(target, 12 * GIB, 7 * GIB), Some(12 * GIB));
-        assert_eq!(super::local_reservation_growth_request(target, 7 * GIB, 7 * GIB), None);
-        assert_eq!(super::local_reservation_growth_request(target, 4 * GIB, 7 * GIB), None);
+        assert_eq!(super::reservation_request_bytes(target, 0, 16 * GIB), 0);
+        assert_eq!(super::reservation_request_bytes(target, 7 * GIB, 16 * GIB), 7 * GIB);
+        assert_eq!(super::reservation_request_bytes(target, 16 * GIB, 16 * GIB), target);
+        assert_eq!(super::reservation_request_bytes(target, 8 * GIB, 16 * GIB), 8 * GIB);
+        assert_eq!(super::local_reservation_growth_request(target, 8 * GIB, 7 * GIB, 0), Some(7 * GIB));
+        assert_eq!(super::local_reservation_growth_request(target, 12 * GIB, 12 * GIB, 7 * GIB), Some(12 * GIB));
+        assert_eq!(super::local_reservation_growth_request(target, 7 * GIB, 7 * GIB, 7 * GIB), None);
+        assert_eq!(super::local_reservation_growth_request(target, 4 * GIB, 4 * GIB, 7 * GIB), None);
     }
 }
 
