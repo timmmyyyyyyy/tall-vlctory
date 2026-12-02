@@ -54,19 +54,11 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
     for path in &files {
-        let content = if staged {
-            let out = Command::new("git")
-                .args(["show", &format!(":{path}")])
-                .current_dir(root)
-                .output()?;
-            if !out.status.success() {
-                continue; // deleted in the index
-            }
-            out.stdout
-        } else {
-            match std::fs::read(root.join(path)) {
-                Ok(c) => c,
-                Err(_) => continue,
+        let content = match read_file(root, path, staged) {
+            Ok(content) => content,
+            Err(error) => {
+                violations.push(format!("{path}: cannot inspect file: {error:#}"));
+                continue;
             }
         };
         if let Some((_, expected_blob)) = EXCEPTIONS.iter().find(|(exception_path, _)| *exception_path == path) {
@@ -94,6 +86,26 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
          see docs/asset-policy.md",
         violations.len()
     )
+}
+
+/// Reads the exact content selected by the policy mode. An unreadable
+/// candidate is an error: silently skipping it would make the allowlist fail
+/// open when a tracked file disappears or cannot be inspected.
+fn read_file(root: &Path, path: &str, staged: bool) -> Result<Vec<u8>> {
+    if staged {
+        let output = Command::new("git")
+            .args(["show", &format!(":{path}")])
+            .current_dir(root)
+            .output()
+            .with_context(|| format!("reading staged file {path}"))?;
+        if !output.status.success() {
+            bail!("git show could not read staged file {path}");
+        }
+        Ok(output.stdout)
+    } else {
+        std::fs::read(root.join(path))
+            .with_context(|| format!("reading {}", root.join(path).display()))
+    }
 }
 
 pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
@@ -135,19 +147,29 @@ pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
         tracked.dedup();
         return Ok(tracked);
     }
-    // Not a git repository: walk everything except build output.
-    Ok(walkdir::WalkDir::new(root)
+    // Not a git repository: walk everything except build output. Do not
+    // discard WalkDir errors: an unreadable directory must fail closed rather
+    // than letting the asset policy silently omit files beneath it.
+    walk_files(root)
+}
+
+/// Walks a non-Git workspace without silently skipping unreadable entries.
+fn walk_files(root: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| !matches!(e.file_name().to_str(), Some("target" | ".git")))
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|e| {
-            e.path()
+    {
+        let entry = entry.with_context(|| format!("walking {}", root.display()))?;
+        if entry.file_type().is_file() {
+            let path = entry
+                .path()
                 .strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        })
-        .collect())
+                .with_context(|| format!("resolving path beneath {}", root.display()))?;
+            files.push(path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(files)
 }
 
 /// All problems with one file. Pure, for testing.
@@ -347,12 +369,41 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{check, read_file, walk_files};
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
     fn repository_passes_policy() {
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn fallback_walk_fails_when_the_root_cannot_be_read() {
+        let root = test_root();
+        let missing = root.join("missing");
+        let error = walk_files(&missing).unwrap_err();
+        assert!(error.to_string().contains("walking"));
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn missing_policy_candidate_is_an_error_not_a_silent_skip() {
+        let root = test_root();
+        let error = read_file(&root, "missing.rs", false).unwrap_err();
+        assert!(error.to_string().contains("reading"));
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    fn test_root() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "victory-policy-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
     }
 
     #[test]

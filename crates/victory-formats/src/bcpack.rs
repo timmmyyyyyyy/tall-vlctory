@@ -20,7 +20,7 @@ pub struct Error(pub &'static str);
 const OUT_OF_MEMORY: Error = Error("not enough memory for BCpack records");
 
 impl Error {
-    /// Distinguishes decoder scratch allocation failure from corrupt input.
+    /// Whether scratch-buffer allocation failed.
     pub fn is_out_of_memory(&self) -> bool {
         self == &OUT_OF_MEMORY
     }

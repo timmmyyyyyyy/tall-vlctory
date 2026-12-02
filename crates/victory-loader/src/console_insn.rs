@@ -124,6 +124,13 @@ pub(crate) fn near(at: usize) -> Option<usize> {
     })
 }
 
+/// The end of a stub after reserving its 16-byte alignment padding.
+fn checked_stub_end(used: usize, body_len: usize, capacity: usize) -> Option<usize> {
+    let padded = body_len.checked_next_multiple_of(16)?;
+    let end = used.checked_add(padded)?;
+    (end <= capacity).then_some(end)
+}
+
 /// Replaces the `clzero` loop at `at`, whose 12 bytes are `code`: whether it did.
 ///
 /// No thread is ever inside the loop's other instructions (the emulation does the whole loop
@@ -146,14 +153,30 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
         return false;
     };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
+    let Some(next_used) = checked_stub_end(*used, body.len(), STUBS_LEN) else {
+        return false;
+    };
+    if (at & 15) + 5 > 16 {
         return false;
     }
     // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
     unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
         std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
-        patch(at, [a, b, c, d, e], jump)
+        // Do not publish a jump to generated code until instruction fetch is flushed.
+        if FlushInstructionCache(GetCurrentProcess(), stub as *const _, body.len()) == 0 {
+            tracing::warn!(
+                address = format_args!("{at:#x}"),
+                "generated clzero stub was not flushed; site left unchanged"
+            );
+            return false;
+        }
+        let installed = patch(at, [a, b, c, d, e], jump);
+        if installed {
+            *used = next_used;
+        }
+        installed
     }
 }
 
@@ -215,8 +238,16 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
             }
             now = there;
         };
-        VirtualProtect(word.cast(), 16, old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+        let restored = VirtualProtect(word.cast(), 16, old, &mut old) != 0;
+        let flushed = FlushInstructionCache(GetCurrentProcess(), word.cast(), 16) != 0;
+        if !restored || !flushed {
+            tracing::warn!(
+                restored,
+                flushed,
+                address = format_args!("{at:#x}"),
+                "console instruction patch was written but protection/cache finalization failed"
+            );
+        }
         done
     }
 }
@@ -299,18 +330,34 @@ mod sites {
     }
 }
 
+/// Exclusive end of an address range, or `None` rather than wrapping it.
+fn checked_range_end(start: usize, bytes: usize) -> Option<usize> {
+    start.checked_add(bytes)
+}
+
 fn readable(va: usize, bytes: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let Some(end) = checked_range_end(va, bytes) else {
+        return false;
+    };
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
     ASKED.fetch_add(1, Relaxed);
-    found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
+    found
+        && m.State == MEM_COMMIT
+        && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && (m.BaseAddress as usize)
+            .checked_add(m.RegionSize)
+            .is_some_and(|region_end| region_end >= end)
 }
 
 fn writable(va: usize, bytes: usize) -> bool {
-    writable_to(va, va + bytes) == Some(va + bytes)
+    let Some(end) = checked_range_end(va, bytes) else {
+        return false;
+    };
+    writable_to(va, end) == Some(end)
 }
 
 /// Where the committed, writable memory that `va` lies in ends, at most `end`; None if `va`
@@ -321,6 +368,9 @@ fn writable(va: usize, bytes: usize) -> bool {
 /// unchecked single-line emulation behind this one already is).
 fn writable_to(va: usize, end: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery};
+    if end < va {
+        return None;
+    }
     let remember = remembers();
     if remember {
         let (regions, answers) = WRITABLE.with(Cell::get);
@@ -338,7 +388,8 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     if !found || m.State != MEM_COMMIT || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 {
         return None;
     }
-    let (from, to) = (m.BaseAddress as usize, m.BaseAddress as usize + m.RegionSize);
+    let from = m.BaseAddress as usize;
+    let to = from.checked_add(m.RegionSize)?;
     if remember {
         WRITABLE.with(|w| {
             let (mut regions, answers) = w.get();
@@ -396,14 +447,25 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
             // nothing to write back on the PC: patched to NOPs, no exception next time
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
             use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
             let mut old = 0u32;
             let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the instruction's own bytes, made writable for the patch and restored.
             unsafe {
                 if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
                     std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
+                    let restored = VirtualProtect(rip as *const _, len, old, &mut old) != 0;
+                    let flushed = FlushInstructionCache(GetCurrentProcess(), rip as *const _, len) != 0;
+                    if !restored || !flushed {
+                        tracing::warn!(
+                            restored,
+                            flushed,
+                            address = format_args!("{rip:#x}"),
+                            "CLWB no-op patch was written but protection/cache finalization failed"
+                        );
+                    }
                 }
             }
         }
@@ -540,6 +602,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn address_ranges_reject_exclusive_end_overflow() {
+        assert_eq!(checked_range_end(0x1000, 0x40), Some(0x1040));
+        assert_eq!(checked_range_end(usize::MAX - 63, 63), Some(usize::MAX));
+        assert_eq!(checked_range_end(usize::MAX - 63, 64), None);
+        assert_eq!(checked_range_end(usize::MAX, 1), None);
+    }
+
+    #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {
         let word = u128::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 0x0f, 0x01, 0xfb, 11, 12, 13, 14, 15, 16]);
         let new = with_patch(word, 0x1007, &[0xf3, 0x90, 0x90]).unwrap();
@@ -594,6 +664,13 @@ mod tests {
 
     /// `clzero` loops run as plain stores: the lines they name are zero and no other byte,
     /// and the pointer, the scratch register and the flags come out as from the loop.
+    #[test]
+    fn clzero_stub_capacity_includes_alignment_padding() {
+        assert_eq!(checked_stub_end(16, 8, 32), Some(32));
+        assert_eq!(checked_stub_end(16, 8, 31), None);
+        assert_eq!(checked_stub_end(usize::MAX - 15, 8, usize::MAX), None);
+    }
+
     #[test]
     fn a_clzero_loop_becomes_plain_stores() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
