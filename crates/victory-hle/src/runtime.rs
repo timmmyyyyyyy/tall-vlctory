@@ -114,7 +114,7 @@ impl Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            storage_bytes: storage_mb.and_then(|mb: u64| mb.checked_mul(1 << 20)).unwrap_or(0),
         }
     }
 
@@ -125,24 +125,30 @@ impl Title {
     }
 }
 
-/// The trimmed text of one element: comments inside it are skipped, not
-/// treated as the end of its value. A manifest generator can write
-/// `<TitleId><!-- generated -->639AA8DD</TitleId>`, which must still give
-/// the title's id rather than an empty field.
+/// The trimmed text of one element. Comments are skipped, and CDATA
+/// contributes its literal contents (without entity decoding). A manifest
+/// generator can write `<TitleId><!-- generated -->639AA8DD</TitleId>`,
+/// which must still give the title's id rather than an empty field.
 fn field_text(rest: &str) -> String {
     let mut out = String::new();
     let mut rest = rest;
     loop {
         let Some(open) = rest.find('<') else {
-            out.push_str(rest);
+            out.push_str(&decode_entities(rest));
             break;
         };
-        out.push_str(&rest[..open]);
+        out.push_str(&decode_entities(&rest[..open]));
         if rest[open..].starts_with("<!--") {
             let Some(end) = rest[open..].find("-->") else {
                 break;
             };
             rest = &rest[open + end + 3..];
+        } else if let Some(cdata) = rest[open..].strip_prefix("<![CDATA[") {
+            let Some(end) = cdata.find("]]>") else {
+                break;
+            };
+            out.push_str(&cdata[..end]);
+            rest = &cdata[end + 3..];
         } else {
             // A child element, a closing tag or anything else ends the text.
             break;
@@ -151,10 +157,22 @@ fn field_text(rest: &str) -> String {
     out.trim().to_owned()
 }
 
+/// Decode only predefined XML entities in ordinary character data.
+fn decode_entities(text: &str) -> String {
+    [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&apos;", "'"),
+        ("&amp;", "&"),
+    ]
+    .iter()
+    .fold(text.to_owned(), |value, (entity, character)| value.replace(entity, character))
+}
+
 /// Each element of an XML text as its path from the root (`Game/TitleId`)
-/// and its trimmed text up to the first child, the predefined entities
-/// decoded; comments, CDATA sections, declarations and attributes are
-/// skipped.
+/// and its trimmed character data up to the first child. Comments, CDATA
+/// sections, declarations and attributes are not interpreted as elements.
 fn elements(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut path: Vec<&str> = Vec::new();
@@ -188,9 +206,6 @@ fn elements(text: &str) -> Vec<(String, String)> {
             .unwrap_or("");
         path.push(name);
         let body = field_text(rest);
-        let body = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
-            .iter()
-            .fold(body, |b, (entity, c)| b.replace(entity, c));
         out.push((path.join("/"), body));
         if closed {
             path.pop();
@@ -294,12 +309,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decodes_all_predefined_xml_entities() {
+        assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp;"), "<>\"'&");
+    }
+
+    #[test]
     fn a_quoted_angle_bracket_does_not_end_its_tag() {
         let text = "<Game><ShellVisuals DefaultDisplayName=\"A > B\" Description='x>y'/>\
                     <TitleId>639AA8DD</TitleId>\
                     <PersistentLocalStorage><SizeMB>64</SizeMB></PersistentLocalStorage></Game>";
         let t = Title::from_manifest(text);
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 64 << 20));
+    }
+
+    #[test]
+    fn decodes_xml_quote_and_apostrophe_entities() {
+        let text = "<Game><StoreId>before&quot;middle&apos;after</StoreId></Game>";
+        assert_eq!(
+            Title::from_manifest(text).store_id,
+            format!("before{}middle'after", char::from(34))
+        );
     }
 
     #[test]
@@ -314,6 +343,24 @@ mod tests {
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 1024 << 20));
         assert_eq!(t.store_id, "9&C");
         assert_eq!(Title::from_manifest("").storage_bytes, 0);
+    }
+
+    #[test]
+    fn cdata_is_text_not_markup_and_preserves_literal_entities() {
+        let text = "<Game>\\
+            <![CDATA[<TitleId>00000001</TitleId>]]>\\
+            <TitleId><![CDATA[639AA8DD]]></TitleId>\\
+            <StoreId><![CDATA[9&amp;C]]></StoreId>\\
+            </Game>";
+        let title = Title::from_manifest(text);
+        assert_eq!(title.id, 0x639A_A8DD);
+        assert_eq!(title.store_id, "9&amp;C");
+    }
+
+    #[test]
+    fn overflowing_storage_quota_is_rejected_without_wrapping_or_panicking() {
+        let text = "<Game><PersistentLocalStorage><SizeMB>18446744073709551615</SizeMB></PersistentLocalStorage></Game>";
+        assert_eq!(Title::from_manifest(text).storage_bytes, 0);
     }
 
     #[test]
