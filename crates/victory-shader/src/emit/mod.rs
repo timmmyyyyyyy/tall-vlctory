@@ -1085,7 +1085,7 @@ mod tests {
             let bytes =
                 crate::dxbc::build(&[(super::FourCC::ISG1, &isg1), (super::FourCC::OSG1, &osg1)]);
             let c = super::Container::parse(&bytes).unwrap();
-            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let p = crate::ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
             let st = crate::structure::structure(&p).unwrap();
             let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
@@ -1183,7 +1183,7 @@ mod tests {
             container::signature(&[el("SV_Depth", 17, 9), el("SV_StencilRef", 20, 5)], false);
         let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes).unwrap();
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let p = ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
@@ -1276,7 +1276,7 @@ mod tests {
         let osg1 = container::signature(&[target], false);
         let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes).unwrap();
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let p = ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
@@ -1388,7 +1388,7 @@ mod tests {
             let osg1 = container::signature(&[target], false);
             let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
             let c = Container::parse(&bytes).unwrap();
-            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+            let p = ir::build(&native.patched_code()?, native.wave64, native.vgprs)?;
             let st = structure::structure(&p)?;
             let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
             let io = io::raise(&p, &native)?;
@@ -1489,7 +1489,7 @@ mod tests {
         let osg1 = container::signature(&[output], false);
         let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes).unwrap();
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let p = ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
@@ -1534,7 +1534,7 @@ mod tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let p = ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
@@ -1583,7 +1583,7 @@ mod tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let p = ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
         let io = io::raise(&p, &native).unwrap();
         let st = structure::structure(&p).unwrap();
@@ -1832,7 +1832,7 @@ mod tests {
         let osg1 = container::signature(&[out], false);
         let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes).unwrap();
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let p = ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
@@ -1959,7 +1959,7 @@ mod tests {
         let osg1 = container::signature(&[position], false);
         let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes)?;
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let p = ir::build(&native.patched_code()?, native.wave64, native.vgprs)?;
         let st = structure::structure(&p)?;
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
@@ -2126,7 +2126,7 @@ mod tests {
             let bytes =
                 crate::dxbc::build(&[(super::FourCC::ISG1, &isg1), (super::FourCC::OSG1, &osg1)]);
             let c = super::Container::parse(&bytes).unwrap();
-            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let p = crate::ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
             let st = crate::structure::structure(&p).unwrap();
             let res =
                 crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -2196,7 +2196,7 @@ mod tests {
         let isg1 = super::container::signature(&[w_only], true);
         let bytes = crate::dxbc::build(&[(super::FourCC::ISG1, &isg1)]);
         let c = super::Container::parse(&bytes).unwrap();
-        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let p = crate::ir::build(&native.patched_code().unwrap(), native.wave64, native.vgprs).unwrap();
         let st = crate::structure::structure(&p).unwrap();
         let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
@@ -2809,7 +2809,7 @@ mod barycentric_tests {
         let osg1 = container::signature(&[target], false);
         let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes).unwrap();
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let p = ir::build(&native.patched_code()?, native.wave64, native.vgprs)?;
         let res = resource::track(&p, &native.layout, native.stage, None)?;
         let io = io::raise(&p, &native)?;
         let st = structure::structure(&p)?;
