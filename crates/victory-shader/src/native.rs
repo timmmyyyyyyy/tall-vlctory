@@ -597,9 +597,9 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
                 // user-SGPR range reported by COMPUTE_PGM_RSRC2.
                 let next = records
                     .iter()
-                    .take_while(|entry| le32(entry, 0) != 0x43)
+                    .take_while(|entry| le32(*entry, 0) != 0x43)
                     .filter(|entry| {
-                        le32(entry, 0) == 0x41
+                        le32(*entry, 0) == 0x41
                             && RootType::from_raw(entry[5].into())
                                 != RootType::ImmediateSampler
                     })
