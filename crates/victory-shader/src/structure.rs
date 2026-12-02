@@ -1344,11 +1344,13 @@ impl<'a> Lanes<'a> {
                     Some(k) => self.mask(k).0,
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
+                // Scalar VCC branches test the complete VCC mask. EXEC
+                // controls which lanes execute vector instructions; it does
+                // not mask the scalar branch condition.
                 if n.ends_with("nz") {
-                    any
+                    vcc
                 } else {
-                    self.b.not(any)
+                    self.b.not(vcc)
                 }
             }
             n => {
@@ -1570,6 +1572,30 @@ mod tests {
             Some((Atom::Lane(cmp), Bool::TRUE, Bool::FALSE))
         );
         assert_eq!(guarded(&s), 0, "{:?}", s.guards);
+    }
+
+    #[test]
+    fn vcc_branch_tests_the_raw_mask_even_when_exec_is_empty() {
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xBEFE_0480, // s_mov_b64 exec, 0
+                0xBF87_0001, // s_cbranch_vccnz -> 20
+                0x7E02_0280, // v_mov_b32 v1, 0
+                0x7E04_0280, // 20: v_mov_b32 v2, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let LaneExit::Branch { when, taken: 2, not_taken: 1 } = s.exits[0] else {
+            panic!("{:?}", s.exits);
+        };
+        let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        assert_eq!(
+            s.bools.node(when),
+            Some((Atom::Lane(compare), Bool::TRUE, Bool::FALSE))
+        );
     }
 
     #[test]
