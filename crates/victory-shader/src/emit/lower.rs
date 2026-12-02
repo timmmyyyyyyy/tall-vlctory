@@ -10915,9 +10915,11 @@ impl<'a> Lower<'a> {
                 let half = |l: &mut Self, index: usize, high: bool| -> Result<V, Why> {
                     let mut x = s(l, index)?;
                     if high {
-                        x = l.s.m.bin(c, Bin::LShr, x, k(l, 16));
+                        let shift = k(l, 16);
+                        x = l.s.m.bin(c, Bin::LShr, x, shift);
                     }
-                    x = l.s.m.bin(c, Bin::And, x, k(l, 0xFFFF));
+                    let mask = k(l, 0xFFFF);
+                    x = l.s.m.bin(c, Bin::And, x, mask);
                     if signed {
                         let shift = k(l, 16);
                         x = l.s.m.bin(c, Bin::Shl, x, shift);
@@ -10929,8 +10931,10 @@ impl<'a> Lower<'a> {
                 let b = half(self, 1, v.opsel & 2 != 0)?;
                 let mut add = s(self, 2)?;
                 if v.opsel & 4 != 0 {
-                    add = self.s.m.bin(c, Bin::LShr, add, k(self, 16));
-                    add = self.s.m.bin(c, Bin::And, add, k(self, 0xFFFF));
+                    let shift = k(self, 16);
+                    add = self.s.m.bin(c, Bin::LShr, add, shift);
+                    let mask = k(self, 0xFFFF);
+                    add = self.s.m.bin(c, Bin::And, add, mask);
                 }
                 let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let result = if v.clamp {
@@ -10967,7 +10971,8 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Add, product, add)
                 };
                 if v.opsel & 8 != 0 {
-                    self.s.m.bin(c, Bin::Shl, result, k(self, 16))
+                    let shift = k(self, 16);
+                    self.s.m.bin(c, Bin::Shl, result, shift)
                 } else {
                     result
                 }
