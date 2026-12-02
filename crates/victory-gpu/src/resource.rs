@@ -1253,6 +1253,7 @@ pub(crate) fn page_mapper() -> Option<PageMapper> {
 /// heaps, cacheable for the CPU-visible ones).
 /// shortcut: the console runtime's own choice of page size and memory type
 /// is not known; this is the plausible one.
+#[cfg(not(windows))]
 fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     const GRAPHICS_ALLOCATOR: u64 = 128 << 16;
     const DEFAULT_HEAP: u32 = 1;
@@ -1265,6 +1266,7 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
 /// The directory used for raw shader addresses covers [4 GiB, 2^37).
 /// Resources outside this window can still appear to work through descriptors,
 /// but raw-address shader paths cannot resolve them.
+#[cfg(any(not(windows), test))]
 fn console_gpu_range(address: u64, size: u64, alignment: u64) -> bool {
     const FIRST: u64 = 1 << 32;
     const END: u64 = 1 << 37;
