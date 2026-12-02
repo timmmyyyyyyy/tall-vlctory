@@ -294,6 +294,12 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     );
 }
 
+/// Whether a byte range lies wholly inside the mapped title image.
+#[cfg(any(all(windows, feature = "diagnostics"), test))]
+fn image_range_fits(rva: usize, width: usize, size: usize) -> bool {
+    rva.checked_add(width).is_some_and(|end| end <= size)
+}
+
 /// Debugging aid: `VICTORY_WATCH=<rva>,...` (hex) logs the u32 at each
 /// title+rva whenever it changes, polled every 5 ms (an engine's state, say).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -304,7 +310,7 @@ fn watch(base: usize, size: usize) {
     let rvas: Vec<usize> = list
         .split(',')
         .filter_map(|r| usize::from_str_radix(r.trim().trim_start_matches("0x"), 16).ok())
-        .filter(|&rva| rva + 4 <= size)
+        .filter(|&rva| image_range_fits(rva, 4, size))
         .collect();
     std::thread::spawn(move || {
         let mut seen = vec![None; rvas.len()];
@@ -606,6 +612,20 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(test)]
+mod image_range_tests {
+    use super::image_range_fits;
+
+    #[test]
+    fn accepts_ranges_inside_the_image_and_rejects_overflow() {
+        assert!(image_range_fits(0, 4, 4));
+        assert!(image_range_fits(4, 4, 8));
+        assert!(!image_range_fits(5, 4, 8));
+        assert!(!image_range_fits(usize::MAX - 2, 4, usize::MAX));
+        assert!(!image_range_fits(usize::MAX, 0, usize::MAX - 1));
     }
 }
 
