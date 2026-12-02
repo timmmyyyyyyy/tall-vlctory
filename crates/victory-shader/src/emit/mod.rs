@@ -201,6 +201,14 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a 128-byte BVH box node reuses its first page lookup for the
+/// second 64 bytes unless the node crosses a 64 KiB page boundary.
+/// Set VICTORY_BVH_PAGE_REUSE=0 to disable.
+pub fn bvh_page_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_PAGE_REUSE").is_none_or(|v| v != "0"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
