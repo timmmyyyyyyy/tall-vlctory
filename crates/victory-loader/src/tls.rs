@@ -31,12 +31,14 @@ const THUNK_SIZE: usize = 32;
 /// `base` is the image `info` describes, mapped and not yet running.
 pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     let Some(tls) = &info.tls else { return Ok(0) };
-    // SAFETY: the TLS directory and the index it points to are in the image;
-    // the OS relocated the pointer and wrote the index.
-    let index_at = unsafe {
-        ((base + tls.directory_rva as usize + TLS64_ADDRESS_OF_INDEX) as *const usize).read()
-    } as *mut u32;
-    // SAFETY: as above.
+    // `index_rva` was validated against a writable image section by
+    // `victory_pe::ImageInfo::parse`. Windows has already written the
+    // assigned TLS index into this slot while mapping the prepared DLL.
+    let index_at = base
+        .checked_add(tls.index_rva as usize)
+        .ok_or_else(|| anyhow::anyhow!("TLS index address overflow"))?
+        as *mut u32;
+    // SAFETY: the parsed RVA names a writable 4-byte slot in this mapped image.
     let index = unsafe { index_at.read() };
     if index == 0 {
         return Ok(0);
