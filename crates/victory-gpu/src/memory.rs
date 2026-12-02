@@ -1207,10 +1207,7 @@ pub(crate) fn ready(
             m.opens(at);
             if !packed && crate::shadow::in_buffer(at, 1).is_none() {
                 #[cfg(feature = "diagnostics")]
-                {
-                    let built = m.dump.built.entry(at).or_insert((frame, frame, 0));
-                    (built.1, built.2) = (frame, built.2 + 1);
-                }
+                m.dump.note_built(frame, at);
                 let before = held(m);
                 m.ready(at, BUILT);
                 came[1] += held(m).saturating_sub(before);
@@ -1287,6 +1284,8 @@ pub(crate) fn ready(
 mod trace {
     use super::*;
 
+    const TRACE_SIZES_MOST: usize = 65_536;
+
     #[derive(Default)]
     pub(super) struct Trace {
         /// Frame, where the size goes, the structure, what title memory had.
@@ -1324,7 +1323,9 @@ mod trace {
                 let (then, at, structure, was) = self.asked[i];
                 let now = value(at);
                 if now != was {
-                    self.sizes.insert(structure, (now, frame));
+                    if self.sizes.contains_key(&structure) || self.sizes.len() < TRACE_SIZES_MOST {
+                        self.sizes.insert(structure, (now, frame));
+                    }
                     gone.push(i);
                     self.say(format!("frame {frame}: size of {structure:#x} at {at:#x} asked in {then}: {was:#x} -> {now:#x}"));
                 } else if frame > then + 60 {
@@ -1399,6 +1400,22 @@ mod dump {
             if !self.done && self.walked.len() < 64 {
                 self.walked.extend(addresses);
             }
+        }
+
+        /// Keep the optional dump's address history bounded. The structure
+        /// builder may generate fresh addresses continuously during world
+        /// streaming, and this diagnostic data is otherwise never needed
+        /// unless VICTORY_MEMORY_DUMP is enabled.
+        pub(super) fn note_built(&mut self, frame: u64, address: u64) {
+            const BUILT_MOST: usize = 65_536;
+            if self.done || folder().is_none() {
+                return;
+            }
+            if !self.built.contains_key(&address) && self.built.len() >= BUILT_MOST {
+                return;
+            }
+            let built = self.built.entry(address).or_insert((frame, frame, 0));
+            (built.1, built.2) = (frame, built.2.saturating_add(1));
         }
     }
 
