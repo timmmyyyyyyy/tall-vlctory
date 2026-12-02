@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn tls_callback_array_requires_a_terminator_and_preserves_all_entries() {
-        let base = 0x1_8000_0000;
+        let base: u64 = 0x1_8000_0000;
         let executable_sections = [SectionInfo {
             name: ".text".into(),
             rva: 0x1000,
