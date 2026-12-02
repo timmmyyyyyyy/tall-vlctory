@@ -356,6 +356,13 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return None;
         }
+        // Keep the copy directory and its reverse lookup consistent if the
+        // title exhausts host memory while a new arena/view is registered.
+        if self.copies.try_reserve(1).is_err() || self.numbers.try_reserve(1).is_err() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("title memory by address: could not reserve copy bookkeeping; pages remain unavailable"));
+            return None;
+        }
         self.copies.push(shadow);
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
@@ -419,8 +426,12 @@ impl Memory {
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
-            self.hold(page, at, copy);
-            return true;
+            if self.hold(page, at, copy) {
+                return true;
+            }
+            // The slot still belongs to the pool; `pop` left its capacity.
+            self.free.push((copy, at));
+            return false;
         }
         if !self.another() {
             return false;
@@ -428,12 +439,22 @@ impl Memory {
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
-        true
+        if self.hold(page, at, copy) {
+            true
+        } else {
+            self.free.push((copy, at));
+            false
+        }
     }
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
+        let page_count = (ARENA / PAGE) as usize;
+        if !reserve_arena_bookkeeping(&mut self.arenas, &mut self.free, page_count) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("title memory by address: could not reserve arena bookkeeping; arena growth deferred"));
+            return false;
+        }
         // Until a shadow is registered, this arena is temporary. Any
         // failure drops its D3D12 shadow first and then releases the
         // committed CPU address range through the reservation guard.
@@ -457,10 +478,16 @@ impl Memory {
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
+    fn hold(&mut self, page: u64, at: usize, copy: usize) -> bool {
+        if self.pages.try_reserve(1).is_err() || self.order.try_reserve(1).is_err() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("title memory by address: could not reserve page bookkeeping; page remains available for retry"));
+            return false;
+        }
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        true
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -898,6 +925,16 @@ impl Memory {
         );
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// Reserve all vector storage needed to publish an arena before transferring
+/// ownership of its guarded virtual-address reservation.
+fn reserve_arena_bookkeeping(
+    arenas: &mut Vec<(usize, usize)>,
+    free: &mut Vec<(usize, usize)>,
+    pages: usize,
+) -> bool {
+    arenas.try_reserve(1).is_ok() && free.try_reserve(pages).is_ok()
 }
 
 /// Exclusive page range covering a title-memory byte span.
@@ -1427,6 +1464,18 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn arena_bookkeeping_is_reserved_before_the_address_guard_is_transferred() {
+        let mut arenas = Vec::new();
+        let mut free = Vec::new();
+        assert!(reserve_arena_bookkeeping(&mut arenas, &mut free, 4));
+        assert!(arenas.is_empty());
+        assert!(free.is_empty());
+        assert!(!reserve_arena_bookkeeping(&mut arenas, &mut free, usize::MAX));
+        assert!(arenas.is_empty());
+        assert!(free.is_empty());
     }
 
     #[test]
