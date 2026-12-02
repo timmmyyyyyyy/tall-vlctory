@@ -1074,8 +1074,8 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8, LocalVramRes
     }
     let memory = host.video_memory();
     // GPU_UPLOAD is adapter-local memory on the supported discrete-GPU path.
-    // Stop at the adapter-specific local-VRAM admission watermark (85% on
-    // ordinary adapters, 95% of physical dedicated capacity on 16 GiB cards).
+    // Stop at the adapter-specific local-VRAM admission watermark (85%
+    // for UMA/unknown adapters, 95% of detected dedicated capacity for discrete GPUs).
     // If these resources push the local segment over budget, WDDM may migrate
     // them to system memory and turn every GPU access into a high-latency transfer.
     let admission_percent = crate::host::local_vram_admission_percent();
