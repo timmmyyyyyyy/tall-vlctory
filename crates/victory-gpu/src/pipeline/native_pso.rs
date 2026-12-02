@@ -414,22 +414,29 @@ impl NativeIndex {
         {
             return Err("source container does not contain the exact native code matched by the fallback index".into());
         }
+        // The DXIL program header is the container's authoritative D3D stage.
+        // Some Xbox vertex containers also carry an auxiliary ES FSSM program
+        // for legacy geometry pipelines; that second native payload must not
+        // make the VS source appear ambiguous. Only infer from native records
+        // when the DXIL header itself cannot identify a stage.
         let mut actual_stage = actual_stage_from_dxil;
-        for program in &programs {
-            let stage = match program.stage {
-                victory_shader::HwStage::Vs => "vs",
-                victory_shader::HwStage::Ps => "ps",
-                victory_shader::HwStage::Gs => "gs",
-                victory_shader::HwStage::Ms => "ms",
-                victory_shader::HwStage::Hs => "hs",
-                victory_shader::HwStage::Cs => "cs",
-                victory_shader::HwStage::Ls => "ls",
-                victory_shader::HwStage::Es => "es",
-            };
-            if actual_stage.is_some_and(|previous| previous != stage) {
-                return Err("source container has more than one native stage".into());
+        if actual_stage.is_none() {
+            for program in &programs {
+                let stage = match program.stage {
+                    victory_shader::HwStage::Vs => "vs",
+                    victory_shader::HwStage::Ps => "ps",
+                    victory_shader::HwStage::Gs => "gs",
+                    victory_shader::HwStage::Ms => "ms",
+                    victory_shader::HwStage::Hs => "hs",
+                    victory_shader::HwStage::Cs => "cs",
+                    victory_shader::HwStage::Ls => "ls",
+                    victory_shader::HwStage::Es => "es",
+                };
+                if actual_stage.is_some_and(|previous| previous != stage) {
+                    return Err("source container has more than one native stage and no DXIL stage header".into());
+                }
+                actual_stage = Some(stage);
             }
-            actual_stage = Some(stage);
         }
         if actual_stage != Some(reference.stage.as_str()) {
             return Err(format!(
