@@ -9259,16 +9259,50 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the global
     /// load at `load` reads, in each lane: its address (base plus offsets)
     /// over the descriptor size.
-    fn fetched_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
-        const WHY: Why = "a per-lane descriptor load";
-        let a = *self
+    fn descriptor_heap_address(
+        &self,
+        load: Site,
+        first: u8,
+        sampler: bool,
+    ) -> Result<crate::resource::Address, Why> {
+        let address = *self
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
-            _ => return Err("a descriptor outside the heaps"),
+        let layout = self.x.native.layout.get(address.param);
+        if !matches!(
+            layout.map(|p| p.root),
+            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)
+        ) {
+            if std::env::var_os("VICTORY_RESOURCE_WHY").is_some() {
+                let kind = layout.and_then(|p| {
+                    self.x.native
+                        .used
+                        .iter()
+                        .find(|u| u.user_data == p.user_data)
+                        .map(|u| u.kind)
+                });
+                let inst = self
+                    .x
+                    .p
+                    .blocks
+                    .get(load.0)
+                    .and_then(|b| b.insts.get(load.1));
+                eprintln!(
+                    "RESOURCE-WHY descriptor outside heaps load={load:?} first={first} sampler={sampler} address={address:?} root={:?} user_data={:?} slot={:?} kind={kind:?} instruction={inst:?}",
+                    layout.map(|p| p.root),
+                    layout.map(|p| p.user_data),
+                    layout.map(|p| p.slot),
+                );
+            }
+            return Err("a descriptor outside the heaps");
         }
+        Ok(address)
+    }
+
+    fn fetched_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        const WHY: Why = "a per-lane descriptor load";
+        let a = self.descriptor_heap_address(load, first, sampler)?;
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
@@ -9301,14 +9335,7 @@ impl<'a> Lower<'a> {
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
-        let a = *self
-            .scalar
-            .get(&load)
-            .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
-            _ => return Err("a descriptor outside the heaps"),
-        }
+        let a = self.descriptor_heap_address(load, first, sampler)?;
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
