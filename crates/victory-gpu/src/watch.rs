@@ -2773,7 +2773,7 @@ mod landed_reclamation_tests {
 
     #[test]
     fn clearing_the_last_page_frees_the_sparse_piece_allocation() {
-        let mut piece = Box::new(LandedPiece {
+        let piece = Box::new(LandedPiece {
             stamps: [const { AtomicU32::new(0) }; Landed::PAGES],
             live: AtomicUsize::new(1),
         });
