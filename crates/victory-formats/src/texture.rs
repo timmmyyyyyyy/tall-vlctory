@@ -848,9 +848,7 @@ pub fn format(dxgi: u32) -> Option<Format> {
         19..=22 | 44..=47 => (4, 1, true),
         23..=43 | 67 | 87..=93 | 116 | 117 => (4, 1, false),
         48..=59 | 85 | 86 | 115 => (2, 1, false),
-        118 => (2, 1, true),  // Xbox D16_UNORM_S8_UINT: depth + stencil planes
-        119 => (2, 1, false), // Xbox R16_UNORM_X8_TYPELESS: depth plane view
-        120 => (1, 1, false), // Xbox X16_TYPELESS_G8_UINT: stencil plane view
+        118..=120 => (2, 1, true), // Xbox 16-bit depth + 8-bit stencil (resource/plane formats)
         60..=65 => (1, 1, false),
         70..=72 | 79..=81 => (8, 4, false),
         73..=78 | 82..=84 | 94..=99 => (16, 4, false),
@@ -1404,35 +1402,25 @@ mod tests {
     }
 
     #[test]
-    fn xbox_depth_stencil_resource_and_plane_view_formats_have_distinct_layouts() {
-        assert_eq!(
-            format(118),
-            Some(Format { bytes: 2, block: 1, stencil: true })
-        );
-        assert_eq!(
-            format(119),
-            Some(Format { bytes: 2, block: 1, stencil: false })
-        );
-        assert_eq!(
-            format(120),
-            Some(Format { bytes: 1, block: 1, stencil: false })
-        );
-
-        let texture = |format| Texture::new(&TextureDesc {
-            dimension: Dimension::Tex2d,
-            width: 32,
-            height: 32,
-            depth_or_array: 1,
-            mips: 1,
-            format,
-            samples: 1,
-            swizzle: Swizzle::SW_64KB_Z_X,
-        })
-        .unwrap();
-
-        assert_eq!(texture(118).planes.len(), 2);
-        assert_eq!(texture(119).planes.len(), 1);
-        assert_eq!(texture(120).planes.len(), 1);
+    fn xbox_depth_stencil_resource_and_plane_formats_keep_two_plane_layouts() {
+        for value in 118..=120 {
+            assert_eq!(
+                format(value),
+                Some(Format { bytes: 2, block: 1, stencil: true })
+            );
+            let texture = Texture::new(&TextureDesc {
+                dimension: Dimension::Tex2d,
+                width: 32,
+                height: 32,
+                depth_or_array: 1,
+                mips: 1,
+                format: value,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_Z_X,
+            })
+            .unwrap();
+            assert_eq!(texture.planes.len(), 2, "Xbox format {value}");
+        }
     }
 
     #[test]
