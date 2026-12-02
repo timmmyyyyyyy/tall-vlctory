@@ -1603,6 +1603,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
     (vec, uni)
 }
 
+#[cfg(test)]
 fn constant(inst: &Inst) -> Option<u64> {
     let Fields::Sop { src, .. } = &inst.fields else {
         return None;
