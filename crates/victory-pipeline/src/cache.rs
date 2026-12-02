@@ -63,7 +63,17 @@ impl Cache {
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
+        let published = written.and_then(|()| match std::fs::rename(&tmp, &path) {
+            Ok(()) => Ok(()),
+            // On Windows, rename does not replace an existing destination.
+            // Another worker may have published this exact deterministic key
+            // after our cache miss, so its complete file is already the result.
+            Err(error) if path.is_file() => {
+                let _ = std::fs::remove_file(&tmp);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        });
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -135,6 +145,48 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    struct BarrierUpper {
+        barrier: std::sync::Arc<std::sync::Barrier>,
+    }
+
+    impl Converter for BarrierUpper {
+        fn id(&self) -> &'static str {
+            "test.barrier-upper"
+        }
+
+        fn version(&self) -> u32 {
+            1
+        }
+
+        fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+            self.barrier.wait();
+            Ok(input.to_ascii_uppercase())
+        }
+    }
+
+    #[test]
+    fn concurrent_misses_publish_one_complete_cache_result() {
+        const WORKERS: usize = 8;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+        let converter = BarrierUpper { barrier };
+        let paths = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let cache = cache.clone();
+                    let converter = &converter;
+                    scope.spawn(move || cache.get_or_convert(converter, b"same input").unwrap())
+                })
+                .collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+
+        assert!(paths.iter().all(|path| path == &paths[0]));
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"SAME INPUT");
+        assert_eq!(std::fs::read_dir(paths[0].parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]
