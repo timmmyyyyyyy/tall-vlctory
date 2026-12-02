@@ -100,16 +100,23 @@ extern "system" fn UuidFromStringW(text: *const u16, uuid: *mut Guid) -> i32 {
     if text.is_null() || uuid.is_null() {
         return INVALID_STRING_UUID;
     }
-    let mut units = Vec::new();
-    // SAFETY: a NUL-terminated wide string from the caller.
-    unsafe {
-        let mut at = text;
-        while *at != 0 {
-            units.push(*at);
-            at = at.add(1);
+    // Parse directly from the NUL-terminated string. Copying the entire
+    // input into a Vec first lets a malformed, very long string force an
+    // unnecessary allocation (and allocation abort) before parsing rejects it.
+    let mut at = text;
+    let units = std::iter::from_fn(|| {
+        // SAFETY: the caller supplies a NUL-terminated wide string; after
+        // observing its terminator the iterator is never called again.
+        let unit = unsafe { *at };
+        if unit == 0 {
+            None
+        } else {
+            // SAFETY: the current code unit is before the terminator.
+            at = unsafe { at.add(1) };
+            Some(u32::from(unit))
         }
-    }
-    match parse(units.into_iter().map(|u| u as u32)) {
+    });
+    match parse(units) {
         // SAFETY: the caller passes a GUID to fill.
         Some(g) => unsafe {
             uuid.write(g);
@@ -120,36 +127,50 @@ extern "system" fn UuidFromStringW(text: *const u16, uuid: *mut Guid) -> i32 {
 }
 
 extern "system" fn UuidToStringA(uuid: *const Guid, out: *mut *mut c_char) -> i32 {
+    if out.is_null() {
+        return INVALID_STRING_UUID;
+    }
+    // Leave a defined null result on every failure path.
+    // SAFETY: checked non-null; this is the caller's output pointer.
+    unsafe { out.write(std::ptr::null_mut()) };
     // SAFETY: the caller passes a GUID to read, as the import declares.
     let Some(g) = (unsafe { uuid.as_ref() }) else {
         return INVALID_STRING_UUID;
     };
-    if out.is_null() {
-        return INVALID_STRING_UUID;
-    }
     let text = format(g);
-    let mut bytes = Vec::with_capacity(37);
-    bytes.extend_from_slice(&text);
-    bytes.push(0);
-    // SAFETY: `out` is the caller's pointer variable.
-    unsafe { out.write(allocate(&bytes).cast()) };
+    let mut bytes = [0u8; 37];
+    bytes[..text.len()].copy_from_slice(&text);
+    let string = allocate(&bytes);
+    if string.is_null() {
+        return OUT_OF_MEMORY;
+    }
+    // SAFETY: checked non-null; allocation contains the NUL-terminated string.
+    unsafe { out.write(string.cast()) };
     OK
 }
 
 extern "system" fn UuidToStringW(uuid: *const Guid, out: *mut *mut u16) -> i32 {
+    if out.is_null() {
+        return INVALID_STRING_UUID;
+    }
+    // Leave a defined null result on every failure path.
+    // SAFETY: checked non-null; this is the caller's output pointer.
+    unsafe { out.write(std::ptr::null_mut()) };
     // SAFETY: the caller passes a GUID to read, as the import declares.
     let Some(g) = (unsafe { uuid.as_ref() }) else {
         return INVALID_STRING_UUID;
     };
-    if out.is_null() {
-        return INVALID_STRING_UUID;
-    }
     let text = format(g);
-    let mut units: Vec<u16> = text.iter().map(|&b| u16::from(b)).collect();
-    units.push(0);
-    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-    // SAFETY: `out` is the caller's pointer variable.
-    unsafe { out.write(allocate(&bytes).cast()) };
+    let mut bytes = [0u8; 74];
+    for (i, b) in text.iter().copied().chain(std::iter::once(0)).enumerate() {
+        bytes[i * 2] = b;
+    }
+    let string = allocate(&bytes);
+    if string.is_null() {
+        return OUT_OF_MEMORY;
+    }
+    // SAFETY: allocation is eight-byte aligned and contains 37 UTF-16 units.
+    unsafe { out.write(string.cast()) };
     OK
 }
 
@@ -381,6 +402,42 @@ mod tests {
         let mut none: *mut c_char = std::ptr::null_mut();
         assert_eq!(RpcStringFreeA(&mut none), OK);
         assert_eq!(RpcStringFreeA(std::ptr::null_mut()), OK);
+    }
+
+    #[test]
+    fn uuid_to_string_initializes_outputs_when_inputs_are_invalid() {
+        let mut ansi = 1usize as *mut c_char;
+        assert_eq!(UuidToStringA(std::ptr::null(), &mut ansi), INVALID_STRING_UUID);
+        assert!(ansi.is_null());
+
+        let mut wide = 1usize as *mut u16;
+        assert_eq!(UuidToStringW(std::ptr::null(), &mut wide), INVALID_STRING_UUID);
+        assert!(wide.is_null());
+    }
+
+    #[test]
+    fn wide_uuid_parser_stops_at_the_terminator_without_buffering_the_input() {
+        let mut text = vec![b'-' as u16; 1_000_000];
+        text.extend("1234abcd-00ef-4a5b-8012-3456789abcde".encode_utf16());
+        text.push(0);
+        let mut g = Guid::new(0, 0, 0, [0; 8]);
+        assert_eq!(
+            UuidFromStringW(text.as_ptr(), &mut g),
+            INVALID_STRING_UUID,
+            "a million leading hyphens is invalid"
+        );
+
+        let valid: Vec<u16> = "1234abcd-00ef-4a5b-8012-3456789abcde\0".encode_utf16().collect();
+        assert_eq!(UuidFromStringW(valid.as_ptr(), &mut g), OK);
+        assert_eq!(
+            g,
+            Guid::new(
+                0x1234_abcd,
+                0x00ef,
+                0x4a5b,
+                [0x80, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde]
+            )
+        );
     }
 
     #[test]
