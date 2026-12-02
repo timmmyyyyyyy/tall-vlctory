@@ -2726,10 +2726,16 @@ mod staging_retention_tests {
     #[test]
     fn local_staging_retention_uses_exact_vram_pressure_thresholds() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(local_staging_idle_ms(16 * GIB, 12 * GIB - 1), 10_000);
-        assert_eq!(local_staging_idle_ms(16 * GIB, 12 * GIB), 5_000);
-        assert_eq!(local_staging_idle_ms(16 * GIB, 13 * GIB + (3 * GIB / 5)), 2_000);
-        assert_eq!(local_staging_idle_ms(16 * GIB, 14 * GIB + (2 * GIB / 5)), 1_000);
+        let budget = 16 * GIB;
+        // Round each percentage boundary up to the first representable byte
+        // that actually satisfies the integer comparison in the helper.
+        let at_75 = (u128::from(budget) * 75).div_ceil(100) as u64;
+        let at_85 = (u128::from(budget) * 85).div_ceil(100) as u64;
+        let at_90 = (u128::from(budget) * 90).div_ceil(100) as u64;
+        assert_eq!(local_staging_idle_ms(budget, at_75 - 1), 10_000);
+        assert_eq!(local_staging_idle_ms(budget, at_75), 5_000);
+        assert_eq!(local_staging_idle_ms(budget, at_85), 2_000);
+        assert_eq!(local_staging_idle_ms(budget, at_90), 1_000);
         assert_eq!(local_staging_idle_ms(0, GIB), 1_000);
     }
 
