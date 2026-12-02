@@ -548,14 +548,28 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
+        let _guard = LoaderLockGuard { lock: self };
+        f()
+    }
+}
+
+/// Releases one level of the re-entrant loader lock even when the protected
+/// operation unwinds. Without this guard, a panic leaves the dead thread's ID
+/// as owner forever and every other loader thread waits indefinitely.
+#[cfg(windows)]
+struct LoaderLockGuard<'a> {
+    lock: &'a LoaderLock,
+}
+
+#[cfg(windows)]
+impl Drop for LoaderLockGuard<'_> {
+    fn drop(&mut self) {
+        let mut owner = self.lock.owner.lock().unwrap_or_else(|e| e.into_inner());
         owner.1 -= 1;
         if owner.1 == 0 {
             owner.0 = None;
-            self.free.notify_one();
+            self.lock.free.notify_one();
         }
-        result
     }
 }
 
@@ -615,6 +629,16 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn loader_lock_is_released_when_protected_code_panics() {
+        let lock = super::LoaderLock::default();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock.hold(|| panic!("simulated loader failure"));
+        }));
+        assert!(panic.is_err());
+        assert_eq!(lock.hold(|| 42), 42);
     }
 
     #[test]
