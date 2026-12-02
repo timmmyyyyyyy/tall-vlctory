@@ -10944,15 +10944,15 @@ impl<'a> Lower<'a> {
                     let sum = self.s.m.bin(c, Bin::Add, product, add);
                     let (min, max, below, above) = if signed {
                         (
-                            self.s.m.int_const(i64t, i64::from(i32::MIN) as u64),
-                            self.s.m.int_const(i64t, i64::from(i32::MAX) as u64),
+                            self.s.m.int_const(i64t, i64::from(i32::MIN)),
+                            self.s.m.int_const(i64t, i64::from(i32::MAX)),
                             pred::SLT,
                             pred::SGT,
                         )
                     } else {
                         (
                             self.s.m.int_const(i64t, 0),
-                            self.s.m.int_const(i64t, u64::from(u32::MAX)),
+                            self.s.m.int_const(i64t, i64::from(u32::MAX)),
                             pred::IULT,
                             pred::IUGT,
                         )
