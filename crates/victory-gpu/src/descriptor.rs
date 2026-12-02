@@ -1579,10 +1579,32 @@ static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new(
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
-    MADE_LATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+    let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    // One pending notification per live texture is enough; repeated host
+    // copy creation before make_waiting runs must not grow duplicate work.
+    if !made.contains(&resource) {
+        made.push(resource);
+    }
+}
+
+/// Remove a destroyed texture's pending host-copy notification. The
+/// queue stores raw Resource addresses, so leaving an entry behind can make
+/// a later Resource allocated at the same address consume the old notice.
+#[cfg(windows)]
+fn forget_made_late(made: &mut Vec<usize>, resource: usize) {
+    made.retain(|&pending| pending != resource);
+}
+
+#[cfg(all(test, windows))]
+mod made_late_lifetime_tests {
+    use super::forget_made_late;
+
+    #[test]
+    fn releasing_a_texture_removes_all_pending_notifications_for_its_address() {
+        let mut made = vec![0x1000, 0x2000, 0x1000, 0x3000];
+        forget_made_late(&mut made, 0x1000);
+        assert_eq!(made, [0x2000, 0x3000]);
+    }
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1662,10 +1684,11 @@ fn record(handle: u64, view: View) {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
-    WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&resource);
+    {
+        WAITING.lock().unwrap_or_else(|e| e.into_inner()).remove(&resource);
+        let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        forget_made_late(&mut made, resource);
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
