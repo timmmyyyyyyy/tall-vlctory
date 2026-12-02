@@ -356,7 +356,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn matches_rejects_process_address_overflow_without_dereferencing() {
         let base = usize::MAX - OUTPUT.at + 1;
         // SAFETY: the address check fails before any memory is read.
