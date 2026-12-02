@@ -784,7 +784,7 @@ fn plain<'a>(
     w: &'a Widths,
     residual: impl Fn(&[u8]) -> Plain + 'a,
     pack: fn(&Plain, &mut [u8]),
-) -> Result<impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a, Error> {
+) -> Result<impl for<'s, 'b> FnMut(usize, &'s [u8], &'b mut [u8]) -> Result<(), Error> + 'a, Error> {
     let mut history = history(Plain::default())?;
     let zero = Plain::default();
     let (ep_mask, ix_mask) = (
@@ -1036,7 +1036,7 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
 }
 
 /// Makes the blocks of BC7 (block `i` from its record).
-fn bc7(t: &Tables) -> Result<impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_, Error> {
+fn bc7(t: &Tables) -> Result<impl for<'s, 'b> FnMut(usize, &'s [u8], &'b mut [u8]) -> Result<(), Error> + '_, Error> {
     let mut history = history((Bc7Ep::default(), Bc7Ix::default()))?;
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     Ok(move |i, s, block| {
