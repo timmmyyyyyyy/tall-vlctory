@@ -793,8 +793,9 @@ pub fn XTaskQueueTerminate(
         schedule(queue, callback, context as usize, done);
         let _ = finished.expect("wait=true has a completion receiver").recv();
     } else {
+        let finish = queue.clone();
         queue.activity.when_idle(Box::new(move || {
-            schedule(queue, callback, context, done);
+            schedule(finish, callback, context, done);
         }));
     }
     S_OK
