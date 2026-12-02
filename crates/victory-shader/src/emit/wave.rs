@@ -2173,6 +2173,24 @@ mod tests {
     }
 
     #[test]
+    fn scalar_exec_restore_reads_the_saved_mask_register() {
+        let p = build(
+            &[
+                sop1(4, 0x25, 193), // s_or_saveexec_b64 s[4:5], -1
+                sop1(8, 0x24, 128), // s_and_saveexec_b64 s[8:9], 0
+                sop1(EXEC, 0x04, 8), // s_mov_b64 exec, s[8:9]
+                sop1(10, 0x04, EXEC), // s_mov_b64 s[10:11], exec
+            ],
+            true,
+        );
+        let insts = &p.blocks[0].insts;
+        let outer_saved = insts[0].write(Reg::S(4)).unwrap();
+        let (_, uni) = simulate(insts, 64, outer_saved);
+        assert_eq!(uni.get(&insts[3].write(Reg::S(10)).unwrap()), Some(&Sym::K(u32::MAX)));
+        assert_eq!(uni.get(&insts[3].write(Reg::S(11)).unwrap()), Some(&Sym::K(u32::MAX)));
+    }
+
+    #[test]
     fn wrexec_opcode_names_and_masks_follow_their_operation() {
         assert_eq!(exec_mask_instruction("s_andn2_wrexec_b64"), Some(("andn2", false, true)));
         assert_eq!(exec_mask_instruction("s_andn1_wrexec_b32"), Some(("andn1", false, false)));
