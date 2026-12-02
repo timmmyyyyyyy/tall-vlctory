@@ -2246,7 +2246,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
         .filter(|(at, (size, _))| at.checked_add(**size).is_some_and(|view_end| view_end > base))
         .map(|(at, _)| *at);
     let additional = physical.views.range(base + 1..end).count();
-    let Some(count) = additional.checked_add(usize::from(first.is_some())) else {
+    let Some(count) = additional.checked_add(if first.is_some() { 1 } else { 0 }) else {
         return false;
     };
     // Reserve the complete worklist before removing or remapping any view.
