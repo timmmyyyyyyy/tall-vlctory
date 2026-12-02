@@ -1,14 +1,14 @@
-# VIctory on a 9070xt 
+# VIctory on RX 9070 XT
 
-A fork of belobugs vlctory fork that adds my own improvements to memory allocation and some other improvements i might find in other vlctory forks credit where credit is due, most of the changes are my own work  , a compatibility layer
-that runs an Xbox Series s|x title on Windows from files the user supplies.
+An independent fork of [Belobug's VIctory AMD fork](https://github.com/Belobug/VIctory-Belobug-AMD), built on the wider VIctory project. It focuses on improving memory management, allocation efficiency, and other areas of the runtime. Most changes are developed specifically for this fork; selected improvements from other forks are incorporated with attribution.
+
+The project is a compatibility shim that runs an Xbox Series S|X title on Windows using game files supplied by the user.
 
 ## The goal
 
-**A stable 30 fps  with and without  ray tracing,  as
-   close to 33.3ms frames as possible **, on an AMD RX 9070xt 16gb first and on PCs with 16gb-6gb  vram (with hopes for 3-6gb cards
-being supported at lower render distances with 8gb sys ram being the traget for these lower vram cards) 
-64-16gb of sys RAM. (with hopes to run on 8gb sys ram on a reduced render distance ) 
+The primary performance target is a stable **30 FPS**, with and without ray tracing, aiming for frame times close to **33.3 ms** on an AMD Radeon RX 9070 XT with 16 GB of VRAM.
+
+The baseline system target is **16 GB of system RAM and 8 GB of VRAM**. Support for lower-end systems is also a goal, but will involve significant compromises—potentially including reduced render distance, resolution, and other quality settings. These lower-spec configurations are experimental targets rather than guaranteed performance levels. 
 
 
 **This repository contains no game files, code or assets.** You need your own
