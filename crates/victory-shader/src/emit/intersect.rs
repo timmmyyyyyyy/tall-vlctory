@@ -278,7 +278,10 @@ impl<'a> Lower<'a> {
     /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
     /// (`base` computed, `offset` fixed), read four at a time.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
-        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        // D3D12 raw-buffer loads may promise 16-byte alignment only when the
+        // node base is aligned and no dynamic vertex offset is applied.
+        let align_bytes = if base.is_none() && offset.is_multiple_of(16) { 16 } else { 4 };
+        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(align_bytes));
         let (handle, start_byte) = match at {
             NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
         };
@@ -291,8 +294,10 @@ impl<'a> Lower<'a> {
             if let Some(b) = base {
                 byte = self.s.m.bin(c, Bin::Add, byte, b);
             }
-            let k = self.s.m.i32(node_byte);
-            let byte = self.s.m.bin(c, Bin::Add, byte, k);
+            if node_byte != 0 {
+                let k = self.s.m.i32(node_byte);
+                byte = self.s.m.bin(c, Bin::Add, byte, k);
+            }
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
