@@ -438,19 +438,36 @@ fn parse_tls(
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
-        for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS) {
-            let va = u64::from_le_bytes(*slot);
-            if va == 0 {
-                break;
-            }
-            callback_rvas.push(va_to_rva(va, image_base, size_of_image)?);
-        }
+        callback_rvas = parse_tls_callbacks(array, image_base, size_of_image)?;
     }
     Ok(Some(TlsInfo {
         directory_rva,
         callbacks_va,
         callback_rvas,
     }))
+}
+
+fn parse_tls_callbacks(
+    array: &[u8],
+    image_base: u64,
+    size_of_image: u32,
+) -> Result<Vec<u32>, PeError> {
+    let mut callbacks = Vec::new();
+    for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS + 1) {
+        let va = u64::from_le_bytes(*slot);
+        if va == 0 {
+            return Ok(callbacks);
+        }
+        if callbacks.len() == MAX_TLS_CALLBACKS {
+            return Err(PeError::Malformed(format!(
+                "TLS callback array exceeds the limit of {MAX_TLS_CALLBACKS}"
+            )));
+        }
+        callbacks.push(va_to_rva(va, image_base, size_of_image)?);
+    }
+    Err(PeError::Malformed(
+        "TLS callback array is not terminated within the supported limit".into(),
+    ))
 }
 
 fn va_to_rva(va: u64, image_base: u64, size_of_image: u32) -> Result<u32, PeError> {
@@ -486,6 +503,28 @@ mod tests {
         assert!(va_to_rva(0x17ff_ffff_ffff, 0x1_8000_0000, 0x2000).is_err());
         assert!(va_to_rva(0x1_8000_2000, 0x1_8000_0000, 0x2000).is_err());
         assert!(va_to_rva(0x2_8000_0000, 0x1_8000_0000, 0x2000).is_err());
+    }
+
+    #[test]
+    fn tls_callback_array_requires_a_terminator_and_preserves_all_entries() {
+        let base = 0x1_8000_0000;
+        let mut array = Vec::new();
+        array.extend_from_slice(&(base + 0x1000).to_le_bytes());
+        array.extend_from_slice(&(base + 0x1200).to_le_bytes());
+        array.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            parse_tls_callbacks(&array, base, 0x2000).unwrap(),
+            [0x1000, 0x1200]
+        );
+
+        let unterminated = array[..16].to_vec();
+        assert!(parse_tls_callbacks(&unterminated, base, 0x2000).is_err());
+
+        let mut too_many = vec![0u8; (MAX_TLS_CALLBACKS + 1) * 8];
+        for slot in too_many.chunks_exact_mut(8) {
+            slot.copy_from_slice(&(base + 0x1000).to_le_bytes());
+        }
+        assert!(parse_tls_callbacks(&too_many, base, 0x2000).is_err());
     }
 
     #[test]
