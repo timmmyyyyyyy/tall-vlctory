@@ -2722,9 +2722,11 @@ mod staging_retention_tests {
         let memory = |local_used, non_local_used| Some([16 * GIB, local_used, 32 * GIB, non_local_used]);
         // Non-local usage can be high while the GPU_UPLOAD cache is in local
         // VRAM; local usage, not the non-local segment, controls retention.
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(8 * GIB, 30 * GIB), false, false), 10_000);
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(12 * GIB, 0), false, false), 5_000);
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(14 * GIB, 0), false, false), 2_000);
+        // The pressure estimate includes 1 GiB reserved for buffer
+        // shadows and 3 GiB protected for render targets.
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(8 * GIB, 30 * GIB), false, false), 5_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(12 * GIB, 0), false, false), 1_000);
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(14 * GIB, 0), false, false), 1_000);
         assert_eq!(staging_idle_ms(Some(64 * GIB), memory(15 * GIB, 0), true, false), 1_000);
     }
 
