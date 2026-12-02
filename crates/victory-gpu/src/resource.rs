@@ -3608,6 +3608,27 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
+    // The address is title-controlled, unlike committed and placed
+    // resources whose backing ranges we allocate ourselves. Reject a range
+    // whose console footprint would wrap before it is registered in the
+    // buffer-shadow index or used by texture upload paths.
+    let Some(info) = footprint(&desc).filter(|info| info.size != 0) else {
+        return E_INVALIDARG;
+    };
+    if address.checked_add(info.size).is_none()
+        || usize::try_from(address)
+            .ok()
+            .zip(usize::try_from(info.size).ok())
+            .and_then(|(start, len)| start.checked_add(len))
+            .is_none()
+    {
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            size = info.size,
+            "resource-at-address range overflows the host address space"
+        );
+        return E_INVALIDARG;
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         dimension = desc.dimension,
@@ -4267,6 +4288,21 @@ mod tests {
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
             0
         );
+        // The console footprint of this buffer is 64 KiB. It must fit in
+        // the title address range before the host registers its shadow.
+        assert_eq!(
+            create(
+                device,
+                u64::MAX - 0x7fff,
+                &buffer(1),
+                u32::MAX,
+                null,
+                &RESOURCE_IIDS[0],
+                &mut r,
+            ),
+            E_INVALIDARG
+        );
+        assert!(r.is_null());
     }
 
     #[test]
