@@ -2258,7 +2258,9 @@ fn unmap_hits(
     let first = views
         .range(..=base)
         .next_back()
-        .filter(|(at, (size, _))| at.checked_add(**size).is_some_and(|view_end| view_end > base))
+        .filter(|(at, (size, _))| {
+            (**at).checked_add(**size).is_some_and(|view_end| view_end > base)
+        })
         .map(|(at, _)| *at);
     let additional = views.range(base + 1..end).count();
     let count = additional.checked_add(if first.is_some() { 1 } else { 0 })?;
