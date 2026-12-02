@@ -6799,8 +6799,9 @@ fn loose_range_overlaps(key: (u64, u64), start: u64, end: u64) -> bool {
     key.0 < end && key.0.saturating_add(key.1) > start
 }
 
-/// Remove loose snapshots that intersect a title buffer's lifetime. Loose
-/// windows are at most one 4 MiB cell, so no earlier key can reach start.
+/// Remove loose snapshots that intersect a title buffer's lifetime. Most
+/// windows are one 4 MiB cell, but long asks can span several; LOOSE_MOST
+/// keeps the search bound wide enough for every currently live entry.
 /// Objects are retired after unlocking: lists and descriptor slots may still
 /// own an Arc and must keep it until their submissions finish.
 fn forget_loose_range(start: u64, len: u64) {
