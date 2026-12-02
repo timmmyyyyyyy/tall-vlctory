@@ -470,13 +470,27 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
-                for (name, dll) in &new {
-                    println!(
-                        "title dll      {name} at {:#x} (loaded by the title)",
-                        dll.base()
-                    );
-                    show(name, dll.bind_imports(&resolver, self.policy)?);
-                    set_image_path(dll.base(), &self.title_dir.join(name));
+                let binding = (|| -> Result<()> {
+                    for (name, dll) in &new {
+                        println!(
+                            "title dll      {name} at {:#x} (loaded by the title)",
+                            dll.base()
+                        );
+                        show(name, dll.bind_imports(&resolver, self.policy)?);
+                        set_image_path(dll.base(), &self.title_dir.join(name));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = binding {
+                    // None of these images has been attached or run yet.
+                    // Undo the mappings in reverse dependency order instead
+                    // of leaking modules when import binding fails.
+                    for (_, dll) in new.into_iter().rev() {
+                        forget_image(dll.base());
+                        // SAFETY: no title code has run in these new images.
+                        unsafe { dll.unload() };
+                    }
+                    return Err(error);
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());
