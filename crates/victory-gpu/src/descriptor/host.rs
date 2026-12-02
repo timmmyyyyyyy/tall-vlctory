@@ -42,7 +42,7 @@ impl Slots {
 
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
-        use std::sync::atomic::Ordering::AcqRel;
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let bit = 1 << (slot % 64);
         self.0.get(slot as usize / 64).is_some_and(|bits| {
             bits.load(Acquire) & bit != 0 && bits.fetch_and(!bit, AcqRel) & bit != 0
@@ -100,7 +100,7 @@ impl Slots {
     /// All currently set bits, and none of those bits is left. A failed
     /// reservation leaves the bitset intact so the caller can retry.
     fn take(&self) -> Option<Vec<u32>> {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        use std::sync::atomic::Ordering::AcqRel;
         let words = self.snapshot()?;
         let count = words.iter().try_fold(0usize, |count, bits| {
             count.checked_add(bits.count_ones() as usize)
