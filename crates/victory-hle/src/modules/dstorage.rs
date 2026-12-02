@@ -1410,6 +1410,16 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Converts a BCPack decoder failure to the appropriate DirectStorage
+/// HRESULT. Allocation failure is not corrupt compressed input.
+fn bcpack_error_hresult(error: &bcpack::Error) -> HRESULT {
+    if error.is_out_of_memory() {
+        E_OUTOFMEMORY
+    } else {
+        INVALID_DATA
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1462,7 +1472,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            .map_err(|e| fail(bcpack_error_hresult(&e), &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1845,6 +1855,24 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod bcpack_error_hresult_tests {
+    use super::{bcpack_error_hresult, E_OUTOFMEMORY, INVALID_DATA};
+    use victory_formats::bcpack::Error;
+
+    #[test]
+    fn out_of_memory_is_not_reported_as_corrupt_input() {
+        assert_eq!(
+            bcpack_error_hresult(&Error("not enough memory for BCpack records")),
+            E_OUTOFMEMORY
+        );
+        assert_eq!(
+            bcpack_error_hresult(&Error("the stream ends early or is corrupt")),
+            INVALID_DATA
+        );
     }
 }
 
