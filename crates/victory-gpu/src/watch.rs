@@ -2635,6 +2635,35 @@ fn forget_landed_piece(
     live.load(Relaxed) == 0
 }
 
+/// Forget a range in one published sparse piece and free it when its final
+/// non-zero page stamp is gone. The caller holds LANDED_ACCESS exclusively.
+fn forget_landed_piece_ptr(
+    place: &std::sync::atomic::AtomicPtr<LandedPiece>,
+    first: usize,
+    last: usize,
+) -> usize {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    if first >= last {
+        return 0;
+    }
+    let raw = place.load(Acquire);
+    if raw.is_null() {
+        return 0;
+    }
+    // SAFETY: the exclusive LANDED_ACCESS guard prevents readers/writers
+    // from retaining a reference while this function may free the box.
+    let piece = unsafe { &*raw };
+    let before = piece.live.load(Acquire);
+    let empty = forget_landed_piece(&piece.stamps, &piece.live, first, last);
+    let removed = before.saturating_sub(piece.live.load(Acquire));
+    if empty && place.compare_exchange(raw, std::ptr::null_mut(), AcqRel, Acquire).is_ok() {
+        // SAFETY: the pointer was published by Box::into_raw and the exclusive
+        // access gate guarantees no outstanding reference to this piece.
+        drop(unsafe { Box::from_raw(raw) });
+    }
+    removed
+}
+
 impl Landed {
     const PAGES: usize = 1 << 16;
     /// 128 TiB, what a process has.
@@ -2690,23 +2719,10 @@ impl Landed {
             let Some(place) = self.0.get(piece_index) else {
                 break;
             };
-            let raw = place.load(Acquire);
-            if raw.is_null() {
-                continue;
-            }
-            // SAFETY: caller holds LANDED_ACCESS exclusively.
-            let piece = unsafe { &*raw };
             let base = piece_index * Self::PAGES;
             let from = first.saturating_sub(base);
             let to = last.saturating_sub(base).min(Self::PAGES);
-            let before = piece.live.load(Acquire);
-            let empty = forget_landed_piece(&piece.stamps, &piece.live, from, to);
-            removed = removed.saturating_add(before.saturating_sub(piece.live.load(Acquire)));
-            if empty && place.compare_exchange(raw, std::ptr::null_mut(), AcqRel, Acquire).is_ok() {
-                // SAFETY: the exclusive gate prevents every reader and writer
-                // from retaining a reference to this piece.
-                drop(unsafe { Box::from_raw(raw) });
-            }
+            removed = removed.saturating_add(forget_landed_piece_ptr(place, from, to));
         }
         removed
     }
@@ -2742,8 +2758,8 @@ fn forget_landed_range(at: usize, end: usize) -> usize {
 
 #[cfg(test)]
 mod landed_reclamation_tests {
-    use super::forget_landed_piece;
-    use std::sync::atomic::{AtomicU32, AtomicUsize};
+    use super::{Landed, LandedPiece, forget_landed_piece, forget_landed_piece_ptr};
+    use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize};
 
     #[test]
     fn released_pages_clear_stamps_and_count_only_live_entries() {
@@ -2754,6 +2770,33 @@ mod landed_reclamation_tests {
         assert_eq!(stamps[1].load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(forget_landed_piece(&stamps, &live, 2, 3));
         assert_eq!(live.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn clearing_the_last_page_frees_the_sparse_piece_allocation() {
+        let mut piece = Box::new(LandedPiece {
+            stamps: [const { AtomicU32::new(0) }; Landed::PAGES],
+            live: AtomicUsize::new(1),
+        });
+        piece.stamps[17].store(9, std::sync::atomic::Ordering::Relaxed);
+        let place = AtomicPtr::new(Box::into_raw(piece));
+        assert_eq!(forget_landed_piece_ptr(&place, 17, 18), 1);
+        assert!(place.load(std::sync::atomic::Ordering::Acquire).is_null());
+    }
+
+    #[test]
+    fn partial_cleanup_keeps_a_piece_until_its_final_live_page_is_forgotten() {
+        let mut piece = Box::new(LandedPiece {
+            stamps: [const { AtomicU32::new(0) }; Landed::PAGES],
+            live: AtomicUsize::new(2),
+        });
+        piece.stamps[17].store(9, std::sync::atomic::Ordering::Relaxed);
+        piece.stamps[19].store(11, std::sync::atomic::Ordering::Relaxed);
+        let place = AtomicPtr::new(Box::into_raw(piece));
+        assert_eq!(forget_landed_piece_ptr(&place, 17, 18), 1);
+        assert!(!place.load(std::sync::atomic::Ordering::Acquire).is_null());
+        assert_eq!(forget_landed_piece_ptr(&place, 19, 20), 1);
+        assert!(place.load(std::sync::atomic::Ordering::Acquire).is_null());
     }
 
     #[test]
