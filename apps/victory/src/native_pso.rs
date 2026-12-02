@@ -157,7 +157,8 @@ fn stage_name(stage: HwStage) -> &'static str {
 
 /// DXIL program-kind values from the DXBC DXIL part header.
 fn dxil_stage_name(dxil: &[u8]) -> Option<&'static str> {
-    let kind = u16::from_le_bytes([*dxil.get(2)?, *dxil.get(3)?]);
+    let version = u32::from_le_bytes(dxil.get(..4)?.try_into().ok()?);
+    let kind = (version & 0xffff) as u16;
     Some(match kind {
         0 => "ps",
         1 => "vs",
@@ -550,12 +551,11 @@ fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
 }
 
 fn previous_printable_run(bytes: &[u8], nul: usize) -> Option<(usize, &str)> {
-    // Match Mandy's RPF carver: the name is a 3..=200 byte printable ASCII
-    // run immediately followed by NUL. The regex can match a 200-byte suffix
-    // when a longer printable run precedes the NUL.
-    let floor = nul.saturating_sub(200);
+    // Match Mandy's RPF carver: the complete name is a 3..=200 byte printable
+    // ASCII run immediately followed by NUL. Reject longer runs rather than
+    // accepting an arbitrary 200-byte suffix.
     let mut start = nul;
-    while start > floor && (0x21..=0x7e).contains(&bytes[start - 1]) {
+    while start > 0 && (0x21..=0x7e).contains(&bytes[start - 1]) {
         start -= 1;
     }
     let length = nul.checked_sub(start)?;
@@ -656,12 +656,18 @@ fn add_container(
     let mut digest = [0u8; 16];
     digest.copy_from_slice(&hash_part.data[4..20]);
 
-    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)) else {
+    let dxil_part = container.part(FourCC::DXIL);
+    let accc_part = container.part(FourCC::ACCC);
+    let (part, dxil_stage) = if let Some(dxil) = dxil_part {
+        (dxil, dxil_stage_name(dxil.data))
+    } else if let Some(accc) = accc_part {
+        (accc, None)
+    } else {
         return Ok(());
     };
-    let programs = native_programs(dxil.data).unwrap_or_default();
+    let programs = native_programs(part.data).unwrap_or_default();
     let program_stages: HashSet<_> = programs.iter().map(|program| stage_name(program.stage)).collect();
-    let stage = dxil_stage_name(dxil.data)
+    let stage = dxil_stage
         .or_else(|| (program_stages.len() == 1).then(|| *program_stages.iter().next().expect("one stage")))
         .or_else(|| (programs.len() == 1).then(|| stage_name(programs[0].stage)));
     let Some(stage) = stage else {
