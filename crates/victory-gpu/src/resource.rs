@@ -2869,6 +2869,10 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    // The texture census guard must be released before pruning cache-owned
+    // Resource objects: their Drop implementation removes them from TEXTURES.
+    drop(all);
+
     if went > 0 {
         crate::host::trail(|| {
             format!(
