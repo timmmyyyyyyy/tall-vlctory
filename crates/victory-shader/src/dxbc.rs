@@ -100,6 +100,11 @@ impl<'a> Container<'a> {
         let mut previous_part_end = table_end;
         for i in 0..count {
             let offset = u32_at(data, HEADER_SIZE + 4 * i)? as usize;
+            if offset < table_end {
+                return Err(ShaderError::Malformed(
+                    "part overlaps the header or offset table",
+                ));
+            }
             if offset < previous_part_end {
                 return Err(ShaderError::Malformed(
                     "part overlaps or precedes a previous part",

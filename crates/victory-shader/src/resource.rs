@@ -1188,12 +1188,17 @@ impl<'a> Tracer<'a> {
             .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
-        // A byte access through a buffer descriptor made raw reads what the
-        // descriptor's view does with a raw host view (VIctory upstream 0b35b7f).
-        if !inst.name().contains("format")
-            && let Some(raw) = self.made_raw(&words)
+        // Some shaders rewrite a loaded descriptor's stride, record count
+        // and bounds before using it. The exact transformation recognized by
+        // made_raw does not change the resource's heap identity: it changes
+        // the view metadata consumed by the instruction. Recover the original
+        // loaded descriptor for resource binding regardless of whether the
+        // access is byte-addressed or format-addressed. The lowering path
+        // still decides separately whether a raw host twin is appropriate.
+        if matches!(&inst.fields, Fields::Buffer { .. })
+            && let Some(original) = self.made_raw(&words)
         {
-            words = raw.to_vec();
+            words = original.to_vec();
         }
         // Only lanes that reach and run the access read the descriptor.
         let mut known = Vec::new();
@@ -3172,6 +3177,11 @@ pub(crate) mod tests {
             }
         );
     }
+
+    /// A format-addressed access can use the same canonical rewritten
+    /// descriptor. Its heap identity is still the original loaded view; the
+    /// format conversion remains encoded by MTBUF and is not replaced by a
+    /// raw host operation.
 
     #[test]
     fn root_address_phi_is_resolved_on_the_only_reaching_edge() {

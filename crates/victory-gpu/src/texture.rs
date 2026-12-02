@@ -642,18 +642,40 @@ fn staging_idle_ms(
     local_pressure: bool,
     host_ram_pressure: bool,
 ) -> u64 {
+    let local_used = video_memory.and_then(|[budget, used, ..]| {
+        (budget != 0).then(|| {
+            crate::shadow::local_vram_usage(used)
+                .saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(crate::resource::targets_room_kept())
+        })
+    });
+    staging_idle_ms_with_local_used(
+        avail_phys,
+        video_memory,
+        local_used,
+        local_pressure,
+        host_ram_pressure,
+    )
+}
+
+/// The policy with the effective local-segment usage supplied explicitly.
+/// Keeping the global reservation accounting in `staging_idle_ms` makes this
+/// helper deterministic for tests that must not depend on other tests' live
+/// texture/card reservations.
+fn staging_idle_ms_with_local_used(
+    avail_phys: Option<u64>,
+    video_memory: Option<[u64; 4]>,
+    local_used: Option<u64>,
+    local_pressure: bool,
+    host_ram_pressure: bool,
+) -> u64 {
     let ram_limit = crate::host::ram_idle_ms(avail_phys).min(STAGING_IDLE_MAX_MS);
     // These staging buffers are GPU_UPLOAD resources, not L0 upload/readback
     // buffers: on discrete adapters they occupy the local segment through the
     // BAR-backed GPU_UPLOAD heap. Their cache lifetime must therefore follow
     // local-VRAM pressure, not the non-local segment's shared-memory budget.
-    let local_limit = match video_memory {
-        Some([budget, used, ..]) if budget != 0 => {
-            let used = crate::shadow::local_vram_usage(used)
-                .saturating_add(crate::shadow::card_room_kept())
-                .saturating_add(crate::resource::targets_room_kept());
-            local_staging_idle_ms(budget, used)
-        }
+    let local_limit = match (video_memory, local_used) {
+        (Some([budget, ..]), Some(used)) if budget != 0 => local_staging_idle_ms(budget, used),
         // Admission fails closed without a valid local budget, so do not
         // retain old GPU_UPLOAD staging for the normal ten-second interval.
         _ => 1_000,
@@ -2721,7 +2743,7 @@ mod allocation_costs {
 
 #[cfg(test)]
 mod staging_retention_tests {
-    use super::{local_staging_idle_ms, staging_idle_ms};
+    use super::{local_staging_idle_ms, staging_idle_ms, staging_idle_ms_with_local_used};
 
     #[test]
     fn local_staging_retention_uses_exact_vram_pressure_thresholds() {
@@ -2743,15 +2765,34 @@ mod staging_retention_tests {
     fn discrete_gpu_upload_staging_retention_follows_local_vram_not_non_local_ram() {
         const GIB: u64 = 1 << 30;
         let memory = |local_used, non_local_used| Some([16 * GIB, local_used, 32 * GIB, non_local_used]);
+        let retained = |local_used, non_local_used, protected| {
+            staging_idle_ms_with_local_used(
+                Some(64 * GIB),
+                memory(local_used, non_local_used),
+                Some(protected),
+                false,
+                false,
+            )
+        };
         // Non-local usage can be high while the GPU_UPLOAD cache is in local
         // VRAM; local usage, not the non-local segment, controls retention.
-        // This no-host test has no outstanding card-shadow reservation;
-        // the default 3 GiB render-target runway is still included. 8 + 3
-        // GiB is below the 75% eviction threshold on a 16 GiB adapter.
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(8 * GIB, 30 * GIB), false, false), 10_000);
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(12 * GIB, 0), false, false), 1_000);
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(14 * GIB, 0), false, false), 1_000);
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(15 * GIB, 0), true, false), 1_000);
+        // Inject the effective local usage so this test is independent of
+        // other tests' live texture and card reservations. The default
+        // render-target runway is one fifth of a 16 GiB local budget.
+        let protected = 16 * GIB / 5;
+        assert_eq!(retained(8 * GIB, 30 * GIB, 8 * GIB + protected), 10_000);
+        assert_eq!(retained(12 * GIB, 0, 12 * GIB + protected), 1_000);
+        assert_eq!(retained(14 * GIB, 0, 14 * GIB + protected), 1_000);
+        assert_eq!(
+            staging_idle_ms_with_local_used(
+                Some(64 * GIB),
+                memory(15 * GIB, 0),
+                Some(15 * GIB + protected),
+                true,
+                false,
+            ),
+            1_000
+        );
     }
 
     #[test]

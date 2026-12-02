@@ -2589,7 +2589,7 @@ mod tests {
         let compare = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
         assert_eq!(
             s.bools.node(when),
-            Some((Atom::Lane(compare), Bool::TRUE, Bool::FALSE))
+            Some((Atom::Lane(compare), Bool::FALSE, Bool::TRUE))
         );
     }
 

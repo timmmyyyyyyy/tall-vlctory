@@ -183,7 +183,14 @@ impl<'a> Lower<'a> {
             (Some(node), None) => node,
             (None, Some(words)) => {
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
-                self.bvh_memory(low, high, None)
+                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
+                NodeAt::Memory {
+                    handle,
+                    byte,
+                    low,
+                    high,
+                    mapped,
+                }
             }
             _ => unreachable!(),
         };
@@ -449,7 +456,6 @@ impl<'a> Lower<'a> {
     /// only 6 `f16` coordinates at a time for a 16-bit node) so only the 4
     /// child IDs (+ 4 distances when sorting) cross the join block instead of
     /// 24 float PHIs.
-
     fn bvh_boxes(&mut self, at: NodeAt, first_all: &[V], kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
         let children = &first_all[0..4];
@@ -598,7 +604,6 @@ impl<'a> Lower<'a> {
     /// Extracts the 9 vertex dwords (`3 x 3` floats) of triangle `kind` (`0..=3`)
     /// directly from the already-fetched 64-byte node (`first_all[0..16]`),
     /// avoiding a dependent `id -> vertex` load stall and extra waterfalls.
-
     fn bvh_triangle_words(&mut self, first_all: &[V], kind: V) -> Vec<V> {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -653,7 +658,6 @@ impl<'a> Lower<'a> {
 
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
     /// four result dwords, made in the current block.
-
     fn bvh_triangle(&mut self, first_all: &[V], kind: V, ray: &Ray) -> [V; 4] {
         let verts = self.bvh_triangle_words(first_all, kind);
         let c = self.cur;

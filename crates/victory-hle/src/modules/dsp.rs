@@ -563,7 +563,7 @@ mod tests {
                 0x10_0000,
                 24,
                 0x80,
-                1,
+                2,
                 &mut dsp
             ),
             S_OK
