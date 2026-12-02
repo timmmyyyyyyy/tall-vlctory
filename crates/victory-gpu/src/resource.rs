@@ -1278,43 +1278,51 @@ impl Memory {
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
     fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
-        let Some(&(alloc, free)) = ALLOCATOR.get() else {
-            return Memory::new(info);
-        };
+        // On Windows the title allocator is not a usable backing allocator:
+        // its returned process-heap addresses are outside [4 GiB, 2^37), the
+        // address window used by the raw GPU-address directory. Calling its
+        // free callback on those rejected blocks also leaves the title's
+        // allocator-owned address range immediately unmapped; the title can
+        // still have in-flight raw-address work referring to that range.
+        // Use the runtime's write-watched VirtualAlloc2 backing directly so
+        // the address returned by GetGPUVirtualAddress is the allocation we
+        // keep alive and register in the directory.
         #[cfg(windows)]
-        let _admission = HostMemoryAdmission::new(info.size).ok_or(E_OUTOFMEMORY)?;
-        let size = usize::try_from(info.size).map_err(|_| E_INVALIDARG)?;
-        let alignment = usize::try_from(info.alignment).map_err(|_| E_INVALIDARG)?;
-        let layout = Layout::from_size_align(size, alignment).map_err(|_| E_INVALIDARG)?;
-        let attributes = resource_attributes(info, heap_kind);
-        let ptr =
-            NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
-        if !console_gpu_range(ptr.as_ptr() as u64, layout.size() as u64, layout.align() as u64) {
-            // An ordinary process-heap address cannot be dereferenced by the
-            // console's raw 40-bit shader-address path.
-            free(ptr.as_ptr().cast(), attributes);
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                tracing::warn!(
-                    address = format_args!("{:#x}", ptr.as_ptr() as usize),
-                    "title allocator returned memory outside the console GPU-address window; using low-address backing"
-                );
-            });
-            #[cfg(windows)]
-            drop(_admission);
+        {
+            let _ = heap_kind;
             return Memory::new(info);
         }
-        // SAFETY: the allocator handed out `size` bytes.
-        unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
-        Ok(Memory {
-            ptr,
-            layout,
-            attributes: Some(attributes),
-            #[cfg(windows)]
-            low_address: false,
-            #[cfg(windows)]
-            _admission,
-        })
+
+        #[cfg(not(windows))]
+        {
+            let Some(&(alloc, free)) = ALLOCATOR.get() else {
+                return Memory::new(info);
+            };
+            let size = usize::try_from(info.size).map_err(|_| E_INVALIDARG)?;
+            let alignment = usize::try_from(info.alignment).map_err(|_| E_INVALIDARG)?;
+            let layout = Layout::from_size_align(size, alignment).map_err(|_| E_INVALIDARG)?;
+            let attributes = resource_attributes(info, heap_kind);
+            let ptr =
+                NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+            if !console_gpu_range(ptr.as_ptr() as u64, layout.size() as u64, layout.align() as u64) {
+                free(ptr.as_ptr().cast(), attributes);
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        address = format_args!("{:#x}", ptr.as_ptr() as usize),
+                        "title allocator returned memory outside the console GPU-address window; using low-address backing"
+                    );
+                });
+                return Memory::new(info);
+            }
+            // SAFETY: the allocator handed out `size` bytes.
+            unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+            Ok(Memory {
+                ptr,
+                layout,
+                attributes: Some(attributes),
+            })
+        }
     }
 
     /// `size` zeroed bytes aligned to `alignment` (a power of two).
