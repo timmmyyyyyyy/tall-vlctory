@@ -563,6 +563,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let mut layout: Vec<RootParam> =
         reserve_vec(resources.min(256), "FSPX root parameters")?;
     let mut used: Vec<UsedResource> = reserve_vec(resources, "FSPX used-resource table")?;
+    let user_sgprs = (u32_at(packet, PACKET_RSRC2)? >> 1) & 0x1f;
     let mut seen_slots = [false; 256];
     for e in records {
         match le32(e, 0) {
@@ -589,6 +590,27 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             slot: e[22],
         };
         let sgprs = match root {
+            RootType::Constants => {
+                // FSPX does not encode a constant range's length in its
+                // resource record. It is the distance to the next root
+                // parameter's first user-data dword, or the end of the
+                // user-SGPR range reported by COMPUTE_PGM_RSRC2.
+                let next = records
+                    .iter()
+                    .take_while(|entry| le32(entry, 0) != 0x43)
+                    .filter(|entry| {
+                        le32(entry, 0) == 0x41
+                            && RootType::from_raw(entry[5].into())
+                                != RootType::ImmediateSampler
+                    })
+                    .map(|entry| u32::from(entry[21]))
+                    .filter(|&start| start > u32::from(u.user_data))
+                    .min()
+                    .unwrap_or(user_sgprs);
+                next.checked_sub(u32::from(u.user_data))
+                    .filter(|&count| count != 0)
+                    .ok_or(Malformed("FSPX root constants past the user SGPRs"))?
+            }
             RootType::Table => 1,
             RootType::Descriptor => 2,
             // The code holds its words; no user data.
@@ -1194,6 +1216,58 @@ mod tests {
             part.extend_from_slice(bytes);
         }
         part
+    }
+
+    #[test]
+    fn fspx_infers_root_constant_register_count_from_the_next_parameter() {
+        let mut metadata = vec![0u8; FSPX_RECORDS + 3 * FSPX_RECORD];
+        metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        metadata[8..12].copy_from_slice(&1u32.to_le_bytes());
+
+        // Root constants begin at user-data dword 0 and end where the table
+        // parameter begins at dword 6.
+        let constants = FSPX_RECORDS;
+        metadata[constants..constants + 4].copy_from_slice(&0x41u32.to_le_bytes());
+        metadata[constants + 4] = 2; // CBV
+        metadata[constants + 5] = 0; // RootType::Constants
+        metadata[constants + 20] = 1;
+        metadata[constants + 21] = 0;
+        metadata[constants + 22] = 0;
+
+        let table = constants + FSPX_RECORD;
+        metadata[table..table + 4].copy_from_slice(&0x41u32.to_le_bytes());
+        metadata[table + 4] = 0; // SRV
+        metadata[table + 5] = 3; // RootType::Table
+        metadata[table + 20] = 8;
+        metadata[table + 21] = 6;
+        metadata[table + 22] = 1;
+
+        let end = table + FSPX_RECORD;
+        metadata[end..end + 4].copy_from_slice(&0x43u32.to_le_bytes());
+
+        let mut part = fspx_with_metadata(&metadata);
+        let packet_at = FSPX_HEADER + 3 * 16;
+        let packet_offset =
+            u32::from_le_bytes(part[packet_at + 4..packet_at + 8].try_into().unwrap()) as usize;
+        // COMPUTE_PGM_RSRC2.USER_SGPR = 12.
+        part[packet_offset + PACKET_RSRC2..packet_offset + PACKET_RSRC2 + 4]
+            .copy_from_slice(&(12u32 << 1).to_le_bytes());
+
+        let program = fspx_program(&part).unwrap();
+        let constants = program
+            .layout
+            .iter()
+            .find(|parameter| parameter.root == RootType::Constants)
+            .unwrap();
+        assert_eq!(constants.user_data, 0);
+        assert_eq!(constants.sgprs, 6);
+        let table = program
+            .layout
+            .iter()
+            .find(|parameter| parameter.root == RootType::Table)
+            .unwrap();
+        assert_eq!(table.user_data, 6);
+        assert_eq!(table.sgprs, 1);
     }
 
     #[test]
