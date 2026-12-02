@@ -1925,6 +1925,40 @@ mod gpu_range_tests {
     }
 }
 
+/// Grow a last-seen descriptor snapshot without aborting the renderer on
+/// an oversized heap or host memory pressure.
+fn reserve_snapshot(bytes: &mut Vec<u8>, len: usize) -> bool {
+    if len <= bytes.len() {
+        return true;
+    }
+    if bytes.try_reserve_exact(len - bytes.len()).is_err() {
+        return false;
+    }
+    bytes.resize(len, 0);
+    true
+}
+
+#[cfg(test)]
+mod snapshot_allocation_tests {
+    use super::reserve_snapshot;
+
+    #[test]
+    fn snapshot_growth_zeroes_new_bytes_and_preserves_existing_bytes() {
+        let mut bytes = vec![0x5a, 0xa5];
+        assert!(reserve_snapshot(&mut bytes, 4));
+        assert_eq!(bytes, [0x5a, 0xa5, 0, 0]);
+        assert!(reserve_snapshot(&mut bytes, 2));
+        assert_eq!(bytes, [0x5a, 0xa5, 0, 0]);
+    }
+
+    #[test]
+    fn impossible_snapshot_size_returns_failure_without_mutating_data() {
+        let mut bytes = vec![1, 2, 3];
+        assert!(!reserve_snapshot(&mut bytes, usize::MAX));
+        assert_eq!(bytes, [1, 2, 3]);
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -3762,15 +3796,18 @@ impl HostHeap {
     /// or a pass uses it): the texture queue's entry for the slot would
     /// start again, and the buffer pass would look at 2,048 slots for one
     /// that changed.
-    pub(crate) fn copied_begin(&self, step: usize) -> Copied<'_> {
+    pub(crate) fn copied_begin(&self, step: usize) -> Option<Copied<'_>> {
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         if copied.is_empty() {
             // Nothing there: a slot never looked at that holds nothing is
-            // as it was.
-            copied.resize(self.count as usize * step, 0);
+            // as it was. Reserve fallibly because this can be a very large
+            // title-created descriptor heap.
+            let len = (self.count as usize).checked_mul(step)?;
+            copied.try_reserve_exact(len).ok()?;
+            copied.resize(len, 0);
         }
         let (at, len) = (copied.as_mut_ptr(), copied.len());
-        Copied { at, len, step, _held: copied }
+        Some(Copied { at, len, step, _held: copied })
     }
 
     /// Whether new records of draws' tables are left to the draws
