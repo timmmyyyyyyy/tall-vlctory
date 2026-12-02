@@ -69,7 +69,7 @@ impl TargetProcess {
 impl Drop for TargetProcess {
     fn drop(&mut self) {
         // SAFETY: this type owns the handle returned by OpenProcess.
-        unsafe { CloseHandle(self.0) };
+        let _ = unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -267,14 +267,10 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             &handler,
         )?;
         let client = loop {
-            // Activation may remain pending while the audio service/device is
-            // unavailable. Do not leave a child recorder orphaned after its
-            // target title has already exited.
             if target.has_exited()? {
                 return Ok(());
             }
             let (mut hr, mut client) = (HRESULT(0), None::<IUnknown>);
-            // Fails (`E_ILLEGAL_METHOD_CALL`) until activation completes.
             if operation.GetActivateResult(&mut hr, &mut client).is_ok() {
                 hr.ok()?;
                 break client.ok_or("no audio client")?.cast::<IAudioClient>()?;
@@ -312,7 +308,6 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                // Where this packet belongs, from its time stamp (100 ns).
                 let at = frames_at(qpc, *first.get_or_insert(qpc));
                 if at > written.saturating_add(u64::from(RATE / 500)) {
                     tracing::debug!(
@@ -338,7 +333,6 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 capture.ReleaseBuffer(frames)?;
             }
             if ended || patched.elapsed() >= Duration::from_secs(1) {
-                // Valid sizes at any time: runs end by being killed.
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(&header(written))?;
                 file.seek(SeekFrom::End(0))?;
