@@ -276,10 +276,34 @@ impl Worker {
             let list = self.list.cast().map_err(|e| (e, false))?;
             self.queue.ExecuteCommandLists(&[Some(list)]);
             self.queue.Signal(&self.fence, value).map_err(|e| (e, true))?;
-            // (Without an event: this waits.)
-            self.fence
+            // A null event makes SetEventOnCompletion block until the
+            // fence reaches this value. If the runtime cannot register that
+            // wait (for example, because it cannot allocate the kernel wait
+            // entry), poll the fence instead of permanently abandoning this
+            // worker and its queued uploads.
+            if let Err(error) = self
+                .fence
                 .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
-                .map_err(|e| (e, true))?;
+            {
+                tracing::warn!(
+                    error = %error,
+                    value,
+                    "uploads ahead: fence wait registration failed; polling completion"
+                );
+                loop {
+                    let completed = self.fence.GetCompletedValue();
+                    // D3D12 reserves UINT64_MAX to report device removal. No
+                    // submitted work can still be using these resources then,
+                    // so fail the jobs through the ordinary recovery path.
+                    if completed == u64::MAX {
+                        return Err((error, false));
+                    }
+                    if completed >= value {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
         }
         Ok(())
     }
