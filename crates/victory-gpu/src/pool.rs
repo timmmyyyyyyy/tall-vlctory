@@ -839,6 +839,48 @@ pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     recent.iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
 }
 
+fn prune_unseen_entries(
+    unseen: &mut std::collections::HashMap<usize, u64>,
+    finished: u64,
+) -> usize {
+    let before = unseen.len();
+    unseen.retain(|_, created_at| *created_at > finished);
+    before - unseen.len()
+}
+
+fn prune_unseen_if_completed(
+    unseen: &mut std::collections::HashMap<usize, u64>,
+    finished: u64,
+) -> usize {
+    let swept = LAST_UNSEEN_SWEEP_FINISHED.load(Ordering::Relaxed);
+    if finished <= swept {
+        return 0;
+    }
+    let removed = prune_unseen_entries(unseen, finished);
+    LAST_UNSEEN_SWEEP_FINISHED.store(finished, Ordering::Relaxed);
+    removed
+}
+
+#[cfg(test)]
+mod unseen_registry_tests {
+    use super::prune_unseen_entries;
+    use std::collections::HashMap;
+
+    #[test]
+    fn completed_submission_cleanup_releases_all_obsolete_texture_keys() {
+        let mut unseen = HashMap::from([
+            (0x1000usize, 4u64),
+            (0x2000usize, 7u64),
+            (0x3000usize, 8u64),
+        ]);
+        assert_eq!(prune_unseen_entries(&mut unseen, 7), 2);
+        assert_eq!(unseen, HashMap::from([(0x3000, 8)]));
+        assert_eq!(prune_unseen_entries(&mut unseen, 7), 0);
+        assert_eq!(prune_unseen_entries(&mut unseen, 8), 1);
+        assert!(unseen.is_empty());
+    }
+}
+
 fn made_now(texture: &ID3D12Resource) {
     let raw = texture.as_raw() as usize;
     {
@@ -864,11 +906,7 @@ fn made_now(texture: &ID3D12Resource) {
     // The map is queried by descriptor binding, so stale entries may be
     // pruned once per newly completed submission, not once per texture
     // creation. Texture-heavy loads often create thousands in one frame.
-    let swept = LAST_UNSEEN_SWEEP_FINISHED.load(Ordering::Relaxed);
-    if finished > swept {
-        unseen.retain(|_, created_at| *created_at > finished);
-        LAST_UNSEEN_SWEEP_FINISHED.store(finished, Ordering::Relaxed);
-    }
+    prune_unseen_if_completed(&mut unseen, finished);
     if unseen.try_reserve(1).is_ok() {
         unseen.insert(raw, begun);
     } else {
@@ -889,6 +927,19 @@ static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
 static LAST_UNSEEN_SWEEP_FINISHED: AtomicU64 = AtomicU64::new(0);
 /// Conservative fallback when the per-texture registry cannot grow.
 static UNKNOWN_UNSEEN_BEGUN: AtomicU64 = AtomicU64::new(0);
+
+/// Prune the per-texture in-flight hazard registry after submissions complete.
+/// This is metadata-only cleanup and runs even when optional cache eviction
+/// is disabled; otherwise dead COM-pointer keys persist until another pooled
+/// texture happens to be created.
+pub(crate) fn sweep_unseen() {
+    let finished = crate::host::submissions().1;
+    if finished <= LAST_UNSEEN_SWEEP_FINISHED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    prune_unseen_if_completed(&mut unseen, finished);
+}
 
 /// Whether a texture was made in a block while a submission begun before
 /// it may still run ([`begun_before`]).
