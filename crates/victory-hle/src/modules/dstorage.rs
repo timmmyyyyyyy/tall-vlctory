@@ -1679,6 +1679,12 @@ fn into_destination(
     Ok(())
 }
 
+/// Bytes to notify after filling a destination. Failed fills may have
+/// modified an unknown prefix, so they keep the conservative full-range notice.
+fn write_notification_bytes(result: &Result<usize, HRESULT>, requested: usize) -> usize {
+    result.as_ref().map_or(requested, |&written| written)
+}
+
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
 fn into_pages(
     pages: &[usize],
@@ -1694,9 +1700,15 @@ fn into_pages(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
-        super::xmem::pages_written(pages, offset, len);
-        return filled;
+        let filled = fill(window.bytes());
+        // Inflate may validly finish before the full destination size. The
+        // staging-buffer path notifies only the bytes it actually produced;
+        // keep the direct-window path consistent so untouched bytes do not
+        // trigger false GPU upload/copy-back notifications. On failure, the
+        // decoder may have written an unknown prefix, so conservatively notify
+        // the requested range as before.
+        super::xmem::pages_written(pages, offset, write_notification_bytes(&filled, len));
+        return filled.map(drop);
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -1801,6 +1813,24 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod direct_page_notification_tests {
+    use super::{write_notification_bytes, HRESULT, INVALID_DATA};
+
+    #[test]
+    fn successful_short_fills_notify_only_the_bytes_written() {
+        assert_eq!(write_notification_bytes(&Ok(17), 64), 17);
+        assert_eq!(write_notification_bytes(&Ok(0), 64), 0);
+        assert_eq!(write_notification_bytes(&Ok(64), 64), 64);
+    }
+
+    #[test]
+    fn failed_fills_keep_the_conservative_requested_range() {
+        let failed: Result<usize, HRESULT> = Err(INVALID_DATA);
+        assert_eq!(write_notification_bytes(&failed, 64), 64);
     }
 }
 
