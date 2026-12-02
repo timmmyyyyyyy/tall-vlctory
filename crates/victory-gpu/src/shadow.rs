@@ -295,9 +295,9 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The subset of card buffer bytes backed by the adapter-local segment.
 static LOCAL_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Default hard ceiling for new adapter-local allocations. The host uses
-/// 95% of physical dedicated capacity on supported 16 GiB adapters; other
-/// adapters retain this conservative 85% watermark.
+/// Conservative default hard ceiling for new adapter-local allocations.
+/// The host raises this to 95% of detected physical dedicated VRAM on every
+/// discrete adapter; UMA and unknown adapters retain this 85% watermark.
 pub(crate) const LOCAL_VRAM_ADMISSION_PERCENT: u64 = 85;
 
 /// Device-local bytes admitted by this layer, before DXGI's process-usage sample catches up.
