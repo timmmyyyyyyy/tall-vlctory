@@ -1158,14 +1158,30 @@ extern "system" fn write_blob(
     {
         return UPDATE_TOO_BIG;
     }
-    let data = if size == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: the title passes `size` bytes.
-        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+    if !update.changes.iter().any(|(old, _)| old == &name)
+        && update.changes.try_reserve(1).is_err()
+    {
+        return E_OUTOFMEMORY;
+    }
+    let data = match copy_blob_data(data, size) {
+        Ok(data) => data,
+        Err(error) => return error,
     };
     set_change(update, name, Some(data));
     S_OK
+}
+
+/// Copy a title-owned blob into update staging without allowing allocation
+/// failure to abort the process.
+fn copy_blob_data(data: *const u8, size: usize) -> Result<Vec<u8>, HRESULT> {
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(size).map_err(|_| E_OUTOFMEMORY)?;
+    // SAFETY: the caller validates that the title provided `size` bytes.
+    copy.extend_from_slice(unsafe { std::slice::from_raw_parts(data, size) });
+    Ok(copy)
 }
 
 extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
@@ -1914,6 +1930,14 @@ mod tests {
         assert_eq!(delete_blob(std::ptr::null(), &mut update, c"blob".as_ptr()), S_OK);
         assert_eq!(update.changes.len(), 1);
         assert_eq!(update.changes[0], ("blob".into(), None));
+    }
+
+    #[test]
+    fn staged_blob_copy_reports_capacity_failure_without_reading_the_pointer() {
+        assert_eq!(
+            copy_blob_data(std::ptr::NonNull::<u8>::dangling().as_ptr(), usize::MAX).unwrap_err(),
+            E_OUTOFMEMORY
+        );
     }
 
     #[test]
