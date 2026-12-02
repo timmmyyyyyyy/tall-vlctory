@@ -1298,6 +1298,7 @@ impl Memory {
                     "title allocator returned memory outside the console GPU-address window; using low-address backing"
                 );
             });
+            #[cfg(windows)]
             drop(_admission);
             return Memory::new(info);
         }
