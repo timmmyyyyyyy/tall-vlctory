@@ -88,6 +88,8 @@ pub struct ExportInfo {
 pub struct TlsInfo {
     /// RVA of `IMAGE_TLS_DIRECTORY64`.
     pub directory_rva: u32,
+    /// RVA of the writable 4-byte slot where Windows stores the TLS index.
+    pub index_rva: u32,
     /// VA (at the preferred base) of the callback array, 0 if none.
     pub callbacks_va: u64,
     /// Callback RVAs, in call order.
@@ -483,8 +485,24 @@ fn parse_tls(
     let tls = section_table
         .pe_data_at(data, directory_rva)
         .ok_or_else(|| PeError::Malformed("TLS directory outside of sections".into()))?;
+    let raw_start_va = layout::read_u64(tls, 0)
+        .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
+    let raw_end_va = layout::read_u64(tls, 8)
+        .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
+    let index_va = layout::read_u64(tls, 16)
+        .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
     let callbacks_va = layout::read_u64(tls, layout::TLS64_ADDRESS_OF_CALLBACKS)
         .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
+
+    validate_tls_template(raw_start_va, raw_end_va, image_base, size_of_image, section_infos)?;
+    let index_rva = va_to_rva(index_va, image_base, size_of_image)?;
+    if !image_range_fits(index_rva, 4, size_of_image)
+        || !is_writable_range(index_rva, 4, section_infos)
+    {
+        return Err(PeError::Malformed(
+            "TLS index slot is not inside a writable image section".into(),
+        ));
+    }
 
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
@@ -505,9 +523,55 @@ fn parse_tls(
     }
     Ok(Some(TlsInfo {
         directory_rva,
+        index_rva,
         callbacks_va,
         callback_rvas,
     }))
+}
+
+/// Validate the TLS template VAs before Windows uses them to initialise
+/// each thread. The end is exclusive; an empty template may use two null VAs.
+fn validate_tls_template(
+    start_va: u64,
+    end_va: u64,
+    image_base: u64,
+    size_of_image: u32,
+    sections: &[SectionInfo],
+) -> Result<(), PeError> {
+    if start_va == 0 && end_va == 0 {
+        return Ok(());
+    }
+    let start = va_to_rva(start_va, image_base, size_of_image)?;
+    let end = end_va
+        .checked_sub(image_base)
+        .and_then(|rva| u32::try_from(rva).ok())
+        .filter(|&rva| rva <= size_of_image)
+        .ok_or_else(|| PeError::Malformed("TLS template end is outside the image".into()))?;
+    if end < start
+        || (end > start && !sections.iter().any(|section| section_contains_range(start, end - start, section)))
+    {
+        return Err(PeError::Malformed(
+            "TLS template range is not contained in one mapped image section".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an RVA range is wholly contained in a section's mapped span.
+fn section_contains_range(rva: u32, len: u32, section: &SectionInfo) -> bool {
+    let span = section.virtual_size.max(section.file_size);
+    rva.checked_sub(section.rva)
+        .and_then(|offset| offset.checked_add(len))
+        .is_some_and(|end| end <= span)
+}
+
+/// Whether the TLS index slot is covered by a writable mapped section.
+fn is_writable_range(rva: u32, len: u32, sections: &[SectionInfo]) -> bool {
+    const SCN_MEM_WRITE: u32 = 0x8000_0000;
+    sections.iter().any(|section| {
+        section.characteristics & SCN_MEM_WRITE != 0
+            && section_contains_range(rva, len, section)
+    })
 }
 
 fn parse_tls_callbacks(
@@ -596,6 +660,37 @@ mod tests {
         assert!(export_address_to_rva(0x17ff_ffff_ffff, 0x1_8000_0000, 0x2000).is_err());
         assert!(export_address_to_rva(0x1_8000_2000, 0x1_8000_0000, 0x2000).is_err());
         assert!(export_address_to_rva(0x2_8000_0000, 0x1_8000_0000, 0x2000).is_err());
+    }
+
+    #[test]
+    fn tls_template_and_index_ranges_must_be_mapped_and_writable() {
+        let base = 0x1_8000_0000;
+        let sections = [
+            SectionInfo {
+                name: ".tls".into(),
+                rva: 0x1000,
+                virtual_size: 0x200,
+                file_offset: 0,
+                file_size: 0x100,
+                characteristics: 0xC000_0000,
+            },
+            SectionInfo {
+                name: ".rdata".into(),
+                rva: 0x2000,
+                virtual_size: 0x200,
+                file_offset: 0x100,
+                file_size: 0x100,
+                characteristics: 0x4000_0000,
+            },
+        ];
+        assert!(validate_tls_template(base + 0x1000, base + 0x1080, base, 0x3000, &sections).is_ok());
+        assert!(validate_tls_template(0, 0, base, 0x3000, &sections).is_ok());
+        assert!(validate_tls_template(base + 0x1080, base + 0x1000, base, 0x3000, &sections).is_err());
+        assert!(validate_tls_template(base + 0x1ff0, base + 0x2010, base, 0x3000, &sections).is_err());
+        assert!(validate_tls_template(base + 0x1000, base + 0x1080, base, 0x3000, &sections).is_ok());
+        assert!(is_writable_range(0x1010, 4, &sections));
+        assert!(!is_writable_range(0x2010, 4, &sections));
+        assert!(!is_writable_range(0x10ff, 4, &sections));
     }
 
     #[test]
