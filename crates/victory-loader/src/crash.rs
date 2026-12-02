@@ -127,7 +127,11 @@ pub fn report_crashes() {
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
     unsafe {
-        AddVectoredExceptionHandler(0, Some(handler));
+        // First=1 places our handler at the head of the vectored chain.
+        // Console-instruction emulation must run before handlers installed by
+        // the title or host runtimes can consume or alter an illegal-instruction
+        // exception.
+        AddVectoredExceptionHandler(1, Some(handler));
         SetUnhandledExceptionFilter(Some(filter));
     }
 }
