@@ -49,9 +49,9 @@ The reference has a dedicated x86-64 AVX2 + POPCNT decoder at `crates/victory-fo
 
 The target's `crates/victory-formats/src/bcpack.rs` has no AVX2 implementation (the target's GitHub code search returned no AVX2 matches), and the target has no `bcpack/` subdirectory. This is a genuine performance opportunity, not a correctness fix.
 
-The target decoder already contains safety improvements that must not be lost: fallible record-buffer reservation, checked record-size multiplication, and an explicit out-of-memory error. The reference SIMD code must be integrated around the target's current decoder and allocation/error model, not copied wholesale over it.
+The target's previous decoder had a fallible whole-stream record allocation and checked record-size arithmetic. The port replaces that potentially large scratch allocation with a fixed 64-block stack buffer, while retaining the public `Error::is_out_of_memory()` contract and making the bounded per-format history-ring allocations fallible. The existing `victory-hle` DirectStorage caller already maps that error to `E_OUTOFMEMORY`; its caller contract is preserved. The target's table file and DirectStorage integration were not replaced.
 
-**Disposition:** identified as portable with adaptation; not represented as implemented. A safe port needs the complete scalar-vs-SIMD differential test harness, architecture-gated module wiring, runtime feature dispatch, and Windows x64 compilation/testing. No source code was changed for this item because the remote-only interface does not provide a Rust compiler/test runner, and a large unsafe SIMD transplant without executing those tests would be speculative.
+**Disposition:** ported on `Tall-vlctory-main`. The scalar reference decoder, AVX2/POPCNT runtime dispatch, non-x86/scalar fallback, and differential tests were added. Windows x64 CI is being used for compilation and test validation; see the implementation addendum below.
 
 ## Inspected source-level comparisons
 
@@ -77,7 +77,7 @@ Notable findings:
 - Retrieved both recursive Git trees and compared path sets and blob SHAs.
 - Retrieved complete remote source files for the five paired source comparisons above (the report records only conclusions, not a claim that every line in every repository was audited).
 - Queried the target and reference for BCPack AVX2 references; the reference exposes the AVX2 module and the target search returned no matches.
-- No Rust formatting, compilation, unit tests, integration tests, Windows runtime tests, or game tests were executed. The available remote GitHub operations can read and write repository objects but do not execute the target's build/test workflow. Therefore no build or test success is claimed.
+- No local formatting/build/runtime session was available. The repository's Windows GitHub Actions workflow was triggered for the implementation commits. An intermediate run against commit `c8b1c25ff9ff73e9c5918c029adc2a14d0160423` exposed a Clippy dead-code warning for a temporary scratch-allocation helper; that helper was replaced with fallible bounded history allocation. The final-code CI run is `46965981261` and was queued when this report update was prepared. No passing build/test result is claimed until that run completes.
 
 ## Status
 
@@ -92,4 +92,16 @@ A second review of the reference's `crates/victory-gpu/src/host.rs` found a conc
 
 **Remote verification:** the updated file was fetched from the target branch and its blob SHA matched the commit's resulting blob (`4c4b564fb74312429f915de0f88f24d0e5545950`). The branch head is the implementation commit. GitHub Actions CI run `46965305420` was created for that exact commit and was queued at the time of this addendum; its result is not yet known. No local Rust compiler or runtime was available through the remote GitHub-only workflow, so the Rust test has not been executed locally.
 
-**Still outstanding:** the BCPack AVX2 decoder remains a promising adapted port, but it was not transplanted because its unsafe SIMD path requires differential testing against the target's newer fallible-allocation/error model and a Windows x64 build. Reference-only RPF9, GPU scheduling/streaming, HLE title helpers, loader hooks, and shader-emitter additions also remain candidates requiring subsystem-specific caller/dependency analysis; they are not claimed as ported. This is therefore a partial, source-level remote audit with one verified remote source change, not a claim that every reference subsystem has been exhausted or that runtime behaviour has been validated.
+**Still outstanding:** reference-only RPF9 tooling, GPU scheduling/streaming helpers, HLE title helpers, loader hooks, and some shader-emitter additions remain candidates requiring subsystem-specific caller/dependency analysis; they are not claimed as ported. Several apparently missing reference changes were found to be already superseded by target-only code: the target has substantial discrete-VRAM/UMA admission and shadow-cache controls, FSPX/native-PSO pipeline support, and an adapted GFX10 opcode-signature module. Do not overwrite those with older reference implementations. This remains a partial audit, not a claim that every subsystem or runtime behaviour has been exhaustively validated.
+
+## Follow-up implementation — BCPack SIMD port
+
+Ported the reference's BCPack decoder optimization to `Tall-vlctory-main` while preserving the target's DirectStorage caller and out-of-memory error contract:
+
+- `crates/victory-formats/src/bcpack.rs`: integrated the 16-lane decoder, 64-block chunking, precomputed rANS bucket data, scalar fallback, runtime dispatch, and bounded fallible history allocations.
+- `crates/victory-formats/src/bcpack/avx2.rs`: added the x86-64 AVX2 + POPCNT implementation. Runtime feature detection prevents unsupported CPUs from entering it.
+- `crates/victory-formats/src/bcpack/reference.rs`: added the original scalar decoder as the test oracle.
+- Added tests covering scalar-vs-fast-path differential decoding across every BC layout, short and long fragments, malformed streams, shipped tables, and bounded history allocation.
+- The target's existing `crates/victory-hle/src/modules/dstorage.rs` already calls `bcpack::decode` and translates `is_out_of_memory()` into `E_OUTOFMEMORY`; no caller rewrite was needed.
+
+Implementation commits: `c01bf324b7a70bce4aa2b02c36d2fe5f81df6510`, `e16ce19d30772f6bb764ac9aff717dd90975482d`, `c8b1c25ff9ff73e9c5918c029adc2a14d0160423`, `9ae649a6985f469864504fb005958423bc1bd6a9`, and `cbe846527e10be6ca365e86f6d17d0d416d19c09`. The initial multi-commit sequence caused intermediate CI runs to start before all three source files existed; those intermediate runs are not valid final verification. The latest-code Windows CI run is `46965981261`; it was queued when this addendum was written. The reference project's stated 2.5–3.8x speedup is an upstream measurement, not a benchmark reproduced on the target fork.
