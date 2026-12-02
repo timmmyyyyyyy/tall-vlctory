@@ -427,6 +427,11 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Device address of one output-ring block, rejecting arithmetic wrap.
+fn output_block_address(base: u32, block: u32) -> Option<u32> {
+    base.checked_add(block.checked_mul(BLOCK_BYTES as u32)?)
+}
+
 /// A context's words in title memory.
 #[derive(Clone, Copy)]
 struct Context(*mut u32);
@@ -600,8 +605,11 @@ fn pump(context: Context, voice: &mut Voice) {
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
-        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(mut out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+        let Some(address) = output_block_address(context.get(7), write) else {
+            // A malformed ring base must not wrap into another APU heap block.
+            return;
+        };
+        let Some(mut out) = heap_bytes(address, BLOCK_BYTES) else {
             return;
         };
         for pair in out.as_chunks_mut::<2>().0 {
@@ -1063,6 +1071,13 @@ mod tests {
         assert_eq!(voices.len(), 2);
         assert!(lock(&voices[0]).is_none());
         assert!(lock(&voices[1]).is_none());
+    }
+
+    #[test]
+    fn xma_output_ring_block_address_rejects_32_bit_wraparound() {
+        assert_eq!(output_block_address(0x1_0000, 3), Some(0x1_0300));
+        assert_eq!(output_block_address(u32::MAX - 255, 1), None);
+        assert_eq!(output_block_address(0x1_0000, u32::MAX), None);
     }
 
     #[test]
