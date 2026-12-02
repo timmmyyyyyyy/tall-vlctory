@@ -594,9 +594,27 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let blob_path = folder.path().join("blob.lv");
         let index = Mutex::new(HashMap::new());
-        let shape = Shape { dimension: 3, alignment: 0, width: 64, height: 64, depth: 1, mips: 7, format: 71, samples: 1, layout: 0x105, flags: 0 };
-        let key = Key { shape, level: 2, digest: 0x1234 };
-        let entry = Entry { blob: 0x5678, levels: 2 };
+        let shape = Shape {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 7,
+            format: 71,
+            samples: 1,
+            layout: 0x105,
+            flags: 0,
+        };
+        let key = Key {
+            shape,
+            level: 2,
+            digest: 0x1234,
+        };
+        let entry = Entry {
+            blob: 0x5678,
+            levels: 2,
+        };
         let entries = [(key, entry)];
 
         assert!(!publish_entries_if_blob_exists(&index, &blob_path, &entries));
