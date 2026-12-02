@@ -145,7 +145,7 @@ fn decode_state_b(data: &[u8]) -> Result<FixedState, &'static str> {
     let mut at = HEADER;
     for _ in 0..count {
         let name_len = read_u32_at(data, &mut at).ok_or("truncated input semantic-name length")? as usize;
-        if name_len < 2 || name_len > MAX_NAME {
+        if !(2..=MAX_NAME).contains(&name_len) {
             return Err("state blob B semantic-name length is out of range");
         }
         let name_end = at.checked_add(name_len).ok_or("semantic-name range overflow")?;
