@@ -64,8 +64,10 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
-    // A title that relaunched itself: the old process must be gone first.
-    victory_hle::modules::lifecycle::wait_for_previous();
+    // A title that relaunched itself: do not share its files if it is
+    // still alive or its inherited process handle could not be checked.
+    victory_hle::modules::lifecycle::wait_for_previous()
+        .context("waiting for the previous title process to exit")?;
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;

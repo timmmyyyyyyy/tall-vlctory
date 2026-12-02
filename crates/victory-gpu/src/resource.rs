@@ -3617,11 +3617,34 @@ pub(crate) extern "system" fn create_committed3(
 }
 
 /// Registered page pools (64 KiB pages the title maps into tiled
-/// resources by page index): first address and page count; a handle is an
-/// index plus one, a removed pool leaves `None`.
-static PAGE_POOLS: std::sync::Mutex<Vec<Option<(u64, u32)>>> = std::sync::Mutex::new(Vec::new());
+/// resources by page index). Handles are opaque, monotonically increasing
+/// IDs so a stale handle can never name a later registration.
+#[derive(Default)]
+struct PagePools {
+    next_handle: usize,
+    entries: std::collections::HashMap<usize, (u64, u32)>,
+}
 
-fn page_pools() -> std::sync::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
+impl PagePools {
+    fn register(&mut self, address: u64, pages: u32) -> Result<usize, HRESULT> {
+        let handle = self.next_handle.checked_add(1).ok_or(E_OUTOFMEMORY)?;
+        // This table tracks live registrations only. Repeated register /
+        // unregister cycles do not leave permanent tombstones behind.
+        self.entries.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        self.entries.insert(handle, (address, pages));
+        self.next_handle = handle;
+        Ok(handle)
+    }
+
+    fn unregister(&mut self, handle: usize) -> bool {
+        self.entries.remove(&handle).is_some()
+    }
+}
+
+static PAGE_POOLS: std::sync::LazyLock<std::sync::Mutex<PagePools>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PagePools::default()));
+
+fn page_pools() -> std::sync::MutexGuard<'static, PagePools> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -3637,7 +3660,7 @@ fn page_pool_bytes(address: u64, pages: u32) -> Option<u64> {
 
 #[cfg(test)]
 mod page_pool_registration_tests {
-    use super::page_pool_bytes;
+    use super::{PagePools, page_pool_bytes, E_OUTOFMEMORY};
 
     #[test]
     fn page_pool_ranges_must_be_aligned_nonempty_and_representable() {
@@ -3645,7 +3668,40 @@ mod page_pool_registration_tests {
         assert_eq!(page_pool_bytes(0x1_0000, 0), None);
         assert_eq!(page_pool_bytes(0x1_0001, 1), None);
         assert_eq!(page_pool_bytes(u64::MAX - 0xffff, 1), None);
-        assert_eq!(page_pool_bytes(0x1_0000, u32::MAX), Some(u64::from(u32::MAX) * KIB_64));
+        assert_eq!(page_pool_bytes(0x1_0000, u32::MAX), Some(u64::from(u32::MAX) * 0x1_0000));
+    }
+
+    #[test]
+    fn unregister_removes_entries_without_growing_tombstones() {
+        let mut pools = PagePools::default();
+        for _ in 0..10_000 {
+            let handle = pools.register(0x1_0000, 1).unwrap();
+            assert!(pools.unregister(handle));
+            assert!(!pools.unregister(handle));
+        }
+        assert!(pools.entries.is_empty());
+        assert!(pools.entries.capacity() <= 8);
+    }
+
+    #[test]
+    fn stale_page_pool_handles_never_alias_new_registrations() {
+        let mut pools = PagePools::default();
+        let first = pools.register(0x1_0000, 1).unwrap();
+        assert!(pools.unregister(first));
+        let second = pools.register(0x2_0000, 2).unwrap();
+        assert_ne!(first, second);
+        assert!(!pools.unregister(first));
+        assert!(pools.unregister(second));
+    }
+
+    #[test]
+    fn exhausted_handle_space_returns_out_of_memory_without_mutating_table() {
+        let mut pools = PagePools {
+            next_handle: usize::MAX,
+            ..Default::default()
+        };
+        assert_eq!(pools.register(0x1_0000, 1), Err(E_OUTOFMEMORY));
+        assert!(pools.entries.is_empty());
     }
 }
 
@@ -3663,16 +3719,10 @@ pub(crate) extern "system" fn register_page_pool(
         return E_INVALIDARG;
     }
     tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
-    let mut pools = page_pools();
-    let Some(handle) = pools.len().checked_add(1) else {
-        return E_OUTOFMEMORY;
+    let handle = match page_pools().register(address, pages) {
+        Ok(handle) => handle,
+        Err(error) => return error,
     };
-    // Registration is a title-callable device API. Do not process-abort if
-    // it grows the process-wide handle table beyond available host memory.
-    if pools.try_reserve(1).is_err() {
-        return E_OUTOFMEMORY;
-    }
-    pools.push(Some((address, pages)));
     // SAFETY: checked non-null; the title passes room for a handle.
     unsafe { out.write(handle) };
     S_OK
@@ -3680,12 +3730,10 @@ pub(crate) extern "system" fn register_page_pool(
 
 /// Device method 0x258.
 pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
-    match page_pools().get_mut(handle.wrapping_sub(1)) {
-        Some(pool @ Some(_)) => {
-            *pool = None;
-            S_OK
-        }
-        _ => E_INVALIDARG,
+    if page_pools().unregister(handle) {
+        S_OK
+    } else {
+        E_INVALIDARG
     }
 }
 
