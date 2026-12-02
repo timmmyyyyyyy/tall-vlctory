@@ -1486,15 +1486,19 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
         let high_half = name == "v_add_f16" && v.opsel != 0;
         let modifiers = v.abs != 0 || v.neg != 0 || high_half || v.clamp || v.omod != 0 || v.sdwa.is_some();
 
-        // A VOPC writes VCC (one bit per lane), not an ordinary uniform
-        // scalar. Keep its SSA value as a recognised lane mask so the
-        // following v_cndmask can retain the per-lane source/identity pair
-        // used by the reduction tree. The bit pattern itself is intentionally
-        // not guessed; scalar numeric uses of VCC still remain Unknown.
-        for &(reg, value) in &inst.writes {
-            if matches!(reg, Reg::S(code) if code == crate::ir::VCC || code == crate::ir::VCC + 1) {
-                uni.insert(value, Sym::Unknown);
-                masked.push(value);
+        // A vector compare (or a VOP3B carry-out) writes VCC as a
+        // bit-per-lane mask, not an ordinary uniform scalar. Keep that SSA
+        // value as a recognised mask so a following v_cndmask can preserve
+        // its lane-wise source/identity pair. Do not classify readlane writes
+        // to VCC as masks: those are scalar data.
+        let writes_lane_mask = name.starts_with("v_cmp")
+            || matches!(v.carry, Some(Operand::Scalar { code, .. }) if code == crate::ir::VCC);
+        if writes_lane_mask {
+            for &(reg, value) in &inst.writes {
+                if matches!(reg, Reg::S(code) if code == crate::ir::VCC || code == crate::ir::VCC + 1) {
+                    uni.insert(value, Sym::Unknown);
+                    masked.push(value);
+                }
             }
         }
         if name == "v_readlane_b32" || name == "v_readfirstlane_b32" {
