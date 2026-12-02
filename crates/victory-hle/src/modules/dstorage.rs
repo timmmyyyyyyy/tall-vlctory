@@ -679,34 +679,28 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// A file name for the optional walls trace. Invalid request forms fail
-/// before execute() interprets the source as a DirectStorage file object.
-fn walls_file_name(request: &Request) -> &str {
+/// A file name for the optional walls trace. Only the read path supplies one;
+/// requests that never reached a file read are labelled unknown.
+fn walls_file_name(request: &Request, source_name: Option<&str>) -> &str {
     if request.options & MEMORY_SOURCE != 0 {
-        return "memory";
+        "memory"
+    } else {
+        source_name.unwrap_or("?")
     }
-    if request.source.is_null()
-        || request.options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
-    {
-        return "?";
-    }
-    // The title keeps this DirectStorage file object alive until its requests
-    // complete; read_into uses the same object for the file. Keep the trace
-    // name with that owner instead of retaining paths in a process-wide map.
-    unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .trace_name
-        .as_deref()
-        .unwrap_or("?")
 }
 
 /// The walls trace's line for a request that is done.
-fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
+fn walls_request(
+    request: &Request,
+    result: &Result<(), HRESULT>,
+    started: std::time::Instant,
+    source_name: Option<&str>,
+) {
     let level = walls_trace();
     if level == 0 || (level == 1 && result.is_ok()) {
         return;
     }
-    let file = walls_file_name(request);
+    let file = walls_file_name(request, source_name);
     let hr = match result {
         Ok(()) => 0,
         Err(hr) => *hr as u32,
@@ -814,9 +808,10 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let mut source_name = None;
+        let result = execute(&job.request, &mut source_name);
         reading.end();
-        walls_request(&job.request, &result, started);
+        walls_request(&job.request, &result, started, source_name.as_deref());
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
             traced.end(&job, &result);
@@ -1421,7 +1416,7 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, source_name: &mut Option<String>) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1450,11 +1445,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, |out| read_into(request, out, source_name).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = read_source(request, source_name).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Vec::new();
@@ -1573,7 +1568,7 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request, source_name: &mut Option<String>) -> Result<Cow<'static, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -1585,7 +1580,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         return Err(E_OUTOFMEMORY);
     }
     bytes.resize(size, 0);
-    read_into(request, &mut bytes)?;
+    read_into(request, &mut bytes, source_name)?;
     Ok(Cow::Owned(bytes))
 }
 
@@ -1604,7 +1599,7 @@ fn file_range_fits(offset: u64, len: usize) -> bool {
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into(request: &Request, out: &mut [u8], source_name: &mut Option<String>) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
@@ -1615,10 +1610,13 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if !file_range_fits(request.offset, out.len()) {
         return Err(E_INVALIDARG);
     }
-    // SAFETY: a file object we created; the title keeps it open.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .files;
+    // SAFETY: this is the file object the DirectStorage title keeps open
+    // while its request is pending.
+    let file = unsafe { &*request.source.cast::<Instance<File>>() };
+    if walls_trace() != 0 {
+        *source_name = file.state.trace_name.clone();
+    }
+    let files = &file.state.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
@@ -2796,13 +2794,16 @@ mod walls_trace_tests {
     }
 
     #[test]
-    fn missing_or_unsupported_sources_are_not_dereferenced_for_tracing() {
-        assert_eq!(walls_file_name(&request(0, 0)), "?");
-        assert_eq!(walls_file_name(&request(1 << 30, usize::MAX)), "?");
+    fn requests_that_never_read_a_file_use_the_unknown_label() {
+        assert_eq!(walls_file_name(&request(0, 0), None), "?");
+        assert_eq!(walls_file_name(&request(1 << 30, usize::MAX), None), "?");
+        assert_eq!(walls_file_name(&request(0, usize::MAX), None), "?");
     }
 
     #[test]
-    fn memory_source_is_identified_without_treating_it_as_a_file_object() {
-        assert_eq!(walls_file_name(&request(MEMORY_SOURCE, usize::MAX)), "memory");
+    fn memory_and_read_file_requests_use_the_captured_name() {
+        assert_eq!(walls_file_name(&request(MEMORY_SOURCE, usize::MAX), None), "memory");
+        assert_eq!(walls_file_name(&request(0, 1), Some("asset.bin")), "asset.bin");
+        assert_eq!(walls_file_name(&request(0, 1), None), "?");
     }
 }
