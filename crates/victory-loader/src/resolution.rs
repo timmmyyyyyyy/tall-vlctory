@@ -445,7 +445,15 @@ mod tests {
         let changed: Vec<usize> = (0..ffx.len()).filter(|&i| ffx[i] != FFX_SCALE.bytes[i]).collect();
         assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
-        assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
+        let pool = pool_check_code();
+        assert_eq!(pool, [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
+        assert_eq!(&pool[..6], &POOL_CHECK.bytes[..6], "keep the pool-size comparison");
+        assert_eq!(
+            8isize + i8::from_le_bytes([pool[7]]) as isize,
+            9,
+            "the short jump skips exactly the original INT3 byte"
+        );
+        assert_eq!(POOL_CHECK.bytes[8], 0xcc, "the checked original site is INT3");
     }
 
     #[cfg(windows)]
