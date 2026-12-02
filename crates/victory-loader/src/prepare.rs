@@ -210,7 +210,7 @@ fn parse_dir64_relocations(
     if range.start > range.end || range.end > bytes.len() {
         return Err(PrepareError::Patch("base relocation range is outside the file"));
     }
-    if range.start % 4 != 0 || (range.end - range.start) % 4 != 0 {
+    if !range.start.is_multiple_of(4) || !(range.end - range.start).is_multiple_of(4) {
         return Err(PrepareError::Patch("base relocation table is not DWORD-aligned"));
     }
     let mut out = Vec::new();
@@ -266,7 +266,7 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Result<Vec<(usize, u32)>
     if size == 0 {
         return Ok(Vec::new());
     }
-    if rva % 4 != 0 {
+    if !rva.is_multiple_of(4) {
         return Err(PrepareError::Patch("base relocation directory RVA is not DWORD-aligned"));
     }
     let range = file_backed_range(info, bytes.len(), rva, size)
