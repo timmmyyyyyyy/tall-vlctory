@@ -510,52 +510,102 @@ fn scalar_compare(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
         return Sym::Unknown;
     };
 
-    let left = scalar_operand(inst, match &inst.fields {
-        Fields::Sop { src, .. } => match src.first() { Some(op) => op, None => return Sym::Unknown },
-        _ => return Sym::Unknown,
-    }, 0, wide, uni);
-    let right = if immediate {
-        match &inst.fields {
-            Fields::Sop { imm: Some(k), .. } => {
-                Sym::K(if signed { i32::from(*k as i16) as u32 } else { u32::from(*k) })
+    let Fields::Sop { src, imm, .. } = &inst.fields else {
+        return Sym::Unknown;
+    };
+    let Some(lhs) = src.first() else { return Sym::Unknown };
+    let Some(rhs) = (!immediate).then(|| src.get(1)).flatten() else {
+        if !immediate { return Sym::Unknown; }
+        return match (scalar_operand(inst, lhs, 0, false, uni), imm) {
+            (Sym::K(a), Some(k)) => {
+                let b = if signed { i32::from(*k as i16) as u32 } else { u32::from(*k) };
+                let yes = match op {
+                    "eq" => a == b, "lg" => a != b,
+                    "gt" if signed => (a as i32) > (b as i32),
+                    "ge" if signed => (a as i32) >= (b as i32),
+                    "lt" if signed => (a as i32) < (b as i32),
+                    "le" if signed => (a as i32) <= (b as i32),
+                    "gt" => a > b, "ge" => a >= b, "lt" => a < b, "le" => a <= b,
+                    _ => return Sym::Unknown,
+                };
+                Sym::K(u32::from(yes))
             }
-            _ => Sym::Unknown,
+            (a, _) if a == Sym::Unknown => Sym::Unknown,
+            (a, _) => match op { "eq" | "ge" | "le" if a == Sym::K(0) => Sym::Unknown, _ => Sym::Unknown },
+        };
+    };
+    let left = scalar_operand(inst, lhs, 0, wide, uni);
+    let right = scalar_operand(inst, rhs, 0, wide, uni);
+    let result = if wide {
+        let left_hi = scalar_operand(inst, lhs, 1, true, uni);
+        let right_hi = scalar_operand(inst, rhs, 1, true, uni);
+        match (left, left_hi, right, right_hi) {
+            (Sym::K(al), Sym::K(ah), Sym::K(bl), Sym::K(bh)) => {
+                let a = u64::from(al) | (u64::from(ah) << 32);
+                let b = u64::from(bl) | (u64::from(bh) << 32);
+                let yes = match op {
+                    "eq" => a == b, "lg" => a != b,
+                    "gt" if signed => (a as i64) > (b as i64),
+                    "ge" if signed => (a as i64) >= (b as i64),
+                    "lt" if signed => (a as i64) < (b as i64),
+                    "le" if signed => (a as i64) <= (b as i64),
+                    "gt" => a > b, "ge" => a >= b, "lt" => a < b, "le" => a <= b,
+                    _ => return Sym::Unknown,
+                };
+                Some(yes)
+            }
+            (a, ah, b, bh) if a == b && ah == bh => match op {
+                "eq" | "ge" | "le" => Some(true),
+                "lg" | "gt" | "lt" => Some(false),
+                _ => None,
+            },
+            _ => None,
         }
     } else {
-        match &inst.fields {
-            Fields::Sop { src, .. } => {
-                let Some(rhs) = src.get(1) else { return Sym::Unknown };
-                scalar_operand(inst, rhs, 0, wide, uni)
+        match (left, right) {
+            (Sym::K(a), Sym::K(b)) => {
+                let yes = match op {
+                    "eq" => a == b, "lg" => a != b,
+                    "gt" if signed => (a as i32) > (b as i32),
+                    "ge" if signed => (a as i32) >= (b as i32),
+                    "lt" if signed => (a as i32) < (b as i32),
+                    "le" if signed => (a as i32) <= (b as i32),
+                    "gt" => a > b, "ge" => a >= b, "lt" => a < b, "le" => a <= b,
+                    _ => return Sym::Unknown,
+                };
+                Some(yes)
             }
-            _ => Sym::Unknown,
-        }
-    };
-
-    let result = match (left, right) {
-        (Sym::K(a), Sym::K(b)) => {
-            let yes = match op {
-                "eq" => a == b,
-                "lg" => a != b,
-                "gt" if signed => (a as i32) > (b as i32),
-                "ge" if signed => (a as i32) >= (b as i32),
-                "lt" if signed => (a as i32) < (b as i32),
-                "le" if signed => (a as i32) <= (b as i32),
-                "gt" => a > b,
-                "ge" => a >= b,
-                "lt" => a < b,
-                "le" => a <= b,
-                _ => return Sym::Unknown,
-            };
-            Some(yes)
-        }
-        (a, b) if a == b => match op {
-            "eq" | "ge" | "le" => Some(true),
-            "lg" | "gt" | "lt" => Some(false),
+            (a, b) if a == b => match op {
+                "eq" | "ge" | "le" => Some(true),
+                "lg" | "gt" | "lt" => Some(false),
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
+        }
     };
     result.map_or(Sym::Unknown, |yes| Sym::K(u32::from(yes)))
+}
+
+/// The known constant dword an SOP instruction writes to a scalar register.
+fn scalar_written(inst: &Inst, reg: u8, uni: &HashMap<Value, Sym>) -> Option<u32> {
+    let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } = &inst.fields else {
+        return None;
+    };
+    let part = reg.checked_sub(*code)?;
+    if part > 1 {
+        return None;
+    }
+    if inst.name().starts_with("s_mov_b") {
+        let value = constant(inst)?;
+        if inst.name() == "s_mov_b64" {
+            return Some((value >> (32 * u32::from(part))) as u32);
+        }
+        return (part == 0).then_some(value as u32);
+    }
+    match scalar_result(inst, part, uni) {
+        Sym::K(value) => Some(value),
+        _ => None,
+    }
 }
 
 /// Scalar carry/condition output of an SOP instruction.
@@ -596,31 +646,27 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
     for inst in insts {
         let name = inst.name();
         if inst.write(Reg::S(EXEC)).is_some() {
-            // Constant lane sets (prefix sums); anything else ends what
-            // the simulation can follow.
-            let lo = name
-                .starts_with("s_mov_b")
-                .then(|| constant(inst))
-                .flatten();
-            let Some(k) = lo else {
+            // Constant masks may be written by a move, a scalar select or
+            // any other SOP result the simulator proves. Unknown dynamic
+            // EXEC changes still stop the model rather than inventing lanes.
+            let Some(k) = scalar_written(inst, EXEC, &uni) else {
                 return (vec, uni);
             };
-            exec = (if name == "s_mov_b64" {
-                k
+            if name.ends_with("_b64") {
+                let Some(high) = scalar_written(inst, EXEC + 1, &uni) else {
+                    return (vec, uni);
+                };
+                exec = (u64::from(k) | (u64::from(high) << 32)) & all;
             } else {
-                (exec & !0xFFFF_FFFF) | (k & 0xFFFF_FFFF)
-            }) & all;
+                exec = (exec & !0xFFFF_FFFF) | u64::from(k);
+            }
             continue;
         }
         if inst.write(Reg::S(EXEC + 1)).is_some() {
-            let Some(k) = name
-                .starts_with("s_mov_b")
-                .then(|| constant(inst))
-                .flatten()
-            else {
+            let Some(k) = scalar_written(inst, EXEC + 1, &uni) else {
                 return (vec, uni);
             };
-            exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
+            exec = (exec & 0xFFFF_FFFF) | (u64::from(k) << 32);
             continue;
         }
         if let Fields::Sop { src, .. } = &inst.fields {
