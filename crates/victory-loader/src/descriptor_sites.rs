@@ -118,10 +118,6 @@ pub enum Hooked {
     Failed(&'static str),
 }
 
-/// Hooks `sites` in the image of `size` bytes at `base`; the stubs read the
-/// cells at `marks` ([`MARKS_LEN`] bytes). What became of each, said in the
-/// log too.
-///
 /// The next 16-byte-aligned offset in the fixed-size executable stub page.
 fn checked_stub_end(used: usize, body_len: usize, capacity: usize) -> Option<usize> {
     let padded = body_len.checked_next_multiple_of(16)?;
@@ -129,6 +125,10 @@ fn checked_stub_end(used: usize, body_len: usize, capacity: usize) -> Option<usi
     (end <= capacity).then_some(end)
 }
 
+/// Hooks `sites` in the image of `size` bytes at `base`; the stubs read the
+/// cells at `marks` ([`MARKS_LEN`] bytes). What became of each, said in the
+/// log too.
+///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet; `marks` stays
 /// valid for as long as the image runs.
