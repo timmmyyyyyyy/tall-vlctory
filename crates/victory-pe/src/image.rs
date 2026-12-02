@@ -454,6 +454,10 @@ fn image_range_fits(rva: u32, len: u32, size_of_image: u32) -> bool {
     rva.checked_add(len).is_some_and(|end| end <= size_of_image)
 }
 
+fn tls_directory_fits(rva: u32, directory_size: u32, size_of_image: u32) -> bool {
+    directory_size >= 40 && image_range_fits(rva, 40, size_of_image)
+}
+
 fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
@@ -469,8 +473,10 @@ fn parse_tls(
     }
     // IMAGE_TLS_DIRECTORY64 is 40 bytes. Keep every field, including the
     // callback pointer and index, inside SizeOfImage before the loader patches it.
-    if !image_range_fits(directory_rva, 40, size_of_image) {
-        return Err(PeError::Malformed("TLS directory extends beyond the image".into()));
+    if !tls_directory_fits(directory_rva, dd.size.get(LE), size_of_image) {
+        return Err(PeError::Malformed(
+            "TLS directory is truncated or extends beyond the image".into(),
+        ));
     }
     let sections = file.section_table();
     let tls = sections
@@ -654,6 +660,9 @@ mod tests {
     fn tls_directory_and_callback_array_ranges_must_fit_the_image() {
         assert!(image_range_fits(0x1000, 40, 0x2000));
         assert!(!image_range_fits(0x1ff0, 40, 0x2000));
+        assert!(tls_directory_fits(0x1000, 40, 0x2000));
+        assert!(!tls_directory_fits(0x1000, 32, 0x2000));
+        assert!(!tls_directory_fits(0x1ff0, 40, 0x2000));
         assert!(!image_range_fits(u32::MAX - 3, 8, u32::MAX));
         let bytes = 0u64.to_le_bytes();
         assert!(parse_tls_callbacks(&bytes, 0x1ff9, 0x1_8000_0000, 0x2000).is_err());
