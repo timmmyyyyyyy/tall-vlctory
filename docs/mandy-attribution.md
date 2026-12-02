@@ -47,3 +47,15 @@ For every port:
 7. Never modify Mandy during this work.
 
 References: [Mandy shader crate](https://github.com/ProjectLeonida/mandy/tree/main/d3d12/crates/leonida-shader), [Mandy GPU crate](https://github.com/ProjectLeonida/mandy/tree/main/d3d12/crates/leonida-gpu), [Mandy LICENSE](https://github.com/ProjectLeonida/mandy/blob/main/LICENSE), [Tall shader crate](https://github.com/timmmyyyyyyy/tall-vlctory/tree/Tall-vlctory-main/crates/victory-shader).
+
+
+## Follow-up: diagnostic no-op shader pipelines
+
+| Original project | Original files / behavior | Tall destination | Attribution / license | Status |
+|---|---|---|---|---|
+| ProjectLeonida/mandy | `runtime/src/stub_pipeline.h`, `runtime/shims/d3d12_com.cpp`, `runtime/test/d3d12_stub_pipelines_test.cpp`, documented as `LEONIDA_STUB_PIPELINES` in `docs/boot.md` | `crates/victory-gpu/src/pipeline.rs`, `crates/victory-gpu/src/pipeline/host.rs`, `crates/victory-gpu/src/pipeline/make.rs`, `crates/victory-gpu/src/draw.rs` | ProjectLeonida/mandy; GPL-3.0. Adapted behavior with explicit source credit in the implementation. | Adapted for host D3D12; not a copy of Mandy's SPIR-V implementation. |
+
+Set `VICTORY_STUB_PIPELINES=1` to enable the opt-in fallback. When a shader translation fails, Victory creates an empty-root graphics PSO with a built-in vertex shader that places every vertex outside clip space. This lets the graphics pipeline object exist, while its draw changes no pixels. Compute and mesh stubs are never bound or dispatched; the direct and indirect execution paths skip those operations. Failed-shader warnings are downgraded to debug in this mode, and stub creation is reported at power-of-two counts.
+
+This is a diagnostic compatibility fallback, not a shader translation fix: missing shaders still do not run and their intended rendering or compute work is absent. The default remains unchanged unless the environment variable is exactly `1`. Unlike Mandy's Vulkan stub stages, this adaptation compiles a tiny host HLSL shader with D3DCompile and uses the existing host-D3D12 PSO path. Mandy's optional magenta/color mode is not ported.
+
