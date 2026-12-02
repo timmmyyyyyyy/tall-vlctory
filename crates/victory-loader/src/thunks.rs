@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     DebugBreak, FlushInstructionCache, IsDebuggerPresent,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+    VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -150,7 +151,22 @@ impl ThunkBlock {
                 std::io::Error::last_os_error()
             );
         }
+        // Successful stubs may be installed in title IATs and are retained
+        // for the process lifetime. Null the owner so Drop only frees blocks
+        // abandoned before they became executable.
+        self.base = std::ptr::null_mut();
+        self.len = 0;
         Ok(())
+    }
+}
+
+impl Drop for ThunkBlock {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: this block is still owned by the builder and has not
+            // been published into any IAT.
+            unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
+        }
     }
 }
 
@@ -173,6 +189,30 @@ mod tests {
             calls: AtomicU64::new(0),
         }));
         unimplemented_import(site);
+    }
+
+    #[test]
+    fn an_unsealed_import_block_is_released_on_drop() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+
+        let block = ThunkBlock::new(1).unwrap();
+        let address = block.base;
+        drop(block);
+
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: VirtualQuery writes the structure for this address.
+        let queried = unsafe {
+            VirtualQuery(
+                address.cast(),
+                info.as_mut_ptr(),
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(queried, 0);
+        // SAFETY: VirtualQuery succeeded and initialized the structure.
+        assert_eq!(unsafe { info.assume_init() }.State, MEM_FREE);
     }
 
     #[test]
