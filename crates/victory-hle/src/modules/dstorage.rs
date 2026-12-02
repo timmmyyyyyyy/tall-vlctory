@@ -245,11 +245,28 @@ extern "system" fn create_queue(
 /// `VICTORY_DSTORAGE_STAGING_MB=<n>`: at least that much (codec-d/cool_fox
 /// 641835a4, which makes it 256 MiB by default, so multi-MB RPF chunks do
 /// not starve the other cores); unset: what the title asks for.
+/// Parse the optional MiB staging floor without allowing the byte
+/// conversion to wrap and silently lower the configured limit.
+fn staging_floor_bytes(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
+}
+
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-    }) << 20;
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| {
+        let setting = std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok();
+        match staging_floor_bytes(setting.as_deref()) {
+            Some(bytes) => bytes,
+            None => {
+                if setting.is_some() {
+                    tracing::warn!(
+                        "ignoring invalid or overflowing VICTORY_DSTORAGE_STAGING_MB"
+                    );
+                }
+                0
+            }
+        }
+    });
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
@@ -1937,6 +1954,21 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod staging_floor_tests {
+    use super::staging_floor_bytes;
+
+    #[test]
+    fn staging_floor_mib_conversion_is_checked() {
+        assert_eq!(staging_floor_bytes(Some("256")), Some(256 << 20));
+        assert_eq!(staging_floor_bytes(Some("0")), Some(0));
+        assert_eq!(staging_floor_bytes(None), None);
+        assert_eq!(staging_floor_bytes(Some("not-a-number")), None);
+        // 2^44 MiB is one MiB beyond the largest representable byte count.
+        assert_eq!(staging_floor_bytes(Some("17592186044416")), None);
     }
 }
 
