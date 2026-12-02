@@ -8,6 +8,7 @@ mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+mod rpf_scan;
 mod shader;
 mod translate;
 #[cfg(windows)]
@@ -174,6 +175,24 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// Inflate every entry stream of one of the title's RPF9 archives (names
+    /// are not known: streams are listed by offset) into a folder of yours.
+    RpfScan {
+        archive: PathBuf,
+        /// Folder for index.txt, labels.tsv and the streams written.
+        #[arg(long)]
+        out: PathBuf,
+        /// Write the streams holding this text, or this `0x`-prefixed
+        /// little-endian u32 (a label or name hash); repeatable.
+        #[arg(long)]
+        find: Vec<String>,
+        /// Write every stream.
+        #[arg(long)]
+        all: bool,
+        /// List the labels of every text database found (hash, string).
+        #[arg(long)]
+        labels: bool,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -261,6 +280,7 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::Config => show_config(),
     }
 }
