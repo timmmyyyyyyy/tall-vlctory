@@ -2751,8 +2751,11 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+/// Retire replaced host copies and stale cache-owned placed textures.
+/// These are known-unreferenced resource records, so this bookkeeping cleanup
+/// runs even when the optional idle-texture sweep is disabled.
 #[cfg(windows)]
-pub(crate) fn let_go_idle() {
+pub(crate) fn reclaim_unreferenced_records() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     // Copies replaced by ones with more levels must be retired even when
@@ -2794,6 +2797,13 @@ pub(crate) fn let_go_idle() {
         );
     }
 
+}
+
+/// Optional idle-texture eviction. The submission sweep calls
+/// `reclaim_unreferenced_records` separately before honoring its global opt-out.
+#[cfg(windows)]
+pub(crate) fn let_go_idle() {
+    use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
