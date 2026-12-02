@@ -155,14 +155,17 @@ extern "C" fn detach_all() {
 
 /// Ends this process when the title images do not detach in time. It does
 /// not use the heap or any lock: a thread that ended can hold them.
-fn end_process() {
-    // SAFETY: ends this process, which is exiting anyway.
+fn end_process() -> ! {
+    // SAFETY: ends this process, which is exiting anyway. If Windows refuses
+    // the request, abort rather than continuing into DLL detach while other
+    // title threads may still be executing.
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
             1,
         )
     };
+    std::process::abort();
 }
 
 /// Ends every thread of the process but this one and those in `keep` (and
@@ -179,7 +182,7 @@ fn end_other_threads(keep: &[u32]) {
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenThread, THREAD_QUERY_INFORMATION,
-        THREAD_SYNCHRONIZE, THREAD_TERMINATE, TerminateThread, WaitForSingleObject,
+        THREAD_SYNCHRONIZE, THREAD_TERMINATE, TerminateThread, WaitForSingleObject, WAIT_OBJECT_0,
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
@@ -189,7 +192,10 @@ fn end_other_threads(keep: &[u32]) {
         let others: Vec<u32> = unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if snapshot == INVALID_HANDLE_VALUE {
-                break;
+                // Without a complete thread snapshot we cannot prove that
+                // title code has stopped. Never run process-detach callbacks
+                // while an unobserved title thread may still be active.
+                end_process();
             }
             let mut entry = THREADENTRY32 {
                 dwSize: size_of::<THREADENTRY32>() as u32,
@@ -235,8 +241,15 @@ fn end_other_threads(keep: &[u32]) {
                 if !starts_in(thread, c"ntdll.dll") {
                     // TerminateThread only queues termination; it does not
                     // wait for the target to stop executing.
-                    TerminateThread(thread, 0);
-                    if WaitForSingleObject(thread, INFINITE) != 0 {
+                    if TerminateThread(thread, 0) == 0 {
+                        // It may have exited between the snapshot and the
+                        // termination request. Continue only if it is already
+                        // signalled; otherwise it could still run title code.
+                        if WaitForSingleObject(thread, 0) != WAIT_OBJECT_0 {
+                            CloseHandle(thread);
+                            end_process();
+                        }
+                    } else if WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0 {
                         CloseHandle(thread);
                         end_process();
                     }
