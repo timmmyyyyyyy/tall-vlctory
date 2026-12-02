@@ -944,6 +944,14 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         21 => Some((64, None)),
         22 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
+        // Xbox D3D12.X subobjects 25..29 are fixed-size hardware options.
+        // They do not map to PC stream subobjects, but their bytes must be
+        // consumed so later shader and state subobjects are not discarded.
+        // Sizes are type + 4-byte-aligned payload, padded to 8 bytes.
+        25 => Some((40, None)), // pixel shader options
+        26 | 29 => Some((32, None)), // depth/stencil options; compute limits
+        27 => Some((64, None)), // graphics shader limits
+        28 => Some((16, None)), // tessellation parameters
         _ => None,
     }
 }
@@ -1545,4 +1553,24 @@ mod tests {
     }
 
 
+}
+
+
+#[cfg(test)]
+mod console_subobject_tests {
+    use super::subobject;
+
+    #[test]
+    fn xbox_console_subobjects_25_through_29_are_sized_and_skipped() {
+        for (kind, size) in [(25, 40), (26, 32), (27, 64), (28, 16), (29, 32)] {
+            assert_eq!(subobject(kind), Some((size, None)), "Xbox subobject {kind}");
+        }
+    }
+
+    #[test]
+    fn unknown_console_subobjects_remain_rejected() {
+        for kind in [30, 100, 101, 102] {
+            assert_eq!(subobject(kind), None, "unknown Xbox subobject {kind}");
+        }
+    }
 }
