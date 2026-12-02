@@ -3830,6 +3830,20 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     !crate::watch::landed_lately(src, len, 600) || mode == 1 && crate::watch::written_since_taken(src, len)
 }
 
+/// Whether a small placed copy can be treated as the title's own bytes, avoiding
+/// waits for flights that may write its destination (`VICTORY_PLACED_TITLE=1`).
+/// `VICTORY_PLACED_UNDECLARED=0` requires the 600-frame history even when no
+/// flight declares the destination. Off unless the master switch is enabled.
+/// Credit: tshadofr/Leila patch 0010 (f5c01e06), GPL-3.0-or-later.
+fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
+    const SMALL: usize = 64 << 10;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_TITLE").is_some_and(|v| v == "1"));
+    on && len <= SMALL
+        && ((!declared && crate::toggled!("VICTORY_PLACED_UNDECLARED"))
+            || !crate::watch::landed_lately(dst, len, 600))
+}
+
 /// Diagnostics: the waits for flights, by what waited, why it was not done
 /// on the card ([`card_steps`]), its bytes, and the declared write it lies
 /// in (start, bytes).
@@ -8743,14 +8757,15 @@ impl HostList {
                         crate::port_journal::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    let titles = !free && p.titles(air);
                     batch.fill();
-                    if free {
+                    if free || titles {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
                         batch.title_written();
                     }
-                    if let Some(bytes) = p.prepare(free) {
+                    if let Some(bytes) = p.prepare(free, titles) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
                     (started, p.len)
