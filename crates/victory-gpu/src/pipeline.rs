@@ -973,12 +973,138 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
-/// IUnknown 3, object 4, device child 1, pipeline 3.
+/// The Xbox pipeline's optional compute-scratch query returns an ID3DBlob
+/// containing the required scratch size in KiB. A zero-sized blob is valid
+/// only when native compute metadata proves SCRATCH_EN is clear.
+#[cfg(windows)]
+const SCRATCH_BLOB_IID: Iid = guid(
+    0x8ba5_fb08,
+    0x5195,
+    0x40e2,
+    [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02],
+);
+
+#[cfg(windows)]
+#[repr(C)]
+struct ScratchBlob {
+    object: Object,
+    value: u32,
+}
+
+#[cfg(windows)]
+extern "system" fn scratch_blob_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    if out.is_null() {
+        return object::E_POINTER;
+    }
+    // SAFETY: a COM output slot is writable when non-null.
+    unsafe { out.write(std::ptr::null()) };
+    if !object::is(iid, &[SCRATCH_BLOB_IID]) {
+        return object::E_NOINTERFACE;
+    }
+    object::add_ref(this);
+    // SAFETY: checked non-null output slot.
+    unsafe { out.write(this) };
+    object::S_OK
+}
+
+#[cfg(windows)]
+extern "system" fn scratch_blob_add_ref(this: This) -> u32 {
+    object::add_ref(this)
+}
+
+#[cfg(windows)]
+extern "system" fn scratch_blob_release(this: This) -> u32 {
+    object::release_boxed::<ScratchBlob>(this)
+}
+
+#[cfg(windows)]
+extern "system" fn scratch_blob_pointer(this: This) -> *mut std::ffi::c_void {
+    // SAFETY: this is the header of a live ScratchBlob.
+    unsafe { std::ptr::addr_of_mut!((*this.cast::<ScratchBlob>().cast_mut()).value).cast() }
+}
+
+#[cfg(windows)]
+extern "system" fn scratch_blob_size(_: This) -> usize {
+    std::mem::size_of::<u32>()
+}
+
+#[cfg(windows)]
+static SCRATCH_BLOB_FUNCTIONS: Table<5> = Table([
+    scratch_blob_query as *const (),
+    scratch_blob_add_ref as *const (),
+    scratch_blob_release as *const (),
+    scratch_blob_pointer as *const (),
+    scratch_blob_size as *const (),
+]);
+
+/// Xbox pipeline slot 0x58: the optional compute-scratch query.
+///
+/// The title calls this with (0, 0, &blob), then reads the first DWORD of
+/// the returned ID3DBlob and multiplies it by 1024. Returning zero is safe
+/// only for a known compute program whose native RSRC2 has SCRATCH_EN clear.
+/// Unknown metadata and scratch-enabled programs retain E_NOTIMPL rather
+/// than silently disabling required scratch memory.
+#[cfg(windows)]
+extern "system" fn compute_scratch(
+    this: This,
+    _flags: u32,
+    _node_mask: u32,
+    out: *mut This,
+) -> HRESULT {
+    if out.is_null() {
+        return object::E_POINTER;
+    }
+    // SAFETY: checked COM output slot.
+    unsafe { out.write(std::ptr::null()) };
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+
+    let mut found_compute = false;
+    for shader in pipeline(this).shaders.iter().filter(|shader| shader.stage == "compute") {
+        let Some(programs) = shader.programs() else {
+            return object::E_NOTIMPL;
+        };
+        let mut found_native_compute = false;
+        for program in &programs {
+            if let victory_shader::native::StageIo::Cs(cs) = &program.io {
+                found_native_compute = true;
+                found_compute = true;
+                if cs.rsrc2 & 1 != 0 {
+                    return object::E_NOTIMPL;
+                }
+            }
+        }
+        if !found_native_compute {
+            return object::E_NOTIMPL;
+        }
+    }
+    if !found_compute {
+        return object::E_NOTIMPL;
+    }
+
+    let blob = Box::new(ScratchBlob {
+        object: Object::new(&SCRATCH_BLOB_FUNCTIONS),
+        value: 0,
+    });
+    let blob = Box::into_raw(blob).cast::<Object>() as This;
+    object::add_ref(blob);
+    // SAFETY: checked COM output slot; the returned object owns one reference.
+    unsafe { out.write(blob) };
+    object::S_OK
+}
+
+/// IUnknown 3, object 4, device child 1, pipeline 3; Xbox compute scratch
+/// is the console-only slot 11 (0x58).
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    #[cfg(windows)]
+    {
+        f[11] = compute_scratch as *const (); // 0x58
+    }
     Table(f)
 };
 
@@ -1122,6 +1248,27 @@ mod tests {
         assert!(live_weak.upgrade().is_some());
         assert!(cache.contains_key(&live_key));
         assert!(Arc::ptr_eq(cache.get(&live_key).unwrap(), &live_pipeline_reference));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compute_scratch_blob_is_a_four_byte_zero_id3d_blob() {
+        let blob = Box::new(ScratchBlob {
+            object: Object::new(&SCRATCH_BLOB_FUNCTIONS),
+            value: 0,
+        });
+        let this = Box::into_raw(blob).cast::<Object>() as This;
+        assert_eq!(object::add_ref(this), 1);
+
+        let mut queried = std::ptr::null();
+        assert_eq!(scratch_blob_query(this, &SCRATCH_BLOB_IID, &mut queried), S_OK);
+        assert_eq!(queried, this);
+        assert_eq!(scratch_blob_size(this), 4);
+        // SAFETY: the blob is alive through both references.
+        assert_eq!(unsafe { *scratch_blob_pointer(this).cast::<u32>() }, 0);
+        assert_eq!(scratch_blob_release(queried), 1);
+        assert_eq!(scratch_blob_release(this), 0);
+        assert_eq!(FUNCTIONS.0[11], compute_scratch as *const ());
     }
 
     #[test]
