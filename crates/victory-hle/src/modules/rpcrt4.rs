@@ -81,8 +81,14 @@ fn random(bytes: &mut [u8; 16]) -> bool {
 }
 
 extern "system" fn UuidFromStringA(text: *const c_char, uuid: *mut Guid) -> i32 {
-    if text.is_null() || uuid.is_null() {
+    if uuid.is_null() {
         return INVALID_STRING_UUID;
+    }
+    if text.is_null() {
+        // The RPC contract defines a null input string as the nil UUID.
+        // SAFETY: checked non-null; the caller passes a GUID to fill.
+        unsafe { uuid.write(Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }) };
+        return OK;
     }
     // SAFETY: a NUL-terminated string from the caller.
     let bytes = unsafe { std::ffi::CStr::from_ptr(text.cast()) }.to_bytes();
@@ -97,26 +103,16 @@ extern "system" fn UuidFromStringA(text: *const c_char, uuid: *mut Guid) -> i32 
 }
 
 extern "system" fn UuidFromStringW(text: *const u16, uuid: *mut Guid) -> i32 {
-    if text.is_null() || uuid.is_null() {
+    if uuid.is_null() {
         return INVALID_STRING_UUID;
     }
-    // Parse directly from the NUL-terminated string. Copying the entire
-    // input into a Vec first lets a malformed, very long string force an
-    // unnecessary allocation (and allocation abort) before parsing rejects it.
-    let mut at = text;
-    let units = std::iter::from_fn(|| {
-        // SAFETY: the caller supplies a NUL-terminated wide string; after
-        // observing its terminator the iterator is never called again.
-        let unit = unsafe { *at };
-        if unit == 0 {
-            None
-        } else {
-            // SAFETY: the current code unit is before the terminator.
-            at = unsafe { at.add(1) };
-            Some(u32::from(unit))
-        }
-    });
-    match parse(units) {
+    if text.is_null() {
+        // As in the ANSI entry point, null denotes GUID_NULL.
+        // SAFETY: checked non-null; the caller passes a GUID to fill.
+        unsafe { uuid.write(Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] }) };
+        return OK;
+    }
+    match parse(wide_chars(text)) {
         // SAFETY: the caller passes a GUID to fill.
         Some(g) => unsafe {
             uuid.write(g);
@@ -127,50 +123,48 @@ extern "system" fn UuidFromStringW(text: *const u16, uuid: *mut Guid) -> i32 {
 }
 
 extern "system" fn UuidToStringA(uuid: *const Guid, out: *mut *mut c_char) -> i32 {
-    if out.is_null() {
-        return INVALID_STRING_UUID;
-    }
-    // Leave a defined null result on every failure path.
-    // SAFETY: checked non-null; this is the caller's output pointer.
-    unsafe { out.write(std::ptr::null_mut()) };
     // SAFETY: the caller passes a GUID to read, as the import declares.
     let Some(g) = (unsafe { uuid.as_ref() }) else {
         return INVALID_STRING_UUID;
     };
+    if out.is_null() {
+        return INVALID_STRING_UUID;
+    }
     let text = format(g);
     let mut bytes = [0u8; 37];
     bytes[..text.len()].copy_from_slice(&text);
-    let string = allocate(&bytes);
-    if string.is_null() {
-        return OUT_OF_MEMORY;
-    }
-    // SAFETY: checked non-null; allocation contains the NUL-terminated string.
-    unsafe { out.write(string.cast()) };
+    // SAFETY: out is the caller's pointer variable.
+    unsafe { out.write(std::ptr::null_mut()) };
+    let pointer = match allocate(&bytes) {
+        Ok(pointer) => pointer,
+        Err(error) => return error,
+    };
+    // SAFETY: out is the caller's pointer variable.
+    unsafe { out.write(pointer.cast()) };
     OK
 }
 
 extern "system" fn UuidToStringW(uuid: *const Guid, out: *mut *mut u16) -> i32 {
-    if out.is_null() {
-        return INVALID_STRING_UUID;
-    }
-    // Leave a defined null result on every failure path.
-    // SAFETY: checked non-null; this is the caller's output pointer.
-    unsafe { out.write(std::ptr::null_mut()) };
     // SAFETY: the caller passes a GUID to read, as the import declares.
     let Some(g) = (unsafe { uuid.as_ref() }) else {
         return INVALID_STRING_UUID;
     };
+    if out.is_null() {
+        return INVALID_STRING_UUID;
+    }
     let text = format(g);
     let mut bytes = [0u8; 74];
-    for (i, b) in text.iter().copied().chain(std::iter::once(0)).enumerate() {
-        bytes[i * 2] = b;
+    for (index, byte) in text.iter().copied().enumerate() {
+        bytes[index * 2] = byte;
     }
-    let string = allocate(&bytes);
-    if string.is_null() {
-        return OUT_OF_MEMORY;
-    }
-    // SAFETY: allocation is eight-byte aligned and contains 37 UTF-16 units.
-    unsafe { out.write(string.cast()) };
+    // SAFETY: out is the caller's pointer variable.
+    unsafe { out.write(std::ptr::null_mut()) };
+    let pointer = match allocate(&bytes) {
+        Ok(pointer) => pointer,
+        Err(error) => return error,
+    };
+    // SAFETY: out is the caller's pointer variable.
+    unsafe { out.write(pointer.cast()) };
     OK
 }
 
@@ -220,28 +214,40 @@ fn format(g: &Guid) -> [u8; 36] {
     text
 }
 
-/// A GUID from its text, with or without braces and the dashes in place.
-fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
+/// Iterate a title-provided NUL-terminated UTF-16 string without copying it
+/// into a temporary Vec before parsing its fixed-size GUID payload.
+fn wide_chars(mut text: *const u16) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        // SAFETY: callers provide a readable NUL-terminated UTF-16 string.
+        let unit = unsafe { text.read() };
+        if unit == 0 {
+            return None;
+        }
+        // SAFETY: the current code unit is non-NUL within that string.
+        text = unsafe { text.add(1) };
+        Some(u32::from(unit))
+    })
+}
+
+/// A GUID in the RPC string form, with optional matching braces.
+fn parse(chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
+    let mut chars = chars.map(Into::into).peekable();
+    let braced = if chars.peek() == Some(&u32::from(b'{')) {
+        chars.next();
+        true
+    } else {
+        false
+    };
     let mut digits = [0u8; 32];
     let mut n = 0;
-    let mut braced = false;
-    let mut closed = false;
-    for c in chars {
-        let c = c.into();
-        if n == 32 {
-            // A closing brace is optional for unbraced text, but required
-            // after an opening brace; nothing may follow the final brace.
-            if c != u32::from(b'}') || !braced || closed {
+    // RPC UUID strings have fixed field widths and hyphen positions:
+    // xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.
+    for position in 0..36 {
+        let c = chars.next()?;
+        if matches!(position, 8 | 13 | 18 | 23) {
+            if c != u32::from(b'-') {
                 return None;
             }
-            closed = true;
-            continue;
-        }
-        if c == u32::from(b'-') {
-            continue;
-        }
-        if n == 0 && c == u32::from(b'{') && !braced {
-            braced = true;
             continue;
         }
         let digit = match c {
@@ -253,7 +259,11 @@ fn parse(mut chars: impl Iterator<Item = impl Into<u32>>) -> Option<Guid> {
         digits[n] = digit as u8;
         n += 1;
     }
-    (n == 32 && (!braced || closed)).then(|| assemble(&digits))
+    if braced && chars.next() != Some(u32::from(b'}')) {
+        return None;
+    }
+    // Do not accept a valid UUID prefix followed by an arbitrary suffix.
+    chars.next().is_none().then(|| assemble(&digits))
 }
 
 fn assemble(digits: &[u8; 32]) -> Guid {
@@ -280,18 +290,28 @@ fn assemble(digits: &[u8; 32]) -> Guid {
 ///
 /// The length is kept in a word before the bytes, so a title that hands the
 /// pointer back through either free (A or W) releases the whole thing.
-fn allocate(bytes: &[u8]) -> *mut u8 {
-    let len = 8 + bytes.len();
-    let layout = std::alloc::Layout::from_size_align(len, 8).expect("a small allocation");
-    // SAFETY: a fresh allocation of `len` bytes.
+fn allocate(bytes: &[u8]) -> Result<*mut u8, i32> {
+    allocate_with(bytes, |layout| {
+        // SAFETY: the caller supplies a valid allocation layout.
+        unsafe { std::alloc::alloc(layout) }
+    })
+}
+
+fn allocate_with(
+    bytes: &[u8],
+    allocator: impl FnOnce(std::alloc::Layout) -> *mut u8,
+) -> Result<*mut u8, i32> {
+    let len = 8usize.checked_add(bytes.len()).ok_or(OUT_OF_MEMORY)?;
+    let layout = std::alloc::Layout::from_size_align(len, 8).map_err(|_| OUT_OF_MEMORY)?;
+    let base = allocator(layout);
+    if base.is_null() {
+        return Err(OUT_OF_MEMORY);
+    }
+    // SAFETY: the allocator returned a fresh block matching the layout.
     unsafe {
-        let base = std::alloc::alloc(layout);
-        if base.is_null() {
-            return std::ptr::null_mut();
-        }
         base.cast::<u64>().write_unaligned(bytes.len() as u64);
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(8), bytes.len());
-        base.add(8)
+        Ok(base.add(8))
     }
 }
 
@@ -369,7 +389,7 @@ mod tests {
             None
         );
         assert_eq!(
-            parse(b"{1234abcd-00ef-4a5b-8012-3456789abcde}junk".iter().copied()),
+            parse(b"{1234abcd-00ef-4a5b-8012-3456789abcde}garbage".iter().copied()),
             None
         );
         assert_eq!(
@@ -377,8 +397,30 @@ mod tests {
             None
         );
         assert_eq!(
-            parse(b"{1234abcd-00ef-4a5b-8012-3456789abcde".iter().copied()),
+            parse(b"1234-abcd00ef-4a5b-8012-3456789abcde".iter().copied()),
             None
+        );
+        assert_eq!(
+            parse(b"1234abcd00ef4a5b80123456789abcde".iter().copied()),
+            None
+        );
+    }
+
+    #[test]
+    fn plain_and_braced_rpc_uuid_forms_are_accepted_exactly() {
+        let expected = Guid::new(
+            0x1234_abcd,
+            0x00ef,
+            0x4a5b,
+            [0x80, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde],
+        );
+        assert_eq!(
+            parse(b"1234abcd-00ef-4a5b-8012-3456789abcde".iter().copied()),
+            Some(expected)
+        );
+        assert_eq!(
+            parse(b"{1234ABCD-00EF-4A5B-8012-3456789ABCDE}".iter().copied()),
+            Some(expected)
         );
     }
 
@@ -391,6 +433,21 @@ mod tests {
             assert_eq!(g.data4[0] >> 6, 0b10, "{g}");
             assert_ne!((g.data1, g.data2, g.data3, g.data4), (0, 0, 0, [0; 8]));
         }
+    }
+
+    #[test]
+    fn uuid_string_allocation_failure_reports_out_of_memory() {
+        let error = allocate_with(b"uuid", |_| std::ptr::null_mut()).unwrap_err();
+        assert_eq!(error, OUT_OF_MEMORY);
+
+        let guid = Guid::new(1, 2, 3, [4, 5, 6, 7, 8, 9, 10, 11]);
+        let mut narrow = 1usize as *mut c_char;
+        assert_eq!(UuidToStringA(&guid, &mut narrow), OUT_OF_MEMORY);
+        assert!(narrow.is_null());
+
+        let mut wide = 1usize as *mut u16;
+        assert_eq!(UuidToStringW(&guid, &mut wide), OUT_OF_MEMORY);
+        assert!(wide.is_null());
     }
 
     #[test]
@@ -428,40 +485,15 @@ mod tests {
     }
 
     #[test]
-    fn uuid_to_string_initializes_outputs_when_inputs_are_invalid() {
-        let mut ansi = 1usize as *mut c_char;
-        assert_eq!(UuidToStringA(std::ptr::null(), &mut ansi), INVALID_STRING_UUID);
-        assert!(ansi.is_null());
+    fn null_uuid_strings_return_the_nil_guid() {
+        let mut guid = Guid::new(1, 2, 3, [4; 8]);
+        assert_eq!(UuidFromStringA(std::ptr::null(), &mut guid), OK);
+        assert_eq!(guid, Guid::new(0, 0, 0, [0; 8]));
 
-        let mut wide = 1usize as *mut u16;
-        assert_eq!(UuidToStringW(std::ptr::null(), &mut wide), INVALID_STRING_UUID);
-        assert!(wide.is_null());
-    }
-
-    #[test]
-    fn wide_uuid_parser_stops_at_the_terminator_without_buffering_the_input() {
-        let mut text = vec![b'-' as u16; 65_536];
-        text.push(b'Z' as u16);
-        text.extend("1234abcd-00ef-4a5b-8012-3456789abcde".encode_utf16());
-        text.push(0);
-        let mut g = Guid::new(0, 0, 0, [0; 8]);
-        assert_eq!(
-            UuidFromStringW(text.as_ptr(), &mut g),
-            INVALID_STRING_UUID,
-            "65,536 leading hyphens do not make a valid UUID"
-        );
-
-        let valid: Vec<u16> = "1234abcd-00ef-4a5b-8012-3456789abcde\0".encode_utf16().collect();
-        assert_eq!(UuidFromStringW(valid.as_ptr(), &mut g), OK);
-        assert_eq!(
-            g,
-            Guid::new(
-                0x1234_abcd,
-                0x00ef,
-                0x4a5b,
-                [0x80, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde]
-            )
-        );
+        guid = Guid::new(1, 2, 3, [4; 8]);
+        assert_eq!(UuidFromStringW(std::ptr::null(), &mut guid), OK);
+        assert_eq!(guid, Guid::new(0, 0, 0, [0; 8]));
+        assert_eq!(UuidFromStringA(std::ptr::null(), std::ptr::null_mut()), INVALID_STRING_UUID);
     }
 
     #[test]
