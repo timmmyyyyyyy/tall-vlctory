@@ -26,6 +26,17 @@ pub struct Record<'a> {
     unpacked_size: usize,
 }
 
+/// Grows the bounded decompression buffer without aborting if the host
+/// cannot satisfy a title-controlled allocation.
+fn grow_zeroed(out: &mut Vec<u8>, len: usize) -> Option<()> {
+    if len < out.len() {
+        return None;
+    }
+    out.try_reserve_exact(len - out.len()).ok()?;
+    out.resize(len, 0);
+    Some(())
+}
+
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
@@ -53,7 +64,7 @@ impl Record<'_> {
                 } else {
                     out.len().saturating_mul(2).min(self.unpacked_size)
                 };
-                out.resize(next_len, 0);
+                grow_zeroed(&mut out, next_len)?;
             }
             let status = state
                 .decompress(
@@ -177,6 +188,15 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn decompression_growth_is_zeroed_and_fails_fallibly() {
+        let mut output = Vec::new();
+        assert_eq!(grow_zeroed(&mut output, 4), Some(()));
+        assert_eq!(output, [0; 4]);
+        assert_eq!(grow_zeroed(&mut output, 2), None);
+        assert_eq!(grow_zeroed(&mut output, usize::MAX), None);
+    }
+
     fn corrupt_stream_does_not_unpack() {
         let mut file = record_bytes("CS_x", 0x3c, &[1; 64]);
         file[27] = 0xFF; // first packed byte: reserved block type
