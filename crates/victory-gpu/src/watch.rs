@@ -2708,7 +2708,6 @@ impl Landed {
     /// Forget every note in pages [first, last), freeing sparse 256 MiB
     /// pieces when their last live page has been removed.
     fn forget(&self, first: usize, last: usize) -> usize {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
         if first >= last {
             return 0;
         }
