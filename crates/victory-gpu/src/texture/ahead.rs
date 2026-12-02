@@ -192,14 +192,41 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
-            }
-            Some(Queue(queue))
+            // Keep a successfully started worker if creating or spawning a
+            // later worker fails. Returning None after the first worker has
+            // started would permanently strand that thread on QUEUE's
+            // condition variable while disabling the otherwise usable queue.
+            let started = start_workers(|n| {
+                let worker = Worker::new(&host.device, queue.clone())
+                    .map_err(|error| error.to_string())?;
+                std::thread::Builder::new()
+                    .name(format!("uploads ahead {n}"))
+                    .spawn(move || worker.work())
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+            .ok()?;
+            (started != 0).then_some(Queue(queue))
         })
         .as_ref()
         .map(|q| &q.0)
+}
+
+/// Start up to two copy workers. A failure to start the first disables the
+/// optional path; a later failure leaves the already-started workers usable.
+fn start_workers<E: std::fmt::Display>(mut start: impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+    let mut started = 0;
+    for index in 0..2 {
+        match start(index) {
+            Ok(()) => started += 1,
+            Err(error) if started == 0 => return Err(error),
+            Err(error) => {
+                tracing::warn!(worker = index, %error, started, "uploads ahead: running with fewer copy workers");
+                break;
+            }
+        }
+    }
+    Ok(started)
 }
 
 struct Worker {
@@ -211,6 +238,43 @@ struct Worker {
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
 unsafe impl Send for Worker {}
+
+#[cfg(test)]
+mod worker_start_tests {
+    use super::start_workers;
+
+    #[test]
+    fn first_worker_failure_disables_the_optional_worker_pool() {
+        let started = start_workers(|_| Err("simulated worker creation failure"));
+        assert_eq!(started, Err("simulated worker creation failure"));
+    }
+
+    #[test]
+    fn later_worker_failure_keeps_the_successfully_started_worker() {
+        let mut attempted = Vec::new();
+        let started = start_workers(|index| {
+            attempted.push(index);
+            if index == 0 {
+                Ok(())
+            } else {
+                Err("simulated second worker creation failure")
+            }
+        });
+        assert_eq!(started, Ok(1));
+        assert_eq!(attempted, [0, 1]);
+    }
+
+    #[test]
+    fn both_workers_start_when_resources_are_available() {
+        let mut attempted = Vec::new();
+        let started = start_workers(|index| {
+            attempted.push(index);
+            Ok::<(), &str>(())
+        });
+        assert_eq!(started, Ok(2));
+        assert_eq!(attempted, [0, 1]);
+    }
+}
 
 impl Worker {
     fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
