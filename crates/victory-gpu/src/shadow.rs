@@ -4180,28 +4180,26 @@ fn non_wc_subranges(start: u64, len: u64, min_region_bytes: u64) -> Option<Vec<(
         if self.place.is_some() {
             return;
         }
-        let len = len.min(self.left(address));
-        if len == 0 {
-            return;
-        }
         self.written.store(true, Ordering::Relaxed);
-        // A discrete card copy may contain a large write-combined subrange.
-        // The CPU must not read that region, so copying the host shadow back
-        // would overwrite the title's newer bytes with stale data.
-        const MIN_WC_REGION: u64 = 1 << 20;
-        if wc_subrange_no_back()
-            && (self.card.is_some() || (self.mapped && !self.window))
-            && self.len >= MIN_WC_REGION
-            && let Some(ranges) = non_wc_subranges(address, len, MIN_WC_REGION)
-        {
-            for (from, to) in ranges {
-                if from < to {
-                    list.defer_gpu_write(self, from as usize, (to - from) as usize);
-                }
-            }
-            return;
-        }
+        let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Non-write-combined pieces of a declared shader-write range that should
+    /// be copied back. None means the feature does not apply or no WC region
+    /// overlaps; Some(empty) means the whole range is WC and must not be read
+    /// back. Kept separate from declaration so GPU write hazards remain tracked.
+    pub(crate) fn wc_writeback_subranges(&self, address: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+        const MIN_WC_REGION: u64 = 1 << 20;
+        if !wc_subrange_no_back()
+            || !(self.card.is_some() || (self.mapped && !self.window))
+            || self.len < MIN_WC_REGION
+        {
+            return None;
+        }
+        non_wc_subranges(address as u64, len as u64, MIN_WC_REGION).map(|ranges| {
+            ranges.into_iter().map(|(from, to)| (from as usize, to as usize)).collect()
+        })
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -4366,11 +4364,22 @@ fn non_wc_subranges(start: u64, len: u64, min_region_bytes: u64) -> Option<Vec<(
             for &(at, n) in &differing {
                 self.changed(at, at + n);
             }
+            // The title does not read write-combined memory. Keep its GPU
+            // writes and pending-range tracking, but do not copy those bytes
+            // back from a card-backed/mapped host copy into title memory.
+            let mut write_back = Vec::new();
+            for (at, n) in differing {
+                if let Some(subranges) = self.wc_writeback_subranges(start + at, n) {
+                    write_back.extend(subranges.into_iter().map(|(from, to)| (from - start, to - from)));
+                } else {
+                    write_back.push((at, n));
+                }
+            }
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
             let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
-            for (at, n) in differing {
+            for (at, n) in write_back {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
