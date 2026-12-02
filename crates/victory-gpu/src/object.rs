@@ -77,6 +77,18 @@ pub(crate) extern "system" fn release(this: This) -> u32 {
     refs.load(Ordering::Relaxed)
 }
 
+/// The number of live COM references to one of our objects.
+///
+/// This is used only while another owner (such as the placed-texture cache)
+/// already guarantees the object remains alive.
+pub(crate) fn references(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller holds an owning reference while inspecting the count.
+    unsafe { &*this }.refs.load(Ordering::Acquire)
+}
+
 /// Answers an interface query (or any call handing out an object): a new
 /// reference to `found`, or null and `E_NOINTERFACE`.
 pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {
