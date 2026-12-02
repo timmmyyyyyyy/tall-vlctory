@@ -82,14 +82,14 @@ fn align_fspx(value: usize) -> Option<usize> {
 /// Wraps the console's four FSPX sections as an ACCC shader container.
 fn compute_fspx_container(desc: &DeserializeComputeHead) -> Result<Vec<u8>, HRESULT> {
     let section = |kind: u32, data: *const u8, size: usize, required: bool| {
-        if data.is_null() || size == 0 {
-            return if required || (!data.is_null() && size != 0) {
-                Err(E_INVALIDARG)
-            } else {
+        if data.is_null() {
+            return if size == 0 && !required {
                 Ok(None)
+            } else {
+                Err(E_INVALIDARG)
             };
         }
-        if size > FSPX_MAX_SECTION {
+        if size == 0 || size > FSPX_MAX_SECTION {
             return Err(E_INVALIDARG);
         }
         // SAFETY: the title provides each section pointer and byte count.
