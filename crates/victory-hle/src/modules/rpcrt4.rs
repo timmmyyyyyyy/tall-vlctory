@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(
             UuidFromStringW(text.as_ptr(), &mut g),
             INVALID_STRING_UUID,
-            "a million leading hyphens is invalid"
+            "65,536 leading hyphens do not make a valid UUID"
         );
 
         let valid: Vec<u16> = "1234abcd-00ef-4a5b-8012-3456789abcde\0".encode_utf16().collect();
