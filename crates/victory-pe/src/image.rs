@@ -229,7 +229,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file, opt.image_base(), opt.size_of_image())?;
-        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image(), &sections)?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -463,6 +463,7 @@ fn parse_tls(
     data: &[u8],
     image_base: u64,
     size_of_image: u32,
+    section_infos: &[SectionInfo],
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -478,8 +479,8 @@ fn parse_tls(
             "TLS directory is truncated or extends beyond the image".into(),
         ));
     }
-    let sections = file.section_table();
-    let tls = sections
+    let section_table = file.section_table();
+    let tls = section_table
         .pe_data_at(data, directory_rva)
         .ok_or_else(|| PeError::Malformed("TLS directory outside of sections".into()))?;
     let callbacks_va = layout::read_u64(tls, layout::TLS64_ADDRESS_OF_CALLBACKS)
@@ -491,7 +492,7 @@ fn parse_tls(
         if !image_range_fits(array_rva, 8, size_of_image) {
             return Err(PeError::Malformed("TLS callback array starts outside the image".into()));
         }
-        let array = sections
+        let array = section_table
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
         callback_rvas = parse_tls_callbacks(
@@ -499,7 +500,7 @@ fn parse_tls(
             array_rva,
             image_base,
             size_of_image,
-            sections,
+            section_infos,
         )?;
     }
     Ok(Some(TlsInfo {
@@ -665,7 +666,7 @@ mod tests {
         assert!(!tls_directory_fits(0x1ff0, 40, 0x2000));
         assert!(!image_range_fits(u32::MAX - 3, 8, u32::MAX));
         let bytes = 0u64.to_le_bytes();
-        assert!(parse_tls_callbacks(&bytes, 0x1ff9, 0x1_8000_0000, 0x2000).is_err());
+        assert!(parse_tls_callbacks(&bytes, 0x1ff9, 0x1_8000_0000, 0x2000, &[]).is_err());
     }
 
     #[test]
