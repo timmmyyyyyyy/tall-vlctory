@@ -742,6 +742,24 @@ mod tests {
     }
 
     #[test]
+    fn code_map_resolves_only_unique_hash_catalog_entries() {
+        let digest = "00112233445566778899aabbccddeeff";
+        let code_hash = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+        let hashes = format!("{NATIVE_HASHES_HEADER}\n{digest}\tvs\tcontainers/a.dxbc\n");
+        let entries = parse_hash_map(&hashes).unwrap();
+        let code_index = format!("{NATIVE_CODES_HEADER}\n{code_hash}\t{digest}\n");
+        let codes = parse_code_map(&code_index, &entries).unwrap();
+        assert_eq!(codes.get(&parse_digest32(code_hash).unwrap()), Some(&parse_digest(digest).unwrap()));
+
+        let conflicting = format!(
+            "{NATIVE_CODES_HEADER}\n{code_hash}\t{digest}\n{code_hash}\t11223344556677889900aabbccddeeff\n"
+        );
+        assert!(parse_code_map(&conflicting, &entries).is_err());
+        let missing_digest = format!("{NATIVE_CODES_HEADER}\n{code_hash}\t11223344556677889900aabbccddeeff\n");
+        assert!(parse_code_map(&missing_digest, &entries).is_err());
+    }
+
+    #[test]
     fn digest_records_only_take_aligned_0x43_words() {
         let digest = [0x5au8; 16];
         let mut records = vec![0u8; 24];
