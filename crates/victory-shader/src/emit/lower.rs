@@ -6446,12 +6446,12 @@ impl<'a> Lower<'a> {
                     Ok(())
                 }
                 "s_bfm_b64" => {
-                    // RDNA2 defines width and bit offset in the low five
+                    // RDNA2 defines width and bit offset in the low six
                     // bits of the two scalar sources; the result is 64-bit.
                     let (width, offset) = (src32(self, 0)?, src32(self, 1)?);
-                    let k31 = self.s.m.i32(31);
-                    let width = self.s.m.bin(c, Bin::And, width, k31);
-                    let offset = self.s.m.bin(c, Bin::And, offset, k31);
+                    let k63 = self.s.m.i32(63);
+                    let width = self.s.m.bin(c, Bin::And, width, k63);
+                    let offset = self.s.m.bin(c, Bin::And, offset, k63);
                     let i64t = self.s.m.int(64);
                     self.s.flags |= flags::INT64;
                     let one = self.s.m.int_const(i64t, 1);
