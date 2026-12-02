@@ -346,38 +346,22 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// The console-only offline pipeline-cache deserializers. The title calls
-/// these with records from its console pipeline cache, then creates the
-/// pipeline through the ordinary creation methods when the cache record is
-/// refused. The host cannot consume the console driver's serialized state:
-/// the graphics register packet and stage metadata are not host PSO data,
-/// and console compute code is not generally a host DXIL container.
-///
-/// Keep the cache miss explicit. Returning S_OK without constructing a real
-/// pipeline would suppress the title's fallback and leave a null or invalid
-/// pipeline bound. The output is always cleared before returning.
-fn reject_console_pipeline_cache(
-    slot: usize,
-    out: *mut This,
-) -> HRESULT {
+/// A serialized console graphics pipeline is not a host D3D12 PSO.
+/// Decline the cache record with a null output so the title can fall back to
+/// its normal stream-based CreatePipelineState path.
+fn reject_console_graphics_pipeline_cache(out: *mut This) -> HRESULT {
     use std::sync::atomic::{AtomicBool, Ordering};
-    static REPORTED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    static REPORTED: AtomicBool = AtomicBool::new(false);
 
     if !out.is_null() {
         // SAFETY: the title supplies its output local.
         unsafe { *out = std::ptr::null() };
     }
-
-    let index = usize::from(slot == 0x218);
-    if !REPORTED[index].swap(true, Ordering::Relaxed) {
+    if !REPORTED.swap(true, Ordering::Relaxed) {
         tracing::debug!(
-            slot = format_args!("{slot:#x}"),
-            method = if slot == 0x1c8 {
-                "DeserializeGraphicsPipelineStateX"
-            } else {
-                "DeserializeComputePipelineStateX"
-            },
-            "console pipeline-cache record declined; the title will create the host pipeline through its normal fallback"
+            slot = "0x1c8",
+            method = "DeserializeGraphicsPipelineStateX",
+            "console graphics pipeline-cache record declined; the title falls back to stream-based host pipeline creation"
         );
     }
     E_NOTIMPL
@@ -389,16 +373,7 @@ extern "system" fn deserialize_graphics_pipeline_state_x(
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    reject_console_pipeline_cache(0x1c8, out)
-}
-
-extern "system" fn deserialize_compute_pipeline_state_x(
-    _: This,
-    _desc: *const u8,
-    _iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    reject_console_pipeline_cache(0x218, out)
+    reject_console_graphics_pipeline_cache(out)
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -454,7 +429,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = deserialize_graphics_pipeline_state_x as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = deserialize_compute_pipeline_state_x as *const (); // 0x218
+    f[67] = pipeline::deserialize_compute_x as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -566,19 +541,27 @@ mod tests {
     }
 
     #[test]
-    fn console_pipeline_cache_misses_clear_outputs_and_preserve_fallback() {
+    fn graphics_pipeline_cache_miss_clears_output_for_stream_fallback() {
         type Deserialize = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
         let device = device();
-        for (offset, method) in [
-            (0x1c8, "DeserializeGraphicsPipelineStateX"),
-            (0x218, "DeserializeComputePipelineStateX"),
-        ] {
-            let call = slot::<Deserialize>(device, offset);
-            let mut out = device;
-            let result = call(device, std::ptr::null(), std::ptr::null(), &mut out);
-            assert_eq!(result, E_NOTIMPL, "{method}");
-            assert!(out.is_null(), "{method} must clear its output on a cache miss");
-        }
+        let call = slot::<Deserialize>(device, 0x1c8);
+        let mut out = device;
+        assert_eq!(call(device, std::ptr::null(), std::ptr::null(), &mut out), E_NOTIMPL);
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn compute_fspx_deserializer_is_installed_at_slot_0x218() {
+        type Deserialize = extern "system" fn(
+            This,
+            *const pipeline::DeserializeComputeHead,
+            *const Iid,
+            *mut This,
+        ) -> HRESULT;
+        let device = device();
+        let call = slot::<Deserialize>(device, 0x218);
+        let mut out = device;
+        assert_eq!(call(device, std::ptr::null(), std::ptr::null(), &mut out), E_INVALIDARG);
     }
 
     #[test]
