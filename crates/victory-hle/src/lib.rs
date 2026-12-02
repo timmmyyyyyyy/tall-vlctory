@@ -19,6 +19,11 @@ pub use victory_gpu::frames_begun;
 
 pub mod bink;
 pub mod bvh_probe;
+/// Native DXR acceleration-structure registry shared with shader binding.
+#[cfg(windows)]
+pub mod native_as {
+    pub use victory_gpu::raytracing::{NATIVE_AS, NativeAs, NativeAsRegistry, lookup};
+}
 pub mod modules;
 mod registry;
 pub mod runtime;
