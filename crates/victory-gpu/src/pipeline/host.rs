@@ -1971,6 +1971,8 @@ mod derived_tests {
         let mut state = GraphicsState::default();
         let mut payload = vec![0u8; 0x148];
 
+        // A partial stencil-mask update still needs a depth state to patch.
+        assert!(!state.apply_derived_patch(5, &payload));
         assert!(state.apply_derived_patch(0, &payload));
         assert!(state.has_depth);
         assert!(state.apply_derived_patch(1, &payload));
