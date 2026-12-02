@@ -154,8 +154,15 @@ impl Version {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                std::fs::metadata(self.blob(i))
-                    .map(|metadata| (name.clone(), metadata.len()))
+                let path = self.blob(i);
+                let metadata = std::fs::symlink_metadata(&path)?;
+                if !metadata.is_file() || metadata.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "save blob is not a regular file",
+                    ));
+                }
+                Ok((name.clone(), metadata.len()))
             })
             .collect()
     }
@@ -191,18 +198,32 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
+/// Whether a path names a regular file without following a symbolic link.
+fn regular_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file() && !metadata.file_type().is_symlink()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
+/// its manifest or any blob is missing, malformed, or a symbolic link.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
+    let manifest = dir.join(MANIFEST);
+    if !regular_file(&manifest)? {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(manifest)?;
     let Some(mut names) = parse_manifest(&bytes) else {
         return Ok(None);
     };
     let blobs = names.split_off(2);
+    for index in 0..blobs.len() {
+        if !regular_file(&dir.join(index.to_string()))? {
+            return Ok(None);
+        }
+    }
     let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
     Ok(Some((name, display, blobs)))
 }
@@ -212,6 +233,21 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
 /// An unreadable newer folder (a stray, or a broken manifest) is neither
 /// taken nor removed, and never costs the version below it.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    // Updates and deletes address a container by its deterministic path, so
+    // they must reject a pre-existing directory symlink even when it is not
+    // returned by the root enumerator.
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "save container is not a real directory",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)? {
@@ -1086,6 +1122,32 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+
+    #[cfg(unix)]
+    fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    fn skip_if_symlinks_unavailable(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::PermissionDenied
+            || error.kind() == std::io::ErrorKind::Unsupported
+            || error.raw_os_error() == Some(1314)
+    }
+
     static STEPS: AtomicU32 = AtomicU32::new(0);
 
     /// In a child process of the crash test, stops for good at the step
@@ -1101,6 +1163,66 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
         }
+    }
+
+    #[test]
+    fn updates_refuse_a_symlinked_container_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = container_dir(root.path(), "Slot");
+        if let Err(error) = symlink_dir(outside.path(), &link) {
+            if skip_if_symlinks_unavailable(&error) {
+                return;
+            }
+            panic!("could not create directory symlink: {error}");
+        }
+
+        assert_eq!(
+            update(root.path(), "inside", &[("a", Some("must stay inside"))]),
+            NO_ACCESS
+        );
+        assert!(
+            !outside.path().join("v1").exists(),
+            "an update must not create a version outside the save root"
+        );
+    }
+
+    #[test]
+    fn committed_versions_do_not_follow_symlinked_manifests_or_blobs() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.dat");
+        std::fs::write(&outside_file, b"outside contents").unwrap();
+        assert_eq!(update(root.path(), "one", &[("a", Some("saved"))]), S_OK);
+        let slot = container_dir(root.path(), "Slot");
+        let version = slot.join("v1");
+
+        let blob = version.join("0");
+        std::fs::remove_file(&blob).unwrap();
+        if let Err(error) = symlink_file(&outside_file, &blob) {
+            if skip_if_symlinks_unavailable(&error) {
+                return;
+            }
+            panic!("could not create blob symlink: {error}");
+        }
+        assert_eq!(
+            current_named(&slot, "Slot").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        std::fs::remove_file(&blob).unwrap();
+        let manifest = version.join(MANIFEST);
+        std::fs::remove_file(&manifest).unwrap();
+        if let Err(error) = symlink_file(&outside_file, &manifest) {
+            if skip_if_symlinks_unavailable(&error) {
+                return;
+            }
+            panic!("could not create manifest symlink: {error}");
+        }
+        assert_eq!(
+            current_named(&slot, "Slot").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
