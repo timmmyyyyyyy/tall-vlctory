@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -2148,7 +2148,7 @@ mod tests {
         // Before the manual completion port is dispatched, changing the
         // callback field must not redirect the already-published completion.
         block.callback = Some(second);
-        assert_eq!(block.callback.map(|callback| callback as usize), Some(second as usize));
+        assert_eq!(block.callback.map(|callback| callback as *const () as usize), Some(second as *const () as usize));
         assert!(XTaskQueueDispatch(queue, COMPLETION, 0));
         assert_eq!(FIRST.load(Ordering::SeqCst), 1);
         assert_eq!(SECOND.load(Ordering::SeqCst), 0);

@@ -441,11 +441,11 @@ mod tests {
         assert_eq!(error, OUT_OF_MEMORY);
 
         let guid = Guid::new(1, 2, 3, [4, 5, 6, 7, 8, 9, 10, 11]);
-        let mut narrow = 1usize as *mut c_char;
+        let mut narrow = std::ptr::dangling_mut::<c_char>();
         assert_eq!(UuidToStringA(&guid, &mut narrow), OUT_OF_MEMORY);
         assert!(narrow.is_null());
 
-        let mut wide = 1usize as *mut u16;
+        let mut wide = std::ptr::dangling_mut::<u16>();
         assert_eq!(UuidToStringW(&guid, &mut wide), OUT_OF_MEMORY);
         assert!(wide.is_null());
     }

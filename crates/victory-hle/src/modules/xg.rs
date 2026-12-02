@@ -811,7 +811,7 @@ mod tests {
             extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
         let c = create(&desc(128, 4, 1, 11, 0x100));
         let copy: Into = slot(c, 8);
-        let invalid = 1usize as *mut u8;
+        let invalid = std::ptr::dangling_mut::<u8>();
         assert_eq!(copy(c, invalid, 0, 0, invalid.cast_const(), 0, 0), E_INVALIDARG);
         assert_eq!(release(c), 0);
     }
@@ -825,7 +825,7 @@ mod tests {
         d.depth_or_array = 4;
         let c = create(&d);
         let copy: Into = slot(c, 8);
-        let invalid = 1usize as *mut u8;
+        let invalid = std::ptr::dangling_mut::<u8>();
         assert_eq!(copy(c, invalid, 0, 0, invalid.cast_const(), 1024, 0), E_INVALIDARG);
         assert_eq!(release(c), 0);
     }

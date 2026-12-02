@@ -584,7 +584,7 @@ mod tests {
             || Ok(42),
             |handle| {
                 assert_eq!(handle, 42);
-                Err::<(), _>(Error::new(ErrorKind::Other, "spawn failed"))
+                Err::<(), _>(Error::other("spawn failed"))
             },
             |handle| closed = Some(handle),
         );
