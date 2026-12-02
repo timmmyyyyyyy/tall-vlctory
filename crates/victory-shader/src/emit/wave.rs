@@ -315,8 +315,9 @@ fn scalar_operand(
 ) -> Sym {
     match *op {
         Operand::Scalar { code: NULL, .. } => Sym::K(0),
-        Operand::Scalar { code, .. } => inst
-            .read(Reg::S(code.checked_add(part).unwrap_or(NULL)))
+        Operand::Scalar { code, .. } => code
+            .checked_add(part)
+            .and_then(|reg| inst.read(Reg::S(reg)))
             .map(|v| uni.get(&v).copied().unwrap_or(Sym::Uni(v)))
             .unwrap_or(Sym::Unknown),
         Operand::Const(c) => match crate::resource::inline(c) {
@@ -452,7 +453,7 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
             }
         }
         "s_cselect_b32" | "s_cselect_b64" | "s_cmov_b32" | "s_cmov_b64" => {
-            let Some(scc) = inst.read(Reg::S(crate::ir::SCC)) else {
+            let Some(scc) = inst.read(Reg::Scc) else {
                 return Sym::Unknown;
             };
             match uni.get(&scc).copied().unwrap_or(Sym::Unknown) {
