@@ -5296,22 +5296,27 @@ fn make_twinned(
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
-                // Each texture is said once (the first 64), with how many times
-                // such a view was asked for so far: what shaders write through
-                // them is lost.
+                let address = placed_texture_address(desc);
+                // A zero address is the title's null placed-texture view. Its
+                // null UAV is intentional: there is no backing allocation to
+                // mirror and writes to a null descriptor are discarded by
+                // definition. Do not report it as an unsupported texture UAV.
+                if address == 0 {
+                    return None;
+                }
+                // A non-null placed texture must have been converted by
+                // placed_texture into its resource-backed UAV above. If it
+                // was not, retain a warning because writes through the null
+                // fallback would be lost.
                 static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
                 static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-                if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
+                if (said.len() < 64 && said.insert(address)) || times.is_power_of_two() {
                     tracing::warn!(
-                        address = format_args!("{at:#x}"),
+                        address = format_args!("{address:#x}"),
                         times,
-                        "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
+                        "non-null placed unordered texture view could not be mirrored (writes through its null fallback are lost): resource {resource:?}, view {:?}",
                         &desc[..10]
                     );
                 }
@@ -5766,6 +5771,10 @@ fn placed_texture_view(unordered: bool, texture: usize, desc: &[u32; 16]) -> Opt
     })
 }
 
+fn placed_texture_address(desc: &[u32; 16]) -> u64 {
+    u64::from(desc[10]) | u64::from(desc[11]) << 32
+}
+
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
     let View::Placed(unordered, resource, desc) = view else {
@@ -5774,7 +5783,10 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     if resource[0] == BUFFER {
         return None;
     }
-    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let address = placed_texture_address(desc);
+    if address == 0 {
+        return None;
+    }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     placed_texture_view(*unordered, texture as usize, desc)
@@ -5799,6 +5811,16 @@ mod placed_texture_view_tests {
         words[0] = 42;
         let view = placed_texture_view(true, 0x5678, &words).unwrap();
         assert_eq!(view, View::Unordered(0x5678, 0, Some([42, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+    }
+
+    #[test]
+    fn zero_address_is_a_null_placed_texture_view() {
+        let mut words = [0u32; 16];
+        words[0] = 42;
+        assert_eq!(super::placed_texture_address(&words), 0);
+        words[10] = 0x1234;
+        words[11] = 1;
+        assert_eq!(super::placed_texture_address(&words), 0x1_0000_1234);
     }
 }
 
