@@ -710,7 +710,10 @@ impl Memory {
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
+        if !self.hold(page, at, copy) {
+            self.free.push((copy, at));
+            return false;
+        }
         crate::watch::wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
