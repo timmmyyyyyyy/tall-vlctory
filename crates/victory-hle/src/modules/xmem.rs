@@ -1381,8 +1381,28 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`):
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
+fn checked_alias_range(to: u64, from: u64, len: u64) -> Option<(usize, usize, usize)> {
+    let (to, from, len) = (
+        usize::try_from(to).ok()?,
+        usize::try_from(from).ok()?,
+        usize::try_from(len).ok()?,
+    );
+    to.checked_add(len)?;
+    if from != 0 {
+        from.checked_add(len)?;
+    }
+    Some((to, from, len))
+}
+
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let (to, from, len) = (to as usize, from as usize, len as usize);
+    let Some((to, from, len)) = checked_alias_range(to, from, len) else {
+        tracing::warn!(to, from, len, "page-mapping alias range overflows the host address space");
+        return false;
+    };
+    map_alias_checked(to, from, len)
+}
+
+fn map_alias_checked(to: usize, from: usize, len: usize) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
@@ -1408,18 +1428,33 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
+    // Validate every range before changing any mapping: a malformed later
+    // range must not leave earlier aliases applied before an overflow failure.
+    let Some(ranges) = ranges
+        .iter()
+        .copied()
+        .map(|(to, from, len)| checked_alias_range(to, from, len))
+        .collect::<Option<Vec<_>>>()
+    else {
+        tracing::warn!("page-mapping alias batch contains an overflowing range");
+        return false;
+    };
     if side_by_side() <= 1 {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+        return ranges
+            .iter()
+            .all(|&(to, from, len)| map_alias_checked(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
     let pages: Vec<(usize, Option<usize>)> = ranges
         .iter()
         .flat_map(|&(to, from, len)| {
-            (0..len as usize).step_by(PAGE).map(move |k| (to as usize + k, (from != 0).then_some(from as usize + k)))
+            (0..len).step_by(PAGE).map(move |k| (to + k, (from != 0).then_some(from + k)))
         })
         .collect();
     if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
-        return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+        return ranges
+            .iter()
+            .all(|&(to, from, len)| map_alias_checked(to, from, len));
     }
     let mut ok = true;
     let mut at = 0;
@@ -2951,6 +2986,11 @@ mod tests {
         assert_eq!(physical_mapping_len(usize::MAX - PAGE + 1, 1), None);
         assert!(!pages_known(&[], usize::MAX, 1));
         assert!(pages_shown(&[], usize::MAX, 1).is_empty());
+        assert_eq!(checked_alias_range(0x1_0000, 0x2_0000, 2 * PAGE as u64), Some((0x1_0000, 0x2_0000, 2 * PAGE)));
+        assert!(checked_alias_range(u64::MAX - 1, 0, 4).is_none());
+        assert!(checked_alias_range(0x1_0000, usize::MAX as u64 - 1, 4).is_none());
+        assert!(checked_alias_range(0x1_0000, 0, u64::MAX).is_none());
+        assert_eq!(checked_alias_range(usize::MAX as u64, 0, 0), Some((usize::MAX, 0, 0)));
     }
 
 }
