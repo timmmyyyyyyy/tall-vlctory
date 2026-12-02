@@ -385,25 +385,71 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     }
 }
 
+/// Converts the Win32 wait result without treating timeout or API failure
+/// as proof that the old process exited.
+fn wait_status(result: u32, wait_error: Option<std::io::Error>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    match result {
+        0 => Ok(()), // WAIT_OBJECT_0
+        258 => Err(Error::new(
+            ErrorKind::TimedOut,
+            "previous VIctory process is still running after 30 seconds",
+        )),
+        u32::MAX => Err(wait_error.unwrap_or_else(|| {
+            Error::other("waiting for previous VIctory process failed")
+        })),
+        other => Err(Error::other(format!(
+            "waiting for previous VIctory process returned unexpected status {other:#x}"
+        ))),
+    }
+}
+
 /// In a relaunched `victory`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
+/// replaces to be gone, so the two never share the title's files. Failure to
+/// observe process exit is fatal: continuing could overlap title storage I/O.
+pub fn wait_for_previous() -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    let Some(handle) = std::env::var(RELAUNCHED_FROM)
-        .ok()
-        .and_then(|h| h.parse::<usize>().ok())
-    else {
-        return;
+
+    let Some(value) = std::env::var_os(RELAUNCHED_FROM) else {
+        return Ok(());
     };
+    let value = value.to_str().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "inherited previous-process handle is not valid Unicode",
+        )
+    })?;
+    let raw = value.parse::<usize>().map_err(|error| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid inherited previous-process handle: {error}"),
+        )
+    })?;
+    if raw == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "inherited previous-process handle is null",
+        ));
+    }
+
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
-    let handle = handle as HANDLE;
+    let handle = raw as HANDLE;
     // SAFETY: the inherited process handle the previous process gave us.
-    unsafe {
-        WaitForSingleObject(handle, 30_000);
-        CloseHandle(handle);
+    let result = unsafe { WaitForSingleObject(handle, 30_000) };
+    // Capture the wait error before CloseHandle can change the thread's last
+    // error. The handle must be closed on success, timeout, and failure.
+    let wait_error = (result == u32::MAX).then(Error::last_os_error);
+    // SAFETY: this is the inherited handle consumed by this startup.
+    let closed = unsafe { CloseHandle(handle) };
+    wait_status(result, wait_error)?;
+    if closed == 0 {
+        return Err(Error::last_os_error());
     }
+    Ok(())
 }
 
 fn end() {
@@ -479,6 +525,27 @@ mod tests {
 
     extern "system" fn recording_routine(flag: u8, context: *mut c_void) {
         CALLS.lock().unwrap().push((context as usize, flag));
+    }
+
+    #[test]
+    fn previous_process_wait_status_requires_confirmed_exit() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(wait_status(0, None).is_ok());
+        assert_eq!(
+            wait_status(258, None).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        let failure = wait_status(
+            u32::MAX,
+            Some(Error::new(ErrorKind::PermissionDenied, "invalid handle")),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            wait_status(7, None).unwrap_err().kind(),
+            ErrorKind::Other
+        );
     }
 
     #[test]
