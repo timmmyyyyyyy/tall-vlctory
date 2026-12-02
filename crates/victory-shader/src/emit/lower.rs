@@ -5615,7 +5615,11 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        let a = if name.ends_with("_addtid_b32") {
+        let a = if matches!(name, "ds_append" | "ds_consume") {
+            // LDS append/consume address the counter solely by their
+            // instruction byte offset; they have no VGPR address operand.
+            self.s.m.i32(0)
+        } else if name.ends_with("_addtid_b32") {
             // ADD_TID uses M0 + (console lane * 4) as its implicit byte
             // address; unlike ordinary DS operations it has no VGPR address.
             let lane = self.console_lane();
@@ -5640,6 +5644,45 @@ impl<'a> Lower<'a> {
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
+        if matches!(name, "ds_append" | "ds_consume") {
+            // These instructions atomically add/subtract the number of
+            // participating lanes once per wave and broadcast the old value.
+            // GDS uses M0.base and is intentionally rejected above.
+            if !offset.is_multiple_of(4) {
+                return Err("an unaligned LDS append/consume counter");
+            }
+            self.cross_lane(false)?;
+            if self.exchange.as_ref().is_some_and(|e| !e.1) {
+                return Err("an LDS append/consume across two host waves");
+            }
+            let i32t = self.s.t.i32;
+            let active = guard.unwrap_or_else(|| self.s.m.bool(true));
+            let count = self.s.op(
+                c,
+                "waveAllBitCount.i32",
+                Attr::NoUnwind,
+                i32t,
+                135,
+                &[active],
+            );
+            let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let (first_lane, any) = self.first_live_lane(lane, guard);
+            let is_first = self.s.m.cmp(c, pred::EQ, lane, first_lane);
+            let is_first = self.s.m.bin(c, Bin::And, is_first, any);
+            let p = dword(self, offset);
+            let at = self.begin_guarded(Some(is_first));
+            let old = self.s.m.atomic(
+                self.cur,
+                if name == "ds_append" { Rmw::Add } else { Rmw::Sub },
+                p,
+                count,
+            );
+            let old = self.end_guarded(at, &[(old, self.s.m.i32(0))])[0];
+            let old = self.read_lane(old, first_lane);
+            let reg = dst_reg.ok_or("an LDS append/consume result")?;
+            self.write(inst, Reg::V(reg), old, guard);
+            return Ok(());
+        }
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
             Some("b96") => 3,
@@ -13709,6 +13752,16 @@ mod tests {
             S_ENDPGM,
         ];
         assert!(lower_wave(&words, vec![], vec![], false).is_ok());
+    }
+
+    #[test]
+    fn ds_append_and_consume_use_the_wave_active_count() {
+        for words in [
+            [0xD8F8_0004, 0x0100_0000, S_ENDPGM],
+            [0xD8F4_0004, 0x0100_0000, S_ENDPGM],
+        ] {
+            assert!(lower_wave(&words, vec![], vec![], false).is_ok());
+        }
     }
 
     #[test]
