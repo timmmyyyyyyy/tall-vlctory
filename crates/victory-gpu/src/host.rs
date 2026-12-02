@@ -141,11 +141,8 @@ static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// A retired object, dropped on whatever thread finishes the submission.
 enum Retired {
-    Any(Box<dyn std::any::Any>),
+    Any(Box<dyn std::any::Any + Send>),
 }
-// SAFETY: what is retired is D3D12 objects (free-threaded) and the
-// reference-counted wrappers holding them, dropped once.
-unsafe impl Send for Retired {}
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
@@ -924,7 +921,7 @@ pub(crate) fn submissions() -> (u64, u64) {
 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
-pub(crate) fn retire<T: 'static>(object: T) {
+pub(crate) fn retire<T: Send + 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
