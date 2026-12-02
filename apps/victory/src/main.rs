@@ -74,6 +74,9 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Count opcode uses by encoding, operand kinds and modifiers into a TSV file.
+        #[arg(long)]
+        ops: Option<PathBuf>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -218,7 +221,8 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            ops,
+        } => shader::run(paths, verbose || disasm, disasm, ops),
         Command::Translate {
             paths,
             validate,
