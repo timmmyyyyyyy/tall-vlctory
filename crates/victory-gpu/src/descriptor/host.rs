@@ -291,11 +291,15 @@ static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec:
 fn remember_spans(
     heaps: &mut Vec<std::sync::Weak<Mutex<Spans>>>,
     spans: &std::sync::Arc<Mutex<Spans>>,
-) {
+) -> bool {
     if heaps.len() >= 64 {
         heaps.retain(|heap| heap.strong_count() != 0);
     }
+    if heaps.try_reserve(1).is_err() {
+        return false;
+    }
     heaps.push(std::sync::Arc::downgrade(spans));
+    true
 }
 
 #[cfg(test)]
@@ -308,7 +312,7 @@ mod placed_span_registry_tests {
         let mut heaps = Vec::new();
         for _ in 0..256 {
             let spans = Arc::new(Mutex::new(Spans::default()));
-            remember_spans(&mut heaps, &spans);
+            assert!(remember_spans(&mut heaps, &spans));
         }
         assert!(heaps.len() <= 64);
         assert!(heaps.iter().all(|heap| heap.strong_count() == 0));
@@ -318,7 +322,7 @@ mod placed_span_registry_tests {
     fn live_descriptor_heap_span_registrations_survive_pruning() {
         let mut heaps = Vec::new();
         let live = Arc::new(Mutex::new(Spans::default()));
-        remember_spans(&mut heaps, &live);
+        assert!(remember_spans(&mut heaps, &live));
         for _ in 0..128 {
             let spans = Arc::new(Mutex::new(Spans::default()));
             remember_spans(&mut heaps, &spans);
@@ -2088,16 +2092,7 @@ impl HostHeap {
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
             queued,
             tabled,
-            placed: {
-                let spans = std::sync::Arc::<Mutex<Spans>>::default();
-                if !sampler {
-                    remember_spans(
-                        &mut PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner()),
-                        &spans,
-                    );
-                }
-                spans
-            },
+            placed: std::sync::Arc::<Mutex<Spans>>::default(),
             spanned,
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -2112,7 +2107,21 @@ impl HostHeap {
             return None;
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push(h.gpu_range);
+        {
+            let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            if ranges.try_reserve(1).is_err() {
+                tracing::warn!("host descriptor heap not registered: GPU range metadata allocation failed");
+                return None;
+            }
+            ranges.push(h.gpu_range);
+        }
+        if !sampler {
+            let mut spans = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            if !remember_spans(&mut spans, &h.placed) {
+                tracing::warn!("host descriptor heap not registered: placed-span metadata allocation failed");
+                return None;
+            }
+        }
         Some(h)
     }
 
