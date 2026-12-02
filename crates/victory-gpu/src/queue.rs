@@ -1288,6 +1288,9 @@ extern "system" fn copy_page_mappings(
     // may be passed to the page mapper.
     for batch in batches.into_iter().flatten() {
         if batch.ranges.is_null() {
+            if batch.count != 0 {
+                return E_INVALIDARG;
+            }
             continue;
         }
         // SAFETY: each batch holds `count` ranges.
@@ -1319,10 +1322,10 @@ extern "system" fn copy_page_mappings(
         None => map_page(to, from, len),
     };
     for batch in batches.into_iter().flatten() {
-        if batch.ranges.is_null() {
+        if batch.ranges.is_null() || batch.count == 0 {
             continue;
         }
-        // SAFETY: each batch holds `count` ranges.
+        // SAFETY: the non-null range pointer was validated above.
         let ranges = unsafe { std::slice::from_raw_parts(batch.ranges, batch.count as usize) };
         let mut at = batch.destination;
         for range in ranges {
@@ -1347,6 +1350,7 @@ extern "system" fn copy_page_mappings(
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        return 0x8000_4005_u32 as HRESULT; // E_FAIL
     }
     S_OK
 }
