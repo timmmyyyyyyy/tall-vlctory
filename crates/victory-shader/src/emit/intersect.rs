@@ -135,7 +135,11 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
-        let at = match nodes {
+        // Resolve the resource descriptor or title-memory base before the
+        // kind branch, but defer the non-uniform title-memory directory lookup
+        // until kind < 6. Kinds 6/7 are unsupported and must not widen the
+        // descriptor waterfall for every active lane.
+        let resource_node = match nodes {
             BvhNodes::Resource => {
                 let src = self
                     .descriptors
@@ -143,12 +147,14 @@ impl<'a> Lower<'a> {
                     .copied()
                     .ok_or("an untracked ray-tracing structure")?;
                 let handle = self.handle(site, src, false, (11, 0))?;
-                // (pointer >> 3) << 6 from the buffer's start.
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                NodeAt::Buffer { handle, byte }
+                Some(NodeAt::Buffer { handle, byte })
             }
+            BvhNodes::Memory { .. } => None,
+        };
+        let memory_words = match nodes {
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
                     return Err("a ray-tracing structure descriptor not in SGPRs");
@@ -160,36 +166,31 @@ impl<'a> Lower<'a> {
                         .ok_or("an unread operand")?;
                     *w = self.i32_of(v)?;
                 }
-                let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
-                // One look for the node's copy, before the branches: a
-                // node is 64 bytes on 64, so its first half lies in one
-                // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
-                }
+                Some(words)
             }
+            BvhNodes::Resource => None,
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
-        let pair = self.s.m.bin(head, Bin::And, pointer, k6);
-        let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
-        let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
-        let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s
-            .m
-            .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
-        self.s
-            .m
-            .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
+        let valid = self.s.m.cmp(head, pred::IULT, kind, k6);
+        let (valid_block, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(valid, valid_block, join));
+        self.cur = valid_block;
+        let at = match (resource_node, memory_words) {
+            (Some(node), None) => node,
+            (None, Some(words)) => {
+                let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
+                self.bvh_memory(low, high, None)
+            }
+            _ => unreachable!(),
+        };
+        let pair = self.s.m.bin(self.cur, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(self.cur, pred::EQ, pair, k4);
+        let (box_block, triangle_block) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(self.cur, Term::CondBr(is_box, box_block, triangle_block));
         self.cur = box_block;
         let boxes = self.bvh_boxes(at, kind, &ray, sort);
         let box_end = self.cur;
@@ -208,11 +209,7 @@ impl<'a> Lower<'a> {
             let phi = self.s.m.phi(join, i32t);
             self.s.m.set_phi(
                 phi,
-                vec![
-                    (boxes[k], box_end),
-                    (triangle[k], triangle_end),
-                    (other[k], leaf_block),
-                ],
+                vec![(boxes[k], box_end), (triangle[k], triangle_end), (other[k], head)],
             );
             results.push((phi, zero));
         }
