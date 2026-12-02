@@ -1820,6 +1820,14 @@ mod tests {
         0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | ssrc0 as u32
     }
 
+    const fn sop2(sdst: u8, op: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        0x8000_0000
+            | (op as u32) << 23
+            | (sdst as u32) << 16
+            | (ssrc1 as u32) << 8
+            | ssrc0 as u32
+    }
+
     const fn vop1(vdst: u8, op: u8, src0: u16) -> u32 {
         (0x3F << 25) | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
@@ -1851,6 +1859,41 @@ mod tests {
             .flat_map(u32::to_le_bytes)
             .collect();
         crate::ir::build(&code, wave64, 256).unwrap()
+    }
+
+    #[test]
+    fn scalar_min_sets_scc_from_which_operand_was_the_minimum() {
+        let p = build(
+            &[
+                sop1(0, 0x03, 129), // s_mov_b32 s0, 1
+                sop1(1, 0x03, 130), // s_mov_b32 s1, 2
+                sop2(2, 0x007, 0, 1), // s_min_u32 s2, s0, s1
+            ],
+            false,
+        );
+        let insts = &p.blocks[0].insts;
+        let scc = insts[2].write(Reg::Scc).unwrap();
+        let (_, uni) = simulate(insts, 32, Value(u32::MAX));
+        assert_eq!(uni.get(&scc), Some(&Sym::K(1)));
+        let result = insts[2].write(Reg::S(2)).unwrap();
+        assert_eq!(uni.get(&result), Some(&Sym::K(1)));
+    }
+
+    #[test]
+    fn scalar_shift_add_sets_scc_on_unsigned_overflow() {
+        let p = build(
+            &[
+                sop1(0, 0x03, 0xFF), // s_mov_b32 s0, literal
+                0x8000_0000, // 0x80000000
+                sop1(1, 0x03, 128), // s_mov_b32 s1, 0
+                sop2(2, 0x02E, 0, 1), // s_lshl1_add_u32 s2, s0, s1
+            ],
+            false,
+        );
+        let insts = &p.blocks[0].insts;
+        let scc = insts[3].write(Reg::Scc).unwrap();
+        let (_, uni) = simulate(insts, 32, Value(u32::MAX));
+        assert_eq!(uni.get(&scc), Some(&Sym::K(1)));
     }
 
     #[test]
