@@ -164,7 +164,7 @@ fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
         // The same rule as `read_frame`: a length that does not cover its own
         // field is not a frame. A zero length would never move `at`, so a
         // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
             return None;
         }
         at += bits;
@@ -1201,6 +1201,24 @@ mod tests {
         put_bits(&mut data, start, LENGTH_BITS, 200);
         let frame = read_frame(&data, start).expect("the frame at `start` is well formed");
         assert_eq!(frame.bits, 200);
+        assert_eq!(frame.next, None);
+    }
+
+    /// The end-of-stream length marker is not a preceding frame when
+    /// locating a later frame in the same packet.
+    #[test]
+    fn an_end_marker_before_the_start_ends_the_search() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        let header = |frames: u32, first: u32| (frames << 26) | (first << 11);
+        put_bits(&mut data, 0, 32, header(2, 0));
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
+        let start = HEADER_BITS + 100;
+        put_bits(&mut data, start, LENGTH_BITS, 100);
+        put_bits(&mut data, PACKET_BITS, 32, header(1, 0));
+        put_bits(&mut data, PACKET_BITS + HEADER_BITS, LENGTH_BITS, 100);
+
+        let frame = read_frame(&data, start).expect("the frame at start is valid");
+        assert_eq!(frame.bits, 100);
         assert_eq!(frame.next, None);
     }
 
