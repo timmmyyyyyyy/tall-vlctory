@@ -1162,7 +1162,7 @@ fn stub_vertex_shader() -> Result<&'static [u8], String> {
     match CODE.get_or_init(|| {
         compile_stub_shader(
             "float4 main(uint vertex_id : SV_VertexID) : SV_Position { return float4(2.0, 2.0, 2.0, 1.0); }",
-            b"vs_5_0\0",
+            b"vs_5_1\0",
         )
     }) {
         Ok(code) => Ok(code),
@@ -1175,7 +1175,7 @@ fn stub_compute_shader() -> Result<&'static [u8], String> {
     match CODE.get_or_init(|| {
         compile_stub_shader(
             "[numthreads(1, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {}",
-            b"cs_5_0\0",
+            b"cs_5_1\0",
         )
     }) {
         Ok(code) => Ok(code),
