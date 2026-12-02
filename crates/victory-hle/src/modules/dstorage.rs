@@ -625,6 +625,95 @@ struct Lane {
 // references atomically.
 unsafe impl Send for Lane {}
 
+/// Retain only the earliest failed request between adjacent status
+/// entries. A status reports the first failure since the previous status;
+/// retaining every failed request when a queue submits no status arrays makes
+/// this map grow for the lifetime of the queue.
+fn remember_failure(
+    failures: &mut BTreeMap<u64, HRESULT>,
+    statuses: impl Iterator<Item = u64>,
+    seq: u64,
+    hr: HRESULT,
+) {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    let mut lower = None;
+    let mut upper = None;
+    for status in statuses {
+        if status < seq {
+            lower = Some(status);
+        } else if status > seq {
+            upper = Some(status);
+            break;
+        }
+    }
+    let existing = failures
+        .range((
+            lower.map_or(Unbounded, Excluded),
+            upper.map_or(Unbounded, Excluded),
+        ))
+        .next()
+        .map(|(&failed, _)| failed);
+
+    match existing {
+        Some(failed) if failed <= seq => {}
+        Some(failed) => {
+            failures.remove(&failed);
+            failures.insert(seq, hr);
+        }
+        None => {
+            failures.insert(seq, hr);
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_history_tests {
+    use super::{HRESULT, remember_failure};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn only_the_first_failure_per_pending_status_interval_is_retained() {
+        let statuses = [5, 10];
+        let mut failures = BTreeMap::<u64, HRESULT>::new();
+
+        remember_failure(&mut failures, statuses.into_iter(), 1, -1);
+        remember_failure(&mut failures, statuses.into_iter(), 2, -2);
+        remember_failure(&mut failures, statuses.into_iter(), 7, -3);
+        remember_failure(&mut failures, statuses.into_iter(), 8, -4);
+        remember_failure(&mut failures, statuses.into_iter(), 12, -5);
+        remember_failure(&mut failures, statuses.into_iter(), 13, -6);
+
+        assert_eq!(failures.len(), 3);
+        assert_eq!(failures.get(&1), Some(&-1));
+        assert_eq!(failures.get(&7), Some(&-3));
+        assert_eq!(failures.get(&12), Some(&-5));
+    }
+
+    #[test]
+    fn failures_after_a_status_boundary_survive_the_earlier_status() {
+        let mut failures = BTreeMap::new();
+        let statuses = [5, 10];
+        remember_failure(&mut failures, statuses.into_iter(), 3, -1);
+        remember_failure(&mut failures, statuses.into_iter(), 8, -2);
+        remember_failure(&mut failures, statuses.into_iter(), 12, -3);
+
+        let later = failures.split_off(&5);
+        let first = std::mem::replace(&mut failures, later).into_values().next();
+        assert_eq!(first, Some(-1));
+
+        let statuses = [10];
+        remember_failure(&mut failures, statuses.into_iter(), 9, -4);
+        remember_failure(&mut failures, statuses.into_iter(), 11, -5);
+        assert_eq!(failures.keys().copied().collect::<Vec<_>>(), [8, 11]);
+
+        let later = failures.split_off(&10);
+        let first = std::mem::replace(&mut failures, later).into_values().next();
+        assert_eq!(first, Some(-2));
+        assert_eq!(failures.keys().copied().collect::<Vec<_>>(), [11]);
+    }
+}
+
 /// A read a worker runs.
 struct Job {
     lane: u64,
@@ -932,7 +1021,12 @@ impl Lanes {
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
-                lane.failures.insert(job.seq, hr);
+                remember_failure(
+                    &mut lane.failures,
+                    lane.statuses.iter().map(|(status, _)| *status),
+                    job.seq,
+                    hr,
+                );
             }
             lane.flush();
         }
