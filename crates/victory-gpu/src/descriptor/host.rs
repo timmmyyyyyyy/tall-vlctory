@@ -1952,6 +1952,7 @@ mod gpu_range_tests {
 
 /// Grow a last-seen descriptor snapshot without aborting the renderer on
 /// an oversized heap or host memory pressure.
+#[cfg(test)]
 fn reserve_snapshot(bytes: &mut Vec<u8>, len: usize) -> bool {
     if len <= bytes.len() {
         return true;
