@@ -227,6 +227,12 @@ fn note_driver_oom(key: &str) -> u8 {
 /// Loaded on first use; `VICTORY_WARM_BAD=0` leaves the file unread.
 static BAD_KEYS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 
+/// Read only a bounded prefix of warm-bad.txt. The parser also bounds entry
+/// count and key length; the byte limit prevents a damaged sidecar from
+/// allocating an arbitrarily large String before those checks can run.
+const MAX_BAD_LIST_BYTES: u64 = 1 << 20;
+
+
 fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = keys.get_or_insert_with(|| {
@@ -234,7 +240,18 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
             return Default::default();
         }
         let listed = super::library::folder()
-            .and_then(|d| std::fs::read_to_string(d.join(super::known::WARM_BAD_FILE)).ok())
+            .and_then(|dir| {
+                let file = std::fs::File::open(dir.join(super::known::WARM_BAD_FILE)).ok()?;
+                let size = file.metadata().ok()?.len();
+                let mut reader = std::io::Read::take(file, MAX_BAD_LIST_BYTES);
+                let mut listed = String::new();
+                std::io::Read::read_to_string(&mut reader, &mut listed).ok()?;
+                if size > MAX_BAD_LIST_BYTES || reader.limit() == 0 {
+                    let complete = listed.rfind('\\n').map_or(0, |at| at + 1);
+                    listed.truncate(complete);
+                }
+                Some(listed)
+            })
             .unwrap_or_default();
         if listed.is_empty() {
             return Default::default();
