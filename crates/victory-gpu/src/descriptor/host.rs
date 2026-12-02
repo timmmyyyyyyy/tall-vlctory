@@ -388,23 +388,79 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
 
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose first level with memory changed since a texture pass last took
-/// them ([`HostHeap::texture_views_remade`]).
-static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// them ([`HostHeap::texture_views_remade`]). A start needs one remake,
+/// regardless of how many mip uploads notify us before the next pass.
+static RESHOWN: Mutex<std::collections::BTreeSet<u64>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
 /// The first level with memory of the placed texture at `start` changed:
 /// its slots are made again at the next texture pass.
 pub(crate) fn levels_changed(start: u64) {
-    RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
+    RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(start);
+}
+
+/// Remember the latest submission that must finish before one start is
+/// remade. Repeated updates of the same texture coalesce instead of adding
+/// another process-lifetime queue entry per upload.
+fn mark_reshown_after(after: &mut std::collections::BTreeMap<u64, u64>, start: u64, submission: u64) {
+    after
+        .entry(start)
+        .and_modify(|latest| *latest = (*latest).max(submission))
+        .or_insert(submission);
+}
+
+fn release_reshown_after(
+    after: &mut std::collections::BTreeMap<u64, u64>,
+    now: &mut std::collections::BTreeSet<u64>,
+    finished: u64,
+) {
+    after.retain(|start, submission| {
+        if *submission <= finished {
+            now.insert(*start);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 /// [`levels_changed`] once the submissions begun so far (that of the list
 /// whose step calls this among them) have run.
 pub(crate) fn levels_changed_after(start: u64) {
     let after = crate::host::submissions().0;
-    RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()).push((after, start));
+    mark_reshown_after(
+        &mut RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner()),
+        start,
+        after,
+    );
 }
 
-static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static RESHOWN_AFTER: Mutex<std::collections::BTreeMap<u64, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+mod reshown_queue_tests {
+    use super::{mark_reshown_after, release_reshown_after};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn repeated_mip_updates_coalesce_to_the_latest_submission() {
+        let mut after = BTreeMap::new();
+        let mut now = BTreeSet::new();
+        mark_reshown_after(&mut after, 0x1000, 4);
+        mark_reshown_after(&mut after, 0x2000, 7);
+        mark_reshown_after(&mut after, 0x1000, 9);
+        mark_reshown_after(&mut after, 0x1000, 6);
+
+        assert_eq!(after, BTreeMap::from([(0x1000, 9), (0x2000, 7)]));
+        release_reshown_after(&mut after, &mut now, 8);
+        assert_eq!(now, BTreeSet::from([0x2000]));
+        assert_eq!(after, BTreeMap::from([(0x1000, 9)]));
+        release_reshown_after(&mut after, &mut now, 9);
+        assert_eq!(now, BTreeSet::from([0x1000, 0x2000]));
+        assert!(after.is_empty());
+    }
+}
 
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
@@ -2866,12 +2922,7 @@ impl HostHeap {
             if !after.is_empty() {
                 let finished = crate::host::submissions().1;
                 let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
-                after.retain(|&(at, start)| {
-                    if at <= finished {
-                        now.push(start);
-                    }
-                    at > finished
-                });
+                release_reshown_after(&mut after, &mut now, finished);
             }
         }
         let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
