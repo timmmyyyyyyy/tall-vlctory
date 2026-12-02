@@ -62,6 +62,11 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// Handles shared by fixed descriptor addresses and uniform joins.
+    #[cfg(test)]
+    pub entry_handles: usize,
+    #[cfg(test)]
+    pub join_handles: usize,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -301,6 +306,10 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// One heap handle for each fixed descriptor address in the entry block.
+    entry_handles: HashMap<((usize, u32), u8, bool, (u32, u32)), V>,
+    /// One heap handle for each uniform descriptor value at a control-flow join.
+    join_handles: HashMap<(String, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2088,6 +2097,8 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            entry_handles: HashMap::new(),
+            join_handles: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -2864,6 +2875,10 @@ impl<'a> Lower<'a> {
             root_uavs,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
+            #[cfg(test)]
+            entry_handles: self.entry_handles.len(),
+            #[cfg(test)]
+            join_handles: self.join_handles.len(),
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             dxil: self.s.finish(),
@@ -7887,6 +7902,21 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
     ) -> Result<V, Why> {
         match src {
+            Source::Loaded { load, first }
+                if let Some(address) = self.entry_address(*load) =>
+            {
+                let key = (address, *first, sampler, props);
+                if let Some(&h) = self.entry_handles.get(&key) {
+                    return Ok(h);
+                }
+                let here = std::mem::replace(&mut self.cur, self.s.entry);
+                let index = self.entry_heap_index(address, *first, sampler);
+                let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.cur = here;
+                self.entry_handles.insert(key, h);
+                Ok(h)
+            }
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
@@ -7894,8 +7924,7 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
+                // Waterfall loads remain per-lane and cannot share an entry-block handle.
                 let per_lane = self.x.res.waterfall.loads.contains(load);
                 let h = self
                     .s
@@ -7945,9 +7974,18 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
+                let key = (format!("{src:?}"), sampler, props);
+                if let Some(&h) = self.join_handles.get(&key) {
+                    return Ok(h);
+                }
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
+                let here = std::mem::replace(&mut self.cur, join);
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.cur = here;
+                self.join_handles.insert(key, h);
+                Ok(h)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -7977,6 +8015,38 @@ impl<'a> Lower<'a> {
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
         }
+    }
+
+    /// Whether a loaded descriptor has a fixed root-parameter address.
+    /// Dynamic indices and waterfall loads must remain at their use site.
+    fn entry_address(&self, load: Site) -> Option<(usize, u32)> {
+        let address = self.scalar.get(&load)?;
+        let fixed = address.dynamic.is_none() && !self.x.res.waterfall.loads.contains(&load);
+        let root = self.x.native.layout.get(address.param)?.root;
+        let heap = matches!(
+            root,
+            RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap
+        );
+        (fixed && heap).then_some((address.param, address.offset))
+    }
+
+    /// Rebuild a fixed descriptor index from root user data in the entry
+    /// block, rather than from the register values at each reload site.
+    fn entry_heap_index(
+        &mut self,
+        (param, offset): (usize, u32),
+        first: u8,
+        sampler: bool,
+    ) -> V {
+        let base = match self.user(param, 0) {
+            Val::I32(base) => base,
+            _ => unreachable!("entry_address only accepts tables and heaps"),
+        };
+        let entry = self.s.entry;
+        let byte_offset = self.s.m.i32(offset.wrapping_add(4 * u32::from(first)));
+        let address = self.s.m.bin(entry, Bin::Add, base, byte_offset);
+        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
+        self.s.m.bin(entry, Bin::LShr, address, shift)
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
@@ -14008,6 +14078,88 @@ mod tests {
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
         }
+    }
+
+    #[test]
+    fn descriptors_joined_by_nested_control_flow_share_one_uniform_handle() {
+        let words = [
+            0xBE84_0300,
+            0xBE85_0380,
+            0xF408_0A02,
+            0xFA00_0040,
+            0xBE88_03FF,
+            0x0000_0092,
+            0xBE89_0380,
+            0xBE8A_0380,
+            0xBE8B_0380,
+            0xBF06_8001,
+            0xBF84_0003,
+            0xF40C_0302,
+            0xFA00_0000,
+            0xBF82_0008,
+            0xBF06_8101,
+            0xBF84_0003,
+            0xF40C_0302,
+            0xFA00_0020,
+            0xBF82_0002,
+            0xF40C_0302,
+            0xFA00_0000,
+            0xBE86_0301,
+            0x7E04_02F0,
+            0x7E06_02F0,
+            0x3420_0082,
+            0xBF8C_C07F,
+            0xF09C_0F08,
+            0x0043_0C02,
+            0xE070_1000,
+            0x800A_0C10,
+            S_ENDPGM,
+        ];
+        let (_, mut used) = texture_and_uav_tables();
+        used.retain(|u| u.user_data == 0);
+        let layout = vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+        let lowered = lower_with(&words, layout, used).unwrap();
+        assert_eq!(lowered.nonuniform_handles, 0);
+        assert_eq!(lowered.join_handles, 1);
+    }
+
+    #[test]
+    fn descriptors_reloaded_from_a_root_table_share_one_entry_handle() {
+        let words = [
+            0xBE84_0300,
+            0xBE85_0380,
+            0xF408_0A02,
+            0xFA00_0040,
+            0xBE88_03FF,
+            0x0000_0092,
+            0xBE89_0380,
+            0xBE8A_0380,
+            0xBE8B_0380,
+            0x7E04_02F0,
+            0x7E06_02F0,
+            0x3420_0082,
+            0xBF06_8001,
+            0xBF84_0005,
+            0xF40C_0302,
+            0xFA00_0000,
+            0xBF8C_C07F,
+            0xF09C_0F08,
+            0x0043_0C02,
+            0xF40C_0302,
+            0xFA00_0000,
+            0xBF8C_C07F,
+            0xF09C_0F08,
+            0x0043_0C02,
+            0xE070_1000,
+            0x800A_0C10,
+            S_ENDPGM,
+        ];
+        let (_, mut used) = texture_and_uav_tables();
+        used.retain(|u| u.user_data == 0);
+        let layout = vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
+        let lowered = lower_with(&words, layout, used).unwrap();
+        assert_eq!(lowered.entry_handles, 2);
+        assert_eq!(lowered.join_handles, 0);
     }
 
     #[test]
