@@ -3956,6 +3956,39 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+fn note_differing(
+    entries: &mut std::collections::HashMap<usize, u32>,
+    address: usize,
+    most: usize,
+) -> Option<u32> {
+    if let Some(times) = entries.get_mut(&address) {
+        *times = times.saturating_add(1);
+        return Some(*times);
+    }
+    if entries.len() >= most || entries.try_reserve(1).is_err() {
+        return None;
+    }
+    entries.insert(address, 1);
+    Some(1)
+}
+
+#[cfg(test)]
+mod refresh_check_registry_tests {
+    use super::note_differing;
+    use std::collections::HashMap;
+
+    #[test]
+    fn diagnostic_difference_history_has_a_hard_entry_limit() {
+        let mut entries = HashMap::new();
+        assert_eq!(note_differing(&mut entries, 10, 2), Some(1));
+        assert_eq!(note_differing(&mut entries, 10, 2), Some(2));
+        assert_eq!(note_differing(&mut entries, 20, 2), Some(1));
+        assert_eq!(note_differing(&mut entries, 30, 2), None);
+        assert_eq!(note_differing(&mut entries, 10, 2), Some(3));
+        assert_eq!(entries.len(), 2);
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -5082,39 +5115,6 @@ impl Shadow {
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
     }
-
-fn note_differing(
-    entries: &mut std::collections::HashMap<usize, u32>,
-    address: usize,
-    most: usize,
-) -> Option<u32> {
-    if let Some(times) = entries.get_mut(&address) {
-        *times = times.saturating_add(1);
-        return Some(*times);
-    }
-    if entries.len() >= most || entries.try_reserve(1).is_err() {
-        return None;
-    }
-    entries.insert(address, 1);
-    Some(1)
-}
-
-#[cfg(test)]
-mod refresh_check_registry_tests {
-    use super::note_differing;
-    use std::collections::HashMap;
-
-    #[test]
-    fn diagnostic_difference_history_has_a_hard_entry_limit() {
-        let mut entries = HashMap::new();
-        assert_eq!(note_differing(&mut entries, 10, 2), Some(1));
-        assert_eq!(note_differing(&mut entries, 10, 2), Some(2));
-        assert_eq!(note_differing(&mut entries, 20, 2), Some(1));
-        assert_eq!(note_differing(&mut entries, 30, 2), None);
-        assert_eq!(note_differing(&mut entries, 10, 2), Some(3));
-        assert_eq!(entries.len(), 2);
-    }
-}
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
     /// refresh of `[from, to)` that trusted the write watch or the guards,
