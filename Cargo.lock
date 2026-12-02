@@ -693,9 +693,9 @@ name = "victory-hle"
 version = "0.1.0"
 dependencies = [
  "opus-pure",
- "victory-core",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-loader",
