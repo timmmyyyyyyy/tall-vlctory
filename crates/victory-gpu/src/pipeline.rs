@@ -948,6 +948,64 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// Xbox slot 55: create a pipeline by applying one or more fixed-size
+/// derived-state records to a pipeline previously created from a stream.
+/// Records are 0x14c bytes: a u32 tag followed by the state payload.
+#[cfg(windows)]
+pub(crate) extern "system" fn create_derived(
+    _: This,
+    base: This,
+    count: u32,
+    records: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+    const RECORD_SIZE: usize = 0x14c;
+    const MAX_RECORDS: u32 = 4;
+
+    if out.is_null() {
+        return object::E_POINTER;
+    }
+    // COM creation methods leave the output null on every failure.
+    unsafe { out.write(std::ptr::null()) };
+    if base.is_null() || records.is_null() {
+        return object::E_POINTER;
+    }
+    if count == 0 || count > MAX_RECORDS {
+        return E_INVALIDARG;
+    }
+    if !object::uses_table(base, &FUNCTIONS) {
+        tracing::warn!(?base, "derived pipeline base is not a Victory pipeline");
+        return E_FAIL;
+    }
+
+    let original = pipeline(base);
+    // The stream path retains the translated shaders and normalized graphics
+    // state in Pending. Desc-form PSOs do not retain enough source state to
+    // derive safely, so refuse them instead of returning a false success.
+    let Some(graphics) = original.host.graphics.as_deref() else {
+        tracing::warn!(?base, "derived pipeline base has no retained graphics stream state");
+        return E_FAIL;
+    };
+    let mut derived = graphics.derived_copy();
+    for index in 0..count as usize {
+        let record = unsafe { std::slice::from_raw_parts(records.add(index * RECORD_SIZE), RECORD_SIZE) };
+        let tag = u32::from_le_bytes(record[..4].try_into().unwrap());
+        if !derived.apply_derived_patch(tag, &record[4..]) {
+            tracing::warn!(tag, index, "derived pipeline record is unsupported or its base state is absent");
+            return E_INVALIDARG;
+        }
+    }
+
+    hand_out(
+        original.shaders.clone(),
+        Some(Box::new(derived)),
+        iid,
+        out,
+    )
+}
+
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(

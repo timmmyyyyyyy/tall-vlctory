@@ -62,6 +62,13 @@ pub(crate) type This = *const Object;
 
 #[repr(transparent)]
 pub(crate) struct Table<const N: usize>(pub [*const (); N]);
+
+/// Whether a COM object was created with this function table. Callers must
+/// already have a valid interface pointer; this prevents interpreting another
+/// Victory object (or a foreign COM object) as the requested concrete type.
+pub(crate) fn uses_table<const N: usize>(this: This, table: &'static Table<N>) -> bool {
+    !this.is_null() && unsafe { (*this).functions == table.0.as_ptr() }
+}
 // SAFETY: function addresses only.
 unsafe impl<const N: usize> Sync for Table<N> {}
 

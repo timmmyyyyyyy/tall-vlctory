@@ -48,6 +48,13 @@ pub(crate) struct GraphicsState {
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
     pub(super) depth_bounds: bool,
+    /// Whether the base stream actually supplied each state subobject.
+    /// Derived-pipeline records must not silently patch a default that was
+    /// never present in the base pipeline description.
+    has_blend: bool,
+    has_sample_mask: bool,
+    has_rasterizer: bool,
+    has_depth: bool,
     /// Input elements, their names pointing into `names`.
     pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     pub(super) names: Vec<CString>,
@@ -100,6 +107,10 @@ impl Default for GraphicsState {
                 ..Default::default()
             },
             depth_bounds: false,
+            has_blend: false,
+            has_sample_mask: false,
+            has_rasterizer: false,
+            has_depth: false,
             inputs: Vec::new(),
             names: Vec::new(),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
@@ -174,6 +185,73 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Clone graphics state while repairing the input-element semantic-name
+    /// pointers, which otherwise would still point into the base pipeline's
+    /// CString allocations.
+    pub(crate) fn derived_copy(&self) -> Self {
+        let names = self.names.clone();
+        let mut inputs = self.inputs.clone();
+        for (input, name) in inputs.iter_mut().zip(&names) {
+            input.SemanticName = PCSTR(name.as_ptr().cast());
+        }
+        Self {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            has_blend: self.has_blend,
+            has_sample_mask: self.has_sample_mask,
+            has_rasterizer: self.has_rasterizer,
+            has_depth: self.has_depth,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+
+    /// Apply one Xbox slot-55 record to a copy of the base graphics state.
+    /// The caller supplies the 0x148-byte payload after the record's tag.
+    pub(crate) fn apply_derived_patch(&mut self, tag: u32, payload: &[u8]) -> bool {
+        const DEPTH_SIZE: usize = 0x34;
+        const RASTER_SIZE: usize = 0x2c;
+        const BLEND_SIZE: usize = 0x148;
+        // All record payloads are unaligned in the Xbox record. Read POD
+        // descriptors unaligned rather than forming aligned references.
+        unsafe {
+            match tag {
+                0 if self.has_depth && payload.len() >= DEPTH_SIZE => {
+                    self.depth = payload.as_ptr().cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
+                    // Depth-bounds is a separate extension and remains as
+                    // supplied by the base stream.
+                    true
+                }
+                1 if self.has_rasterizer && payload.len() >= RASTER_SIZE => {
+                    self.rasterizer = payload.as_ptr().cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    true
+                }
+                2 if self.has_blend && payload.len() >= BLEND_SIZE => {
+                    self.blend = payload.as_ptr().cast::<D3D12_BLEND_DESC>().read_unaligned();
+                    true
+                }
+                3 if self.has_sample_mask && payload.len() >= 4 => {
+                    self.sample_mask = payload.as_ptr().cast::<u32>().read_unaligned();
+                    true
+                }
+                5 if self.has_depth && payload.len() > 0x11 => {
+                    self.depth.StencilReadMask = payload[0x10];
+                    self.depth.StencilWriteMask = payload[0x11];
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
@@ -195,14 +273,25 @@ impl GraphicsState {
         unsafe {
             let data = at.add(4);
             match kind {
-                8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
-                9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                8 => {
+                    self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned();
+                    self.has_blend = true;
+                }
+                9 => {
+                    self.sample_mask = data.cast::<u32>().read_unaligned();
+                    self.has_sample_mask = true;
+                }
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.has_rasterizer = true;
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
+                    self.has_depth = true;
                 }
                 21 => {
+                    self.has_depth = true;
                     let d = data.cast::<D3D12_DEPTH_STENCIL_DESC1>().read_unaligned();
                     self.depth_bounds = d.DepthBoundsTestEnable.as_bool();
                     self.depth = D3D12_DEPTH_STENCIL_DESC {
