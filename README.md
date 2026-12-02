@@ -92,25 +92,48 @@ Command-line options are available through `victory --help` and each
 
 ## What is different here
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+This fork has several host/GPU fast paths and diagnostics that address the
+CPU/GPU synchronization costs described in
+[docs/findings.md](docs/findings.md). **The measurements there are historical
+measurements from one RX 7900 XTX system (2026-11-23 to 2026-11-25), not
+benchmarks for every GPU or a promise of current performance.** Some paths
+are opt-in, and their defaults differ; the switches below are noted so this
+list does not imply that every optimization is always active.
 
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
+- **Deferred command-list translation** (`VICTORY_THIN=1`): records supported
+  list calls on the title's threads and translates them on a worker pool
+  (eight workers by default). This path is opt-in.
+- **Submission preparation and joining**: submission work can be prepared on
+  our own thread (`VICTORY_SEND_OWN`, on by default), and list work can be
+  joined in parts (`VICTORY_JOIN_PARTS`; the default is one part, so joining
+  is not enabled by default). The old `VICTORY_ASYNC_SUBMIT` name is not the
+  current switch.
+- **Shader-write read-back**: the relay and landing paths bring shader-written
+  data back to title memory, with landing work handled by worker threads.
+  Relay stages are selected with `VICTORY_RELAY` and are off by default;
+  `VICTORY_LAND` is on by default when its required safety paths are
+  available.
+- **GPU-side buffer operations** (`VICTORY_CARD_STEPS`): supported fills and
+  copies can be performed on the GPU rather than waiting to perform them on
+  the CPU. This path is opt-in.
+- **Cheaper title-write tracking**: the write-watch/guard path avoids repeatedly
+  opening and resetting guards for unchanged memory, and checks relevant
+  title-code write sites before they store.
+- **Texture uploads and read-back**: texture upload visibility is coordinated
+  with completion, and shader-written textures that the title's CPU needs
+  (such as the ocean displacement data) can be brought back to title memory.
+  This read-back is the fix credited to fxceless/Geckomacabre. The earlier
+  device-loss report was associated with a texture being exposed before its
+  upload completed; the findings document records that the issue stopped
+  appearing in later sessions, but does not establish a definitive fix or
+  prove it cannot recur.
+- **Frame recording and replay**: captures a frame's D3D12 work for repeatable
+  experiments, per-pass timing, and shader-variant comparisons. See
+  [docs/replay.md](docs/replay.md).
+
+See the findings document for the test conditions, measurements, known
+limitations, and experiments that did not help. These results should be read
+as observations from the recorded test setup, not universal claims.
 
 ## Credits
 
