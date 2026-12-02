@@ -10,6 +10,9 @@
 //! a game update or a converter fix only redoes what changed.
 
 mod cache;
+pub mod blueprint;
+pub const ROOT_SIGNATURE_BLUEPRINT_VERSION: u32 = 1;
+pub const PSO_BLUEPRINT_VERSION: u32 = 1;
 
 pub use cache::{Cache, CacheKey};
 
