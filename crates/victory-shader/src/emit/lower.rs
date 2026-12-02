@@ -8364,6 +8364,12 @@ impl<'a> Lower<'a> {
                     self.cur = here;
                     index?
                 }
+                Source::Fetched { load, first } => {
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let index = self.fetched_index(*load, *first, sampler);
+                    self.cur = here;
+                    index?
+                }
                 Source::Phi { block: inner, args: inner_args } if depth > 0 => {
                     self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
                 }
