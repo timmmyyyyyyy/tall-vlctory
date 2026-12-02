@@ -260,9 +260,9 @@ fn pipeline_table_entry(bytes: &[u8], table: usize, index: usize) -> Option<(usi
     Some((next_u32(bytes, at)? as usize, next_u32(bytes, at.checked_add(4)?)? as usize))
 }
 
-fn pipeline_section<'a>(
-    bytes: &'a [u8], section: usize, section_size: usize, offset: usize, size: usize,
-) -> Option<&'a [u8]> {
+fn pipeline_section(
+    bytes: &[u8], section: usize, section_size: usize, offset: usize, size: usize,
+) -> Option<&[u8]> {
     let end = offset.checked_add(size)?;
     if end > section_size { return None; }
     let start = section.checked_add(offset)?;
@@ -280,7 +280,7 @@ fn pipeline_stage_digest(blob: &[u8]) -> Option<[u8; 16]> {
             0x41 | 0x42 => offset = offset.checked_add(32)?,
             0x43 => {
                 let digest = blob.get(offset.checked_add(4)?..offset.checked_add(20)?)?;
-                return Some(digest.try_into().ok()?);
+                return digest.try_into().ok();
             }
             _ => return None,
         }
@@ -1104,6 +1104,14 @@ mod tests {
         let mut code_payloads = Vec::new();
         for (index, digest) in digests.iter().enumerate() {
             let graphics_record = graphics_table + index * PIPELINE_GRAPHICS_RECORD;
+            // Zero is a valid blob/program index. Mark every unused stage
+            // pair explicitly absent so the fixture describes only its
+            // intended pixel-shader reference.
+            for slot in 0..7usize {
+                let pair = graphics_record + 56 + slot * 8;
+                put_u32(&mut library, pair, PIPELINE_NONE);
+                put_u32(&mut library, pair + 4, PIPELINE_NONE);
+            }
             let stage_pair = graphics_record + 56; // slot 0 = pixel
             put_u32(&mut library, stage_pair, index as u32);
             put_u32(&mut library, stage_pair + 4, index as u32);
@@ -1145,7 +1153,7 @@ mod tests {
         );
         assert_eq!(result, ReturnCode::Ok);
 
-        let carved = find_pipeline_library(&compressed).expect("appended zlib pipeline library");
+        let carved = find_pipeline_library(compressed).expect("appended zlib pipeline library");
         assert_eq!(carved, library);
         let index = parse_pipeline_library(&carved).expect("valid FSPX pipeline index");
         assert_eq!(index.programs, 1);
