@@ -294,6 +294,7 @@ pub fn run(
     for root in &paths {
         let mut scan = FileScan::new(MAX_FILE, false);
         for (path, data) in scan.files(root) {
+            let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
