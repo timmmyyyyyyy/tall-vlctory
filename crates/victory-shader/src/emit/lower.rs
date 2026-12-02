@@ -14589,7 +14589,7 @@ mod tests {
             [0xD8F8_0004, 0x0100_0000, S_ENDPGM],
             [0xD8F4_0004, 0x0100_0000, S_ENDPGM],
         ] {
-            assert!(lower_wave(&words, vec![], vec![], true).is_ok());
+            assert!(lower_wave(&words, vec![], vec![], false).is_ok());
         }
     }
 
@@ -14841,7 +14841,7 @@ mod tests {
             S_ENDPGM,
         ];
         let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-        let p = ir::build(&code, true, 256).unwrap();
+        let p = ir::build(&code, false, 256).unwrap();
         let st = structure::structure(&p).unwrap();
         let select = p.blocks.iter().flat_map(|b| &b.insts)
             .find(|i| i.name() == "s_cselect_b32")
