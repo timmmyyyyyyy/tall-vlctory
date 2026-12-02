@@ -5422,7 +5422,7 @@ mod changed_records_tests {
 /// part of it each shows.
 fn same_placed_texture(a: &View, b: &View) -> bool {
     match (a, b) {
-        (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
+        (View::Placed(_, resource, desc), View::Placed(_, other, other_desc)) => {
             // (Words 1 and 13 are the filler of the description's layout, not
             // part of what a texture is: `crate::resource::texture_at`.)
             let same = |from: usize, to: usize| resource[from..to] == other[from..to];
@@ -5432,11 +5432,23 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
     }
 }
 
-/// A shader view of a texture the title placed in memory itself, as a view
-/// of the resource made for that memory (on first use).
+/// A shader or unordered-access view of a texture the title placed in
+/// memory itself, as a view of the resource made for that memory (on first use).
+/// Texture UAVs must be mirrored onto the host texture too: leaving them null
+/// silently discards every shader write through the descriptor.
+fn placed_texture_view(unordered: bool, texture: usize, desc: &[u32; 16]) -> Option<View> {
+    let desc: [u32; 10] = desc[..10].try_into().ok()?;
+    Some(if unordered {
+        // Texture UAVs cannot have a counter resource.
+        View::Unordered(texture, 0, Some(desc))
+    } else {
+        View::Shader(texture, Some(desc))
+    })
+}
+
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
     if resource[0] == BUFFER {
@@ -5444,8 +5456,32 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
-    crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    if !*unordered {
+        crate::resource::want_level(texture, crate::resource::first_mip(desc));
+    }
+    placed_texture_view(*unordered, texture as usize, desc)
+}
+
+#[cfg(test)]
+mod placed_texture_view_tests {
+    use super::placed_texture_view;
+    use crate::descriptor::View;
+
+    #[test]
+    fn placed_texture_shader_view_keeps_srv_kind_and_description() {
+        let mut words = [0u32; 16];
+        words[0] = 7;
+        let view = placed_texture_view(false, 0x1234, &words).unwrap();
+        assert_eq!(view, View::Shader(0x1234, Some([7, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+    }
+
+    #[test]
+    fn placed_texture_unordered_view_becomes_a_real_texture_uav() {
+        let mut words = [0u32; 16];
+        words[0] = 42;
+        let view = placed_texture_view(true, 0x5678, &words).unwrap();
+        assert_eq!(view, View::Unordered(0x5678, 0, Some([42, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
