@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn decodes_xml_quote_and_apostrophe_entities() {
         let text = "<Game><StoreId>before&quot;middle&apos;after</StoreId></Game>";
-        assert_eq!(Title::from_manifest(text).store_id, "before\\\"middle'after");
+        assert_eq!(Title::from_manifest(text).store_id, format!("before{}middle'after", char::from(34)));
     }
 
     #[test]
