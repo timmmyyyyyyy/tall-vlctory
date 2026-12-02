@@ -102,9 +102,11 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     }
     // SAFETY: see `index_at`; `.data` is writable.
     unsafe { index_at.write(0) };
-    // The mapped image now contains calls into this page; keep it alive for
-    // the process lifetime. On every earlier error, the guard releases it.
-    std::mem::forget(thunk_page);
+    // Keep the page only if at least one call site now references it. On
+    // every earlier error, or when no loads matched, the guard releases it.
+    if patched != 0 {
+        std::mem::forget(thunk_page);
+    }
     tracing::info!(index, patched, "static TLS redirected");
     Ok(patched)
 }
