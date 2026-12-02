@@ -217,17 +217,65 @@ fn version_number(file: &str) -> Option<u64> {
 
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
-/// Reads a save-owned regular file without following a symbolic link or
-/// another reparse point out of its containing directory.
-fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+/// Open a save-owned regular file without following a symbolic link or
+/// another reparse point. Validate the opened handle, not just the path:
+/// checking metadata and then opening by name would leave a replacement race.
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(not(windows))]
+    let path_metadata = std::fs::symlink_metadata(path)?;
+
+    #[cfg(not(windows))]
+    if !path_metadata.file_type().is_file() || is_reparse_point(&path_metadata) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("save file is not a regular file: {}", path.display()),
         ));
     }
-    std::fs::read(path)
+
+    let file = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::File::open(path)?
+        }
+    };
+
+    let opened = file.metadata()?;
+    if !opened.is_file() || is_reparse_point(&opened) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("save file is not a regular file: {}", path.display()),
+        ));
+    }
+
+    // On Unix, compare the lstat result with the opened handle as an
+    // additional guard against a path being replaced between the two calls.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if path_metadata.dev() != opened.dev() || path_metadata.ino() != opened.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("save file changed while being opened: {}", path.display()),
+            ));
+        }
+    }
+
+    Ok(file)
+}
+
+fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// The names in version folder `dir`: container, display, blobs; `None` if
@@ -688,7 +736,10 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let index = version.blobs.iter().position(|blob| *blob == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(index)).map_err(|error| io_error(&c.dir, &error))?;
+            let mut file = open_regular_file(&version.blob(index))
+                .map_err(|error| io_error(&c.dir, &error))?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).map_err(|error| io_error(&c.dir, &error))?;
             Ok((name, data))
         })
         .collect()
@@ -763,8 +814,22 @@ fn read_layout(
 
         let data_at = base.checked_add(cursor).ok_or(E_INVALIDARG)?;
         let data_end = cursor.checked_add(entry.size).ok_or(UPDATE_TOO_BIG)?;
-        let mut file = std::fs::File::open(&entry.path)
+        let mut file = open_regular_file(&entry.path)
             .map_err(|error| io_error(&version.dir, &error))?;
+        if file
+            .metadata()
+            .map_err(|error| io_error(&version.dir, &error))?
+            .len()
+            != entry.size as u64
+        {
+            return Err(io_error(
+                &version.dir,
+                &std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "game save blob changed before being read",
+                ),
+            ));
+        }
         file.read_exact(&mut out[cursor..data_end])
             .map_err(|error| io_error(&version.dir, &error))?;
         if file
