@@ -5617,6 +5617,8 @@ impl<'a> Lower<'a> {
             let tid = self.s.m.bin(c, Bin::Mul, lane, four);
             let m0 = inst.read(Reg::S(124)).ok_or("an ADD_TID instruction without M0")?;
             let m0 = self.i32_of(m0)?;
+            let low16 = self.s.m.i32(0xFFFF);
+            let m0 = self.s.m.bin(c, Bin::And, m0, low16);
             self.s.m.bin(c, Bin::Add, tid, m0)
         } else {
             self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0]
