@@ -47,6 +47,24 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
 }
 
+/// The pipeline book is optional persistent warmup data. Keep its
+/// in-memory deduplication sets and pending append buffer bounded.
+const BOOK_MAX_PIPELINES: usize = 100_000;
+const BOOK_MAX_SHADERS: usize = 250_000;
+const BOOK_MAX_PENDING_BYTES: usize = 64 << 20;
+
+fn book_admits(
+    pipelines: usize,
+    shaders: usize,
+    added_shaders: usize,
+    pending_bytes: usize,
+    append_bytes: usize,
+) -> bool {
+    pipelines < BOOK_MAX_PIPELINES
+        && shaders.checked_add(added_shaders).is_some_and(|n| n <= BOOK_MAX_SHADERS)
+        && pending_bytes.checked_add(append_bytes).is_some_and(|n| n <= BOOK_MAX_PENDING_BYTES)
+}
+
 struct Book {
     dir: PathBuf,
     keys: HashSet<[u8; 16]>,
@@ -54,6 +72,20 @@ struct Book {
     /// Not yet written: shaders, then pipelines.
     new: [Vec<u8>; 2],
     added: usize,
+}
+
+#[cfg(test)]
+mod book_limit_tests {
+    use super::{BOOK_MAX_PENDING_BYTES, BOOK_MAX_PIPELINES, BOOK_MAX_SHADERS, book_admits};
+
+    #[test]
+    fn book_indexes_and_pending_append_bytes_have_hard_limits() {
+        assert!(book_admits(0, 0, 1, 0, 1));
+        assert!(!book_admits(BOOK_MAX_PIPELINES, 0, 0, 0, 0));
+        assert!(!book_admits(0, BOOK_MAX_SHADERS, 1, 0, 0));
+        assert!(!book_admits(0, 0, 0, BOOK_MAX_PENDING_BYTES, 1));
+        assert!(!book_admits(0, usize::MAX, 1, 0, 0));
+    }
 }
 
 struct Recorder {
@@ -69,12 +101,33 @@ fn book() -> Option<&'static Recorder> {
         std::fs::create_dir_all(&dir).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
+        let mut too_many = false;
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
+            walk_shaders(&dir, |_, hash, _, _| {
+                if shaders.len() < BOOK_MAX_SHADERS {
+                    let _ = shaders.insert(hash);
+                } else {
+                    too_many = true;
+                }
+            }),
             walk_pipelines(&dir, |_, bytes| {
-                keys.extend(bytes.first_chunk::<16>().copied());
+                if let Some(key) = bytes.first_chunk::<16>() {
+                    if keys.len() < BOOK_MAX_PIPELINES {
+                        keys.insert(*key);
+                    } else {
+                        too_many = true;
+                    }
+                }
             }),
         ];
+        if too_many {
+            tracing::warn!(
+                max_pipelines = BOOK_MAX_PIPELINES,
+                max_shaders = BOOK_MAX_SHADERS,
+                "pipeline book disabled for this run: existing sidecar exceeds bounded in-memory index limits"
+            );
+            return None;
+        }
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
@@ -100,27 +153,64 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         *b = key.get(2 * at..2 * at + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
     }
     let mut book = recorder.book.lock().unwrap_or_else(|e| e.into_inner());
-    if shaders.is_empty() || !book.keys.insert(id) {
+    if shaders.is_empty() || book.keys.contains(&id) {
         return;
     }
+
+    let added_shaders = shaders
+        .iter()
+        .filter(|shader| !book.shaders.contains(&shader.content_hash))
+        .count();
+    let new_shader_bytes = shaders
+        .iter()
+        .filter(|shader| !book.shaders.contains(&shader.content_hash))
+        .try_fold(0usize, |bytes, shader| {
+            bytes.checked_add(37)?.checked_add(shader.container.len())
+        });
+    let Some(new_shader_bytes) = new_shader_bytes else {
+        return;
+    };
+
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
-    for s in shaders {
-        let hash = s.content_hash;
-        let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
+    for shader in shaders {
+        let stage = STAGES.iter().position(|&x| x == shader.stage).unwrap_or(0) as u8;
         entry.push(stage);
-        entry.extend(hash);
+        entry.extend(shader.content_hash);
+    }
+    entry.push(u8::from(graphics.is_some()));
+    if let Some(graphics) = graphics {
+        graphics.put(&mut entry);
+    }
+    let Some(pipeline_bytes) = entry.len().checked_add(4) else {
+        return;
+    };
+    let pending_bytes = book.new[0].len().saturating_add(book.new[1].len());
+    if !book_admits(
+        book.keys.len(),
+        book.shaders.len(),
+        added_shaders,
+        pending_bytes,
+        new_shader_bytes.saturating_add(pipeline_bytes),
+    ) || book.keys.try_reserve(1).is_err()
+        || book.shaders.try_reserve(added_shaders).is_err()
+        || book.new[0].try_reserve(new_shader_bytes).is_err()
+        || book.new[1].try_reserve(pipeline_bytes).is_err()
+    {
+        return;
+    }
+
+    book.keys.insert(id);
+    for shader in shaders {
+        let hash = shader.content_hash;
         if book.shaders.insert(hash) {
+            let stage = STAGES.iter().position(|&x| x == shader.stage).unwrap_or(0) as u8;
             let new = &mut book.new[0];
             new.push(stage);
             new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+            new.extend((shader.container.len() as u32).to_le_bytes());
+            new.extend(&shader.container);
         }
-    }
-    entry.push(u8::from(graphics.is_some()));
-    if let Some(g) = graphics {
-        g.put(&mut entry);
     }
     book.new[1].extend((entry.len() as u32).to_le_bytes());
     book.new[1].extend(entry);
