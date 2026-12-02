@@ -1384,17 +1384,18 @@ mod tests {
         );
     }
 
-    static IMMEDIATE_CANCELED: AtomicU32 = AtomicU32::new(0);
-
-    extern "system" fn record_immediate_cancellation(_: *mut c_void, canceled: bool) {
-        IMMEDIATE_CANCELED.store(u32::from(canceled), Ordering::SeqCst);
+    extern "system" fn record_immediate_cancellation(context: *mut c_void, canceled: bool) {
+        // SAFETY: the test supplies a live AtomicU32 until the synchronous
+        // immediate callback returns.
+        let outcome = unsafe { &*context.cast::<AtomicU32>() };
+        outcome.store(u32::from(canceled), Ordering::SeqCst);
     }
 
-    fn immediate_task(queue: &Arc<Queue>) -> OwnedTask {
+    fn immediate_task(queue: &Arc<Queue>, outcome: &AtomicU32) -> OwnedTask {
         queue.activity.add();
         OwnedTask {
             owner: queue.id,
-            task: Task::new(std::ptr::null_mut(), record_immediate_cancellation),
+            task: Task::new(std::ptr::from_ref(outcome).cast_mut().cast(), record_immediate_cancellation),
             canceled: false,
             activity: Some(queue.activity.clone()),
         }
@@ -1406,11 +1407,11 @@ mod tests {
             Port::new(Mode::Immediate),
             Port::new(Mode::Immediate),
         ]);
-        IMMEDIATE_CANCELED.store(0, Ordering::SeqCst);
+        let canceled = AtomicU32::new(0);
 
         // Model the interval after an immediate task was removed from its
         // port but before finish_delivery claims the right to invoke it.
-        let task = immediate_task(&queue);
+        let task = immediate_task(&queue, &canceled);
         {
             let _admission = lock(&queue.admission);
             let _dispatch = lock(&queue.dispatch);
@@ -1418,7 +1419,7 @@ mod tests {
         }
         queue.finish_delivery(WORK, Some(task));
 
-        assert_eq!(IMMEDIATE_CANCELED.load(Ordering::SeqCst), 1);
+        assert_eq!(canceled.load(Ordering::SeqCst), 1);
         assert_eq!(*lock(&queue.activity.count), 0);
     }
 
@@ -1428,9 +1429,9 @@ mod tests {
             Port::new(Mode::Immediate),
             Port::new(Mode::Immediate),
         ]);
-        IMMEDIATE_CANCELED.store(0, Ordering::SeqCst);
+        let canceled = AtomicU32::new(0);
 
-        let task = queue.claim_immediate(immediate_task(&queue));
+        let task = queue.claim_immediate(immediate_task(&queue, &canceled));
         {
             let _admission = lock(&queue.admission);
             let _dispatch = lock(&queue.dispatch);
@@ -1438,7 +1439,7 @@ mod tests {
         }
         task.run();
 
-        assert_eq!(IMMEDIATE_CANCELED.load(Ordering::SeqCst), 0);
+        assert_eq!(canceled.load(Ordering::SeqCst), 0);
         assert_eq!(*lock(&queue.activity.count), 0);
     }
 
