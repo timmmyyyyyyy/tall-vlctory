@@ -1188,12 +1188,17 @@ impl<'a> Tracer<'a> {
             .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
-        // A byte access through a buffer descriptor made raw reads what the
-        // descriptor's view does with a raw host view (VIctory upstream 0b35b7f).
-        if !inst.name().contains("format")
-            && let Some(raw) = self.made_raw(&words)
+        // Some shaders rewrite a loaded descriptor's stride, record count
+        // and bounds before using it. The exact transformation recognized by
+        // made_raw does not change the resource's heap identity: it changes
+        // the view metadata consumed by the instruction. Recover the original
+        // loaded descriptor for resource binding regardless of whether the
+        // access is byte-addressed or format-addressed. The lowering path
+        // still decides separately whether a raw host twin is appropriate.
+        if matches!(&inst.fields, Fields::Buffer { .. })
+            && let Some(original) = self.made_raw(&words)
         {
-            words = raw.to_vec();
+            words = original.to_vec();
         }
         // Only lanes that reach and run the access read the descriptor.
         let mut known = Vec::new();
@@ -1547,11 +1552,12 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// The words of a buffer descriptor that `words` makes raw, as the
-    /// FidelityFX upscaler's compiler does before byte accesses: the stride
-    /// (dword 1 bits 16-29) cleared, the record count times max(stride, 1),
-    /// out-of-bounds checking by bytes (dword 3 bits 28-29 set). The bounds
-    /// are then the view's size in bytes either way.
+    /// The original words of a buffer descriptor that `words` rewrites
+    /// into its raw-view form, as the FidelityFX upscaler's compiler does:
+    /// stride (dword 1 bits 16-29) cleared, record count multiplied by
+    /// max(stride, 1), and out-of-bounds checking by bytes (dword 3 bits
+    /// 28-29 set). This rewrite retains the same heap resource identity;
+    /// lowering separately chooses the host view and typed/raw operation.
     fn made_raw(&self, words: &[Term]) -> Option<[Term; 4]> {
         let [w0, Term::Value(w1), Term::Value(w2), Term::Value(w3)] = *words else {
             return None;
@@ -3111,6 +3117,62 @@ pub(crate) mod tests {
             run(0xC000_FFFE).unwrap_err(),
             ShaderError::Unsupported {
                 offset: 0x3c,
+                what: "a descriptor changed after loading"
+            }
+        );
+    }
+
+    /// A format-addressed access can use the same canonical rewritten
+    /// descriptor. Its heap identity is still the original loaded view; the
+    /// format conversion remains encoded by MTBUF and is not replaced by a
+    /// raw host operation.
+    #[test]
+    fn a_format_access_to_a_canonically_rewritten_descriptor_traces_its_load() {
+        let words = |mask: u32| -> Vec<u8> {
+            [
+                0xBE88_0304, // s_mov_b32 s8, s4
+                0xBE89_0380, // s_mov_b32 s9, 0
+                0xF408_0204,
+                0xFA00_0160, // s_load_dwordx4 s[8:11], s[8:9], 0x160
+                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+                0xBEB4_0308, // s_mov_b32 s52, s8
+                0x938C_FF09,
+                0x000E_0010, // s_bfe_u32 s12, s9, 0x000e0010
+                0x848C_810C, // s_max_u32 s12, s12, 1
+                0x8735_FF09,
+                mask, // s_and_b32 s53, s9, mask
+                0x8737_FF0B,
+                0xCFFF_FFFF, // s_and_b32 s55, s11, 0xcfffffff
+                0x9336_0C0A, // s_mul_i32 s54, s10, s12
+                0x8837_FF37,
+                0x3000_0000, // s_or_b32 s55, s55, 0x30000000
+                0xE8C1_1000,
+                0x800D_0000, // tbuffer_load_format_xy v[0:1], v0, s[52:55], off (format 24)
+                S_ENDPGM,
+            ]
+            .iter()
+            .flat_map(|w: &u32| w.to_le_bytes())
+            .collect()
+        };
+        let run = |mask| {
+            let code = words(mask);
+            let p = crate::ir::build(&code, false, 256).unwrap();
+            track(&p, &[param(Table, 4, 1)], HwStage::Cs, lanes(&p).as_ref())
+        };
+
+        let r = run(0xC000_FFFF).unwrap();
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Loaded {
+                load: (0, 2),
+                first: 0
+            }
+        );
+        assert_eq!(r.scalar, [((0, 2), at(0, 0x160))]);
+        assert_eq!(
+            run(0xC000_FFFE).unwrap_err(),
+            ShaderError::Unsupported {
+                offset: 0x40,
                 what: "a descriptor changed after loading"
             }
         );
