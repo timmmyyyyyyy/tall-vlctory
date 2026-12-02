@@ -30,11 +30,25 @@ fn folder() -> Result<PathBuf> {
 /// must be surfaced: in particular, ignoring an unreadable bad-pipeline list
 /// would retry pipelines previously recorded as crashing or hanging.
 fn read_state_file(path: &Path) -> Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error).with_context(|| format!("reading pipeline state {}", path.display())),
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error).with_context(|| format!("reading pipeline state {}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut chunk)
+            .with_context(|| format!("reading pipeline state {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        bytes.try_reserve(read)
+            .with_context(|| format!("allocating pipeline state {}", path.display()))?;
+        bytes.extend_from_slice(&chunk[..read]);
     }
+    String::from_utf8(bytes)
+        .with_context(|| format!("reading pipeline state {} as UTF-8", path.display()))
 }
 
 /// Preserve the first state-file write failure across all worker callbacks.
