@@ -4094,14 +4094,12 @@ impl<'a> Lower<'a> {
         } else {
             return None;
         };
-        let suffix = if name.ends_with("_b64") {
-            "_b64"
-        } else if name.ends_with("_i64") {
-            "_i64"
-        } else {
-            "_b32"
-        };
-        let wide = suffix != "_b32";
+        let suffix = [
+            "_b64", "_i64", "_u64", "_b32", "_i32", "_u32",
+        ]
+        .into_iter()
+        .find(|suffix| name.ends_with(suffix))?;
+        let wide = matches!(suffix, "_b64" | "_i64" | "_u64");
         let op = name.strip_prefix("s_")?.strip_suffix(suffix)?;
 
         // A dword of a scalar source. For a 64-bit operation each source
@@ -4215,6 +4213,157 @@ impl<'a> Lower<'a> {
             }
             let high = self.s.m.bin(c, Bin::LShr, result, k32);
             return Some(self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32));
+        }
+
+        // Scalar arithmetic on a saved lane mask is still ordinary integer
+        // arithmetic. Preserve the exact low dword instead of rejecting the
+        // use merely because the originating SGPR was once a VCC/EXEC mask.
+        match name {
+            "s_add_u32" | "s_add_i32" => {
+                return Some(self.s.m.bin(c, Bin::Add, a, b?));
+            }
+            "s_sub_u32" | "s_sub_i32" => {
+                return Some(self.s.m.bin(c, Bin::Sub, a, b?));
+            }
+            "s_mul_i32" => {
+                return Some(self.s.m.bin(c, Bin::Mul, a, b?));
+            }
+            "s_min_i32" | "s_min_u32" | "s_max_i32" | "s_max_u32" => {
+                let pred = match name {
+                    "s_min_i32" => pred::SLT,
+                    "s_min_u32" => pred::IULT,
+                    "s_max_i32" => pred::SGT,
+                    _ => pred::IUGT,
+                };
+                let cond = self.s.m.cmp(c, pred, a, b?);
+                return Some(self.s.m.select(c, cond, a, b?));
+            }
+            "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+                let shift = match name {
+                    "s_lshl1_add_u32" => 1,
+                    "s_lshl2_add_u32" => 2,
+                    "s_lshl3_add_u32" => 3,
+                    _ => 4,
+                };
+                let k = self.s.m.i32(shift);
+                let shifted = self.s.m.bin(c, Bin::Shl, a, k);
+                return Some(self.s.m.bin(c, Bin::Add, shifted, b?));
+            }
+            "s_absdiff_i32" => {
+                let diff = self.s.m.bin(c, Bin::Sub, a, b?);
+                let zero = self.s.m.i32(0);
+                let negative = self.s.m.cmp(c, pred::SLT, diff, zero);
+                let magnitude = self.s.m.bin(c, Bin::Sub, zero, diff);
+                return Some(self.s.m.select(c, negative, magnitude, diff));
+            }
+            "s_bfm_b32" => {
+                // width and offset are five-bit unsigned quantities.
+                let width_mask = self.s.m.i32(31);
+                let width = self.s.m.bin(c, Bin::And, a, width_mask);
+                let offset = self.s.m.bin(c, Bin::And, b?, width_mask);
+                let one = self.s.m.i32(1);
+                let all = self.s.m.bin(c, Bin::Shl, one, width);
+                let all = self.s.m.bin(c, Bin::Sub, all, one);
+                return Some(self.s.m.bin(c, Bin::Shl, all, offset));
+            }
+            "s_bfe_u32" | "s_bfe_i32" => {
+                let control = b?;
+                let k31 = self.s.m.i32(31);
+                let k16 = self.s.m.i32(16);
+                let offset = self.s.m.bin(c, Bin::And, control, k31);
+                let width = self.s.m.bin(c, Bin::LShr, control, k16);
+                let k127 = self.s.m.i32(127);
+                let width = self.s.m.bin(c, Bin::And, width, k127);
+                let remaining = self.s.m.bin(c, Bin::Sub, k31, offset);
+                let remaining = self.s.m.bin(c, Bin::Add, remaining, self.s.m.i32(1));
+                let too_wide = self.s.m.cmp(c, pred::IUGT, width, remaining);
+                let width = self.s.m.select(c, too_wide, remaining, width);
+                let one = self.s.m.i32(1);
+                let raw_mask = self.s.m.bin(c, Bin::Shl, one, width);
+                let raw_mask = self.s.m.bin(c, Bin::Sub, raw_mask, one);
+                let full = self.s.m.cmp(c, pred::EQ, width, self.s.m.i32(32));
+                let mask = self.s.m.select(c, full, self.s.m.i32(u32::MAX), raw_mask);
+                let shifted = self.s.m.bin(c, Bin::LShr, a, offset);
+                let field = self.s.m.bin(c, Bin::And, shifted, mask);
+                if name == "s_bfe_i32" {
+                    let left = self.s.m.bin(c, Bin::Sub, k31, width);
+                    let sign_extended = self.s.m.bin(c, Bin::Shl, field, left);
+                    let sign_extended = self.s.m.bin(c, Bin::AShr, sign_extended, left);
+                    let empty = self.s.m.cmp(c, pred::EQ, width, self.s.m.i32(0));
+                    return Some(self.s.m.select(c, empty, self.s.m.i32(0), sign_extended));
+                }
+                return Some(field);
+            }
+            "s_mulk_i32" => {
+                let immediate = self.s.m.i32(i32::from(imm_as_i16(inst)?) as u32);
+                let old = source(self, dst.as_ref()?, 0)?;
+                return Some(self.s.m.bin(c, Bin::Mul, old, immediate));
+            }
+            "s_movk_i32" => {
+                return Some(self.s.m.i32(i32::from(imm_as_i16(inst)?) as u32));
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                let second = b?;
+                let mask = self.s.m.i32(0xFFFF);
+                let high_mask = self.s.m.i32(0xFFFF_0000);
+                let low_a = self.s.m.bin(c, Bin::And, a, mask);
+                let high_a = self.s.m.bin(c, Bin::And, a, high_mask);
+                let low_b = self.s.m.bin(c, Bin::And, second, mask);
+                let high_b = self.s.m.bin(c, Bin::And, second, high_mask);
+                return Some(match name {
+                    "s_pack_ll_b32_b16" => {
+                        let b = self.s.m.bin(c, Bin::Shl, low_b, self.s.m.i32(16));
+                        self.s.m.bin(c, Bin::Or, b, low_a)
+                    }
+                    "s_pack_lh_b32_b16" => self.s.m.bin(c, Bin::Or, high_b, low_a),
+                    _ => {
+                        let a = self.s.m.bin(c, Bin::LShr, high_a, self.s.m.i32(16));
+                        let a = self.s.m.bin(c, Bin::Shl, a, self.s.m.i32(16));
+                        self.s.m.bin(c, Bin::Or, high_b, a)
+                    }
+                });
+            }
+            "s_mul_hi_u32" | "s_mul_hi_i32" => {
+                let i64t = self.s.m.int(64);
+                self.s.flags |= flags::INT64;
+                let (a, b) = if name == "s_mul_hi_i32" {
+                    (
+                        self.s.m.cast(c, Cast::SExt, a, i64t),
+                        self.s.m.cast(c, Cast::SExt, b?, i64t),
+                    )
+                } else {
+                    (
+                        self.s.m.cast(c, Cast::ZExt, a, i64t),
+                        self.s.m.cast(c, Cast::ZExt, b?, i64t),
+                    )
+                };
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                let high = self.s.m.bin(c, Bin::LShr, product, self.s.m.int_const(i64t, 32));
+                return Some(self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32));
+            }
+            _ => {}
+        }
+
+        // 64-bit bitfield operations take a pair of source dwords and return
+        // the requested half. Keep the shift counts bounded before emitting
+        // LLVM shifts (out-of-range shifts are poison).
+        if name == "s_bfm_b64" {
+            let width = self.s.m.bin(c, Bin::And, a, self.s.m.i32(63));
+            let offset = self.s.m.bin(c, Bin::And, source(self, src.get(1)?, 0)?, self.s.m.i32(63));
+            let i64t = self.s.m.int(64);
+            self.s.flags |= flags::INT64;
+            let one = self.s.m.int_const(i64t, 1);
+            let width64 = self.s.m.cast(c, Cast::ZExt, width, i64t);
+            let offset64 = self.s.m.cast(c, Cast::ZExt, offset, i64t);
+            let mask = self.s.m.bin(c, Bin::Shl, one, width64);
+            let mask = self.s.m.bin(c, Bin::Sub, mask, one);
+            let result = self.s.m.bin(c, Bin::Shl, mask, offset64);
+            let half = if part == 0 {
+                result
+            } else {
+                self.s.m.bin(c, Bin::LShr, result, self.s.m.int_const(i64t, 32))
+            };
+            return Some(self.s.m.cast(c, Cast::Trunc, half, self.s.t.i32));
         }
         None
     }
