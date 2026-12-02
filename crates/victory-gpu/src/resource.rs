@@ -587,7 +587,15 @@ fn twin_texture(
     let (through, through_reservation) = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
-        let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+        // A 3D texture has depth slices inside each mip, not array
+        // subresources. The stencil plane starts after mip_count * array_size
+        // subresources (array_size is one for 3D textures).
+        let array_size = if of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(of.DepthOrArraySize)
+        };
+        let planes = u32::from(of.MipLevels).checked_mul(array_size)?;
         let mut bytes = 0;
         // SAFETY: a plain query; the out pointer is ours.
         unsafe {
