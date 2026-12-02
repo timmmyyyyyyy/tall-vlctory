@@ -53,12 +53,17 @@ pub(crate) struct Job {
     asked: std::time::Instant,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    /// A failed copy must never publish its descriptor callbacks.
+    failed: std::sync::atomic::AtomicBool,
 }
 
 impl Job {
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
+        if self.failed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         match then.as_mut() {
             Some(then) => then.push(Box::new(f)),
             None => {
@@ -134,7 +139,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        asked: std::time::Instant::now(),
+        then: Mutex::new(Some(Vec::new())),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -231,30 +242,44 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            if let Err((e, submitted)) = self.copy(&jobs, value) {
+                tracing::warn!(error = %e, submitted, "uploads ahead did not run");
+                if submitted {
+                    // ExecuteCommandLists was already called, but the fence
+                    // could not be used to prove completion. Keep every
+                    // referenced object alive and never reset this worker's
+                    // allocator/list while the card might still use them.
+                    std::mem::forget(self);
+                    std::mem::forget(jobs);
+                    return;
+                }
+                fail(&jobs);
+                continue;
             }
             finish(jobs);
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> Result<(), (windows::core::Error, bool)> {
         for job in jobs {
             job.staging.refresh();
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
+            self.allocator.Reset().map_err(|e| (e, false))?;
+            self.list.Reset(&self.allocator, None).map_err(|e| (e, false))?;
             for job in jobs {
                 job.record(&self.list);
             }
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, value)?;
+            self.list.Close().map_err(|e| (e, false))?;
+            let list = self.list.cast().map_err(|e| (e, false))?;
+            self.queue.ExecuteCommandLists(&[Some(list)]);
+            self.queue.Signal(&self.fence, value).map_err(|e| (e, true))?;
             // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            self.fence
+                .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
+                .map_err(|e| (e, true))?;
         }
         Ok(())
     }
@@ -283,6 +308,27 @@ impl Job {
             // SAFETY: the caller's.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
+    }
+}
+
+/// A copy failed before it was submitted. Return the texture to the
+/// ordinary list-upload path and discard callbacks that would have exposed
+/// an incompletely populated texture.
+fn fail(jobs: &[Arc<Job>]) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    for job in jobs {
+        let mut then = job.then.lock().unwrap_or_else(|e| e.into_inner());
+        job.failed.store(true, Release);
+        then.take();
+        job.staging.uploaded.store(false, Release);
+        job.staging.dirty.store(true, Release);
+        job.copy.ahead.store(LISTED, Release);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        LANDED.notify_all();
     }
 }
 
