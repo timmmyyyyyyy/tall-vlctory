@@ -1593,6 +1593,11 @@ impl State {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
         }
+        // Graphics stubs only need the empty root signature and off-screen VS.
+        // Do not inspect the title's buffers or resource bindings.
+        if p.stub {
+            return self.bind(list, p, false);
+        }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
@@ -1778,6 +1783,10 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
+        }
+        if p.stub {
+            STORES.set(false);
+            return true;
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3036,6 +3045,11 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // A stub compute PSO exists only to keep pipeline creation successful.
+        // As in Mandy, never bind it and never record the game's dispatch.
+        if p.stub {
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -3468,6 +3482,10 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        // Mandy's stub contract: mesh shader work is never recorded.
+        if crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.stub) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -3989,7 +4007,7 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects || p.stub)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
