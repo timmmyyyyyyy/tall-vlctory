@@ -16,7 +16,7 @@ use victory_core::Config;
 use victory_shader::{Container, FourCC, HwStage, native_programs};
 use walkdir::WalkDir;
 
-const CACHE_HEADER: &str = "# native_pso_cache 2";
+const CACHE_HEADER: &str = "# native_pso_cache 3";
 const HASH_HEADER: &str = "# native_pso_hashes 1";
 const CODE_HEADER: &str = "# native_codes 2";
 const PIPELINE_LIBRARY_MAGIC: &[u8; 4] = b"PS\0\x09";
@@ -951,6 +951,7 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     write_atomic(&stamp_file, stamp.as_bytes())?;
     tracing::info!(
         containers = entries.len(),
+        native_programs = total.native_programs,
         code_hashes = code_map.len(),
         fspx_gfx_programs = total.pipeline_programs,
         fspx_gfx_code_hashes = total.pipeline_code_hashes,
