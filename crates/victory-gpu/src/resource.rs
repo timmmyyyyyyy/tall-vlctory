@@ -3625,6 +3625,30 @@ fn page_pools() -> std::sync::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The byte range described by a registered 64 KiB page pool.
+fn page_pool_bytes(address: u64, pages: u32) -> Option<u64> {
+    if pages == 0 || !address.is_multiple_of(KIB_64) {
+        return None;
+    }
+    let bytes = u64::from(pages).checked_mul(KIB_64)?;
+    address.checked_add(bytes)?;
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod page_pool_registration_tests {
+    use super::page_pool_bytes;
+
+    #[test]
+    fn page_pool_ranges_must_be_aligned_nonempty_and_representable() {
+        assert_eq!(page_pool_bytes(0x1_0000, 1), Some(0x1_0000));
+        assert_eq!(page_pool_bytes(0x1_0000, 0), None);
+        assert_eq!(page_pool_bytes(0x1_0001, 1), None);
+        assert_eq!(page_pool_bytes(u64::MAX - 0xffff, 1), None);
+        assert_eq!(page_pool_bytes(0x1_0000, u32::MAX), Some(u64::from(u32::MAX) * KIB_64));
+    }
+}
+
 /// Device method 0x250: `(address, page count, handle out)`.
 pub(crate) extern "system" fn register_page_pool(
     _: This,
@@ -3632,14 +3656,25 @@ pub(crate) extern "system" fn register_page_pool(
     pages: u32,
     out: *mut usize,
 ) -> HRESULT {
-    if out.is_null() || pages == 0 || !address.is_multiple_of(KIB_64) {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if page_pool_bytes(address, pages).is_none() {
         return E_INVALIDARG;
     }
     tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
     let mut pools = page_pools();
+    let Some(handle) = pools.len().checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    // Registration is a title-callable device API. Do not process-abort if
+    // it grows the process-wide handle table beyond available host memory.
+    if pools.try_reserve(1).is_err() {
+        return E_OUTOFMEMORY;
+    }
     pools.push(Some((address, pages)));
     // SAFETY: checked non-null; the title passes room for a handle.
-    unsafe { out.write(pools.len()) };
+    unsafe { out.write(handle) };
     S_OK
 }
 
