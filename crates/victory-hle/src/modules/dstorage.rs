@@ -101,6 +101,25 @@ extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
     left
 }
 
+fn forget_wall_file(address: usize) {
+    WALLS_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(file, _)| *file != address);
+}
+
+/// A file object's trace entry follows the object's COM lifetime.
+extern "system" fn release_file(this: *mut Instance<File>) -> u32 {
+    // SAFETY: an instance we created and the title still holds.
+    let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        forget_wall_file(this as usize);
+        // SAFETY: the last reference; created by `Instance::create`.
+        drop(unsafe { Box::from_raw(this) });
+    }
+    left
+}
+
 fn iid_text(iid: *const Guid) -> String {
     // SAFETY: the title passes a GUID (null tolerated).
     unsafe { iid.as_ref() }.map_or_else(|| "null".into(), Guid::to_string)
@@ -122,7 +141,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -145,16 +164,17 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    let kept = name.clone();
-    tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    tracing::info!(path = %name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
     if stream_log::on() {
-        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
+        stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    if walls_trace() != 0 {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, name));
+    }
     put(out, file)
 }
 
@@ -166,6 +186,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -209,6 +232,9 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -470,7 +496,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
-    release::<File> as *const (),
+    release_file as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     missing::<5> as *const (),
@@ -1999,6 +2025,40 @@ mod tests {
 
     fn pattern(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    #[test]
+    fn object_factories_reject_null_output_pointers() {
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 16,
+            priority: 0,
+            name: std::ptr::null(),
+            unknown: 0,
+        };
+        assert_eq!(
+            create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create_queue(std::ptr::null(), &desc, std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn released_file_trace_entries_are_removed() {
+        const FIRST: usize = usize::MAX - 17;
+        const SECOND: usize = usize::MAX - 19;
+        {
+            let mut files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            files.push((FIRST, "first".into()));
+            files.push((SECOND, "second".into()));
+        }
+        forget_wall_file(FIRST);
+        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!files.iter().any(|(address, _)| *address == FIRST));
+        assert!(files.iter().any(|(address, path)| *address == SECOND && path == "second"));
     }
 
     #[test]
