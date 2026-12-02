@@ -772,13 +772,14 @@ fn queue_flip_in(flips: &mut Vec<Flip>, flip: Flip) -> (bool, Option<u64>) {
 /// pending state transition, not independent work items. The companion
 /// NEW_PENDING key is retired when its descriptor record is superseded.
 fn queue_flip(flip: Flip) -> bool {
+    let owner = (flip.heap, flip.index);
     let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
     let (result, superseded) = queue_flip_in(&mut flips, flip);
     if let Some(key) = superseded {
         NEW_PENDING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(flip.heap, flip.index, key));
+            .remove(&(owner.0, owner.1, key));
     }
     if !result {
         static WARNED: std::sync::Once = std::sync::Once::new();
@@ -849,8 +850,14 @@ mod flip_queue_tests {
     #[test]
     fn first_late_notification_is_preserved_when_a_non_late_flip_arrives() {
         let mut queued = Vec::new();
-        assert!(queue_flip_in(&mut queued, flip(4, 1, 2, 30, 9, Some(8), 100)));
-        assert!(queue_flip_in(&mut queued, flip(7, 1, 2, 31, 9, None, 110)));
+        assert_eq!(
+            queue_flip_in(&mut queued, flip(4, 1, 2, 30, 9, Some(8), 100)),
+            (true, None)
+        );
+        assert_eq!(
+            queue_flip_in(&mut queued, flip(7, 1, 2, 31, 9, None, 110)),
+            (true, None)
+        );
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].late, Some(8));
     }
