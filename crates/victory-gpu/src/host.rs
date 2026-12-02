@@ -1310,7 +1310,10 @@ fn device_is_uma(device: &ID3D12Device) -> bool {
             )
             .is_ok()
     };
-    query_succeeded && architecture.UMA.as_bool()
+    // Treat a failed architecture query conservatively as UMA: without
+    // proof of a discrete adapter, do not replace Windows' live budget with
+    // a guessed physical-VRAM capacity.
+    !query_succeeded || architecture.UMA.as_bool()
 }
 
 /// Admit up to 95% of detected physical VRAM on every discrete adapter.
