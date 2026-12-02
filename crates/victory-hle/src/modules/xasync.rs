@@ -154,6 +154,9 @@ struct OwnedTask {
     task: Task,
     canceled: bool,
     activity: Option<Arc<Activity>>,
+    /// The accepted callback keeps its queue alive until it is invoked or
+    /// discarded. Closing the caller's handle must not drop queued callbacks.
+    _keepalive: Option<Arc<Queue>>,
 }
 
 impl OwnedTask {
@@ -178,6 +181,22 @@ impl Drop for OwnedTask {
         if let Some(activity) = self.activity.take() {
             activity.finish();
         }
+    }
+}
+
+/// Append only after capacity has been reserved. On failure return the
+/// still-owned callback so the caller can execute it instead of aborting or
+/// losing a submission that has already been accepted.
+fn enqueue_reserved(
+    tasks: &mut VecDeque<OwnedTask>,
+    task: OwnedTask,
+    reserve: impl FnOnce(&mut VecDeque<OwnedTask>) -> Result<(), std::collections::TryReserveError>,
+) -> Option<OwnedTask> {
+    if reserve(tasks).is_err() {
+        Some(task)
+    } else {
+        tasks.push_back(task);
+        None
     }
 }
 
@@ -227,16 +246,15 @@ impl Port {
             Mode::Immediate => Some(task),
             Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
-                lock(&self.tasks).push_back(task);
-                self.ready.notify_one();
-                None
+                let mut tasks = lock(&self.tasks);
+                if let Some(task) = enqueue_reserved(&mut tasks, task, |tasks| tasks.try_reserve(1)) {
+                    tracing::warn!("XTaskQueue port queue growth failed; running callback on the submitting thread");
+                    Some(task)
+                } else {
+                    self.ready.notify_one();
+                    None
+                }
             }
-        }
-    }
-
-    fn submit(&self, task: OwnedTask) {
-        if let Some(task) = self.enqueue(task) {
-            task.run();
         }
     }
 
@@ -297,22 +315,32 @@ static POOL: Pool = Pool {
 
 impl Pool {
     fn submit(&'static self, task: OwnedTask) -> Option<OwnedTask> {
-        self.submit_with(task, || {
-            std::thread::Builder::new()
-                .spawn(move || self.work())
-                .map(drop)
-        })
+        self.submit_with(
+            task,
+            |queued| queued.try_reserve(1),
+            || {
+                std::thread::Builder::new()
+                    .spawn(move || self.work())
+                    .map(drop)
+            },
+        )
     }
 
-    /// Returns the submitted task for caller-thread execution if the OS
-    /// cannot create another worker. Existing idle workers are still woken
-    /// to service the tasks already waiting in the pool.
-    fn submit_with(
+    /// Returns the submitted task for caller-thread execution if queue
+    /// reservation or OS worker creation fails. Existing idle workers are
+    /// woken to service tasks that were already waiting in the pool.
+    fn submit_with<E: std::fmt::Display>(
         &self,
         task: OwnedTask,
+        reserve: impl FnOnce(&mut VecDeque<OwnedTask>) -> Result<(), E>,
         spawn: impl FnOnce() -> std::io::Result<()>,
     ) -> Option<OwnedTask> {
         let mut state = lock(&self.state);
+        if let Err(error) = reserve(&mut state.0) {
+            tracing::warn!(%error, "XTaskQueue worker queue allocation failed; running callback on the submitting thread");
+            self.ready.notify_all();
+            return Some(task);
+        }
         state.0.push_back(task);
         if state.0.len() > state.1 {
             if let Err(error) = spawn() {
@@ -413,6 +441,7 @@ impl Queue {
                 task,
                 canceled: false,
                 activity: Some(self.activity.clone()),
+                _keepalive: Some(self.clone()),
             };
             if delay_ms == 0 {
                 (None, self.ports[port as usize].enqueue(owned))
@@ -707,14 +736,15 @@ pub fn XTaskQueueTerminate(
     }
 
     let Some(callback) = callback else {
-        // No termination callback will be published later, so the ports can
-        // now report completion once their cancellation queues are drained.
-        queue.dispatch_ended.store(true, Ordering::Release);
-        for port in &queue.ports {
-            port.ready.notify_all();
-        }
+        // Dispatch loops must not exit while callbacks already running on
+        // other threads still hold queue activity. With wait=false, end them
+        // from the final activity lease instead of ending them immediately.
         if wait {
             queue.activity.wait();
+            end_dispatch(&queue);
+        } else {
+            let finish = queue.clone();
+            queue.activity.when_idle(Box::new(move || end_dispatch(&finish)));
         }
         return S_OK;
     };
@@ -726,6 +756,7 @@ pub fn XTaskQueueTerminate(
         (None, None)
     };
 
+    let context = context as usize;
     let schedule = move |queue: Arc<Queue>, callback: TerminatedCallback, context: usize,
                          done: Option<std::sync::mpsc::Sender<()>>| {
         let termination = Box::new(Termination {
@@ -738,6 +769,7 @@ pub fn XTaskQueueTerminate(
             task: Task::new(Box::into_raw(termination).cast(), terminated),
             canceled: false,
             activity: None,
+            keepalive: Some(queue.clone()),
         });
         // The termination callback is not subject to cancellation. It is
         // published only after accepted work has ended.
@@ -747,10 +779,7 @@ pub fn XTaskQueueTerminate(
         queue.notify_monitors(COMPLETION as u32);
         // Manual dispatch must stay alive until the termination callback
         // itself is visible on the completion port.
-        queue.dispatch_ended.store(true, Ordering::Release);
-        for port in &queue.ports {
-            port.ready.notify_all();
-        }
+        end_dispatch(&queue);
     };
 
     if wait {
@@ -758,11 +787,21 @@ pub fn XTaskQueueTerminate(
         schedule(queue, callback, context as usize, done);
         let _ = finished.expect("wait=true has a completion receiver").recv();
     } else {
+        let finish = queue.clone();
         queue.activity.when_idle(Box::new(move || {
-            schedule(queue, callback, context as usize, done);
+            schedule(finish, callback, context, done);
         }));
     }
     S_OK
+}
+
+/// Lets manual dispatch loops exit only after the queue's accepted work
+/// has drained and no later termination callback needs to be published.
+fn end_dispatch(queue: &Queue) {
+    queue.dispatch_ended.store(true, Ordering::Release);
+    for port in &queue.ports {
+        port.ready.notify_all();
+    }
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -876,7 +915,10 @@ impl Call {
             let mut state = lock(&self.state);
             if state.cleanup_requested
                 || state.pending_completion.is_some()
-                || (state.completion_claimed && !state.done && op != OP_GET_RESULT)
+                || (state.completion_claimed
+                    && !state.done
+                    && op != OP_GET_RESULT
+                    && op != OP_CANCEL)
                 || (state.done && op != OP_GET_RESULT)
             {
                 false
@@ -1130,25 +1172,49 @@ extern "system" fn complete(context: *mut c_void, _canceled: bool) {
     (completion.routine)(completion.block as *mut AsyncBlock);
 }
 
+/// Claims the one terminal result for this call. Cancellation claims before
+/// invoking provider code so a concurrent worker cannot publish success while
+/// OP_CANCEL is still in progress.
+fn claim_completion(call: &Arc<Call>) -> bool {
+    let mut state = lock(&call.state);
+    if state.done || state.completion_claimed {
+        return false;
+    }
+    state.completion_claimed = true;
+    true
+}
+
+/// Completes a call whose terminal claim is already held.
+fn complete_claimed_call(
+    call: &Arc<Call>,
+    block: *mut AsyncBlock,
+    result: HRESULT,
+    required_size: usize,
+) {
+    let publish = {
+        let mut state = lock(&call.state);
+        if state.done {
+            return;
+        }
+        if state.active_providers != 0 {
+            // Wait for the last provider callback, including OP_CANCEL, to
+            // release its context lease before publishing or cleaning up.
+            state.pending_completion = Some((result, required_size));
+            false
+        } else {
+            true
+        }
+    };
+    if publish {
+        publish_completion(call, block, result, required_size);
+    }
+}
+
 fn complete_call(call: &Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    if result == E_PENDING {
+    if result == E_PENDING || !claim_completion(call) {
         return;
     }
-    {
-        let mut state = lock(&call.state);
-        if state.done || state.completion_claimed {
-            return;
-        }
-        state.completion_claimed = true;
-        if state.active_providers != 0 {
-            // If a provider completes from inside its callback, publish only
-            // after that callback has stopped using its context.
-            state.pending_completion = Some((result, required_size));
-            return;
-        }
-    }
-
-    publish_completion(call, block, result, required_size);
+    complete_claimed_call(call, block, result, required_size);
 }
 
 /// Publishes a result after no provider callback is still using its context.
@@ -1219,11 +1285,14 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// provider completed it first. A completed call is left alone.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
-        if call.is_done() {
+        // Cancellation must win its terminal claim before entering provider
+        // code. OP_CANCEL may block or re-enter XAsyncComplete while a worker
+        // is racing to publish its own result.
+        if !claim_completion(&call) {
             return;
         }
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
-        complete_call(&call, block, E_ABORT, 0);
+        complete_claimed_call(&call, block, E_ABORT, 0);
     }
 }
 
@@ -1336,6 +1405,31 @@ struct PendingData {
     call: Mutex<Weak<Call>>,
 }
 
+
+/// Starts pending provider work without allowing an OS thread creation
+/// failure to unwind across the provider ABI and strand the async call.
+fn spawn_pending_work(
+    call: Arc<Call>,
+    block: usize,
+    state: usize,
+    work: Option<PendingWork>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    spawn(Box::new(move || {
+        let result = work.map_or(Err(E_ABORT), |work| work());
+        let (hr, len) = match &result {
+            Ok(bytes) => (S_OK, bytes.len()),
+            Err(hr) => (*hr, 0),
+        };
+        if let Ok(bytes) = result {
+            // SAFETY: the worker retains the Call and its state.
+            let state = unsafe { &*(state as *const PendingData) };
+            lock(&state.work_and_result).1 = bytes;
+        }
+        complete_call(&call, block as *mut AsyncBlock, hr, len);
+    }))
+}
+
 pub fn pending_with(
     block: *mut AsyncBlock,
     identity: *const c_void,
@@ -1359,19 +1453,12 @@ pub fn pending_with(
                 };
                 let work = lock(&state_ref.work_and_result).0.take();
                 let (block, state) = (data.block as usize, state as usize);
-                std::thread::spawn(move || {
-                    let result = work.map_or(Err(E_ABORT), |work| work());
-                    let (hr, len) = match &result {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
-                    };
-                    if let Ok(bytes) = result {
-                        // SAFETY: the worker retains the Call and its state.
-                        let state = unsafe { &*(state as *const PendingData) };
-                        lock(&state.work_and_result).1 = bytes;
-                    }
-                    complete_call(&call, block as *mut AsyncBlock, hr, len);
-                });
+                if let Err(error) = spawn_pending_work(call, block, state, work, |worker| {
+                    std::thread::Builder::new().spawn(worker).map(drop)
+                }) {
+                    tracing::warn!(%error, "XAsync pending worker creation failed");
+                    return E_OUTOFMEMORY;
+                }
             }
             // SAFETY: the runtime checked the result buffer's size.
             OP_GET_RESULT => unsafe {
@@ -1625,11 +1712,66 @@ mod pool_spawn_tests {
     extern "system" fn noop(_: *mut c_void, _: bool) {}
 
     #[test]
+    fn manual_queue_growth_failure_returns_the_callback_for_safe_fallback() {
+        extern "system" fn noop(_: *mut c_void, _: bool) {}
+        let queue = Queue::new([
+            Port::new(Mode::Manual).unwrap(),
+            Port::new(Mode::Manual).unwrap(),
+        ]);
+        queue.activity.add();
+        let task = OwnedTask {
+            owner: queue.id,
+            task: Task::new(std::ptr::null_mut(), noop),
+            canceled: false,
+            activity: Some(queue.activity.clone()),
+            keepalive: Some(queue.clone()),
+        };
+        let mut tasks = VecDeque::new();
+        let fallback = enqueue_reserved(&mut tasks, task, |tasks| tasks.try_reserve(usize::MAX))
+            .expect("capacity overflow returns the callback without enqueueing");
+        assert!(tasks.is_empty());
+        fallback.run();
+        assert_eq!(*lock(&queue.activity.state).count, 0);
+    }
+
+    #[test]
     fn serialized_port_worker_creation_failure_is_reported() {
         let result = Port::new_with(Mode::Serialized, |_| {
             Err(std::io::Error::other("simulated worker creation failure"))
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn pending_worker_creation_failure_is_returned_without_running_work() {
+        extern "system" fn provider(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let call = Arc::new(Call {
+            provider,
+            context: 0,
+            identity: 0,
+            done: Mutex::new(false),
+            finished: Condvar::new(),
+            _keepalive: None,
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let observed = ran.clone();
+        let error = spawn_pending_work(
+            call,
+            0,
+            0,
+            Some(Box::new(move || {
+                observed.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            })),
+            |_| Err(std::io::Error::other("simulated worker creation failure")),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(!ran.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1645,17 +1787,49 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(activity.clone()),
+            keepalive: None,
         };
 
         let fallback = pool
-            .submit_with(task, || {
-                Err(std::io::Error::other("simulated thread resource exhaustion"))
-            })
+            .submit_with(
+                task,
+                |queued| queued.try_reserve(1),
+                || Err(std::io::Error::other("simulated thread resource exhaustion")),
+            )
             .expect("failed worker creation returns the queued task");
         assert!(lock(&pool.state).0.is_empty());
         assert_eq!(*lock(&activity.state).count, 1);
         fallback.run();
         assert_eq!(*lock(&activity.state).count, 0);
+    }
+
+    #[test]
+    fn a_failed_pool_queue_reservation_falls_back_without_publishing() {
+        let pool = Pool {
+            state: Mutex::new((VecDeque::new(), 0)),
+            ready: Condvar::new(),
+        };
+        let activity = Arc::new(Activity::default());
+        activity.add();
+        let task = OwnedTask {
+            owner: 1,
+            task: Task::new(std::ptr::null_mut(), noop),
+            canceled: false,
+            activity: Some(activity.clone()),
+            keepalive: None,
+        };
+
+        let fallback = pool
+            .submit_with(
+                task,
+                |_| Err("simulated queue allocation failure"),
+                || panic!("worker must not be created when queue allocation fails"),
+            )
+            .expect("the unpublished callback is returned for inline execution");
+        assert!(lock(&pool.state).0.is_empty());
+        assert_eq!(lock(&activity.state).count, 1);
+        fallback.run();
+        assert_eq!(lock(&activity.state).count, 0);
     }
 
     #[test]
@@ -1667,6 +1841,7 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(activity.clone()),
+            keepalive: None,
         };
         drop(task);
         assert_eq!(*lock(&activity.state).count, 0);
@@ -1742,6 +1917,7 @@ mod tests {
             task: Task::new(std::ptr::from_ref(outcome).cast_mut().cast(), record_immediate_cancellation),
             canceled: false,
             activity: Some(queue.activity.clone()),
+            keepalive: Some(queue.clone()),
         }
     }
 
@@ -2179,6 +2355,74 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_claim_wins_over_a_concurrent_provider_completion() {
+        use std::sync::atomic::AtomicU32;
+
+        struct Gate {
+            cancel_entered: AtomicBool,
+            allow_cancel_return: AtomicBool,
+            cancels: AtomicU32,
+            cleanups: AtomicU32,
+        }
+
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the test owns this boxed Arc until OP_CLEANUP.
+            let data = unsafe { &*data };
+            match op {
+                OP_CANCEL => {
+                    // SAFETY: the context is a boxed Arc retained by the test.
+                    let gate = unsafe { &*data.context.cast::<Arc<Gate>>() };
+                    gate.cancels.fetch_add(1, Ordering::SeqCst);
+                    gate.cancel_entered.store(true, Ordering::Release);
+                    while !gate.allow_cancel_return.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+                OP_CLEANUP => {
+                    // SAFETY: cleanup owns the one boxed Arc passed at begin.
+                    let gate = unsafe { Box::from_raw(data.context.cast::<Arc<Gate>>()) };
+                    gate.cleanups.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            S_OK
+        }
+
+        let gate = Arc::new(Gate {
+            cancel_entered: AtomicBool::new(false),
+            allow_cancel_return: AtomicBool::new(false),
+            cancels: AtomicU32::new(0),
+            cleanups: AtomicU32::new(0),
+        });
+        let context = Box::into_raw(Box::new(gate.clone())).cast();
+        let mut block = fresh();
+        assert_eq!(
+            XAsyncBegin(&mut block, context, std::ptr::null(), std::ptr::null(), Some(provider)),
+            S_OK
+        );
+
+        let block_address = &mut block as *mut AsyncBlock as usize;
+        let canceling = std::thread::spawn(move || XAsyncCancel(block_address as *mut AsyncBlock));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !gate.cancel_entered.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "provider cancel did not start");
+            std::thread::yield_now();
+        }
+
+        // A work thread finishes while OP_CANCEL is still running. Cancellation
+        // already owns the terminal claim, so this success must not win.
+        XAsyncComplete(&mut block, S_OK, 1);
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        gate.allow_cancel_return.store(true, Ordering::Release);
+        canceling.join().unwrap();
+
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        assert_eq!(gate.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.cleanups.load(Ordering::SeqCst), 1);
+        assert!(call(&mut block).is_none());
+    }
+
+    #[test]
     fn canceling_a_completed_call_leaves_it_alone() {
         static CANCELS: AtomicU32 = AtomicU32::new(0);
         extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
@@ -2360,6 +2604,106 @@ mod tests {
         assert!(!XTaskQueueDispatch(a, WORK, INFINITE));
         XTaskQueueCloseHandle(a);
         XTaskQueueCloseHandle(b);
+    }
+
+    #[test]
+    fn closing_a_queue_handle_does_not_drop_accepted_manual_callbacks() {
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn callback(_: *mut c_void, canceled: bool) {
+            RAN.store(u32::from(canceled) + 1, Ordering::SeqCst);
+        }
+
+        RAN.store(0, Ordering::SeqCst);
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let queue_ref = queue(handle).expect("created queue handle is valid");
+        let weak = Arc::downgrade(&queue_ref);
+        drop(queue_ref);
+
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                handle,
+                WORK,
+                0,
+                std::ptr::null_mut(),
+                Some(callback),
+            ),
+            S_OK
+        );
+        XTaskQueueCloseHandle(handle);
+
+        // The only remaining strong reference is held by the queued callback.
+        let queue_ref = weak.upgrade().expect("queued callback keeps its queue alive");
+        let task = queue_ref.ports[WORK as usize]
+            .take(0, || false)
+            .expect("closing the public handle must not discard the callback");
+        drop(queue_ref);
+        task.run();
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        assert!(weak.upgrade().is_none(), "queue is released after the callback");
+    }
+
+    #[test]
+    fn no_callback_termination_keeps_dispatchers_alive_until_running_work_finishes() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        extern "system" fn block_until_released(_: *mut c_void, _: bool) {
+            STARTED.store(true, Ordering::Release);
+            while !RELEASE.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        }
+
+        STARTED.store(false, Ordering::SeqCst);
+        RELEASE.store(false, Ordering::SeqCst);
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                q,
+                WORK,
+                0,
+                std::ptr::null_mut(),
+                Some(block_until_released),
+            ),
+            S_OK
+        );
+
+        let raw = q as usize;
+        let (work_done, work_finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(XTaskQueueDispatch(raw as *const Queue, WORK, INFINITE));
+            let _ = work_done.send(());
+        });
+        let start = Instant::now();
+        while !STARTED.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5), "work callback did not start");
+            std::thread::yield_now();
+        }
+
+        let (dispatch_done, dispatch_finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while XTaskQueueDispatch(raw as *const Queue, WORK, INFINITE) {}
+            let _ = dispatch_done.send(());
+        });
+
+        assert_eq!(
+            XTaskQueueTerminate(q, false, std::ptr::null_mut(), None),
+            S_OK
+        );
+        assert!(
+            dispatch_finished.recv_timeout(Duration::from_millis(100)).is_err(),
+            "dispatch exited while an accepted callback was still running"
+        );
+
+        RELEASE.store(true, Ordering::Release);
+        work_finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("running callback did not finish");
+        dispatch_finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dispatcher did not exit after the last callback returned");
+        XTaskQueueCloseHandle(q);
     }
 
     #[test]
@@ -2572,9 +2916,9 @@ mod tests {
             match op {
                 OP_BEGIN => XAsyncSchedule(data.block, 0),
                 OP_DO_WORK => {
-                    // Clone the shared state before blocking so the test can
-                    // observe premature cleanup without introducing its own UAF.
-                    // SAFETY: the provider context is a boxed Arc<Probe>.
+                    // Clone shared state before blocking so the regression test
+                    // does not itself dereference freed memory if cleanup is early.
+                    // SAFETY: provider context is a boxed Arc<Probe>.
                     let probe = unsafe { &*data.context.cast::<Arc<Probe>>() }.clone();
                     let _ = probe.started.send(());
                     let _ = lock(&probe.resume).recv();
@@ -2632,7 +2976,7 @@ mod tests {
         }
         assert!(
             !cleaned_early,
-            "OP_CLEANUP ran while the scheduled OP_DO_WORK callback was still running"
+            "OP_CLEANUP ran while OP_DO_WORK callback was still running"
         );
         assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
     }
