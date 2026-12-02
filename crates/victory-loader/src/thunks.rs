@@ -117,7 +117,7 @@ impl ThunkBlock {
     }
 
     /// Emits a stub for `site` and returns its address.
-    pub(crate) fn emit(&mut self, site: &'static ImportSite) -> Result<usize> {
+    pub(crate) fn emit_pending(&mut self, site: &ImportSite) -> Result<usize> {
         if self.used + THUNK_SIZE > self.len {
             bail!("import stub block is full");
         }
@@ -138,9 +138,9 @@ impl ThunkBlock {
         Ok(at as usize)
     }
 
-    /// Makes the block read+execute. The block is intentionally leaked:
-    /// title code may hold these addresses for the life of the process.
-    pub(crate) fn seal(self) -> Result<()> {
+    /// Makes the block read+execute while retaining ownership until
+    /// `publish` confirms all IAT writes have succeeded.
+    pub(crate) fn seal_pending(&mut self) -> Result<()> {
         let mut old = 0;
         // SAFETY: `base..base+len` is the allocation made in `new`.
         let ok = unsafe { VirtualProtect(self.base as _, self.len, PAGE_EXECUTE_READ, &mut old) };
@@ -157,20 +157,22 @@ impl ThunkBlock {
                 std::io::Error::last_os_error()
             );
         }
-        // Successful stubs may be installed in title IATs and are retained
-        // for the process lifetime. Null the owner so Drop only frees blocks
-        // abandoned before they became executable.
+        Ok(())
+    }
+
+    /// Transfers ownership to process-lifetime storage once all IAT slots
+    /// are ready to be called.
+    pub(crate) fn publish(&mut self) {
         self.base = std::ptr::null_mut();
         self.len = 0;
-        Ok(())
     }
 }
 
 impl Drop for ThunkBlock {
     fn drop(&mut self) {
         if !self.base.is_null() {
-            // SAFETY: this block is still owned by the builder and has not
-            // been published into any IAT.
+            // SAFETY: this block is still owned by the binding operation
+            // and has not been transferred to process-lifetime storage.
             unsafe { VirtualFree(self.base.cast(), 0, MEM_RELEASE) };
         }
     }
@@ -210,6 +212,31 @@ mod tests {
 
         let block = ThunkBlock::new(1).unwrap();
         let address = block.base;
+        drop(block);
+
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: VirtualQuery writes the structure for this address.
+        let queried = unsafe {
+            VirtualQuery(
+                address.cast(),
+                info.as_mut_ptr(),
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(queried, 0);
+        // SAFETY: VirtualQuery succeeded and initialized the structure.
+        assert_eq!(unsafe { info.assume_init() }.State, MEM_FREE);
+    }
+
+    #[test]
+    fn a_sealed_but_unpublished_import_block_is_released_on_drop() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+
+        let mut block = ThunkBlock::new(1).unwrap();
+        let address = block.base;
+        block.seal_pending().unwrap();
         drop(block);
 
         let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();

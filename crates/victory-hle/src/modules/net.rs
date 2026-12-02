@@ -66,13 +66,64 @@ const WSAID_WSASENDMSG: Guid = Guid(
 type Socket = usize;
 type Handle = *mut c_void;
 
-/// Logs `what` for `destination` the first time (no payload, ever).
+/// At most this many distinct network destinations are retained for log
+/// de-duplication. A title can supply arbitrary addresses, so retaining every
+/// blocked destination forever would make rejected calls an unbounded leak.
+const MAX_LOGGED_DESTINATIONS: usize = 256;
+
+#[derive(Default)]
+struct SeenDestinations {
+    destinations: Vec<(&'static str, String)>,
+    saturated: Vec<&'static str>,
+}
+
+enum LogOnce {
+    Destination(String),
+    Saturated,
+}
+
+impl SeenDestinations {
+    fn remember(&mut self, what: &'static str, destination: String) -> Option<LogOnce> {
+        if self
+            .destinations
+            .iter()
+            .any(|(seen_what, seen_destination)| {
+                *seen_what == what && *seen_destination == destination
+            })
+        {
+            return None;
+        }
+        if self.destinations.len() < MAX_LOGGED_DESTINATIONS {
+            self.destinations.push((what, destination.clone()));
+            return Some(LogOnce::Destination(destination));
+        }
+        if !self.saturated.contains(&what) {
+            // The call-site labels are static, so this list is itself bounded
+            // by the number of distinct blocked-operation categories.
+            self.saturated.push(what);
+            return Some(LogOnce::Saturated);
+        }
+        None
+    }
+}
+
+/// Logs `what` for `destination` once without retaining unbounded
+/// title-controlled destination strings (no payload, ever).
 fn once(what: &'static str, destination: String) {
-    static SEEN: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.iter().any(|(w, d)| *w == what && *d == destination) {
-        tracing::info!(%destination, "{what}");
-        seen.push((what, destination));
+    static SEEN: Mutex<SeenDestinations> = Mutex::new(SeenDestinations {
+        destinations: Vec::new(),
+        saturated: Vec::new(),
+    });
+    let event = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remember(what, destination);
+    match event {
+        Some(LogOnce::Destination(destination)) => tracing::info!(%destination, "{what}"),
+        Some(LogOnce::Saturated) => {
+            tracing::info!("{what}; further unique destinations suppressed")
+        }
+        None => {}
     }
 }
 
@@ -902,6 +953,32 @@ mod tests {
     // TEST-NET-1 (192.0.2.0/24): never routed, and never tried here.
     const AWAY: [u8; 4] = [192, 0, 2, 1];
     const HOME: [u8; 4] = [127, 0, 0, 1];
+
+    #[test]
+    fn network_log_deduplication_does_not_retain_unbounded_destinations() {
+        let mut seen = SeenDestinations::default();
+        for index in 0..MAX_LOGGED_DESTINATIONS {
+            assert!(matches!(
+                seen.remember("network connect blocked", index.to_string()),
+                Some(LogOnce::Destination(_))
+            ));
+        }
+        assert_eq!(seen.destinations.len(), MAX_LOGGED_DESTINATIONS);
+        assert!(matches!(
+            seen.remember("network connect blocked", "overflow".into()),
+            Some(LogOnce::Saturated)
+        ));
+        assert_eq!(seen.saturated, ["network connect blocked"]);
+        assert!(
+            seen.remember("network connect blocked", "another".into())
+                .is_none()
+        );
+        assert!(
+            seen.remember("network connect blocked", "0".into())
+                .is_none()
+        );
+        assert_eq!(seen.destinations.len(), MAX_LOGGED_DESTINATIONS);
+    }
 
     #[test]
     fn blocked_name_lookups_clear_the_result() {
