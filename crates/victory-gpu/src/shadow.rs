@@ -6792,6 +6792,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+// Maximum span ever inserted, so invalidation also finds long multi-cell asks.
+static LOOSE_MOST: AtomicU64 = AtomicU64::new(WINDOW);
 
 fn loose_range_overlaps(key: (u64, u64), start: u64, end: u64) -> bool {
     key.0 < end && key.0.saturating_add(key.1) > start
@@ -6806,7 +6808,7 @@ fn forget_loose_range(start: u64, len: u64) {
     if start >= end {
         return;
     }
-    let first = start.saturating_sub(WINDOW);
+    let first = start.saturating_sub(LOOSE_MOST.load(Ordering::Relaxed));
     let gone = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let range = (first, 0)..(end, 0);
@@ -6846,7 +6848,8 @@ mod loose_invalidation_tests {
     #[test]
     fn buffer_lifetime_invalidates_only_intersecting_loose_windows() {
         assert!(loose_range_overlaps((0x1000, 0x4000), 0x2000, 0x3000));
-        assert!(loose_range_overlaps((0x1000, 0x4000), 0x5000, 0x6000));
+        assert!(loose_range_overlaps((0x1000, 0x4000), 0x4fff, 0x6000));
+        assert!(!loose_range_overlaps((0x1000, 0x4000), 0x5000, 0x6000));
         assert!(!loose_range_overlaps((0x1000, 0x1000), 0x2000, 0x3000));
         assert!(!loose_range_overlaps((0x3000, 0x1000), 0x1000, 0x3000));
     }
@@ -6856,6 +6859,7 @@ mod loose_invalidation_tests {
         let start = WINDOW * 3;
         assert!(loose_range_overlaps((start - WINDOW, WINDOW), start, start + 1));
         assert!(!loose_range_overlaps((start - WINDOW - 1, WINDOW), start, start + 1));
+        assert!(loose_range_overlaps((start - 8 * WINDOW, 8 * WINDOW), start, start + 1));
     }
 }
 
@@ -6918,6 +6922,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.local_vram_reservation = Some(reservation);
         let shadow = Arc::new(shadow);
         note(&shadow);
+        LOOSE_MOST.fetch_max(len, Ordering::Relaxed);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
