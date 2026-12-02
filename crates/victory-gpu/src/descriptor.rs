@@ -561,7 +561,11 @@ pub(crate) fn sync_heaps() {
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
-        let before = host.copied_before(frame);
+        let Some(before) = host.copied_before(frame) else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("descriptor heap sync deferred: could not reserve the ready-slot list"));
+            continue;
+        };
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         let (pages_a_job, records_a_job) = sync_jobs();
         let phase = crate::timeline::span("the heaps' records: those that waited");
@@ -782,7 +786,13 @@ pub(crate) fn sync_heaps() {
         phase.end();
         spent[2] += since(began);
         if !wait.is_empty() {
-            host.copied_wait(frame, std::mem::take(&mut wait));
+            if let Err(slots) = host.copied_wait(frame, std::mem::take(&mut wait)) {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!("descriptor heap sync: deferral queue allocation failed; mirroring affected slots immediately"));
+                for index in slots {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            }
         }
     }
     drop(heaps);
