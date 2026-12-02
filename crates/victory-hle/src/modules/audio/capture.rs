@@ -172,6 +172,7 @@ fn header(frames: u64) -> [u8; 44] {
 mod tests {
     use super::{frames_at, write_silence};
     use std::io::{self, Write};
+    use std::path::Path;
 
     #[derive(Default)]
     struct CountingWriter {
@@ -205,7 +206,7 @@ mod tests {
     fn process_wait_results_distinguish_exit_timeout_and_failure() {
         assert!(super::process_wait_result(windows::Win32::Foundation::WAIT_OBJECT_0).unwrap());
         assert!(!super::process_wait_result(windows::Win32::Foundation::WAIT_TIMEOUT).unwrap());
-        assert!(super::process_wait_result(0x80).is_err());
+        assert!(super::process_wait_result(windows::Win32::Foundation::WAIT_EVENT(0x80)).is_err());
     }
 
     #[test]
