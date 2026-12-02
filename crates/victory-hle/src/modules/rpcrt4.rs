@@ -122,7 +122,11 @@ extern "system" fn UuidFromStringW(text: *const u16, uuid: *mut Guid) -> i32 {
     }
 }
 
-extern "system" fn UuidToStringA(uuid: *const Guid, out: *mut *mut c_char) -> i32 {
+fn uuid_to_string_a_with(
+    uuid: *const Guid,
+    out: *mut *mut c_char,
+    allocator: impl FnOnce(&[u8]) -> Result<*mut u8, i32>,
+) -> i32 {
     // SAFETY: the caller passes a GUID to read, as the import declares.
     let Some(g) = (unsafe { uuid.as_ref() }) else {
         return INVALID_STRING_UUID;
@@ -135,7 +139,7 @@ extern "system" fn UuidToStringA(uuid: *const Guid, out: *mut *mut c_char) -> i3
     bytes[..text.len()].copy_from_slice(&text);
     // SAFETY: out is the caller's pointer variable.
     unsafe { out.write(std::ptr::null_mut()) };
-    let pointer = match allocate(&bytes) {
+    let pointer = match allocator(&bytes) {
         Ok(pointer) => pointer,
         Err(error) => return error,
     };
@@ -144,7 +148,11 @@ extern "system" fn UuidToStringA(uuid: *const Guid, out: *mut *mut c_char) -> i3
     OK
 }
 
-extern "system" fn UuidToStringW(uuid: *const Guid, out: *mut *mut u16) -> i32 {
+fn uuid_to_string_w_with(
+    uuid: *const Guid,
+    out: *mut *mut u16,
+    allocator: impl FnOnce(&[u8]) -> Result<*mut u8, i32>,
+) -> i32 {
     // SAFETY: the caller passes a GUID to read, as the import declares.
     let Some(g) = (unsafe { uuid.as_ref() }) else {
         return INVALID_STRING_UUID;
@@ -159,13 +167,21 @@ extern "system" fn UuidToStringW(uuid: *const Guid, out: *mut *mut u16) -> i32 {
     }
     // SAFETY: out is the caller's pointer variable.
     unsafe { out.write(std::ptr::null_mut()) };
-    let pointer = match allocate(&bytes) {
+    let pointer = match allocator(&bytes) {
         Ok(pointer) => pointer,
         Err(error) => return error,
     };
     // SAFETY: out is the caller's pointer variable.
     unsafe { out.write(pointer.cast()) };
     OK
+}
+
+extern "system" fn UuidToStringA(uuid: *const Guid, out: *mut *mut c_char) -> i32 {
+    uuid_to_string_a_with(uuid, out, allocate)
+}
+
+extern "system" fn UuidToStringW(uuid: *const Guid, out: *mut *mut u16) -> i32 {
+    uuid_to_string_w_with(uuid, out, allocate)
 }
 
 extern "system" fn RpcStringFreeA(string: *mut *mut c_char) -> i32 {
@@ -437,16 +453,21 @@ mod tests {
 
     #[test]
     fn uuid_string_allocation_failure_reports_out_of_memory() {
-        let error = allocate_with(b"uuid", |_| std::ptr::null_mut()).unwrap_err();
-        assert_eq!(error, OUT_OF_MEMORY);
-
         let guid = Guid::new(1, 2, 3, [4, 5, 6, 7, 8, 9, 10, 11]);
+        let fail = |bytes: &[u8]| allocate_with(bytes, |_| std::ptr::null_mut());
         let mut narrow = std::ptr::dangling_mut::<c_char>();
-        assert_eq!(UuidToStringA(&guid, &mut narrow), OUT_OF_MEMORY);
+        assert_eq!(
+            uuid_to_string_a_with(&guid, &mut narrow, fail),
+            OUT_OF_MEMORY
+        );
         assert!(narrow.is_null());
 
         let mut wide = std::ptr::dangling_mut::<u16>();
-        assert_eq!(UuidToStringW(&guid, &mut wide), OUT_OF_MEMORY);
+        let fail = |bytes: &[u8]| allocate_with(bytes, |_| std::ptr::null_mut());
+        assert_eq!(
+            uuid_to_string_w_with(&guid, &mut wide, fail),
+            OUT_OF_MEMORY
+        );
         assert!(wide.is_null());
     }
 
