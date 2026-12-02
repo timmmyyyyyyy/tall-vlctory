@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::Interface;
 
 /// About 2 ms at full clocks: 500 sends a second.
@@ -195,12 +195,33 @@ fn run(
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
-            // Never more than two on the way.
-            if value >= 2 && fence.GetCompletedValue() + 2 <= value {
-                result = fence.SetEventOnCompletion(value - 1, event);
-                if result.is_ok() {
-                    WaitForSingleObject(event, 1000);
-                    result = device.GetDeviceRemovedReason();
+            // Never more than two on the way. UINT64_MAX means device
+            // removal, not a fence that has completed every possible value.
+            let completed = fence.GetCompletedValue();
+            if completed == u64::MAX {
+                result = device.GetDeviceRemovedReason().and_then(|_| {
+                    Err(windows::core::Error::new(
+                        windows::core::HRESULT(0x8000_4005u32 as i32),
+                        "D3D12 fence reported device removal",
+                    ))
+                });
+                break;
+            }
+            if value >= 2 && completed.saturating_add(2) <= value {
+                // The host helper checks every wake, handles failed event
+                // registration by polling, and distinguishes device removal.
+                if super::wait_d3d12_fence(
+                    device,
+                    &fence,
+                    value - 1,
+                    event,
+                    Duration::from_secs(1),
+                )
+                .is_err()
+                    && let Err(error) = device.GetDeviceRemovedReason()
+                {
+                    result = Err(error);
+                    break;
                 }
                 continue;
             }
@@ -208,8 +229,25 @@ fn run(
             value += 1;
             result = queue.Signal(&fence, value);
         }
-        if result.is_ok() && fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-            WaitForSingleObject(event, INFINITE);
+        // Drain the final submission. The shared host helper handles event
+        // registration/wait failures and only returns success at the target.
+        if result.is_ok() && value != 0 {
+            result = super::wait_d3d12_fence(device, &fence, value, event, Duration::from_secs(30));
+        }
+        let completed = fence.GetCompletedValue();
+        if value != 0 && !super::fence_reached(completed, value) {
+            // ExecuteCommandLists has already handed these objects to the GPU.
+            // Without a completed fence we cannot release the allocator,
+            // command list, pipeline, root signature, UAV, or local-memory
+            // reservation. Keep the event alive too in case a registered
+            // SetEventOnCompletion notification is still outstanding.
+            tracing::error!(
+                fence_value = value,
+                completed,
+                "card-awake work may still be in flight; retaining its D3D12 objects until process exit"
+            );
+            std::mem::forget((device.clone(), root, pso, queue, sum, allocator, lists, fence, _reservation));
+            return result;
         }
         let _ = CloseHandle(event);
         result
