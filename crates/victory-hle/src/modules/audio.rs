@@ -1417,8 +1417,11 @@ mod tests {
         context.set(3, first);
         context.set(4, second);
         context.set(5, input_apu);
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(xma::FRAME_SAMPLES * 2).unwrap();
         let mut voice = Voice {
             decoder: None,
+            scratch,
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
