@@ -848,9 +848,22 @@ fn zeroed(block: *mut AsyncBlock) -> bool {
     unsafe { std::ptr::addr_of!((*block).internal).read_volatile() == [0; 4] }
 }
 
-fn release(block: *mut AsyncBlock) {
+fn release(block: *mut AsyncBlock, expected: &Arc<Call>) {
+    // Remove only the call whose provider is being cleaned up. Completion
+    // can publish its result before cleanup runs; in that interval the title
+    // may already have reused this block for another call.
+    let removed = {
+        let mut calls = lock(&CALLS);
+        if calls
+            .get(&(block as usize))
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            calls.remove(&(block as usize))
+        } else {
+            None
+        }
+    };
     // Unlocked before the provider runs: it may call back into us.
-    let removed = lock(&CALLS).remove(&(block as usize));
     if let Some(call) = removed {
         call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
@@ -897,7 +910,7 @@ fn begin_with_keepalive(
         if !(over && zeroed(block)) {
             return E_INVALIDARG;
         }
-        release(block);
+        release(block, &left);
     }
     let (status, size) = words(block);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
@@ -976,14 +989,20 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
 /// own completions name the call they belong to, not the block: if the
 /// provider already completed it, the title may have begun another call on
 /// the block, which a second complete by block would end.
-fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        // SAFETY: read before the status was published; see below.
-        if let Some(routine) = unsafe { (*block).callback } {
-            routine(block);
-        }
-    }
+/// A completion callback belongs to the call that captured it, not to
+/// whichever call may later reuse the same AsyncBlock address.
+struct Completion {
+    block: usize,
+    routine: CompletionRoutine,
+}
+
+extern "system" fn complete(context: *mut c_void, _canceled: bool) {
+    // SAFETY: allocated in complete_call and invoked exactly once.
+    let completion = unsafe { Box::from_raw(context.cast::<Completion>()) };
+    (completion.routine)(completion.block as *mut AsyncBlock);
+}
+
+fn complete_call(call: &Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
     if result == E_PENDING {
         return;
     }
@@ -991,21 +1010,32 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     if *done {
         return;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
+    // Read the callback target before publishing completion: after the status
+    // is visible the title may free or reuse the block.
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
-    if result < 0 || required_size == 0 {
-        release(block);
-    }
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
     *done = true;
     call.finished.notify_all();
     drop(done);
-    if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
+
+    // Publish status and wake waiters before provider cleanup. A cleanup
+    // routine can be slow; removing CALLS first made XAsyncGetStatus(wait=true)
+    // return E_PENDING while the completed status had not yet been written.
+    // The identity check prevents delayed cleanup from removing a new call
+    // that has reused this block.
+    if result < 0 || required_size == 0 {
+        release(block, call);
+    }
+
+    if let Some(routine) = routine {
+        let completion = Box::new(Completion {
+            block: block as usize,
+            routine,
+        });
+        let task = Task::new(Box::into_raw(completion).cast(), complete);
         match queue(handle) {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
@@ -1084,7 +1114,7 @@ pub fn XAsyncGetResult(
         // SAFETY: checked non-null.
         unsafe { used.write(size) };
     }
-    release(block);
+    release(block, &call);
     hr
 }
 
@@ -1682,6 +1712,89 @@ mod tests {
         assert_eq!(begin(&mut block, left), E_INVALIDARG);
         XAsyncComplete(&mut block, E_ABORT, 0);
         assert!(call(&mut block).is_none());
+    }
+
+    #[test]
+    fn waiting_status_observes_completion_before_provider_cleanup_finishes() {
+        struct Gate {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: the test gives this provider one boxed Gate; cleanup
+                // is called exactly once for this zero-result completion.
+                let gate = unsafe { Box::from_raw((*data).context.cast::<Gate>()) };
+                gate.entered.send(()).unwrap();
+                gate.release.recv().unwrap();
+            }
+            S_OK
+        }
+
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (release, may_release) = std::sync::mpsc::channel();
+        let context = Box::into_raw(Box::new(Gate { entered, release }));
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            XAsyncBegin(&mut block, context.cast(), std::ptr::null(), std::ptr::null(), Some(provider)),
+            S_OK
+        );
+
+        let block_address = &mut block as *mut AsyncBlock as usize;
+        let completing = std::thread::spawn(move || {
+            XAsyncComplete(block_address as *mut AsyncBlock, E_ABORT, 0);
+        });
+        has_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // OP_CLEANUP is deliberately blocked. The result must already be
+        // published, rather than appearing as E_PENDING with no CALLS entry.
+        assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
+        may_release.send(()).unwrap();
+        completing.join().unwrap();
+    }
+
+    #[test]
+    fn queued_completion_uses_the_callback_captured_for_its_call() {
+        static FIRST: AtomicU32 = AtomicU32::new(0);
+        static SECOND: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn first(_: *mut AsyncBlock) {
+            FIRST.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "system" fn second(_: *mut AsyncBlock) {
+            SECOND.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "system" fn provider(_: u32, _: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        FIRST.store(0, Ordering::SeqCst);
+        SECOND.store(0, Ordering::SeqCst);
+        let mut queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut queue), S_OK);
+        let mut block = AsyncBlock {
+            queue,
+            context: std::ptr::null_mut(),
+            callback: Some(first),
+            internal: [0; 4],
+        };
+        assert_eq!(
+            XAsyncBegin(&mut block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(provider)),
+            S_OK
+        );
+        XAsyncComplete(&mut block, S_OK, 0);
+
+        // Before the manual completion port is dispatched, changing the
+        // callback field must not redirect the already-published completion.
+        block.callback = Some(second);
+        assert!(XTaskQueueDispatch(queue, COMPLETION, 0));
+        assert_eq!(FIRST.load(Ordering::SeqCst), 1);
+        assert_eq!(SECOND.load(Ordering::SeqCst), 0);
+        XTaskQueueCloseHandle(queue);
     }
 
     #[test]
