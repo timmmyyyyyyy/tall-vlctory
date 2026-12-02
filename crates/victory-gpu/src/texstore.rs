@@ -24,7 +24,7 @@
 //! A texture shown wrong would be one of two such. Files are never trimmed.
 
 use std::collections::HashMap;
-use std::io::{BufRead as _, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 
 const MAX_INDEX_LINE_BYTES: usize = 512;
 
