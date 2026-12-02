@@ -619,6 +619,23 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// interval is eligible for release.
 const STAGING_IDLE_MAX_MS: u64 = 10_000;
 
+fn local_staging_idle_ms(budget: u64, used: u64) -> u64 {
+    if budget == 0 {
+        return 1_000;
+    }
+    let used = u128::from(used);
+    let budget = u128::from(budget);
+    if used * 100 >= budget * 90 {
+        1_000
+    } else if used * 100 >= budget * 85 {
+        2_000
+    } else if used * 100 >= budget * 75 {
+        5_000
+    } else {
+        STAGING_IDLE_MAX_MS
+    }
+}
+
 fn staging_idle_ms(
     avail_phys: Option<u64>,
     video_memory: Option<[u64; 4]>,
@@ -635,17 +652,7 @@ fn staging_idle_ms(
             let used = crate::shadow::local_vram_usage(used)
                 .saturating_add(crate::shadow::card_room_kept())
                 .saturating_add(crate::resource::targets_room_kept());
-            let used = u128::from(used);
-            let budget = u128::from(budget);
-            if used * 100 >= budget * 90 {
-                1_000
-            } else if used * 100 >= budget * 85 {
-                2_000
-            } else if used * 100 >= budget * 75 {
-                5_000
-            } else {
-                STAGING_IDLE_MAX_MS
-            }
+            local_staging_idle_ms(budget, used)
         }
         // Admission fails closed without a valid local budget, so do not
         // retain old GPU_UPLOAD staging for the normal ten-second interval.
@@ -2714,7 +2721,17 @@ mod allocation_costs {
 
 #[cfg(test)]
 mod staging_retention_tests {
-    use super::staging_idle_ms;
+    use super::{local_staging_idle_ms, staging_idle_ms};
+
+    #[test]
+    fn local_staging_retention_uses_exact_vram_pressure_thresholds() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(local_staging_idle_ms(16 * GIB, 12 * GIB - 1), 10_000);
+        assert_eq!(local_staging_idle_ms(16 * GIB, 12 * GIB), 5_000);
+        assert_eq!(local_staging_idle_ms(16 * GIB, 13 * GIB + (3 * GIB / 5)), 2_000);
+        assert_eq!(local_staging_idle_ms(16 * GIB, 14 * GIB + (2 * GIB / 5)), 1_000);
+        assert_eq!(local_staging_idle_ms(0, GIB), 1_000);
+    }
 
     #[test]
     fn discrete_gpu_upload_staging_retention_follows_local_vram_not_non_local_ram() {
@@ -2722,9 +2739,10 @@ mod staging_retention_tests {
         let memory = |local_used, non_local_used| Some([16 * GIB, local_used, 32 * GIB, non_local_used]);
         // Non-local usage can be high while the GPU_UPLOAD cache is in local
         // VRAM; local usage, not the non-local segment, controls retention.
-        // The pressure estimate includes 1 GiB reserved for buffer
-        // shadows and 3 GiB protected for render targets.
-        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(8 * GIB, 30 * GIB), false, false), 5_000);
+        // This no-host test has no outstanding card-shadow reservation;
+        // the default 3 GiB render-target runway is still included. 8 + 3
+        // GiB is below the 75% eviction threshold on a 16 GiB adapter.
+        assert_eq!(staging_idle_ms(Some(64 * GIB), memory(8 * GIB, 30 * GIB), false, false), 10_000);
         assert_eq!(staging_idle_ms(Some(64 * GIB), memory(12 * GIB, 0), false, false), 1_000);
         assert_eq!(staging_idle_ms(Some(64 * GIB), memory(14 * GIB, 0), false, false), 1_000);
         assert_eq!(staging_idle_ms(Some(64 * GIB), memory(15 * GIB, 0), true, false), 1_000);
