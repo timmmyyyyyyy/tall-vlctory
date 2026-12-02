@@ -211,6 +211,25 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Result<Vec<(usize, u32)>
     Ok(out)
 }
 
+/// Read one little-endian word from untrusted image bytes without
+/// allowing the end offset to wrap.
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(bytes.get(at..end)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod read_u16_tests {
+    use super::read_u16;
+
+    #[test]
+    fn reads_words_and_rejects_truncated_or_overflowing_offsets() {
+        assert_eq!(read_u16(&[0x34, 0x12], 0), Some(0x1234));
+        assert_eq!(read_u16(&[0x34], 0), None);
+        assert_eq!(read_u16(&[0; 2], usize::MAX), None);
+    }
+}
+
 fn write_u16(bytes: &mut [u8], at: usize, v: u16) -> Result<(), PrepareError> {
     write(bytes, at, &v.to_le_bytes())
 }
