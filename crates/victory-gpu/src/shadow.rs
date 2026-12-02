@@ -6979,7 +6979,8 @@ mod loose_invalidation_tests {
     #[test]
     fn maximum_cell_window_can_overlap_from_one_cell_below() {
         let start = WINDOW * 3;
-        assert!(loose_range_overlaps((start - WINDOW, WINDOW), start, start + 1));
+        assert!(!loose_range_overlaps((start - WINDOW, WINDOW), start, start + 1));
+        assert!(loose_range_overlaps((start - WINDOW, WINDOW + 1), start, start + 1));
         assert!(!loose_range_overlaps((start - WINDOW - 1, WINDOW), start, start + 1));
         assert!(loose_range_overlaps((start - 8 * WINDOW, 8 * WINDOW + 1), start, start + 1));
     }
