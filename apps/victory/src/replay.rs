@@ -252,6 +252,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let capture = play::find(&r.folder)?;
         check_output_path(&capture.join("shaders"))?;
     }
+    if r.diverge.is_some() || r.diverge_picture.is_some() || !r.watch.is_empty() {
+        let capture = play::find(&r.folder)?;
+        check_output_path(&capture.join("diverge"))?;
+    }
     if let Some(folder) = &r.images {
         check_output_path(folder)?;
     }
@@ -550,6 +554,7 @@ mod tests {
     fn replay_output_path_rejects_the_repository() {
         let inside = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         assert!(super::check_output_path(&inside).is_err());
+        assert!(super::check_output_path(&inside.join("diverge")).is_err());
 
         let outside = std::env::temp_dir().join(format!(
             "victory-replay-output-test-{}.png",
