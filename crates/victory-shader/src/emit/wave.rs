@@ -11,7 +11,7 @@
 //! sequence is matched; any step the simulation does not model leaves the
 //! values it writes unknown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
@@ -694,19 +694,6 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
             Sym::K(value) => Sym::K((value as i32).wrapping_abs() as u32),
             _ => Sym::Unknown,
         },
-        "s_absdiff_i32" => {
-            let difference = match (a, b) {
-                (Sym::K(x), Sym::K(y)) => {
-                    Sym::K((x.wrapping_sub(y) as i32).wrapping_abs() as u32)
-                }
-                _ => Sym::Unknown,
-            };
-            difference
-        }
-        "s_min_i32" => scalar_binary(Op::MinI, a, b),
-        "s_max_i32" => scalar_binary(Op::MaxI, a, b),
-        "s_min_u32" => scalar_binary(Op::MinU, a, b),
-        "s_max_u32" => scalar_binary(Op::MaxU, a, b),
         "s_bfe_u32" | "s_bfe_i32" => match (a, b) {
             (Sym::K(data), Sym::K(control)) => {
                 let offset = control & 31;
