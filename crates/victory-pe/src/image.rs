@@ -552,7 +552,8 @@ mod tests {
         for slot in too_many.chunks_exact_mut(8) {
             slot.copy_from_slice(&(base + 0x1000).to_le_bytes());
         }
-        assert!(parse_tls_callbacks(&too_many, 0x1000, base, 0x2000).is_err());
+        let image_size = u32::try_from(0x1000 + too_many.len()).unwrap();
+        assert!(parse_tls_callbacks(&too_many, 0x1000, base, image_size).is_err());
     }
 
     #[test]
@@ -561,7 +562,7 @@ mod tests {
         assert!(!image_range_fits(0x1ff0, 40, 0x2000));
         assert!(!image_range_fits(u32::MAX - 3, 8, u32::MAX));
         let bytes = 0u64.to_le_bytes();
-        assert!(parse_tls_callbacks(&bytes, 0x1ff8, 0x1_8000_0000, 0x2000).is_err());
+        assert!(parse_tls_callbacks(&bytes, 0x1ff9, 0x1_8000_0000, 0x2000).is_err());
     }
 
     #[test]
