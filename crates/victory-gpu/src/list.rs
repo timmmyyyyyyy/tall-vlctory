@@ -136,6 +136,16 @@ struct List {
     thin: thin::Front,
 }
 
+impl Drop for List {
+    fn drop(&mut self) {
+        // Wait records are indexed by the wrapper address. A list can be
+        // released without Reset or Submit; remove those records before the
+        // allocator reuses this address for another List.
+        forget_waits_for(self as *const Self as usize);
+    }
+}
+
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 #[cfg(windows)]
@@ -2178,6 +2188,34 @@ impl ValueWait {
 
 /// The waits lists recorded since their last reset, by list.
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
+
+/// Removes waits recorded by a list that was released without being reset
+/// or submitted. Keep this separate from the list COM release path so the
+/// final List::drop is the only place that invalidates its address key.
+fn forget_waits_for(who: usize) {
+    VALUE_WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(list, _)| list != who);
+}
+
+#[cfg(test)]
+mod released_list_wait_tests {
+    use super::{ValueWait, forget_waits_for};
+
+    #[test]
+    fn releasing_a_list_removes_its_unsubmitted_wait_records() {
+        let mut waits = vec![
+            (0x1000, ValueWait { address: 1, comparison: 2, reference: 3, wide: false }),
+            (0x2000, ValueWait { address: 4, comparison: 5, reference: 6, wide: true }),
+            (0x1000, ValueWait { address: 7, comparison: 1, reference: 9, wide: false }),
+        ];
+        waits.retain(|&(list, _)| list != 0x1000);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].0, 0x2000);
+        let _ = forget_waits_for;
+    }
+}
 
 /// The waits of the submitted `lists` that are not met yet (taken from
 /// them): what the console's GPU would stop at. The title orders work
