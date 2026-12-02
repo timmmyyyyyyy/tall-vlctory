@@ -2739,9 +2739,9 @@ mod read_buffer_retention_tests {
     #[test]
     fn small_reads_reuse_a_bounded_per_thread_buffer() {
         let mut cache = Vec::new();
-        let first = with_read_buffer(&mut cache, 4096, |bytes| bytes.as_mut_ptr());
+        let first = with_read_buffer(&mut cache, 4096, |bytes| bytes.as_mut_ptr()).unwrap();
         let capacity = cache.capacity();
-        let second = with_read_buffer(&mut cache, 2048, |bytes| bytes.as_mut_ptr());
+        let second = with_read_buffer(&mut cache, 2048, |bytes| bytes.as_mut_ptr()).unwrap();
         assert_eq!(first, second);
         assert_eq!(cache.capacity(), capacity);
         assert!(cache.capacity() <= READ_CACHE_MAX);
@@ -2756,7 +2756,7 @@ mod read_buffer_retention_tests {
             assert_eq!(bytes.len(), len);
             bytes[0] = 0x5a;
             bytes[len - 1] = 0xa5;
-        });
+        }).unwrap();
         assert_eq!(cache.capacity(), before);
         assert_eq!(cache.len(), 0);
     }
@@ -2766,9 +2766,15 @@ mod read_buffer_retention_tests {
         let mut cache = Vec::with_capacity(READ_CACHE_MAX * 2);
         with_read_buffer(&mut cache, READ_CACHE_MAX + 1, |bytes| {
             assert_eq!(bytes.len(), READ_CACHE_MAX + 1);
-        });
+        }).unwrap();
         assert!(cache.capacity() <= READ_CACHE_MAX);
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn impossible_read_scratch_size_is_rejected_without_panicking() {
+        let mut cache = Vec::new();
+        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
     }
 }
 
