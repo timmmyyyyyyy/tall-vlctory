@@ -86,9 +86,17 @@ impl Task {
     }
 }
 
+/// Identifies which queue a callback belongs to when its port is shared by
+/// a composite queue.
+#[derive(Clone, Copy)]
+struct OwnedTask {
+    owner: u64,
+    task: Task,
+}
+
 struct Port {
     mode: Mode,
-    tasks: Mutex<VecDeque<Task>>,
+    tasks: Mutex<VecDeque<OwnedTask>>,
     ready: Condvar,
 }
 
@@ -106,7 +114,7 @@ impl Port {
             std::thread::spawn(move || {
                 loop {
                     match worker.take(1000, || false) {
-                        Some(task) => task.run(false),
+                        Some(task) => task.task.run(false),
                         None if Arc::strong_count(&worker) == 1 => break,
                         None => {}
                     }
@@ -116,9 +124,9 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: Task) {
+    fn submit(&self, task: OwnedTask) {
         match self.mode {
-            Mode::Immediate => task.run(false),
+            Mode::Immediate => task.task.run(false),
             Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
                 lock(&self.tasks).push_back(task);
@@ -127,10 +135,32 @@ impl Port {
         }
     }
 
+    /// Remove only one queue's callbacks; the port may be shared by
+    /// composite queues that have independent termination lifetimes.
+    fn cancel_owner(&self, owner: u64) -> Vec<Task> {
+        match self.mode {
+            Mode::Immediate => Vec::new(),
+            Mode::ThreadPool => POOL.cancel_owner(owner),
+            Mode::Manual | Mode::Serialized => {
+                let mut tasks = lock(&self.tasks);
+                let mut canceled = Vec::new();
+                tasks.retain(|queued| {
+                    if queued.owner == owner {
+                        canceled.push(queued.task);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                canceled
+            }
+        }
+    }
+
     /// The next queued task, waiting up to `timeout_ms`, or until `ended`
     /// (checked whenever the port is woken) says no task will come.
-    fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<Task> {
-        let waiting = |t: &mut VecDeque<Task>| t.is_empty() && !ended();
+    fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<OwnedTask> {
+        let waiting = |t: &mut VecDeque<OwnedTask>| t.is_empty() && !ended();
         let tasks = lock(&self.tasks);
         let mut tasks = if timeout_ms == INFINITE {
             self.ready
@@ -152,7 +182,7 @@ impl Port {
 /// that blocks on another never starves it. Workers stay for reuse.
 struct Pool {
     /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<Task>, usize)>,
+    state: Mutex<(VecDeque<OwnedTask>, usize)>,
     ready: Condvar,
 }
 
@@ -162,7 +192,7 @@ static POOL: Pool = Pool {
 };
 
 impl Pool {
-    fn submit(&'static self, task: Task) {
+    fn submit(&'static self, task: OwnedTask) {
         let mut state = lock(&self.state);
         state.0.push_back(task);
         if state.0.len() > state.1 {
@@ -170,6 +200,20 @@ impl Pool {
         } else {
             self.ready.notify_one();
         }
+    }
+
+    fn cancel_owner(&self, owner: u64) -> Vec<Task> {
+        let mut state = lock(&self.state);
+        let mut canceled = Vec::new();
+        state.0.retain(|queued| {
+            if queued.owner == owner {
+                canceled.push(queued.task);
+                false
+            } else {
+                true
+            }
+        });
+        canceled
     }
 
     fn work(&self) {
@@ -183,7 +227,7 @@ impl Pool {
             let task = state.0.pop_front();
             drop(state);
             if let Some(task) = task {
-                task.run(false);
+                task.task.run(false);
             }
             state = lock(&self.state);
         }
@@ -193,6 +237,7 @@ impl Pool {
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
+    id: u64,
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
@@ -203,7 +248,9 @@ pub struct Queue {
 
 impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
+        static NEXT_QUEUE: AtomicU64 = AtomicU64::new(1);
         Arc::new(Queue {
+            id: NEXT_QUEUE.fetch_add(1, Ordering::Relaxed),
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
@@ -246,7 +293,10 @@ impl Queue {
     }
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
+        self.ports[port as usize].submit(OwnedTask {
+            owner: self.id,
+            task,
+        });
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -368,7 +418,7 @@ pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> b
     }
     match port.take(timeout_ms, || queue.terminated.load(Ordering::Acquire)) {
         Some(task) => {
-            task.run(false);
+            task.task.run(false);
             true
         }
         None => false,
@@ -401,7 +451,8 @@ pub fn XTaskQueueTerminate(
     };
     queue.terminated.store(true, Ordering::Release);
     for port in &queue.ports {
-        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
+        // Composite queues share port dispatch but not termination ownership.
+        let pending = port.cancel_owner(queue.id);
         // Dispatches waiting on this queue end: nothing more will come.
         // (Those of other queues on the port see theirs is open and wait
         // on.) After the lock above, so none misses both flag and wake.
@@ -1608,6 +1659,43 @@ mod tests {
         assert!(!XTaskQueueDispatch(a, WORK, INFINITE));
         XTaskQueueCloseHandle(a);
         XTaskQueueCloseHandle(b);
+    }
+
+    #[test]
+    fn terminating_a_composite_queue_preserves_other_queues_sharing_its_ports() {
+        static EVENTS: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+        extern "system" fn note(_: *mut c_void, canceled: bool) {
+            lock(&EVENTS).push(if canceled { "canceled" } else { "ran" });
+        }
+
+        let (mut owner, mut composite) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueCreate(0, 0, &mut owner), S_OK);
+        let (mut work, mut completion) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueGetPort(owner, WORK, &mut work), S_OK);
+        assert_eq!(XTaskQueueGetPort(owner, COMPLETION, &mut completion), S_OK);
+        assert_eq!(XTaskQueueCreateComposite(work, completion, &mut composite), S_OK);
+
+        let none = std::ptr::null_mut();
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(owner, WORK, 0, none, Some(note)),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(composite, WORK, 0, none, Some(note)),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueTerminate(composite, false, none, None),
+            S_OK
+        );
+        assert_eq!(*lock(&EVENTS), ["canceled"]);
+
+        assert!(XTaskQueueDispatch(owner, WORK, 0));
+        assert_eq!(*lock(&EVENTS), ["canceled", "ran"]);
+        assert!(!XTaskQueueDispatch(owner, WORK, 0));
+
+        XTaskQueueCloseHandle(composite);
+        XTaskQueueCloseHandle(owner);
     }
 
     #[test]
