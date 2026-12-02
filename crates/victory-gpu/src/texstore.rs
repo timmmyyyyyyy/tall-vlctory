@@ -432,8 +432,8 @@ fn insert_index_bounded(index: &mut Index, key: Key, entry: Entry, limit: usize)
     }
     // Repeated rows update the current value without duplicating the FIFO
     // eviction key or consuming another index slot.
-    if index.entries.contains_key(&key) {
-        index.entries.insert(key, entry);
+    if let Some(existing) = index.entries.get_mut(&key) {
+        *existing = entry;
         return;
     }
     // Reserve both data structures before evicting anything. On allocation
