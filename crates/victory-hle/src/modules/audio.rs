@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -178,16 +179,48 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
+/// A view into an APU block. Keeping the heap lock for the view's whole
+/// lifetime prevents `ApuFree` from deallocating its backing block and
+/// serializes other decoder accesses to the same allocator.
+struct HeapBytes<'a> {
+    _heap: MutexGuard<'a, Heap>,
+    data: *mut u8,
+    len: usize,
+}
+
+impl Deref for HeapBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: this guard keeps the owning allocation live and prevents
+        // another internal mutable view from being created concurrently.
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+impl DerefMut for HeapBytes<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the heap guard is held exclusively for this view.
+        unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+    }
+}
+
 /// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+/// them all. The returned guard remains alive while the caller reads or writes.
+fn heap_bytes(apu: u32, len: usize) -> Option<HeapBytes<'static>> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    let offset = usize::try_from(apu.checked_sub(start)?).ok()?;
+    let size = heap.blocks.get(&host)?.size;
+    if !offset.checked_add(len).is_some_and(|end| end <= size) {
+        return None;
+    }
+    let data = host.checked_add(offset)? as *mut u8;
+    Some(HeapBytes {
+        _heap: heap,
+        data,
+        len,
+    })
 }
 
 pub extern "system" fn ApuAlloc(
