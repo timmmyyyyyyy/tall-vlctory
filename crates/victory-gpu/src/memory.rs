@@ -909,7 +909,6 @@ fn checked_page_range(address: u64, len: u64) -> Option<(u64, u64)> {
     Some((first, end))
 }
 
-#[cfg(test)]
 fn checked_span_end(address: u64, len: u64) -> Option<u64> {
     address.checked_add(len)
 }
