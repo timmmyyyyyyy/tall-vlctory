@@ -121,6 +121,7 @@ fn read_index_file(path: &Path) -> std::io::Result<String> {
 }
 const NATIVE_HASHES_HEADER: &str = "# native_pso_hashes 1";
 const NATIVE_CODES_HEADER: &str = "# native_codes 2";
+const NATIVE_CODES_HEADER_V1: &str = "# native_codes 1";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -511,9 +512,12 @@ fn parse_code_map(
     entries: &HashMap<[u8; 16], ShaderRef>,
 ) -> Result<HashMap<[u8; 32], CodeMatch>, String> {
     let mut lines = text.lines();
-    if lines.next().is_none_or(|line| line.trim_end_matches('\r') != NATIVE_CODES_HEADER) {
-        return Err("native_codes.txt has an unknown or missing header".into());
-    }
+    let header = lines.next().map(|line| line.trim_end_matches('\r'));
+    let version_two = match header {
+        Some(NATIVE_CODES_HEADER) => true,
+        Some(NATIVE_CODES_HEADER_V1) => false,
+        _ => return Err("native_codes.txt has an unknown or missing header".into()),
+    };
     let mut map = HashMap::new();
     for (line_index, line) in lines.enumerate() {
         let line = line.trim_end_matches('\r');
@@ -523,9 +527,15 @@ fn parse_code_map(
         let mut fields = line.split('\t');
         let code_text = fields.next().unwrap_or_default();
         let digest_text = fields.next().unwrap_or_default();
-        let verify_text = fields.next().unwrap_or_default();
-        if fields.next().is_some() {
-            return Err(format!("native_codes.txt line {} must contain three fields", line_index + 2));
+        let verify_text = fields.next();
+        if (version_two && verify_text.is_none())
+            || (!version_two && verify_text.is_some())
+            || fields.next().is_some()
+        {
+            return Err(format!(
+                "native_codes.txt line {} has the wrong number of fields for its header",
+                line_index + 2
+            ));
         }
         let Some(code_hash) = parse_digest32(code_text) else {
             return Err(format!("native_codes.txt line {} has an invalid 32-byte code hash", line_index + 2));
@@ -533,9 +543,12 @@ fn parse_code_map(
         let Some(digest) = parse_digest(digest_text) else {
             return Err(format!("native_codes.txt line {} has an invalid 16-byte HASH digest", line_index + 2));
         };
-        let verify_source_code = match verify_text {
-            "0" => false,
-            "1" => true,
+        // Version 1 only contained native-code hashes from carved source
+        // containers, so retain the strict exact-code verification it had
+        // before version 2 added FSPX pipeline-library-only code identities.
+        let verify_source_code = match (version_two, verify_text) {
+            (false, None) | (true, Some("1")) => true,
+            (true, Some("0")) => false,
             _ => return Err(format!("native_codes.txt line {} has an invalid source-code verification flag", line_index + 2)),
         };
         if !entries.contains_key(&digest) {
@@ -948,16 +961,33 @@ mod tests {
         let code_hash = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
         let hashes = format!("{NATIVE_HASHES_HEADER}\n{digest}\tvs\tcontainers/a.dxbc\n");
         let entries = parse_hash_map(&hashes).unwrap();
-        let code_index = format!("{NATIVE_CODES_HEADER}\n{code_hash}\t{digest}\n");
+        let code_index = format!("{NATIVE_CODES_HEADER}\n{code_hash}\t{digest}\t1\n");
         let codes = parse_code_map(&code_index, &entries).unwrap();
-        assert_eq!(codes.get(&parse_digest32(code_hash).unwrap()), Some(&parse_digest(digest).unwrap()));
+        assert_eq!(
+            codes.get(&parse_digest32(code_hash).unwrap()),
+            Some(&CodeMatch { digest: parse_digest(digest).unwrap(), verify_source_code: true })
+        );
 
         let conflicting = format!(
-            "{NATIVE_CODES_HEADER}\n{code_hash}\t{digest}\n{code_hash}\t11223344556677889900aabbccddeeff\n"
+            "{NATIVE_CODES_HEADER}\n{code_hash}\t{digest}\t1\n{code_hash}\t11223344556677889900aabbccddeeff\t1\n"
         );
         assert!(parse_code_map(&conflicting, &entries).is_err());
-        let missing_digest = format!("{NATIVE_CODES_HEADER}\n{code_hash}\t11223344556677889900aabbccddeeff\n");
+        let missing_digest = format!("{NATIVE_CODES_HEADER}\n{code_hash}\t11223344556677889900aabbccddeeff\t0\n");
         assert!(parse_code_map(&missing_digest, &entries).is_err());
+    }
+
+    #[test]
+    fn legacy_code_map_entries_keep_exact_source_verification() {
+        let digest = "00112233445566778899aabbccddeeff";
+        let code_hash = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+        let hashes = format!("{NATIVE_HASHES_HEADER}\n{digest}\tvs\tcontainers/a.dxbc\n");
+        let entries = parse_hash_map(&hashes).unwrap();
+        let code_index = format!("{NATIVE_CODES_HEADER_V1}\n{code_hash}\t{digest}\n");
+        let codes = parse_code_map(&code_index, &entries).unwrap();
+        assert_eq!(
+            codes.get(&parse_digest32(code_hash).unwrap()),
+            Some(&CodeMatch { digest: parse_digest(digest).unwrap(), verify_source_code: true })
+        );
     }
 
     #[test]
