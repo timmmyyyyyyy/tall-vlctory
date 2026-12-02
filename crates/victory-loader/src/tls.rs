@@ -53,7 +53,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         // VirtualSize == 0 (or smaller than SizeOfRawData); using only
         // VirtualSize would call VirtualProtect with a zero length or skip
         // executable bytes that are present in the mapped image.
-        let len = section.virtual_size.max(section.file_size) as usize;
+        let len = mapped_section_len(section.virtual_size, section.file_size);
         if len == 0 {
             continue;
         }
@@ -86,6 +86,29 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     unsafe { index_at.write(0) };
     tracing::info!(index, patched, "static TLS redirected");
     Ok(patched)
+}
+
+/// Size of the section span mapped into the image. PE images may have a
+/// zero or undersized VirtualSize while raw section bytes are still mapped.
+fn mapped_section_len(virtual_size: u32, file_size: u32) -> usize {
+    virtual_size.max(file_size) as usize
+}
+
+#[cfg(test)]
+mod mapped_section_len_tests {
+    use super::mapped_section_len;
+
+    #[test]
+    fn includes_raw_bytes_when_virtual_size_is_zero_or_smaller() {
+        assert_eq!(mapped_section_len(0, 4096), 4096);
+        assert_eq!(mapped_section_len(1024, 4096), 4096);
+    }
+
+    #[test]
+    fn preserves_larger_virtual_section_span() {
+        assert_eq!(mapped_section_len(8192, 4096), 8192);
+        assert_eq!(mapped_section_len(0, 0), 0);
+    }
 }
 
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
