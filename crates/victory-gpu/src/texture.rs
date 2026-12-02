@@ -1996,10 +1996,16 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+fn checked_range_end(start: usize, len: usize) -> Option<usize> {
+    start.checked_add(len)
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
-    let end = p + len;
+    let Some(end) = checked_range_end(p, len) else {
+        return false;
+    };
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -2008,7 +2014,13 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
         if n == 0 || info.State != MEM_COMMIT {
             return false;
         }
-        p = info.BaseAddress as usize + info.RegionSize;
+        let Some(region_end) = checked_range_end(info.BaseAddress as usize, info.RegionSize) else {
+            return false;
+        };
+        if region_end <= p {
+            return false;
+        }
+        p = region_end.min(end);
     }
     true
 }
@@ -2776,6 +2788,20 @@ mod read_buffer_retention_tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod committed_range_tests {
+    use super::checked_range_end;
+
+    #[test]
+    fn committed_query_range_end_rejects_wrapping_addresses() {
+        assert_eq!(checked_range_end(0x1000, 0), Some(0x1000));
+        assert_eq!(checked_range_end(0x1000, 0x2000), Some(0x3000));
+        assert_eq!(checked_range_end(usize::MAX - 4, 4), Some(usize::MAX));
+        assert_eq!(checked_range_end(usize::MAX - 4, 5), None);
+    }
+}
 
 #[cfg(test)]
 mod prefill_retry_backoff_tests {
