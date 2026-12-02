@@ -191,6 +191,7 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_dlls = victory_hle::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -503,6 +504,7 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let resolver = victory_hle::bink::SkipMovies { inner: &resolver };
                 let binding = (|| -> Result<()> {
                     for (name, dll) in &new {
                         println!(
