@@ -155,9 +155,21 @@ impl ImageInfo {
             })
             .collect();
 
-        // Validate section raw-data boundaries before accepting
-        // the PE image.
+        // Validate both the mapped image ranges and their raw file backing
+        // before any loader code forms pointers from section RVAs.
         for section in &sections {
+            let image_span = section.virtual_size.max(section.file_size);
+            if image_span != 0
+                && section
+                    .rva
+                    .checked_add(image_span)
+                    .is_none_or(|end| end > opt.size_of_image())
+            {
+                return Err(PeError::Malformed(format!(
+                    "section '{}' extends beyond SizeOfImage",
+                    section.name
+                )));
+            }
             if section.file_size == 0 {
                 continue;
             }
@@ -665,6 +677,20 @@ mod tests {
         d.extend_from_slice(body);
         d.resize(0x400, 0);
         d
+    }
+
+    #[test]
+    fn rejects_sections_whose_virtual_ranges_escape_the_image() {
+        let mut data = synthetic_image(&vec![0u8; 0x200]);
+        let opt = 0x58;
+        data[opt + layout::OPT_DATA_DIRECTORY..opt + layout::OPT_DATA_DIRECTORY + 8]
+            .fill(0);
+        let section = opt + 240;
+        data[section + 12..section + 16].copy_from_slice(&0x1fffu32.to_le_bytes());
+        assert!(matches!(
+            ImageInfo::parse(&data),
+            Err(PeError::Malformed(_))
+        ));
     }
 
     #[test]
