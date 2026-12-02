@@ -754,6 +754,19 @@ fn painted_every() -> u64 {
     })
 }
 
+/// After the short recheck schedule, keep looking for late title writes on a
+/// slow beat (VICTORY_HEAP_RECHECK_EVERY, 300 frames; 0 disables it).
+/// Ported from ProjectLeonida/mandy (GPL-3.0).
+fn recheck_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_RECHECK_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(300)
+    })
+}
+
 /// Memory addresses found changing without a descriptor/write notification.
 /// The address, rather than the descriptor slot, survives slot reuse.
 static PAINTED_AT: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
@@ -2728,11 +2741,14 @@ impl State {
                     } else {
                         RECHECK_FRAMES.get(usize::from(looks) + 1).map(|&wait| (wait, looks + 1))
                     };
-                    match next {
-                        Some((wait, next_looks)) => {
+                    match (next, recheck_every()) {
+                        (Some((wait, next_looks)), _) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, next_looks, uploaded)
                         }
-                        None => host.texture_slot_done(index, write, None),
+                        (None, 0) => host.texture_slot_done(index, write, None),
+                        (None, every) => {
+                            host.texture_slot_recheck(index, write, frame + every, (at, len), print, looks, uploaded)
+                        }
                     }
                     continue;
                 }
