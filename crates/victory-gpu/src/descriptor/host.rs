@@ -5303,7 +5303,7 @@ fn make_twinned(
                 // null UAV is intentional: there is no backing allocation to
                 // mirror and writes to a null descriptor are discarded by
                 // definition. Do not report it as an unsupported texture UAV.
-                if address == 0 {
+                if placed_texture_is_null(view) {
                     return None;
                 }
                 // A non-null placed texture must have been converted by
@@ -5777,18 +5777,19 @@ fn placed_texture_address(desc: &[u32; 16]) -> u64 {
     u64::from(desc[10]) | u64::from(desc[11]) << 32
 }
 
+fn placed_texture_is_null(view: &View) -> bool {
+    matches!(view, View::Placed(_, resource, desc) if resource[0] != 1 && placed_texture_address(desc) == 0)
+}
+
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
     let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
-    if resource[0] == BUFFER {
+    if resource[0] == BUFFER || placed_texture_is_null(view) {
         return None;
     }
     let address = placed_texture_address(desc);
-    if address == 0 {
-        return None;
-    }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     placed_texture_view(*unordered, texture as usize, desc)
@@ -5817,12 +5818,15 @@ mod placed_texture_view_tests {
 
     #[test]
     fn zero_address_is_a_null_placed_texture_view() {
-        let mut words = [0u32; 16];
-        words[0] = 42;
-        assert_eq!(super::placed_texture_address(&words), 0);
-        words[10] = 0x1234;
-        words[11] = 1;
-        assert_eq!(super::placed_texture_address(&words), 0x1_0000_1234);
+        let mut desc = [0u32; 16];
+        desc[0] = 42;
+        let view = View::Placed(true, [3; 14], desc);
+        assert!(super::placed_texture_is_null(&view));
+        desc[10] = 0x1234;
+        desc[11] = 1;
+        let view = View::Placed(true, [3; 14], desc);
+        assert!(!super::placed_texture_is_null(&view));
+        assert_eq!(super::placed_texture_address(&desc), 0x1_0000_1234);
     }
 }
 
