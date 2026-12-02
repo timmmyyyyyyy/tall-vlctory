@@ -175,7 +175,7 @@ fn end_process() -> ! {
 /// that pool).
 fn end_other_threads(keep: &[u32]) {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -202,17 +202,28 @@ fn end_other_threads(keep: &[u32]) {
                 ..std::mem::zeroed()
             };
             let mut ids = Vec::new();
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
+            if Thread32First(snapshot, &mut entry) == 0 {
+                CloseHandle(snapshot);
+                // A process always has at least the calling thread. An
+                // enumeration failure means we cannot safely detach images.
+                end_process();
+            }
+            loop {
                 if entry.th32OwnerProcessID == process
                     && entry.th32ThreadID != me
                     && !keep.contains(&entry.th32ThreadID)
                 {
                     ids.push(entry.th32ThreadID);
                 }
-                more = Thread32Next(snapshot, &mut entry) != 0;
+                if Thread32Next(snapshot, &mut entry) == 0 {
+                    let error = GetLastError();
+                    CloseHandle(snapshot);
+                    if error != ERROR_NO_MORE_FILES {
+                        end_process();
+                    }
+                    break;
+                }
             }
-            CloseHandle(snapshot);
             ids
         };
         let new: Vec<u32> = others.into_iter().filter(|id| ended.insert(*id)).collect();
