@@ -32,6 +32,7 @@ pub const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
+pub const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
 
 const WORK: u32 = 0;
@@ -141,6 +142,17 @@ impl OwnedTask {
     }
 }
 
+impl Drop for OwnedTask {
+    fn drop(&mut self) {
+        // A callback accepted into a queue may later be discarded when an
+        // OS worker/timer cannot be created. Its activity lease must still
+        // be released, or queue termination with wait=true can hang forever.
+        if let Some(activity) = self.activity.take() {
+            activity.finish();
+        }
+    }
+}
+
 struct Port {
     mode: Mode,
     tasks: Mutex<VecDeque<OwnedTask>>,
@@ -178,10 +190,7 @@ impl Port {
     fn enqueue(&self, task: OwnedTask) -> Option<OwnedTask> {
         match self.mode {
             Mode::Immediate => Some(task),
-            Mode::ThreadPool => {
-                POOL.submit(task);
-                None
-            }
+            Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
                 lock(&self.tasks).push_back(task);
                 self.ready.notify_one();
@@ -252,14 +261,35 @@ static POOL: Pool = Pool {
 };
 
 impl Pool {
-    fn submit(&'static self, task: OwnedTask) {
+    fn submit(&'static self, task: OwnedTask) -> Option<OwnedTask> {
+        self.submit_with(task, || {
+            std::thread::Builder::new()
+                .spawn(move || self.work())
+                .map(drop)
+        })
+    }
+
+    /// Returns the submitted task for caller-thread execution if the OS
+    /// cannot create another worker. Existing idle workers are still woken
+    /// to service the tasks already waiting in the pool.
+    fn submit_with(
+        &self,
+        task: OwnedTask,
+        spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Option<OwnedTask> {
         let mut state = lock(&self.state);
         state.0.push_back(task);
         if state.0.len() > state.1 {
-            std::thread::spawn(move || self.work());
+            if let Err(error) = spawn() {
+                tracing::warn!(%error, "XTaskQueue worker creation failed; running callback on the submitting thread");
+                let fallback = state.0.pop_back();
+                self.ready.notify_all();
+                return fallback;
+            }
         } else {
             self.ready.notify_one();
         }
+        None
     }
 
     fn cancel_owner(&self, owner: u64) -> bool {
@@ -365,7 +395,7 @@ impl Queue {
 
         let id = delayed_id.expect("a delayed submission has an id");
         let queue = self.clone();
-        std::thread::spawn(move || {
+        if let Err(error) = std::thread::Builder::new().spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
             let ready = {
                 let _admission = lock(&queue.admission);
@@ -377,7 +407,21 @@ impl Queue {
             if let Some((port, immediate)) = ready {
                 queue.finish_delivery(port, immediate);
             }
-        });
+        }) {
+            // Termination may have taken ownership while thread creation
+            // failed. In that case it has already re-published this callback
+            // as canceled; otherwise reject the submission and release its
+            // activity lease rather than leaving an unreachable delayed item.
+            let rejected = {
+                let _admission = lock(&self.admission);
+                lock(&self.delayed).remove(&id)
+            };
+            if rejected.is_some() {
+                tracing::warn!(%error, id, "XTaskQueue delayed timer creation failed");
+                drop(rejected);
+                return E_OUTOFMEMORY;
+            }
+        }
         S_OK
     }
 
@@ -1396,6 +1440,53 @@ static VTABLE: Methods<31> = Methods([
     m_check_thread as *const (),       // 0xe8
     missing::<30> as *const (),        // 0xf0
 ]);
+
+#[cfg(test)]
+mod pool_spawn_tests {
+    use super::*;
+
+    extern "system" fn noop(_: *mut c_void, _: bool) {}
+
+    #[test]
+    fn a_failed_worker_spawn_returns_the_task_for_inline_execution() {
+        let pool = Pool {
+            state: Mutex::new((VecDeque::new(), 0)),
+            ready: Condvar::new(),
+        };
+        let activity = Arc::new(Activity::default());
+        activity.add();
+        let task = OwnedTask {
+            owner: 1,
+            task: Task::new(std::ptr::null_mut(), noop),
+            canceled: false,
+            activity: Some(activity.clone()),
+        };
+
+        let fallback = pool
+            .submit_with(task, || {
+                Err(std::io::Error::other("simulated thread resource exhaustion"))
+            })
+            .expect("failed worker creation returns the queued task");
+        assert!(lock(&pool.state).0.is_empty());
+        assert_eq!(*lock(&activity.count), 1);
+        fallback.run();
+        assert_eq!(*lock(&activity.count), 0);
+    }
+
+    #[test]
+    fn dropping_an_unpublished_callback_releases_queue_activity() {
+        let activity = Arc::new(Activity::default());
+        activity.add();
+        let task = OwnedTask {
+            owner: 1,
+            task: Task::new(std::ptr::null_mut(), noop),
+            canceled: false,
+            activity: Some(activity.clone()),
+        };
+        drop(task);
+        assert_eq!(*lock(&activity.count), 0);
+    }
+}
 
 #[cfg(test)]
 mod tests {
