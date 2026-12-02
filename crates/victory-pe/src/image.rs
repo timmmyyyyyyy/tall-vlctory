@@ -798,7 +798,7 @@ mod tests {
         assert!(validate_tls_template(base + 0x1000, base + 0x1080, base, 0x3000, &sections).is_ok());
         assert!(is_writable_range(0x1010, 4, &sections));
         assert!(!is_writable_range(0x2010, 4, &sections));
-        assert!(!is_writable_range(0x10ff, 4, &sections));
+        assert!(!is_writable_range(0x11ff, 4, &sections));
     }
 
     #[test]
