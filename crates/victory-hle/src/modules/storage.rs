@@ -103,8 +103,12 @@ fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
     for entry in std::fs::read_dir(dir).map_err(at_dir)? {
         let entry = entry.map_err(at_dir)?;
         let path = entry.path();
-        let metadata = entry.metadata().map_err(|error| (path.clone(), error))?;
-        let bytes = if metadata.is_dir() {
+        // Do not follow directory symlinks: a title can otherwise make the
+        // quota walk escape this storage root or recurse through a cycle.
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| (path.clone(), error))?;
+        let bytes = if metadata.file_type().is_symlink() {
+            metadata.len()
+        } else if metadata.is_dir() {
             used_bytes(&path)?
         } else {
             metadata.len()
@@ -221,6 +225,24 @@ mod tests {
         std::fs::write(dir.path().join("index"), b"abc").unwrap();
         std::fs::write(nested.join("data"), b"12345").unwrap();
         assert_eq!(used_bytes(dir.path()).unwrap(), 8);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn does_not_follow_directory_symlinks_outside_storage() {
+        use std::os::windows::fs::symlink_dir;
+
+        let storage = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("outside.dat"), [0u8; 4096]).unwrap();
+        let link = storage.path().join("external");
+        if let Err(error) = symlink_dir(outside.path(), &link) {
+            eprintln!("skipping symlink assertion; directory symlink unavailable: {error}");
+            return;
+        }
+
+        let link_size = std::fs::symlink_metadata(&link).unwrap().len();
+        assert_eq!(used_bytes(storage.path()).unwrap(), link_size);
     }
 
     #[test]
