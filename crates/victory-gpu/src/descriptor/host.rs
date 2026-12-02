@@ -3863,22 +3863,20 @@ impl HostHeap {
 
     /// New records the title copied into slots `slots` in `frame` wait for
     /// the draw that may read them through a table.
-    pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
-        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+    pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) -> Result<(), Vec<u32>> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.try_reserve(1).is_err() {
+            return Err(slots);
+        }
+        waiting.push_back((frame, slots));
+        Ok(())
     }
 
     /// The slots that have waited long enough at `frame`
     /// ([`HostHeap::copied_wait`]), each once.
-    pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
+    pub(crate) fn copied_before(&self, frame: u64) -> Option<Vec<u32>> {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
-            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
-        }
-        drop(waiting);
-        out.sort_unstable();
-        out.dedup();
-        out
+        take_copied_before(&mut waiting, frame)
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -5522,6 +5520,57 @@ pub(crate) fn pop_causes() -> [u64; 4] {
 fn quick_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
+}
+
+/// Remove the descriptor slots whose deferral grace has expired. Count and
+/// reserve the complete result before popping anything, so OOM leaves all
+/// pending slots queued for the next frame.
+fn take_copied_before(
+    waiting: &mut std::collections::VecDeque<(u64, Vec<u32>)>,
+    frame: u64,
+) -> Option<Vec<u32>> {
+    let count = waiting
+        .iter()
+        .take_while(|(written, _)| written.saturating_add(COPIED_GRACE) <= frame)
+        .try_fold(0usize, |count, (_, slots)| count.checked_add(slots.len()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
+    while waiting
+        .front()
+        .is_some_and(|(written, _)| written.saturating_add(COPIED_GRACE) <= frame)
+    {
+        let Some((_, slots)) = waiting.pop_front() else {
+            break;
+        };
+        out.extend(slots);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+#[cfg(test)]
+mod copied_before_tests {
+    use super::take_copied_before;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn collects_ready_slots_in_sorted_deduplicated_order() {
+        let mut waiting = VecDeque::from([
+            (10, vec![8, 2]),
+            (11, vec![5, 2]),
+            (20, vec![1]),
+        ]);
+        assert_eq!(take_copied_before(&mut waiting, 14), Some(vec![2, 5, 8]));
+        assert_eq!(waiting, VecDeque::from([(20, vec![1])]));
+    }
+
+    #[test]
+    fn keeps_unready_entries_queued() {
+        let mut waiting = VecDeque::from([(u64::MAX, vec![9])]);
+        assert_eq!(take_copied_before(&mut waiting, u64::MAX), Some(Vec::new()));
+        assert_eq!(waiting, VecDeque::from([(u64::MAX, vec![9])]));
+    }
 }
 
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
