@@ -1543,8 +1543,8 @@ mod tests {
 
     #[test]
     fn page_ranges_are_aligned_and_reject_unrepresentable_ends() {
-        assert_eq!(checked_page_range(0x1001, 1), Some((1, 2)));
-        assert_eq!(checked_page_range(0x1001, 0), Some((1, 1)));
+        assert_eq!(checked_page_range(PAGE + 0x1001, 1), Some((1, 2)));
+        assert_eq!(checked_page_range(PAGE + 0x1001, 0), Some((1, 1)));
         assert_eq!(checked_page_range(PAGE, PAGE), Some((1, 2)));
         assert_eq!(checked_page_range(u64::MAX - 1, 1), None);
         assert_eq!(checked_page_range(u64::MAX, 1), None);
