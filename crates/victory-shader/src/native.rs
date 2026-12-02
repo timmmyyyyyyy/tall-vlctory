@@ -184,8 +184,8 @@ impl NativeProgram {
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
-    pub fn patched_code(&self) -> Vec<u8> {
-        let mut code = self.code.clone();
+    pub fn patched_code(&self) -> Result<Vec<u8>, ShaderError> {
+        let mut code = copy_native_bytes(&self.code)?;
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -194,7 +194,7 @@ impl NativeProgram {
                 }
             }
         }
-        code
+        Ok(code)
     }
 }
 
@@ -425,11 +425,31 @@ pub struct UsedResource {
     pub slot: u8,
 }
 
+/// Reserves collection capacity before parsing bytes controlled by a
+/// shader container. This keeps allocation failure on the normal error path.
+fn reserve_vec<T>(capacity: usize, what: &'static str) -> Result<Vec<T>, ShaderError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|_| ShaderError::Allocation(what))?;
+    Ok(values)
+}
+
+/// Copies native machine code without using an infallible allocation.
+fn copy_native_bytes(bytes: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    let mut copy = reserve_vec(bytes.len(), "native shader code")?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
+}
+
 /// The native programs in a `DXIL` part's data, or in an `ACCC` part's
 /// ([`fspx_program`]); empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if part.starts_with(b"FSPX") {
-        return Ok(vec![fspx_program(part)?]);
+        let program = fspx_program(part)?;
+        let mut programs = reserve_vec(1, "FSPX native program list")?;
+        programs.push(program);
+        return Ok(programs);
     }
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());
@@ -438,7 +458,13 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if count > MAX_XDAT_ENTRIES {
         return Err(Malformed("implausible XDAT entry count"));
     }
-    let mut out = Vec::new();
+    // Each XDAT entry can describe at most the eight FSSM stages. Reserve
+    // the bounded maximum once so appending parsed programs cannot trigger
+    // infallible Vec growth while processing an untrusted shader part.
+    let capacity = count
+        .checked_mul(SLOTS.len())
+        .ok_or(Malformed("XDAT program count overflows"))?;
+    let mut out = reserve_vec(capacity, "native program list")?;
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
         let kind = u32_at(part, at)?;
@@ -484,15 +510,22 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if u32_at(part, 4)? != FSPX_VERSION {
         return Err(Malformed("unknown FSPX version"));
     }
+    if u32_at(part, 12)? as usize != part.len() {
+        return Err(Malformed("FSPX size disagrees with part"));
+    }
     let count = u32_at(part, 8)? as usize;
     if count > MAX_XDAT_ENTRIES {
         return Err(Malformed("implausible FSPX entry count"));
     }
+    let entries_end = FSPX_HEADER + count * 16;
     let entry = |kind: u32| -> Result<&[u8], ShaderError> {
         for i in 0..count {
             let at = FSPX_HEADER + 16 * i;
             if u32_at(part, at)? == kind {
                 let (offset, size) = (u32_at(part, at + 4)?, u32_at(part, at + 8)?);
+                if (offset as usize) < entries_end {
+                    return Err(Malformed("FSPX payload overlaps its entry table"));
+                }
                 return bytes(part, offset.into(), size.into())
                     .ok_or(Malformed("FSPX entry out of bounds"));
             }
@@ -518,8 +551,19 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if !remainder.is_empty() {
         return Err(Malformed("truncated FSPX metadata record"));
     }
-    let mut layout: Vec<RootParam> = Vec::new();
-    let mut used = Vec::new();
+    let mut resources = 0usize;
+    for entry in records {
+        match le32(entry, 0) {
+            0x41 => resources += 1,
+            0x42 => {}
+            0x43 => break,
+            _ => return Err(Malformed("unknown FSPX metadata record")),
+        }
+    }
+    let mut layout: Vec<RootParam> =
+        reserve_vec(resources.min(256), "FSPX root parameters")?;
+    let mut used: Vec<UsedResource> = reserve_vec(resources, "FSPX used-resource table")?;
+    let mut seen_slots = [false; 256];
     for e in records {
         match le32(e, 0) {
             0x41 => {}
@@ -551,7 +595,9 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             RootType::ImmediateSampler => 0,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
-        if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
+        let slot = usize::from(u.slot);
+        if sgprs > 0 && !seen_slots[slot] {
+            seen_slots[slot] = true;
             layout.push(RootParam {
                 root,
                 table_offset_dwords: 0,
@@ -573,7 +619,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             rsrc2: u32_at(packet, PACKET_RSRC2)?,
             threads: [threads(0)?, threads(1)?, threads(2)?],
         }),
-        code: code.to_vec(),
+        code: copy_native_bytes(code)?,
     })
 }
 
@@ -679,7 +725,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if u64_at(payload, 0)? != GRAPHICS_SLOT_COUNT {
         return Err(Malformed("unexpected FSSM slot count"));
     }
-    let mut out = Vec::new();
+    let mut out = reserve_vec(SLOTS.len(), "FSSM native program list")?;
     for (stage, at) in SLOTS {
         let start = u64_at(payload, at)?;
         if start == ABSENT {
@@ -701,24 +747,27 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             bytes(payload, u64_at(record, at)?, len)
                 .ok_or(Malformed("FSSM root table out of bounds"))
         };
-        let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?
-            .as_chunks::<{ ENTRY_SIZE as usize }>()
-            .0
-            .iter()
-            .map(|e| RootParam {
+        let layout_bytes = table(RECORD_LAYOUT, RECORD_COUNTS)?;
+        let layout_count = layout_bytes.len() / ENTRY_SIZE as usize;
+        let mut layout: Vec<RootParam> =
+            reserve_vec(layout_count, "FSSM root parameter table")?;
+        for e in layout_bytes.chunks_exact(ENTRY_SIZE as usize) {
+            layout.push(RootParam {
                 root: RootType::from_raw(le32(e, 0)),
                 table_offset_dwords: le32(e, 4),
                 sgprs: le32(e, 8),
                 base_register: le32(e, 12),
                 user_data: e[16],
                 slot: e[17],
-            })
-            .collect();
-        let used = table(RECORD_USED, RECORD_COUNTS + 4)?
-            .as_chunks::<{ ENTRY_SIZE as usize }>()
-            .0
-            .iter()
-            .map(|e| UsedResource {
+            });
+        }
+
+        let used_bytes = table(RECORD_USED, RECORD_COUNTS + 4)?;
+        let used_count = used_bytes.len() / ENTRY_SIZE as usize;
+        let mut used: Vec<UsedResource> =
+            reserve_vec(used_count, "FSSM used-resource table")?;
+        for e in used_bytes.chunks_exact(ENTRY_SIZE as usize) {
+            used.push(UsedResource {
                 kind: match e[0] {
                     0 => ResourceType::Srv,
                     1 => ResourceType::Sampler,
@@ -733,8 +782,8 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 dwords: e[16],
                 user_data: e[17],
                 slot: e[18],
-            })
-            .collect();
+            });
+        }
         // The record is in bounds, so its end is too.
         let stage_data = &payload[(start + RECORD_SIZE) as usize..];
         let io = match stage {
@@ -758,7 +807,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             layout,
             used,
             io,
-            code: code.to_vec(),
+            code: copy_native_bytes(code)?,
         });
     }
     Ok(out)
@@ -1112,7 +1161,7 @@ mod tests {
         assert_eq!((&inputs[..], *input_addr), (&[input][..], 2));
         assert_eq!(patches.len(), 1);
         assert_eq!((patches[0].mrt, patches[0].offset), (1, 1));
-        let patched = p.patched_code();
+        let patched = p.patched_code().unwrap();
         assert_eq!(patched[..4], p.code[..4]);
         assert_eq!(patched[4..12], [0x1f, 0x18, 0, 0xf8, 0, 1, 2, 3]);
         assert_eq!(patched[12..], p.code[12..]);
@@ -1145,6 +1194,26 @@ mod tests {
             part.extend_from_slice(bytes);
         }
         part
+    }
+
+    #[test]
+    fn rejects_fspx_size_mismatches_and_entries_overlapping_the_index() {
+        let mut part = fspx_with_metadata(&[0; FSPX_RECORDS]);
+        let declared = (part.len() - 1) as u32;
+        part[12..16].copy_from_slice(&declared.to_le_bytes());
+        assert!(matches!(
+            fspx_program(&part),
+            Err(ShaderError::Malformed("FSPX size disagrees with part"))
+        ));
+
+        let mut part = fspx_with_metadata(&[0; FSPX_RECORDS]);
+        let packet_entry = FSPX_HEADER;
+        part[packet_entry + 4..packet_entry + 8]
+            .copy_from_slice(&(FSPX_HEADER as u32).to_le_bytes());
+        assert!(matches!(
+            fspx_program(&part),
+            Err(ShaderError::Malformed("FSPX payload overlaps its entry table"))
+        ));
     }
 
     #[test]
@@ -1304,6 +1373,15 @@ mod tests {
         assert_eq!(output, [0; 4]);
         assert_eq!(grow_zeroed(&mut output, 2), None);
         assert_eq!(grow_zeroed(&mut output, usize::MAX), None);
+    }
+
+    #[test]
+    fn native_parser_reservations_report_allocation_failure() {
+        assert!(matches!(
+            reserve_vec::<u8>(usize::MAX, "test allocation"),
+            Err(ShaderError::Allocation("test allocation"))
+        ));
+        assert_eq!(copy_native_bytes(b"native bytes").unwrap(), b"native bytes");
     }
 
     #[test]
