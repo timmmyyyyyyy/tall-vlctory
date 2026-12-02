@@ -788,13 +788,13 @@ pub(crate) fn sync_heaps() {
         });
         phase.end();
         spent[2] += since(began);
-        if !wait.is_empty() {
-            if let Err(slots) = host.copied_wait(frame, std::mem::take(&mut wait)) {
-                static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| tracing::warn!("descriptor heap sync: deferral queue allocation failed; mirroring affected slots immediately"));
-                for index in slots {
-                    host.mirror(index, start + u64::from(index) * step, false);
-                }
+        if !wait.is_empty()
+            && let Err(slots) = host.copied_wait(frame, std::mem::take(&mut wait))
+        {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("descriptor heap sync: deferral queue allocation failed; mirroring affected slots immediately"));
+            for index in slots {
+                host.mirror(index, start + u64::from(index) * step, false);
             }
         }
     }
