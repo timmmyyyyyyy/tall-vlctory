@@ -643,6 +643,21 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
         &[bytes_of(records.as_ptr(), records.len())],
     );
 }
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu_handle: u64,
+    cpu_handle: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // The descriptor may be rewritten as soon as this call returns. Flush
+    // prior recorded chunks, then execute on the host back-list before return.
+    let Some(list) = for_external(this) else { return };
+    super::state::clear_uav_uint(list, gpu_handle, cpu_handle, resource, values, count, rects);
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const Rect) {
     if handle == 0 || color.is_null() {
         return;
@@ -832,7 +847,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 51] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -868,6 +883,7 @@ const MINE: [(usize, *const ()); 50] = [
     (50, targets as *const ()),
     (51, clear_dsv as *const ()),
     (52, clear_rtv as *const ()),
+    (53, clear_uav_uint as *const ()),
     (59, execute_indirect as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),
