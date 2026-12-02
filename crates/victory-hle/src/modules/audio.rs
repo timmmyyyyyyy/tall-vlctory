@@ -748,14 +748,28 @@ fn dump_input(index: u32, context: Context) {
         return;
     }
     let dir = std::path::PathBuf::from(dir);
-    let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
+    let mut words = [0u8; 64];
+    for word in 0..16 {
+        words[word * 4..word * 4 + 4].copy_from_slice(&context.get(word).to_le_bytes());
+    }
+    // Copy the title's stream while the allocation is pinned, then drop the
+    // heap guard before any filesystem operation. Diagnostics must not hold
+    // the process-wide APU allocator lock across slow disk I/O.
     let input = heap_bytes(
         context.get(5) & !0x7ff,
         context.field(0, 0, 12) as usize * xma::PACKET_BYTES,
-    );
+    )
+    .and_then(|bytes| {
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len()).ok()?;
+        copy.extend_from_slice(&bytes);
+        Some(copy)
+    });
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.ctx")), words);
-    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
+    if let Some(input) = input {
+        let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input);
+    }
 }
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
