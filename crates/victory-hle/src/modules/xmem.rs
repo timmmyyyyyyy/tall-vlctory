@@ -1334,8 +1334,20 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
-    // SAFETY: the title passes n page numbers, or null.
-    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // Reserve and copy before taking the page-table lock. A large title
+    // array must fail cleanly rather than aborting the process on allocation.
+    let pages = if pages.is_null() {
+        None
+    } else {
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(n).is_err() {
+            tracing::warn!(n, "XMemMapPhysicalPages could not copy its page array");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: checked_raw_array_bytes validated the title's array length.
+        copy.extend_from_slice(unsafe { std::slice::from_raw_parts(pages, n) });
+        Some(copy)
+    };
     if port_on()
         && let Some(pages) = &pages
     {
@@ -1352,7 +1364,13 @@ pub extern "system" fn XMemMapPhysicalPages(
             }
             return std::ptr::null_mut();
         }
-        Some(pages.iter().map(|page| table.pages[page].clone()).collect::<Vec<_>>())
+        let mut slices = Vec::new();
+        if slices.try_reserve_exact(pages.len()).is_err() {
+            tracing::warn!(pages = pages.len(), "XMemMapPhysicalPages could not pin its pages");
+            return std::ptr::null_mut();
+        }
+        slices.extend(pages.iter().map(|page| table.pages[page].clone()));
+        Some(slices)
     } else {
         None
     };
@@ -1430,16 +1448,13 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
         wanted.push((to, page));
     }
-    let numbers = wanted.iter().map(|&(_, page)| page).collect::<Vec<_>>();
     {
         let table = page_table();
-        if !page_numbers_known(&numbers, &table.pages, true) {
-            if let Some(&(_, page)) = wanted
-                .iter()
-                .find(|&&(_, page)| page != 0 && !table.pages.contains_key(&page))
-            {
-                tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
-            }
+        if let Some(&(_, page)) = wanted
+            .iter()
+            .find(|&&(_, page)| page != 0 && !table.pages.contains_key(&page))
+        {
+            tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
             return 0;
         }
     }
@@ -1447,8 +1462,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return scatter(&wanted).into();
     }
     for (to, page) in wanted {
-        let page = if page == 0 { std::ptr::null() } else { &page };
-        if XMemMapPhysicalPages(to as *mut c_void, 1, page).is_null() {
+        let page_ptr: *const usize = if page == 0 { std::ptr::null() } else { &page };
+        if XMemMapPhysicalPages(to as *mut c_void, 1, page_ptr).is_null() {
             return 0;
         }
     }
@@ -1495,6 +1510,13 @@ fn map_alias_checked(to: usize, from: usize, len: usize) -> bool {
     if len == 0 {
         return true;
     }
+    // Reserve outside the global mapping lock, and fail before changing any
+    // mapping if the complete source snapshot cannot be allocated.
+    let mut source_slices = Vec::new();
+    if from != 0 && source_slices.try_reserve_exact(len / PAGE).is_err() {
+        tracing::warn!(pages = len / PAGE, "could not allocate page-alias source snapshot");
+        return false;
+    }
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
@@ -1504,7 +1526,6 @@ fn map_alias_checked(to: usize, from: usize, len: usize) -> bool {
     let slices = if from == 0 {
         None
     } else {
-        let mut slices = Vec::with_capacity(len / PAGE);
         for k in (0..len).step_by(PAGE) {
             let Some(slice) = physical.slice_at(from + k) else {
                 tracing::warn!(
@@ -1513,9 +1534,9 @@ fn map_alias_checked(to: usize, from: usize, len: usize) -> bool {
                 );
                 return false;
             };
-            slices.push(slice);
+            source_slices.push(slice);
         }
-        Some(slices)
+        Some(source_slices)
     };
     // As in XMemMapPhysicalPages: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
@@ -1536,27 +1557,41 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     lift_thread();
     // Validate every range before changing any mapping: a malformed later
     // range must not leave earlier aliases applied before an overflow failure.
-    let Some(ranges) = ranges
-        .iter()
-        .copied()
-        .map(|(to, from, len)| checked_alias_range(to, from, len))
-        .collect::<Option<Vec<_>>>()
-    else {
-        tracing::warn!("page-mapping alias batch contains an overflowing range");
+    let mut checked_ranges = Vec::new();
+    if checked_ranges.try_reserve_exact(ranges.len()).is_err() {
+        tracing::warn!(ranges = ranges.len(), "could not allocate page-alias batch validation");
         return false;
-    };
+    }
+    for &(to, from, len) in ranges {
+        let Some(range) = checked_alias_range(to, from, len) else {
+            tracing::warn!("page-mapping alias batch contains an overflowing or unaligned range");
+            return false;
+        };
+        checked_ranges.push(range);
+    }
+    let ranges = checked_ranges;
     if side_by_side() <= 1 {
         return ranges
             .iter()
             .all(|&(to, from, len)| map_alias_checked(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
-    let pages: Vec<(usize, Option<usize>)> = ranges
-        .iter()
-        .flat_map(|&(to, from, len)| {
-            (0..len).step_by(PAGE).map(move |k| (to + k, (from != 0).then_some(from + k)))
-        })
-        .collect();
+    let Some(page_count) = ranges.iter().try_fold(0usize, |total, &(_, _, len)| {
+        total.checked_add(len / PAGE)
+    }) else {
+        tracing::warn!("page-alias batch page count overflows the host address space");
+        return false;
+    };
+    let mut pages: Vec<(usize, Option<usize>)> = Vec::new();
+    if pages.try_reserve_exact(page_count).is_err() {
+        tracing::warn!(pages = page_count, "could not allocate page-alias batch");
+        return false;
+    }
+    for &(to, from, len) in &ranges {
+        for offset in (0..len).step_by(PAGE) {
+            pages.push((to + offset, (from != 0).then_some(from + offset)));
+        }
+    }
     if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
         return ranges
             .iter()
@@ -1605,20 +1640,24 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
     // unintended unmap after earlier operations have already been applied.
     let slices = {
         let table = page_table();
-        let numbers = wanted.iter().map(|&(_, page)| page).collect::<Vec<_>>();
-        if !page_numbers_known(&numbers, &table.pages, true) {
-            if let Some(&(_, page)) = wanted
-                .iter()
-                .find(|&&(_, page)| page != 0 && !table.pages.contains_key(&page))
-            {
-                tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
-            }
+        if let Some(&(_, page)) = wanted
+            .iter()
+            .find(|&&(_, page)| page != 0 && !table.pages.contains_key(&page))
+        {
+            tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
             return false;
         }
-        wanted
-            .iter()
-            .map(|&(_, page)| (page != 0).then(|| table.pages[&page].clone()))
-            .collect::<Vec<_>>()
+        let mut slices = Vec::new();
+        if slices.try_reserve_exact(wanted.len()).is_err() {
+            tracing::warn!(pages = wanted.len(), "could not allocate scatter page snapshot");
+            return false;
+        }
+        slices.extend(
+            wanted
+                .iter()
+                .map(|&(_, page)| (page != 0).then(|| table.pages[&page].clone())),
+        );
+        slices
     };
     if wanted.iter().any(|&(to, _)| !to.is_multiple_of(PAGE) || to.checked_add(PAGE).is_none()) {
         return false;
