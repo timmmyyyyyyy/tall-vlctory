@@ -229,6 +229,8 @@ fn find_shader_archives(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Inflate one raw-DEFLATE RPF payload to exactly the size recorded beside it.
+/// The extra-byte probe is required because a stream that fills the output
+/// buffer exactly can need one more inflate call to consume its end marker.
 fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
     use zlib_rs::{Inflate, InflateFlush, Status};
 
@@ -240,7 +242,19 @@ fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
     output.resize(expected, 0);
     let mut inflater = Inflate::new(false, 15);
     let status = inflater
-        .decompress(input, &mut output, InflateFlush::Finish)
+        .decompress(input, &mut output, InflateFlush::NoFlush)
+        .ok()?;
+    let consumed = inflater.total_in() as usize;
+    let produced = inflater.total_out() as usize;
+    if status == Status::StreamEnd {
+        return (consumed == input.len() && produced == expected).then_some(output);
+    }
+    if produced != expected {
+        return None;
+    }
+    let mut extra = [0u8; 1];
+    let status = inflater
+        .decompress(&input[consumed..], &mut extra, InflateFlush::NoFlush)
         .ok()?;
     (status == Status::StreamEnd
         && inflater.total_in() as usize == input.len()
@@ -249,15 +263,16 @@ fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
 }
 
 fn previous_printable_run(bytes: &[u8], nul: usize) -> Option<(usize, &str)> {
+    // Match Mandy's RPF carver: the name is a 3..=200 byte printable ASCII
+    // run immediately followed by NUL. The regex can match a 200-byte suffix
+    // when a longer printable run precedes the NUL.
     let floor = nul.saturating_sub(200);
     let mut start = nul;
     while start > floor && (0x21..=0x7e).contains(&bytes[start - 1]) {
         start -= 1;
     }
     let length = nul.checked_sub(start)?;
-    if !(3..=200).contains(&length)
-        || (start > 0 && (0x21..=0x7e).contains(&bytes[start - 1]))
-    {
+    if !(3..=200).contains(&length) {
         return None;
     }
     Some((start, std::str::from_utf8(&bytes[start..nul]).ok()?))
@@ -605,10 +620,12 @@ mod tests {
     }
 
     #[test]
-    fn printable_name_must_be_the_whole_rpf_name() {
+    fn printable_name_scan_matches_the_200_byte_rpf_carver_window() {
         let mut bytes = b"prefix-too-long-".to_vec();
         bytes.extend(std::iter::repeat_n(b'A', 200));
         bytes.push(0);
-        assert!(previous_printable_run(&bytes, bytes.len() - 1).is_none());
+        let (start, name) = previous_printable_run(&bytes, bytes.len() - 1).unwrap();
+        assert_eq!(name.len(), 200);
+        assert_eq!(&bytes[start..start + 3], b"AAA");
     }
 }
