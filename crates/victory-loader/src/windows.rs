@@ -92,6 +92,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             unsafe { FreeLibrary(module) };
             return Err(error).context("redirecting executable static TLS");
         }
+        crate::cbv_align::install(loaded.base(), &prepared.original_hash);
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),

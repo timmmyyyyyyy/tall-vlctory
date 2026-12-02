@@ -55,6 +55,9 @@ pub(crate) enum Role {
     /// (`CS_SpatialFilterAlpha`, R11G11B10 volume at `(1, 24)`).
     /// Credit: KyleS98/VIctory-Neo a6e85c6 / ProjectLeonida/mandy 915f7654, GPL-3.0-or-later.
     Alpha,
+    /// Caps untraced glossy reflection history against surrounding ambient light.
+    /// Credit: EpicCrash05/victory-amd-6700xt 28f03852; upstream work credited there to ToLIManl/VIctory-Hydra.
+    Reflect,
 }
 
 /// The program's part in this, by its name in the container.
@@ -66,6 +69,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_UpdateHistory") {
+        Some(Role::Reflect)
     } else if has(b"CS_SpatialFilterAlpha") {
         Some(Role::Alpha)
     } else {
@@ -83,6 +88,17 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
 /// Where `CS_SpatialFilterAlpha` writes transparent-surface and particle light.
 pub(crate) const ALPHA: (u8, u32) = (1, 24);
+/// `CS_UpdateHistory` writes packed R9G9B9E5 reflection history here.
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+
+/// Maximum glossy reflection history as a multiple of surrounding light.
+/// Unset: 0.5; zero disables the reflection correction.
+fn reflect() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_REFLECT").ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.5))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -218,7 +234,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -228,7 +244,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
-    float jump; float fresh; float dt;
+    float jump; float fresh; float dt; float reflect_cap;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -349,7 +365,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
+#if defined(RAISE) || defined(REFLECT)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -363,6 +379,30 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#ifdef REFLECT
+// Without traced rays, glossy reflections mirror the unoccluded sky indoors.
+// Bound their luminance by a share of the surrounding light.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_reflections(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    int2 p = int2(at.xy);
+    float3 around;
+    if (constant > 0.0) {
+        around = float3(1.0, 0.98, 0.94) * constant;
+    } else {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 here = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        around = lerp(here, cells[CELLS].rgb, 0.25) * level;
+    }
+    float3 has = unpack(light[p]);
+    float cap = max(dot(around, LUMA) * reflect_cap, 1e-6);
+    float l = dot(has, LUMA);
+    if (l > cap) light[p] = pack(has * (cap / l));
+}
+#endif
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -462,6 +502,7 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -500,6 +541,7 @@ fn make(
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let reflect = pipeline("REFLECT", s!("hold_reflections"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let (cells, cells_reservation) = made(CELL_BYTES)?;
     let (points, points_reservation) = made(POINT_BYTES)?;
@@ -512,6 +554,7 @@ fn make(
         gather,
         raise,
         air,
+        reflect,
         cells,
         points,
         stats,
@@ -584,6 +627,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
         return false;
     }
+    if role == Role::Reflect && reflect() == 0.0 {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,7 +643,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -610,6 +656,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    words[15] = reflect().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -617,7 +664,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -634,6 +681,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
+            Role::Reflect => run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Air | Role::Alpha => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
@@ -667,6 +715,7 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_SpatialFilterAlpha_01234567"), Some(Role::Alpha));
+        assert_eq!(role(b"CS_UpdateHistory_12345678"), Some(Role::Reflect));
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 
