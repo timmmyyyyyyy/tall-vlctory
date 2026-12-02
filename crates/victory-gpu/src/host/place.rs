@@ -62,13 +62,32 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether a byte range overlaps `ranges`. An unrepresentable end is
+    /// treated as overlapping: callers use this to decide whether it is safe
+    /// to read or overwrite title memory while GPU work is still in flight.
+    fn touches_len(ranges: &[(usize, usize)], from: usize, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(to) = from.checked_add(len) else {
+            return true;
+        };
+        touches(ranges, from, to)
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
-        let source = touches(written, self.src, self.src + self.len);
+        let (Some(src_end), Some(dst_end)) =
+            (self.src.checked_add(self.len), self.dst.checked_add(self.len))
+        else {
+            // Never allow overflowed pointer ranges to bypass a flight wait.
+            return Waits::Yes;
+        };
+        let source = touches(written, self.src, src_end);
         if source && self.from.is_some() {
             return Waits::Yes;
         }
-        match source || touches(written, self.dst, self.dst + self.len) {
+        match source || touches(written, self.dst, dst_end) {
             true => Waits::ForReaders,
             false => Waits::No,
         }
@@ -132,18 +151,18 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
             // What reads, by kind ([`READERS`]).
             let (read, kind) = match step {
                 Step::Placed(p) => {
-                    let read = p.from.is_some() && touches(&ranges, p.src, p.src + p.len);
+                    let read = p.from.is_some() && Placed::touches_len(&ranges, p.src, p.len);
                     if !all && waits(p) {
                         join_ranges(&mut ranges, [(p.dst, p.dst + p.len)]);
                     }
                     (read, 0)
                 }
                 _ if ranges.is_empty() => (false, 0),
-                &Step::Copy(_, src, len) => (touches(&ranges, src, src + len), 1),
+                &Step::Copy(_, src, len) => (Placed::touches_len(&ranges, src, len), 1),
                 &Step::Fill(_, src, len, _) => (touches(&ranges, src, src + len), 2),
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
-                    (touches(&ranges, at, at + len), 3)
+                    (Placed::touches_len(&ranges, at, len), 3)
                 }
                 Step::Host(_, (from, to)) => (touches(&ranges, *from, *to), 4),
                 _ => (false, 0),
@@ -342,6 +361,14 @@ mod tests {
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.
+    #[test]
+    fn overflowing_ranges_are_conservatively_treated_as_overlapping() {
+        let ranges = [(usize::MAX - 8, usize::MAX)];
+        assert!(super::Placed::touches_len(&ranges, usize::MAX - 4, 16));
+        assert!(!super::Placed::touches_len(&ranges, 100, 0));
+        assert!(!super::Placed::touches_len(&ranges, 100, 4));
+    }
+
     #[test]
     #[ignore]
     fn small_buffers_cost() {
