@@ -10,6 +10,8 @@ pub enum PrepareError {
     Pe(#[from] PeError),
     #[error("cannot patch image: {0}")]
     Patch(&'static str),
+    #[error("out of memory while preparing image")]
+    OutOfMemory,
 }
 
 /// A patched copy of an image plus everything we need from the original.
@@ -43,7 +45,7 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    let mut bytes = copy_image_bytes(original)?;
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -116,6 +118,40 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     })
 }
 
+/// Reserve output bytes fallibly before copying untrusted image data.
+fn reserve_image_bytes(bytes: &mut Vec<u8>, len: usize) -> Result<(), PrepareError> {
+    bytes.try_reserve_exact(len).map_err(|_| PrepareError::OutOfMemory)
+}
+
+/// Copy the caller-supplied image only after reserving its full size.
+fn copy_image_bytes(original: &[u8]) -> Result<Vec<u8>, PrepareError> {
+    let mut bytes = Vec::new();
+    reserve_image_bytes(&mut bytes, original.len())?;
+    bytes.extend_from_slice(original);
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod image_copy_tests {
+    use super::{PrepareError, copy_image_bytes, reserve_image_bytes};
+
+    #[test]
+    fn copied_image_bytes_are_identical() {
+        let original = b"MZ\0\0image bytes";
+        assert_eq!(copy_image_bytes(original).unwrap(), original);
+    }
+
+    #[test]
+    fn impossible_image_copy_reservation_returns_out_of_memory() {
+        let mut bytes = Vec::<u8>::new();
+        assert!(matches!(
+            reserve_image_bytes(&mut bytes, usize::MAX),
+            Err(PrepareError::OutOfMemory)
+        ));
+        assert!(bytes.is_empty());
+    }
+}
+
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 
@@ -174,7 +210,7 @@ fn parse_dir64_relocations(
     if range.start > range.end || range.end > bytes.len() {
         return Err(PrepareError::Patch("base relocation range is outside the file"));
     }
-    if range.start % 4 != 0 || (range.end - range.start) % 4 != 0 {
+    if !range.start.is_multiple_of(4) || !(range.end - range.start).is_multiple_of(4) {
         return Err(PrepareError::Patch("base relocation table is not DWORD-aligned"));
     }
     let mut out = Vec::new();
@@ -230,7 +266,7 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Result<Vec<(usize, u32)>
     if size == 0 {
         return Ok(Vec::new());
     }
-    if rva % 4 != 0 {
+    if !rva.is_multiple_of(4) {
         return Err(PrepareError::Patch("base relocation directory RVA is not DWORD-aligned"));
     }
     let range = file_backed_range(info, bytes.len(), rva, size)

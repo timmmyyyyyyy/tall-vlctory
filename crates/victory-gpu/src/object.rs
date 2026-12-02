@@ -151,7 +151,8 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 /// discard all of an object's entries without scanning unrelated objects.
 type PrivateData = std::collections::HashMap<usize, std::collections::HashMap<Iid, Vec<u8>>>;
 
-static PRIVATE: Mutex<PrivateData> = Mutex::new(std::collections::HashMap::new());
+static PRIVATE: std::sync::LazyLock<Mutex<PrivateData>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 fn private_data() -> std::sync::MutexGuard<'static, PrivateData> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
