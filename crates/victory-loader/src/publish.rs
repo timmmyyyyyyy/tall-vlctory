@@ -67,7 +67,16 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// not supported by std::fs::rename; accept that race only when the winner
 /// installed the exact bytes we intended to publish.
 fn publish_staged(staging: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    match std::fs::rename(staging, path) {
+    publish_staged_with(staging, path, bytes, std::fs::rename)
+}
+
+fn publish_staged_with(
+    staging: &Path,
+    path: &Path,
+    bytes: &[u8],
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match rename(staging, path) {
         Ok(()) => Ok(()),
         Err(_error) if contents_match(path, bytes) => {
             let _ = std::fs::remove_file(staging);
@@ -128,7 +137,13 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         std::fs::write(&staging, bytes).unwrap();
 
-        publish_staged(&staging, &path, bytes).unwrap();
+        publish_staged_with(&staging, &path, bytes, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "another publisher installed the destination first",
+            ))
+        })
+        .unwrap();
 
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert!(!staging.exists());
@@ -142,8 +157,14 @@ mod tests {
         std::fs::write(&path, b"winner's different bytes").unwrap();
         std::fs::write(&staging, b"our bytes").unwrap();
 
-        assert!(publish_staged(&staging, &path, b"our bytes").is_err());
+        let error = publish_staged_with(&staging, &path, b"our bytes", |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "another publisher installed different bytes",
+            ))
+        });
 
+        assert!(error.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"winner's different bytes");
         assert!(!staging.exists());
     }
