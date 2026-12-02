@@ -686,6 +686,15 @@ impl<'a> Tracer<'a> {
     }
 
     fn sum(&self, t: Term) -> Sum {
+        self.sum_inner(t, false)
+    }
+
+    fn sum_address(&self, t: Term) -> Sum {
+        self.sum_inner(t, true)
+    }
+
+    fn sum_inner(&self, t: Term, resolve_live: bool) -> Sum {
+        let t = if resolve_live { self.live(t) } else { t };
         let v = match t {
             Term::Const(c) => {
                 return Sum {
@@ -718,11 +727,6 @@ impl<'a> Tracer<'a> {
                 dynamic: None,
             };
         }
-        // Paths that each add an index to a table in the code and meet before one
-        // load: the join itself is the computed term. Lowering gives every
-        // `s_getpc_b64` its own offset in the code as its value, so the join is the
-        // byte in the code whichever table a path took ([`Self::address`] adds no
-        // base to it).
         if let Some(pc) = self.code_join(v) {
             return Sum {
                 base: Some(pc),
@@ -730,16 +734,8 @@ impl<'a> Tracer<'a> {
                 dynamic: Some(v),
             };
         }
-        // An address computed in VGPRs and taken from the first lane (a
-        // table in the code indexed by a value held per lane, or a table
-        // offset held per lane, the console's waterfall): the sum of what
-        // the lanes hold. Loads at one offset in different loops (each with
-        // its own `v_readfirstlane_b32`) then have one address, which is
-        // what tells lowering that they read one descriptor. With
-        // `read_first_lane` a first-lane read of an index alone stays the
-        // computed term ([`Self::first_lane_offset`]).
         if let Some(lane) = self.first_lane(v) {
-            let per_lane = self.sum(self.vorigin(lane));
+            let per_lane = self.sum_inner(self.vorigin(lane), resolve_live);
             return if per_lane.base.is_some() || !self.read_first_lane.get() {
                 per_lane
             } else {
@@ -753,7 +749,10 @@ impl<'a> Tracer<'a> {
         else {
             return dynamic;
         };
-        let (x, y) = (self.sum(a), self.sum(b));
+        let (x, y) = (
+            self.sum_inner(a, resolve_live),
+            self.sum_inner(b, resolve_live),
+        );
         if x.base.is_some() && y.base.is_some() || x.dynamic.is_some() && y.dynamic.is_some() {
             return dynamic;
         }
@@ -989,13 +988,12 @@ impl<'a> Tracer<'a> {
         // it, where that is a constant or what a register held on entry
         // (the code clears a table address's high half inside a branch
         // and uses the address after the join).
-        let lo = self.live(lo);
         let hi = match self.live(hi) {
             t @ Term::Const(_) => t,
             Term::Value(v) if self.inputs[v.0 as usize].is_some() => Term::Value(v),
             _ => hi,
         };
-        let s = self.sum(lo);
+        let s = self.sum_address(lo);
         let (dynamic, dynamic2) = match (s.dynamic, extra.dynamic) {
             (Some(first), Some(second)) => (Some(first), Some(second)),
             (Some(first), None) | (None, Some(first)) => (Some(first), None),
@@ -3175,7 +3173,10 @@ pub(crate) mod tests {
                 0xBF80_0000,
                 0x8002_FF00,
                 0x0000_0080,
-                0xF400_0203,
+                0x8004_FF02,
+                0x0000_0010,
+                0xBE85_0380,
+                0xF400_0403,
                 0xFA00_0000,
                 S_ENDPGM,
             ],
@@ -3185,7 +3186,7 @@ pub(crate) mod tests {
         assert_eq!(r.scalar.len(), 1);
         let address = r.scalar[0].1;
         assert_eq!(address.param, 0, "{address:?}");
-        assert!(matches!(address.offset, 0x40 | 0x80), "{address:?}");
+        assert!(matches!(address.offset, 0x50 | 0x90), "{address:?}");
     }
 
     #[test]
