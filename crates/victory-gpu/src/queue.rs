@@ -1405,7 +1405,7 @@ extern "system" fn copy_page_mappings(
 
 #[cfg(test)]
 mod page_batch_range_tests {
-    use super::{PAGE, PageRange, checked_page_batch_range};
+    use super::{E_OUTOFMEMORY, PAGE, PageRange, checked_page_batch_range, page_batch_map_entries, reserve_page_gathers};
 
     #[test]
     fn page_batch_gather_reservation_reports_out_of_memory() {
