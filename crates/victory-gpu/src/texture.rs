@@ -499,7 +499,11 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn with_read_buffer<R>(cache: &mut Vec<u8>, size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+fn with_read_buffer<R>(
+    cache: &mut Vec<u8>,
+    size: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> Option<R> {
     if size > READ_CACHE_MAX {
         // Also release a previously oversized cache, should a caller have
         // grown it before this bounded policy was in effect.
@@ -508,24 +512,45 @@ fn with_read_buffer<R>(cache: &mut Vec<u8>, size: usize, f: impl FnOnce(&mut [u8
         } else {
             cache.clear();
         }
-        let mut temporary = vec![0; size];
-        return f(&mut temporary);
+        // Large texture reads are temporary, but their size is title-driven.
+        // A failed reservation is a skipped read, not a process-aborting OOM.
+        let mut temporary = Vec::new();
+        temporary.try_reserve_exact(size).ok()?;
+        temporary.resize(size, 0);
+        return Some(f(&mut temporary));
     }
     if cache.capacity() > READ_CACHE_MAX {
         *cache = Vec::new();
     }
     if cache.len() < size {
+        cache.try_reserve_exact(size - cache.len()).ok()?;
         cache.resize(size, 0);
     }
-    f(&mut cache[..size])
+    Some(f(&mut cache[..size]))
 }
 
 /// Calls `f` with a reusable, bounded buffer for ordinary texture reads.
 /// Reads larger than `READ_CACHE_MAX` are temporary and released on return.
-fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+/// Returns `None` when the requested scratch buffer cannot be allocated.
+fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         with_read_buffer(&mut read, size, f)
+    })
+}
+
+fn through_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COPY").is_some_and(|v| v == "1"))
+}
+
+/// Calls `f` with the `size` bytes of title memory at `memory`, read
+/// through the kernel into this thread's read buffer; pages that are not
+/// there read as zeros. The bytes are the same as a read in place would see.
+fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    with_read(size, |read| {
+        crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+        f(read)
     })
 }
 
@@ -1463,10 +1488,13 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            with_read(size, |read| {
+            if with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 self.detile(read);
-            });
+            }).is_none() {
+                last.asked = 0;
+                return 0;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;
@@ -1546,7 +1574,7 @@ impl Staging {
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-            let changed = with_read(size, |read| {
+            let Some(changed) = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
                 if last.hash == Some(hash) {
@@ -1558,7 +1586,10 @@ impl Staging {
                 }
                 self.detile(read);
                 true
-            });
+            }) else {
+                last.asked = 0;
+                return 0;
+            };
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1569,7 +1600,7 @@ impl Staging {
             return size;
         }
         if through_copy() {
-            return with_title(self.memory, size, |tiled| {
+            let Some(read) = with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1583,7 +1614,11 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
-            });
+            }) else {
+                last.asked = 0;
+                return 0;
+            };
+            return read;
         }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
@@ -1624,7 +1659,7 @@ impl Staging {
             }
             true
         });
-        if read {
+        if read == Some(true) {
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {
@@ -1648,7 +1683,7 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let mut there = 0;
-        let got = with_read(size, |read| {
+        let Some(got) = with_read(size, |read| {
             let mut got = 0;
             for _ in 0..4 {
                 got = crate::host::read_there(self.memory, read) as u64;
@@ -1663,7 +1698,13 @@ impl Staging {
                 self.detile(read);
             }
             got
-        });
+        }) else {
+            last.asked = 0;
+            last.partial = Some(crate::frame::current());
+            UNLOCKED[2].fetch_add(1, Relaxed);
+            UNLOCKED[3].fetch_add(1, Relaxed);
+            return 0;
+        };
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
@@ -1857,7 +1898,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
             return false;
         }
         digest(read) == held
-    })
+    }).unwrap_or(false)
 }
 
 /// Where the levels from `first` on of a title texture are: address and
@@ -2215,6 +2256,28 @@ mod texture_footprint_allocation_tests {
 }
 
 #[cfg(test)]
+mod read_buffer_tests {
+    use super::with_read_buffer;
+
+    #[test]
+    fn oversized_read_buffer_returns_none_when_reservation_fails() {
+        let mut cache = Vec::new();
+        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
+    }
+
+    #[test]
+    fn ordinary_read_buffer_is_reused_and_zero_initialized() {
+        let mut cache = Vec::new();
+        let first = with_read_buffer(&mut cache, 32, |bytes| bytes.iter().all(|&byte| byte == 0));
+        assert_eq!(first, Some(true));
+        let capacity = cache.capacity();
+        let second = with_read_buffer(&mut cache, 16, |bytes| bytes.len());
+        assert_eq!(second, Some(16));
+        assert_eq!(cache.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
 
@@ -2232,7 +2295,7 @@ mod title_memory_tests {
         unsafe {
             // The read buffer holds something else first.
             let other = vec![0x77u8; SIZE];
-            with_title(other.as_ptr(), SIZE, |bytes| assert!(bytes.iter().all(|&b| b == 0x77)));
+            with_title(other.as_ptr(), SIZE, |bytes| assert!(bytes.iter().all(|&b| b == 0x77))).unwrap();
             let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
             assert!(!base.is_null());
             assert_eq!(VirtualAlloc(base.cast(), HEAD, MEM_COMMIT, PAGE_READWRITE), base.cast());
@@ -2240,7 +2303,7 @@ mod title_memory_tests {
             with_title(base, SIZE, |bytes| {
                 assert!(bytes[..HEAD].iter().all(|&b| b == 0x5a), "what is mapped");
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0), "what is not: zeros");
-            });
+            }).unwrap();
             // The title takes a page in the middle away: zeros from then
             // on, the rest as before.
             assert_ne!(VirtualFree(base.add(0x4_0000).cast(), 0x1_0000, MEM_DECOMMIT), 0);
@@ -2249,7 +2312,7 @@ mod title_memory_tests {
                 assert!(bytes[0x4_0000..0x5_0000].iter().all(|&b| b == 0));
                 assert!(bytes[0x5_0000..HEAD].iter().all(|&b| b == 0x5a));
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0));
-            });
+            }).unwrap();
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
@@ -2294,7 +2357,7 @@ mod title_memory_tests {
                 let memory = base.add(within);
                 let in_place = std::slice::from_raw_parts(memory, size);
                 // The bytes: the same in place and through the copy.
-                with_title(memory, size, |copied| assert_eq!(copied, in_place));
+                with_title(memory, size, |copied| assert_eq!(copied, in_place)).unwrap();
                 // What the detiling writes: the same, and inside the bytes
                 // the host's staging buffer for this texture has.
                 let staged = (height as usize - 1) * pitch + row;
@@ -2308,7 +2371,7 @@ mod title_memory_tests {
                     linear
                 };
                 let direct = detile(in_place);
-                let through = with_title(memory, size, |copied| detile(copied));
+                let through = with_title(memory, size, |copied| detile(copied)).unwrap();
                 assert_eq!(direct, through);
                 for y in 0..height as usize {
                     assert!(direct[y * pitch..][..row].iter().any(|&b| b != 0xee), "row {y} written");
