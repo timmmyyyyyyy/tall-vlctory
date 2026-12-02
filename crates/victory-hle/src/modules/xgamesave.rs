@@ -254,6 +254,11 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         let path = entry.path();
+        let number = version_number(&file);
+        if let Some(number) = number {
+            // Even an invalid entry reserves its canonical version number.
+            highest = highest.max(number);
+        }
         // file_type() does not follow symbolic links, but Windows junctions
         // and other reparse points can still report directory attributes.
         // Inspect the entry itself before deleting or traversing it.
@@ -265,11 +270,10 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             if metadata.is_dir() {
                 std::fs::remove_dir_all(path)?;
             }
-        } else if let Some(n) = version_number(&file) {
-            highest = highest.max(n);
-            if metadata.is_dir() {
-                committed.push(n);
-            }
+        } else if let Some(n) = number
+            && metadata.is_dir()
+        {
+            committed.push(n);
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
@@ -1799,7 +1803,7 @@ mod tests {
             panic!("could not create linked version fixture: {error}");
         }
         assert!(
-            current(&real_container).is_err(),
+            current(&real_container).unwrap().is_none(),
             "a version junction must not cause an external manifest to be loaded"
         );
     }
