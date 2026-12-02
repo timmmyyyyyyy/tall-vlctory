@@ -746,7 +746,13 @@ fn remaining(root: &Path) -> std::io::Result<u64> {
 /// new version is written before the old one goes, so nothing it replaces
 /// counts there).
 fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT> {
-    if written > QUOTA.saturating_sub(used).saturating_add(replaced) {
+    // Replaced bytes must belong to the existing quota-accounted data. A
+    // corrupt or overflowing size must never expand the available quota.
+    if used > QUOTA || replaced > used {
+        return Some(QUOTA_EXCEEDED);
+    }
+    let available = QUOTA - used + replaced;
+    if written > available {
         Some(QUOTA_EXCEEDED)
     } else if written > free {
         Some(OUT_OF_LOCAL_STORAGE)
