@@ -4454,9 +4454,12 @@ fn buffer_srv(
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let Some((start, view_len)) =
+        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)
+    else {
+        return None;
+    };
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let view_len = u64::from(own.NumElements) * unit;
     let Some(home) = view_home(shadow.clone(), start, view_len, kind) else {
         // Exact-range shadows are bounded and may be refused temporarily by
         // their live-byte or local-VRAM budgets. Do not memoize an eligible miss.
@@ -4497,7 +4500,7 @@ fn buffer_srv(
             );
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -4584,9 +4587,12 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let Some((start, view_len)) =
+        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)
+    else {
+        return None;
+    };
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let view_len = u64::from(own.NumElements) * unit;
     let Some(home) = view_home(shadow.clone(), start, view_len, kind) else {
         // Exact-range shadows are bounded and may be refused temporarily by
         // their live-byte or local-VRAM budgets. Do not memoize an eligible miss.
@@ -4631,7 +4637,7 @@ fn buffer_uav(
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
     buffer.CounterOffsetInBytes = 0;
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
