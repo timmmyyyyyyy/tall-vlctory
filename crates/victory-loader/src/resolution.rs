@@ -322,11 +322,19 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    // The title's pool check is a build-time assumption, not a runtime
+    // capacity check: it executes INT3 whenever more than 2 MiB remains.
+    // The Series S pool is larger and common output modes leave substantial
+    // space unused, so an unmodified launch can terminate before the first
+    // frame. Bypass only this exact, byte-verified assertion on every launch;
+    // this does not resize the pool or change its allocation.
+    asked.push((
+        &POOL_CHECK,
+        pool_check_code(),
+        "fixed-size back-buffer pool assertion".to_owned(),
+    ));
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
-        }
     }
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
