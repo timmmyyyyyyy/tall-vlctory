@@ -1091,6 +1091,31 @@ mod tests {
     }
 
     #[test]
+    fn fspx_pipeline_library_reassembles_independent_64k_zlib_blocks() {
+        use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
+
+        let digest = [0x6bu8; 16];
+        let (mut library, _) = pipeline_library_fixture(&[digest]);
+        let padded_code_bytes = 40 + PIPELINE_BLOCK_BYTES;
+        put_u32(&mut library, 0x64, padded_code_bytes as u32);
+        library.extend(std::iter::repeat_n(0xa5, PIPELINE_BLOCK_BYTES));
+
+        let mut archive = Vec::new();
+        for block in library.chunks(PIPELINE_BLOCK_BYTES) {
+            let mut buffer = vec![0u8; compress_bound(block.len())];
+            let (compressed, status) =
+                compress_slice(&mut buffer, block, DeflateConfig::new(6));
+            assert_eq!(status, ReturnCode::Ok);
+            archive.extend_from_slice(compressed);
+        }
+
+        let carved = find_pipeline_library(&archive).expect("two-block zlib pipeline library");
+        assert_eq!(carved, library);
+        let index = parse_pipeline_library(&carved).expect("valid multi-block FSPX library");
+        assert_eq!(index.programs, 1);
+    }
+
+    #[test]
     fn appended_fspx_library_rejects_conflicting_stage_hashes_as_ambiguous() {
         let first = [0x11u8; 16];
         let second = [0x22u8; 16];
