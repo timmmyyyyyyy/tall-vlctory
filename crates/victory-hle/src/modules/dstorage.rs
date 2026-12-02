@@ -122,7 +122,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -168,6 +168,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -211,6 +214,9 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -2176,6 +2182,40 @@ mod tests {
         assert!(
             FileRef::for_request(&memory_request).is_none(),
             "memory-backed sources are not file COM objects"
+        );
+    }
+
+    #[test]
+    fn factories_reject_null_outputs_before_opening_or_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bin");
+        let wide: Vec<u16> = missing.as_os_str().encode_wide().chain([0]).collect();
+        assert_eq!(
+            open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                1,
+                c"test".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 16,
+            priority: 0,
+            name: c"test".as_ptr(),
+            unknown: 0,
+        };
+        assert_eq!(
+            create_queue(std::ptr::null(), &desc, std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
         );
     }
 
