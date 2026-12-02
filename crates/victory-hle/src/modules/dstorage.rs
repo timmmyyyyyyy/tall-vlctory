@@ -122,7 +122,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -168,6 +168,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -211,6 +214,9 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -245,11 +251,28 @@ extern "system" fn create_queue(
 /// `VICTORY_DSTORAGE_STAGING_MB=<n>`: at least that much (codec-d/cool_fox
 /// 641835a4, which makes it 256 MiB by default, so multi-MB RPF chunks do
 /// not starve the other cores); unset: what the title asks for.
+/// Parse the optional MiB staging floor without allowing the byte
+/// conversion to wrap and silently lower the configured limit.
+fn staging_floor_bytes(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
+}
+
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-    }) << 20;
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| {
+        let setting = std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok();
+        match staging_floor_bytes(setting.as_deref()) {
+            Some(bytes) => bytes,
+            None => {
+                if setting.is_some() {
+                    tracing::warn!(
+                        "ignoring invalid or overflowing VICTORY_DSTORAGE_STAGING_MB"
+                    );
+                }
+                0
+            }
+        }
+    });
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
@@ -609,6 +632,8 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    /// Dropped before the scheduler marks this request complete.
+    file: Option<FileRef>,
 }
 
 // SAFETY: as for `Lane`.
@@ -681,7 +706,7 @@ fn walls_trace() -> u8 {
 
 /// A file name for the optional walls trace. Only the read path supplies one;
 /// requests that never reached a file read are labelled unknown.
-fn walls_file_name(request: &Request, source_name: Option<&str>) -> &str {
+fn walls_file_name<'a>(request: &Request, source_name: Option<&'a str>) -> &'a str {
     if request.options & MEMORY_SOURCE != 0 {
         "memory"
     } else {
@@ -800,7 +825,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -816,6 +841,10 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Release the request's file reference before publishing completion:
+        // Close/queue shutdown must not observe a finished request whose file
+        // object is still being held by its worker.
+        drop(job.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -871,14 +900,16 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let (seq, request, note, staging) = {
+            let (seq, read) = lane.reads.front()?;
+            (*seq, read.request, read.note, staging_bytes(&read.request))
+        };
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (_, read) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -892,6 +923,7 @@ impl Lanes {
             request,
             note,
             staging,
+            file: read.file,
         })
     }
 
@@ -1082,10 +1114,37 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    /// Holds a file object from enqueue until its request is canceled or done.
+    file: Option<FileRef>,
+}
+
+/// A DirectStorage request's internal COM reference to its source file.
+/// Stored as an integer because requests cross worker threads alongside
+/// title pointers, whose thread-safety is upheld by the request contract.
+struct FileRef(usize);
+
+impl FileRef {
+    fn for_request(request: &Request) -> Option<Self> {
+        const SUPPORTED: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
+        if request.source.is_null()
+            || request.options & MEMORY_SOURCE != 0
+            || request.options & !SUPPORTED != 0
+        {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>();
+        add_ref_instance(file);
+        Some(FileRef(file as usize))
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        release(self.0 as *mut Instance<File>);
+    }
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1313,7 +1372,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    // A file can be released by the title as soon as this enqueue returns.
+    // Retain it before the request enters any queue so both queued and
+    // running work keep the COM object (and its file handle) alive.
+    let file = FileRef::for_request(&request);
+    queue(this, Command::Read(Read { request, note, file }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1467,7 +1530,10 @@ fn execute(request: &Request, source_name: &mut Option<String>) -> Result<(), HR
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            .map_err(|e| {
+                let hr = if e.is_out_of_memory() { E_OUTOFMEMORY } else { INVALID_DATA };
+                fail(hr, &e.to_string())
+            }),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1568,7 +1634,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request, source_name: &mut Option<String>) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(
+    request: &'a Request,
+    source_name: &mut Option<String>,
+) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -1901,6 +1970,21 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+mod staging_floor_tests {
+    use super::staging_floor_bytes;
+
+    #[test]
+    fn staging_floor_mib_conversion_is_checked() {
+        assert_eq!(staging_floor_bytes(Some("256")), Some(256 << 20));
+        assert_eq!(staging_floor_bytes(Some("0")), Some(0));
+        assert_eq!(staging_floor_bytes(None), None);
+        assert_eq!(staging_floor_bytes(Some("not-a-number")), None);
+        // 2^44 MiB is one MiB beyond the largest representable byte count.
+        assert_eq!(staging_floor_bytes(Some("17592186044416")), None);
+    }
+}
+
+#[cfg(test)]
 mod staging_buffer_tests {
     use super::{staging_buffer, E_OUTOFMEMORY};
 
@@ -2074,6 +2158,68 @@ mod tests {
 
     fn pattern(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    #[test]
+    fn queued_file_request_retains_its_source_object_until_released() {
+        let (_dir, source) = file_with(&pattern(16));
+        let instance = source.cast::<Instance<File>>();
+        let req = request(0, std::ptr::null_mut(), 16, source, 0, 16);
+
+        let file = FileRef::for_request(&req).expect("file-backed request");
+        // The title owns one reference and this pending request owns another.
+        assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 2);
+        assert_eq!(release(instance), 1, "the title may release its reference");
+        assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 1);
+        drop(file); // the last request reference closes and frees the object
+
+        let memory_source = pattern(16);
+        let memory_request = request(
+            MEMORY_SOURCE,
+            std::ptr::null_mut(),
+            16,
+            memory_source.as_ptr().cast(),
+            0,
+            memory_source.len(),
+        );
+        assert!(
+            FileRef::for_request(&memory_request).is_none(),
+            "memory-backed sources are not file COM objects"
+        );
+    }
+
+    #[test]
+    fn factories_reject_null_outputs_before_opening_or_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bin");
+        let wide: Vec<u16> = missing.as_os_str().encode_wide().chain([0]).collect();
+        assert_eq!(
+            open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                1,
+                c"test".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 16,
+            priority: 0,
+            name: c"test".as_ptr(),
+            unknown: 0,
+        };
+        assert_eq!(
+            create_queue(std::ptr::null(), &desc, std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
     }
 
     #[test]
@@ -2303,7 +2449,8 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        let mut source_name = None;
+        assert_eq!(execute(&r, &mut source_name), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2413,7 +2560,11 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            note,
+            file: None,
+        }));
     }
 
     #[test]
