@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_OUTOFMEMORY, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
@@ -306,6 +306,9 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // These lists ran synchronously, so their descriptor-table slots are
+        // no longer referenced by an in-flight submission.
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -1228,6 +1231,8 @@ pub(crate) struct PageBatch {
 
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
+/// Generic failure returned when a validated page mapping cannot be applied.
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 /// Validate one page-batch range and compute its exclusive destination end
 /// and (when used) source address. The title supplies all three addresses
@@ -1253,6 +1258,26 @@ fn checked_page_batch_range(
             Some((next, Some(source)))
         }
         2 | 3 => Some((next, None)),
+        _ => None,
+    }
+}
+
+/// Reserve all batched mapper entries before any page alias is changed.
+fn reserve_page_gathers(gathered: &mut Vec<(u64, u64, u64)>, additional: usize) -> HRESULT {
+    if gathered.try_reserve(additional).is_err() {
+        E_OUTOFMEMORY
+    } else {
+        S_OK
+    }
+}
+
+/// Upper bound on the number of entries the many-range mapper will receive
+/// for one validated range. Kind 1 expands to one entry per page.
+fn page_batch_map_entries(range: &PageRange) -> Option<usize> {
+    match range.kind {
+        0 | 2 => Some(1),
+        1 => usize::try_from(range.count).ok(),
+        3 => Some(0),
         _ => None,
     }
 }
@@ -1283,11 +1308,23 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
 
+    let many = crate::resource::many_page_mapper();
+    let mut gathered_count = 0usize;
+
     // Validate every range before applying any of them. A malformed later
     // range must not leave earlier aliases changed, and no wrapped address
-    // may be passed to the page mapper.
+    // may be passed to the page mapper. Count mapper entries in the same pass
+    // so the later gather can reserve once before the first mapping is applied.
     for batch in batches.into_iter().flatten() {
         if batch.ranges.is_null() {
+            if batch.count != 0 {
+                tracing::warn!(
+                    destination = format_args!("{:#x}", batch.destination),
+                    ranges = batch.count,
+                    "a page-mapping batch has a null range array"
+                );
+                return E_INVALIDARG;
+            }
             continue;
         }
         // SAFETY: each batch holds `count` ranges.
@@ -1304,13 +1341,27 @@ extern "system" fn copy_page_mappings(
                 );
                 return E_INVALIDARG;
             };
+            if many.is_some() {
+                let Some(entries) = page_batch_map_entries(range) else {
+                    return E_INVALIDARG;
+                };
+                let Some(total) = gathered_count.checked_add(entries) else {
+                    return E_OUTOFMEMORY;
+                };
+                gathered_count = total;
+            }
             at = next;
         }
     }
 
     let mut ok = true;
-    let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
+    if many.is_some() {
+        let result = reserve_page_gathers(&mut gathered, gathered_count);
+        if result != S_OK {
+            return result;
+        }
+    }
     let mut map = |to: u64, from: u64, len: u64| match many {
         Some(_) => {
             gathered.push((to, from, len));
@@ -1319,10 +1370,10 @@ extern "system" fn copy_page_mappings(
         None => map_page(to, from, len),
     };
     for batch in batches.into_iter().flatten() {
-        if batch.ranges.is_null() {
+        if batch.ranges.is_null() || batch.count == 0 {
             continue;
         }
-        // SAFETY: each batch holds `count` ranges.
+        // SAFETY: the non-null range pointer was validated above.
         let ranges = unsafe { std::slice::from_raw_parts(batch.ranges, batch.count as usize) };
         let mut at = batch.destination;
         for range in ranges {
@@ -1347,6 +1398,7 @@ extern "system" fn copy_page_mappings(
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        return E_FAIL;
     }
     S_OK
 }
@@ -1354,6 +1406,37 @@ extern "system" fn copy_page_mappings(
 #[cfg(test)]
 mod page_batch_range_tests {
     use super::{PAGE, PageRange, checked_page_batch_range};
+
+    #[test]
+    fn page_batch_gather_reservation_reports_out_of_memory() {
+        let mut gathered = Vec::new();
+        assert_eq!(reserve_page_gathers(&mut gathered, usize::MAX), E_OUTOFMEMORY);
+        assert!(gathered.is_empty());
+    }
+
+    #[test]
+    fn page_batch_mapper_entry_count_covers_each_kind() {
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 0, start: 0, count: 9 }),
+            Some(1)
+        );
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 1, start: 0, count: 9 }),
+            Some(9)
+        );
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 2, start: 0, count: 9 }),
+            Some(1)
+        );
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 3, start: 0, count: 9 }),
+            Some(0)
+        );
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 4, start: 0, count: 9 }),
+            None
+        );
+    }
 
     #[test]
     fn page_batch_ranges_check_destination_and_source_endpoints() {

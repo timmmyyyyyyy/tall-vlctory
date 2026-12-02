@@ -342,14 +342,55 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     Some(std::ptr::null_mut())
 }
 
-/// Logs a DLL name the title is refused, once.
+/// Refused DLL names are title-controlled. Bound the de-duplication cache
+/// so repeated lookups with unique names cannot retain unbounded memory.
+const MAX_REFUSED_DLLS: usize = 256;
+
+#[derive(Default)]
+struct RefusedDlls {
+    names: Vec<String>,
+    saturated: bool,
+}
+
+enum DllRefusalLog {
+    Name(String),
+    Saturated,
+    None,
+}
+
+impl RefusedDlls {
+    fn remember(&mut self, file: String) -> DllRefusalLog {
+        if self.names.iter().any(|seen| seen == &file) {
+            return DllRefusalLog::None;
+        }
+        if self.names.len() < MAX_REFUSED_DLLS {
+            self.names.push(file.clone());
+            return DllRefusalLog::Name(file);
+        }
+        if !self.saturated {
+            self.saturated = true;
+            return DllRefusalLog::Saturated;
+        }
+        DllRefusalLog::None
+    }
+}
+
+/// Logs a DLL name the title is refused, once, with a bounded cache.
 fn refuse(file: &str) {
-    static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let file = file.to_ascii_lowercase();
-    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-    if !refused.contains(&file) {
-        tracing::warn!(dll = file, "a host DLL outside the host policy: refused");
-        refused.push(file);
+    static REFUSED: std::sync::Mutex<RefusedDlls> =
+        std::sync::Mutex::new(RefusedDlls { names: Vec::new(), saturated: false });
+    let event = REFUSED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remember(file.to_ascii_lowercase());
+    match event {
+        DllRefusalLog::Name(file) => {
+            tracing::warn!(dll = file, "a host DLL outside the host policy: refused")
+        }
+        DllRefusalLog::Saturated => {
+            tracing::warn!("further unique refused host DLL names will not be logged")
+        }
+        DllRefusalLog::None => {}
     }
 }
 
@@ -682,6 +723,32 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_dll_log_deduplication_has_a_fixed_memory_bound() {
+        let mut refused = RefusedDlls::default();
+        for index in 0..MAX_REFUSED_DLLS {
+            assert!(matches!(
+                refused.remember(format!("host-{index}.dll")),
+                DllRefusalLog::Name(_)
+            ));
+        }
+        assert_eq!(refused.names.len(), MAX_REFUSED_DLLS);
+        assert!(matches!(
+            refused.remember("overflow.dll".into()),
+            DllRefusalLog::Saturated
+        ));
+        assert!(refused.saturated);
+        assert!(matches!(
+            refused.remember("another.dll".into()),
+            DllRefusalLog::None
+        ));
+        assert!(matches!(
+            refused.remember("host-0.dll".into()),
+            DllRefusalLog::None
+        ));
+        assert_eq!(refused.names.len(), MAX_REFUSED_DLLS);
+    }
 
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.

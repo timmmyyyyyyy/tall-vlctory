@@ -11,6 +11,8 @@ pub const NT_SIGNATURE_SIZE: usize = 4;
 /// Size of `IMAGE_FILE_HEADER`.
 pub const FILE_HEADER_SIZE: usize = 20;
 
+/// `IMAGE_FILE_HEADER::SizeOfOptionalHeader` (u16).
+pub const FILE_HEADER_SIZE_OF_OPTIONAL_HEADER: usize = 16;
 /// `IMAGE_FILE_HEADER::Characteristics` (u16).
 pub const FILE_HEADER_CHARACTERISTICS: usize = 18;
 
@@ -77,14 +79,32 @@ pub fn file_header_offset(data: &[u8]) -> Option<usize> {
 }
 
 /// Offset of data directory `index` from the start of the file.
+///
+/// `NumberOfRvaAndSizes` is not sufficient by itself: malformed images can
+/// claim more directory entries than fit in `SizeOfOptionalHeader`. Never
+/// allow a directory lookup to spill into the section table or following data.
 pub fn data_directory_offset(data: &[u8], index: usize) -> Option<usize> {
+    let file_header = file_header_offset(data)?;
+    let optional_size = usize::from(read_u16(
+        data,
+        file_header.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?,
+    )?);
     let opt = optional_header_offset(data)?;
+    let optional_end = opt.checked_add(optional_size)?;
     let count = read_u32(data, opt.checked_add(OPT_NUMBER_OF_RVA_AND_SIZES)?)? as usize;
     if index >= count {
         return None;
     }
-    opt.checked_add(OPT_DATA_DIRECTORY)?
-        .checked_add(index.checked_mul(DATA_DIRECTORY_SIZE)?)
+    let at = opt
+        .checked_add(OPT_DATA_DIRECTORY)?
+        .checked_add(index.checked_mul(DATA_DIRECTORY_SIZE)?)?;
+    let end = at.checked_add(DATA_DIRECTORY_SIZE)?;
+    (end <= optional_end && end <= data.len()).then_some(at)
+}
+
+pub fn read_u16(data: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(data.get(at..end)?.try_into().ok()?))
 }
 
 pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
@@ -116,6 +136,10 @@ mod tests {
         data[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
         data[opt + OPT_NUMBER_OF_RVA_AND_SIZES..opt + OPT_NUMBER_OF_RVA_AND_SIZES + 4]
             .copy_from_slice(&16u32.to_le_bytes());
+        let file_header = file_header_offset(&data).unwrap();
+        data[file_header + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER
+            ..file_header + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER + 2]
+            .copy_from_slice(&((OPT_DATA_DIRECTORY + 16 * DATA_DIRECTORY_SIZE) as u16).to_le_bytes());
         data
     }
 
@@ -207,6 +231,26 @@ mod tests {
         // The table holds 16 entries in this image.
         assert_eq!(data_directory_offset(&data, 16), None);
         assert_eq!(data_directory_offset(&data, usize::MAX), None);
+    }
+
+    #[test]
+    fn data_directory_offset_never_reads_past_size_of_optional_header() {
+        let mut data = image();
+        let fh = file_header_offset(&data).unwrap();
+        let opt = optional_header_offset(&data).unwrap();
+        // The count claims sixteen entries, but the optional header physically
+        // provides only three. The fourth entry would overlap following data.
+        data[fh + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER
+            ..fh + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER + 2]
+            .copy_from_slice(&((OPT_DATA_DIRECTORY + 3 * DATA_DIRECTORY_SIZE) as u16).to_le_bytes());
+        assert!(data_directory_offset(&data, 2).is_some());
+        assert_eq!(data_directory_offset(&data, 3), None);
+        assert_eq!(
+            data_directory_offset(&data, 3).map(|at| read_u32(&data, at)),
+            None
+        );
+        assert_eq!(data_directory_offset(&data, usize::MAX), None);
+        assert_eq!(opt + OPT_DATA_DIRECTORY + 3 * DATA_DIRECTORY_SIZE, data.len() - 104);
     }
 
     #[test]

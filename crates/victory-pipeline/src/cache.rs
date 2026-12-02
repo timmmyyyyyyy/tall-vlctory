@@ -38,6 +38,9 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        // Recheck after creation in case an existing path component was a
+        // link into a repository or the path changed during setup.
+        victory_core::ensure_outside_repo(&root)?;
         Ok(Cache { root })
     }
 
@@ -50,6 +53,10 @@ impl Cache {
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
+        // The cache root may be safe while a shard below it is a nested
+        // repository (or a link into one). Check the actual output before
+        // either accepting a hit or creating/writing its parent.
+        victory_core::ensure_outside_repo(&path)?;
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
@@ -59,6 +66,7 @@ impl Cache {
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
+        victory_core::ensure_outside_repo(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
@@ -278,6 +286,25 @@ mod tests {
             runs: AtomicUsize::new(0),
         };
         assert_ne!(CacheKey::new(&v1, b"x"), CacheKey::new(&v2, b"x"));
+    }
+
+    #[test]
+    fn refuses_a_repository_nested_under_a_cache_shard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let path = cache.path_for(&CacheKey::new(&conv, b"abc"));
+        let shard = path.parent().unwrap();
+        std::fs::create_dir_all(shard).unwrap();
+        std::fs::write(shard.join(victory_core::policy::ROOT_MARKER), b"").unwrap();
+
+        assert!(cache.get_or_convert(&conv, b"abc").is_err());
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 0);
+        assert!(!path.exists());
     }
 
     #[test]
