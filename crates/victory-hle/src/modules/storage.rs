@@ -117,7 +117,11 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
 /// Recursively totals storage without following links/reparse points.
 /// An explicit worklist avoids consuming the call stack for deep trees.
 fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
-    let mut pending = vec![dir.to_owned()];
+    let mut pending = Vec::new();
+    pending
+        .try_reserve_exact(1)
+        .map_err(|error| (dir.to_owned(), io::Error::other(error)))?;
+    pending.push(dir.to_owned());
     let mut used = 0;
     while let Some(directory) = pending.pop() {
         let at_dir = |error| (directory.clone(), error);
@@ -129,12 +133,15 @@ fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
             let metadata =
                 std::fs::symlink_metadata(&path).map_err(|error| (path.clone(), error))?;
             let bytes = if metadata.is_dir() && !is_reparse_point(&metadata) {
-                pending.push(path.clone());
+                pending
+                    .try_reserve(1)
+                    .map_err(|error| (directory.clone(), io::Error::other(error)))?;
+                pending.push(path);
                 0
             } else {
                 metadata.len()
             };
-            used = add_used_bytes(used, bytes, &path)?;
+            used = add_used_bytes(used, bytes, &directory)?;
         }
     }
     Ok(used)
