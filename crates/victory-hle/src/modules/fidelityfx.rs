@@ -350,6 +350,9 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
     }
     let reported = count as usize;
     let mut offered = Vec::new();
+    offered
+        .try_reserve_exact(reported)
+        .map_err(|error| format!("could not allocate {reported} upscaler provider entries: {error}"))?;
     for (id, name) in ids.into_iter().zip(names).take(reported) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
