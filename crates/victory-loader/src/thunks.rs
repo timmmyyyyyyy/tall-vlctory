@@ -144,7 +144,12 @@ impl ThunkBlock {
             );
         }
         // SAFETY: flushing our own process's instruction cache for our own block.
-        unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
+        if unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) } == 0 {
+            bail!(
+                "FlushInstructionCache(import stubs) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         Ok(())
     }
 }
