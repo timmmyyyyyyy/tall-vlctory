@@ -1151,10 +1151,11 @@ fn list_hash(request: &Request) -> u64 {
 
 /// The page numbers a request's list holds now.
 fn list_of(request: &Request) -> Option<Vec<usize>> {
-    (request.options & PAGE_DESTINATION != 0 && !request.destination.is_null()).then(|| {
-        let (offset, len) = Traced::bytes(request);
-        read_list(request.destination.cast(), offset, len)
-    })
+    if request.options & PAGE_DESTINATION == 0 || request.destination.is_null() {
+        return None;
+    }
+    let (offset, len) = Traced::bytes(request);
+    read_list(request.destination.cast(), offset, len).ok()
 }
 
 /// The trace's line for a batch: how much of it goes to pages, and how many
@@ -1687,14 +1688,14 @@ fn into_destination(
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
-    let mut pages = page_list(list, offset, len);
+    let mut pages = page_list(list, offset, len)?;
     // The title sees its destination through the pages its list names: if
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
         into_pages(&pages, offset, len, &mut fill)?;
-        let now = read_list(list, offset, len);
+        let now = read_list(list, offset, len)?;
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
         }
@@ -1791,14 +1792,40 @@ fn into_pages(
     }
 }
 
+/// Number of page-list entries covering a destination range.
+fn page_list_count(offset: usize, len: usize) -> Result<usize, HRESULT> {
+    if len == 0 {
+        return Ok(0);
+    }
+    offset
+        .checked_add(len)
+        .map(|end| end.div_ceil(PAGE))
+        .ok_or(E_INVALIDARG)
+}
+
 /// The page numbers `list` holds now, one per 64 KiB of destination.
-fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
-    (0..(offset + len).div_ceil(PAGE))
-        // SAFETY: the title passes a page number per 64 KiB of
-        // destination, which holds at least `len` bytes from `offset`;
-        // it may be writing them.
-        .map(|i| unsafe { list.add(i).read_volatile() })
-        .collect()
+fn read_list(list: *const usize, offset: usize, len: usize) -> Result<Vec<usize>, HRESULT> {
+    let count = page_list_count(offset, len)?;
+    let bytes = count
+        .checked_mul(std::mem::size_of::<usize>())
+        .ok_or(E_INVALIDARG)?;
+    (list as usize).checked_add(bytes).ok_or(E_INVALIDARG)?;
+    if count != 0 && list.is_null() {
+        return Err(E_INVALIDARG);
+    }
+
+    // The page list size is title-controlled. Reserve fallibly before
+    // dereferencing it so a huge DirectStorage destination reports OOM
+    // instead of aborting the process while collecting page numbers.
+    let mut pages = Vec::new();
+    pages.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+    for index in 0..count {
+        // SAFETY: the title's page-list contract supplies one readable page
+        // number per covered 64 KiB of destination; pointer arithmetic was
+        // checked above and the list remains valid for the request.
+        pages.push(unsafe { list.add(index).read_volatile() });
+    }
+    Ok(pages)
 }
 
 /// The request's page numbers. A list is the part of the title's own page
@@ -1810,10 +1837,10 @@ fn read_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
 /// one ([`half_submits`]). Page 0 does (an address never mapped yet): a list
 /// with a page the title does not own is read again for a while, up to
 /// 1.5 s; what it holds then is used as it is.
-fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
-    let mut pages = read_list(list, offset, len);
+fn page_list(list: *const usize, offset: usize, len: usize) -> Result<Vec<usize>, HRESULT> {
+    let mut pages = read_list(list, offset, len)?;
     if super::xmem::pages_known(&pages, offset, len) {
-        return pages;
+        return Ok(pages);
     }
     // Timed from here: what took long before was the lock on the page table
     // (which the title's mapping calls hold), not the list.
@@ -1821,7 +1848,7 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     let mut known = false;
     while !known && started.elapsed().as_millis() < 1500 {
         std::thread::sleep(std::time::Duration::from_millis(1));
-        pages = read_list(list, offset, len);
+        pages = read_list(list, offset, len)?;
         known = super::xmem::pages_known(&pages, offset, len);
     }
     tracing::warn!(
@@ -1829,7 +1856,25 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
         known,
         "dstorage: a destination's page list was not filled in yet"
     );
-    pages
+    Ok(pages)
+}
+
+#[cfg(test)]
+mod page_list_allocation_tests {
+    use super::{E_INVALIDARG, PAGE, page_list_count};
+
+    #[test]
+    fn page_list_count_handles_empty_and_cross_page_ranges() {
+        assert_eq!(page_list_count(0, 0).unwrap(), 0);
+        assert_eq!(page_list_count(0, 1).unwrap(), 1);
+        assert_eq!(page_list_count(1, PAGE - 1).unwrap(), 1);
+        assert_eq!(page_list_count(PAGE - 1, 2).unwrap(), 2);
+    }
+
+    #[test]
+    fn page_list_count_rejects_range_end_overflow() {
+        assert_eq!(page_list_count(usize::MAX, 1), Err(E_INVALIDARG));
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
