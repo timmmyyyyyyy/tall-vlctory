@@ -49,7 +49,14 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
     {
         let start = base + section.rva as usize;
-        let len = section.virtual_size as usize;
+        // Match the PE loader's mapped section span. A valid section may have
+        // VirtualSize == 0 (or smaller than SizeOfRawData); using only
+        // VirtualSize would call VirtualProtect with a zero length or skip
+        // executable bytes that are present in the mapped image.
+        let len = section.virtual_size.max(section.file_size) as usize;
+        if len == 0 {
+            continue;
+        }
         let mut old = 0;
         // SAFETY: the section is part of the mapped image.
         if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
