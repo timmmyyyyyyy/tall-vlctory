@@ -48,9 +48,9 @@ pub(crate) struct GraphicsState {
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
     pub(super) depth_bounds: bool,
-    /// Whether the base stream actually supplied each state subobject.
-    /// Derived-pipeline records must not silently patch a default that was
-    /// never present in the base pipeline description.
+    /// Whether the base stream explicitly supplied each state subobject.
+    /// The effective D3D12 defaults remain valid base state when omitted, so
+    /// derived-pipeline records may override them either way.
     pub(super) has_blend: bool,
     pub(super) has_sample_mask: bool,
     pub(super) has_rasterizer: bool,
@@ -2022,4 +2022,5 @@ mod derived_tests {
         assert!(!state.apply_derived_patch(3, &payload[..3]));
         assert!(!state.apply_derived_patch(5, &payload[..0x11]));
         assert!(!state.apply_derived_patch(4, &payload));
-    }}
+    }
+}
