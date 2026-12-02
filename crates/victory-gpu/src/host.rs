@@ -13335,6 +13335,20 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             super::host_visible_memory_limit(32 * GIB, 64 * GIB, false),
             Some(u128::from(4_096 * MIB)),
         );
+        assert!(super::host_visible_memory_fits(
+            32 * GIB,
+            4_096 * MIB - MIB,
+            MIB,
+            64 * GIB,
+            false,
+        ));
+        assert!(!super::host_visible_memory_fits(
+            32 * GIB,
+            4_096 * MIB,
+            1,
+            64 * GIB,
+            false,
+        ));
         // A smaller DXGI budget remains the tighter ceiling.
         assert_eq!(
             super::host_visible_memory_limit(512 * MIB, 64 * GIB, false),
