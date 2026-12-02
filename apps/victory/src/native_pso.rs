@@ -182,8 +182,9 @@ fn cached_index_valid(directory: &Path, expected_stamp: &str) -> bool {
         Ok(text) if text.lines().next() == Some(HASH_HEADER) => text,
         _ => return false,
     };
-    if fs::read(directory.join("native_codes.txt")).is_err() {
-        return false;
+    match fs::read_to_string(directory.join("native_codes.txt")) {
+        Ok(text) if text.lines().next() == Some(CODE_HEADER) => {}
+        _ => return false,
     }
     for line in hashes.lines().skip(1) {
         if line.is_empty() || line.starts_with('#') {
@@ -468,7 +469,20 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     if std::env::var_os("VICTORY_NATIVE_SHADER_INDEX").is_some() {
         return Ok(None);
     }
-    let archives = find_shader_archives(title_dir)?;
+    let mut roots = vec![title_dir.to_owned()];
+    if let Some(game_dir) = cfg.game_dir.as_deref() {
+        let title_root = title_dir.canonicalize().unwrap_or_else(|_| title_dir.to_owned());
+        let game_root = game_dir.canonicalize().unwrap_or_else(|_| game_dir.to_owned());
+        if title_root != game_root {
+            roots.push(game_dir.to_owned());
+        }
+    }
+    let mut archives = Vec::new();
+    for root in roots {
+        archives.extend(find_shader_archives(&root)?);
+    }
+    archives.sort();
+    archives.dedup();
     if archives.is_empty() {
         tracing::debug!(path = %title_dir.display(), "no shaders.rpf found; native graphics pipeline catalog was not built");
         return Ok(None);
