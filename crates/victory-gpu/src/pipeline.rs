@@ -288,9 +288,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     #[cfg(windows)]
     if created
         && KEPT[1].load(std::sync::atomic::Ordering::Relaxed) > SHADER_CACHE_SOFT_LIMIT_BYTES
-        && SHADER_CACHE_INSERTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % SHADER_CACHE_TRIM_EVERY_INSERTS
-            == 0
+        && SHADER_CACHE_INSERTIONS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(SHADER_CACHE_TRIM_EVERY_INSERTS)
     {
         // Only entries whose Arc is owned by the deduplication map are
         // removed. Pipelines and in-flight builds retain their own Arcs.
