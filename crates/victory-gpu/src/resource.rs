@@ -2085,6 +2085,11 @@ fn texture_sweep_effective_usage(used: u64, card_reserved: u64, target_reserved:
     used.saturating_add(card_reserved).saturating_add(target_reserved)
 }
 
+fn budget_percent_bytes(budget: u64, percent: u64) -> u64 {
+    (u128::from(budget) * u128::from(percent) / 100)
+        .min(u128::from(u64::MAX)) as u64
+}
+
 fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
     let TextureRoomAdmission {
         budget,
@@ -2101,14 +2106,14 @@ fn texture_room_admitted(room: TextureRoomAdmission) -> bool {
         return false;
     }
     let effective_used = texture_sweep_effective_usage(used, card_reserved, target_reserved);
-    let hard_ceiling = budget / 100 * admission_percent;
+    let hard_ceiling = budget_percent_bytes(budget, admission_percent);
     if let Some(limit) = limit {
         return filled < limit && effective_used < hard_ceiling;
     }
     if filled < floor {
         effective_used < hard_ceiling
     } else {
-        effective_used < budget / 100 * percent
+        effective_used < budget_percent_bytes(budget, percent)
     }
 }
 
@@ -2171,6 +2176,15 @@ mod texture_room_admission_tests {
         admission.card_reserved = 100;
         admission.target_reserved = 200;
         admission.admission_percent = 100;
+        assert!(!texture_room_admitted(admission));
+    }
+
+    #[test]
+    fn sixteen_gib_texture_admission_uses_the_exact_ninety_five_percent_ceiling() {
+        let mut admission = room(16_384, 15_563, 0, None, 0, 95);
+        admission.admission_percent = 95;
+        assert!(texture_room_admitted(admission));
+        admission.used = 15_564;
         assert!(!texture_room_admitted(admission));
     }
 
