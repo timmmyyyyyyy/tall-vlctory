@@ -10,8 +10,10 @@ permissions:
   contents: read
 
 concurrency:
+  # Keep each pushed revision's CI result; don't cancel a running audit/build
+  # just because another commit lands on the same branch.
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
