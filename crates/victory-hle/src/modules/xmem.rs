@@ -589,6 +589,49 @@ struct Physical {
     holes: HashMap<usize, usize>,
 }
 
+/// Forget placeholder bookkeeping when the title releases the reservation
+/// that contained it. Unmapped ranges are not mappings and hold no section
+/// Arc, but retaining every address ever unmapped would grow this index for
+/// the lifetime of a streaming title.
+fn forget_holes_in(holes: &mut HashMap<usize, usize>, base: usize, len: usize) {
+    if len == 0 {
+        holes.remove(&base);
+        return;
+    }
+    let Some(end) = base.checked_add(len) else {
+        holes.clear();
+        return;
+    };
+    holes.retain(|&at, &size| {
+        at.checked_add(size).is_none_or(|hole_end| hole_end <= base || at >= end)
+    });
+}
+
+#[cfg(test)]
+mod released_placeholder_tests {
+    use super::forget_holes_in;
+    use std::collections::HashMap;
+
+    #[test]
+    fn releasing_a_reservation_removes_every_placeholder_inside_it() {
+        let mut holes = HashMap::from([
+            (0x1000, 0x1000),
+            (0x3000, 0x1000),
+            (0x5000, 0x1000),
+            (0x9000, 0x1000),
+        ]);
+        forget_holes_in(&mut holes, 0x1800, 0x4000);
+        assert_eq!(holes, HashMap::from([(0x9000, 0x1000)]));
+    }
+
+    #[test]
+    fn unknown_reservation_size_still_forgets_its_exact_base() {
+        let mut holes = HashMap::from([(0x1000, 0x1000), (0x2000, 0x1000)]);
+        forget_holes_in(&mut holes, 0x1000, 0);
+        assert_eq!(holes, HashMap::from([(0x2000, 0x1000)]));
+    }
+}
+
 impl Physical {
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
@@ -2607,19 +2650,36 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
+    let base = address as usize;
+    let released_size = if kind & MEM_RELEASE != 0
+        && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0
+    {
+        // MEM_RELEASE normally supplies size 0. Keep the original reservation
+        // extent before removing its XMem flags so all interior placeholder
+        // fragments can be retired from Physical::holes as well.
+        XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&base)
+            .map_or(size, |&(reserved, _)| reserved)
+    } else {
+        0
+    };
     let freed = unsafe { VirtualFree(address, size, kind) };
     if freed != 0
         && kind & MEM_RELEASE != 0
         && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0
     {
+        // The OS has released the reservation. No stale exact-base or
+        // interior placeholder entries should survive a subsequent reuse
+        // of this address range.
+        forget_holes_in(&mut physical().holes, base, released_size);
         forget_low_reservation(
             &mut LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()),
-            address as usize,
+            base,
         );
         XMEM_FLAGS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(address as usize));
+            .remove(&base);
     }
     freed
 }
