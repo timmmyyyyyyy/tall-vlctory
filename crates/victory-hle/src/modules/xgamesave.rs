@@ -217,11 +217,11 @@ fn manifest_field_size(bytes: u64) -> std::io::Result<usize> {
 fn manifest<'a>(
     name: &'a str,
     display: &'a str,
-    blobs: impl IntoIterator<Item = &'a str>,
+    blobs: impl Iterator<Item = &'a str> + Clone,
 ) -> std::io::Result<Vec<u8>> {
     let fields = std::iter::once(name)
         .chain(std::iter::once(display))
-        .chain(blobs);
+        .chain(blobs.clone());
     let mut total = 0usize;
     for field in fields {
         let length = u64::try_from(field.len()).map_err(|_| {
@@ -359,7 +359,13 @@ fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
     })?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(reserve).map_err(out_of_memory)?;
-    let mut bounded = file.take(reserve as u64);
+    let limit = u64::try_from(reserve).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save read limit does not fit u64",
+        )
+    })?;
+    let mut bounded = file.take(limit);
     bounded.read_to_end(&mut bytes)?;
     if bytes.len() != size {
         return Err(std::io::Error::new(
