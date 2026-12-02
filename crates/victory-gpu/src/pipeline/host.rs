@@ -1138,7 +1138,7 @@ fn compile_stub_shader(source: &'static str, target: &'static [u8]) -> Result<Ve
             PCSTR::null(),
             None,
             None::<&ID3DInclude>,
-            PCSTR(b"main\0".as_ptr()),
+            PCSTR(c"main".as_ptr().cast()),
             PCSTR(target.as_ptr()),
             windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_ENABLE_STRICTNESS,
             0,
