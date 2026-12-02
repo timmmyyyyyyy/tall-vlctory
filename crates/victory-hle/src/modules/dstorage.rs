@@ -609,6 +609,8 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    /// Dropped before the scheduler marks this request complete.
+    file: Option<FileRef>,
 }
 
 // SAFETY: as for `Lane`.
@@ -800,7 +802,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -816,6 +818,10 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Release the request's file reference before publishing completion:
+        // Close/queue shutdown must not observe a finished request whose file
+        // object is still being held by its worker.
+        drop(job.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -871,14 +877,16 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let (seq, request, note, staging) = {
+            let (seq, read) = lane.reads.front()?;
+            (*seq, read.request, read.note, staging_bytes(&read.request))
+        };
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (_, read) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -892,6 +900,7 @@ impl Lanes {
             request,
             note,
             staging,
+            file: read.file,
         })
     }
 
@@ -1082,10 +1091,37 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    /// Holds a file object from enqueue until its request is canceled or done.
+    file: Option<FileRef>,
+}
+
+/// A DirectStorage request's internal COM reference to its source file.
+/// Stored as an integer because requests cross worker threads alongside
+/// title pointers, whose thread-safety is upheld by the request contract.
+struct FileRef(usize);
+
+impl FileRef {
+    fn for_request(request: &Request) -> Option<Self> {
+        const SUPPORTED: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
+        if request.source.is_null()
+            || request.options & MEMORY_SOURCE != 0
+            || request.options & !SUPPORTED != 0
+        {
+            return None;
+        }
+        let file = request.source.cast::<Instance<File>>();
+        add_ref_instance(file);
+        Some(FileRef(file as usize))
+    }
+}
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        release(self.0 as *mut Instance<File>);
+    }
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1313,7 +1349,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    // A file can be released by the title as soon as this enqueue returns.
+    // Retain it before the request enters any queue so both queued and
+    // running work keep the COM object (and its file handle) alive.
+    let file = FileRef::for_request(&request);
+    queue(this, Command::Read(Read { request, note, file }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -2077,6 +2117,33 @@ mod tests {
     }
 
     #[test]
+    fn queued_file_request_retains_its_source_object_until_released() {
+        let (_dir, source) = file_with(&pattern(16));
+        let instance = source.cast::<Instance<File>>();
+        let request = request(0, std::ptr::null_mut(), 16, source, 0, 16);
+
+        let file = FileRef::for_request(&request).expect("file-backed request");
+        // The title owns one reference and this pending request owns another.
+        assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 2);
+        assert_eq!(release(instance), 1, "the title may release its reference");
+        assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 1);
+        drop(file); // the last request reference closes and frees the object
+
+        let memory_request = request(
+            MEMORY_SOURCE,
+            std::ptr::null_mut(),
+            16,
+            pattern(16).as_ptr().cast(),
+            0,
+            16,
+        );
+        assert!(
+            FileRef::for_request(&memory_request).is_none(),
+            "memory-backed sources are not file COM objects"
+        );
+    }
+
+    #[test]
     fn request_layout_is_the_titles() {
         assert_eq!(size_of::<Request>(), 0x48);
         assert_eq!(std::mem::offset_of!(Request, destination_size), 0x18);
@@ -2414,7 +2481,11 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            note,
+            file: None,
+        }));
     }
 
     #[test]
