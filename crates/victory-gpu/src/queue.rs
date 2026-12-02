@@ -40,7 +40,7 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
-    held: std::sync::Mutex<std::collections::VecDeque<Held>>, 
+    held: std::sync::Mutex<std::collections::VecDeque<Held>>,
     /// Stable identity for the asynchronous submission lane. The lane may
     /// still contain work after the title releases its queue COM reference.
     #[cfg(windows)]
@@ -258,7 +258,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order));
+                held.push_back(Held::Run(taken, order));
             }
         }
         keep_waiting(this);
