@@ -136,6 +136,22 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
     }
 }
 
+/// Number of 32- or 64-lane waves the hardware allocates for a compute
+/// work group. RDNA2 work groups have at most 1024 threads (32 wave32s).
+fn group_wave_count(threads: [u32; 3], wave: u32) -> Option<u32> {
+    if !matches!(wave, 32 | 64) {
+        return None;
+    }
+    let total = threads
+        .into_iter()
+        .try_fold(1u32, |n, dimension| n.checked_mul(dimension))?;
+    if total == 0 {
+        return None;
+    }
+    let waves = total.div_ceil(wave);
+    (waves <= 32).then_some(waves)
+}
+
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
@@ -3048,6 +3064,56 @@ impl<'a> Lower<'a> {
         packer
     }
 
+    /// The GFX10 work-group-info SGPR: first-wave flag, wave index within
+    /// the group, and the number of waves in the group. The ordered-append
+    /// term is zero; this translator does not lower ordered-append operations.
+    fn group_info(&mut self) -> Val {
+        let Some(threads) = self.s.threads else {
+            return Val::Missing("the thread-group info SGPR outside compute");
+        };
+        let wave = self.wave();
+        let Some(waves_in_group) = group_wave_count(threads, wave) else {
+            return Val::Missing("an invalid compute thread-group size for the info SGPR");
+        };
+
+        // Reconstruct the flat group-thread index using X-fastest HLSL
+        // SV_GroupThreadID coordinates. thread_id() also preserves the
+        // console's lane numbering when a wave64 program is split over host
+        // wave32s.
+        let [Val::I32(tx), Val::I32(ty), Val::I32(tz)] =
+            [self.thread_id(0), self.thread_id(1), self.thread_id(2)]
+        else {
+            return Val::Missing("compute thread ids for the thread-group info SGPR");
+        };
+
+        let c = self.cur;
+        let (x, y) = (self.s.m.i32(threads[0]), self.s.m.i32(threads[1]));
+        let (wave_size, zero) = (self.s.m.i32(wave), self.s.m.i32(0));
+        let yz = self.s.m.bin(c, Bin::Mul, tz, y);
+        let yz = self.s.m.bin(c, Bin::Add, ty, yz);
+        let flat = self.s.m.bin(c, Bin::Mul, yz, x);
+        let flat = self.s.m.bin(c, Bin::Add, tx, flat);
+        let wave_index = self.s.m.bin(c, Bin::UDiv, flat, wave_size);
+
+        // RDNA2 layout: bit 31 first_wave, bits 24:20 wave_id_in_group,
+        // bits 17:6 ordered_append_term (zero), bits 5:0 size_in_waves.
+        let shift = self.s.m.i32(20);
+        let wave_bits = self.s.m.bin(c, Bin::Shl, wave_index, shift);
+        let is_first_wave = self.s.m.cmp(c, pred::EQ, wave_index, zero);
+        let first_bit = self.s.m.select(
+            c,
+            is_first_wave,
+            self.s.m.i32(1 << 31),
+            zero,
+        );
+        let with_first = self.s.m.bin(c, Bin::Or, first_bit, wave_bits);
+        let with_count = self
+            .s
+            .m
+            .bin(c, Bin::Or, with_first, self.s.m.i32(waves_in_group));
+        Val::I32(with_count)
+    }
+
     fn input(&mut self, input: Input) -> Val {
         let (kind, col) = match input {
             Input::VertexId => (1, 0),
@@ -3066,7 +3132,7 @@ impl<'a> Lower<'a> {
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
-            Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
+            Input::GroupInfo => return self.group_info(),
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
@@ -14370,6 +14436,20 @@ mod tests {
     mod size_handles;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn compute_group_info_wave_count_matches_rdna2_sgpr_layout() {
+        use super::group_wave_count;
+
+        // The SGPR stores ceil(group threads / console wave size).
+        assert_eq!(group_wave_count([16, 4, 1], 32), Some(2));
+        assert_eq!(group_wave_count([8, 8, 1], 64), Some(1));
+        assert_eq!(group_wave_count([1024, 1, 1], 32), Some(32));
+        assert_eq!(group_wave_count([1024, 1, 1], 64), Some(16));
+        assert_eq!(group_wave_count([0, 8, 1], 32), None);
+        assert_eq!(group_wave_count([u32::MAX, 8, 1], 32), None);
+        assert_eq!(group_wave_count([1024, 1, 1], 16), None);
+    }
 
     #[test]
     fn null_view_size_matches_the_console_by_default_and_can_be_disabled() {
