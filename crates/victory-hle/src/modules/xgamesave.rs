@@ -214,14 +214,15 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)?.flatten() {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
             std::fs::remove_dir_all(entry.path())?;
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.file_type()?.is_dir() {
                 committed.push(n);
             }
         }
@@ -1292,7 +1293,11 @@ mod tests {
             assert_eq!(u.submit(), S_OK, "{container}");
         }
         let _saves = saves_lock();
-        let names: Vec<String> = containers(dir.path()).into_iter().map(|c| c.0).collect();
+        let names: Vec<String> = containers(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|c| c.0)
+            .collect();
         drop(_saves);
         assert_eq!(names, ["SAVE/CON.x", "Save", "save"]);
         for container in ["Save", "save", "SAVE/CON.x"] {
