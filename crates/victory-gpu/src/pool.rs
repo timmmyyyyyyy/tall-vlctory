@@ -319,6 +319,7 @@ struct Pool<B> {
 }
 
 impl<B: Clone> Pool<B> {
+    #[cfg(test)]
     const fn new(most: usize) -> Pool<B> {
         Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, staging: false, retry_growth_at: 0, texture_size_classes: false }
     }
