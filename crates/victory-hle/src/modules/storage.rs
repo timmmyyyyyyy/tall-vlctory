@@ -97,19 +97,46 @@ fn add_used_bytes(used: u64, bytes: u64, path: &Path) -> Result<u64, (PathBuf, i
     })
 }
 
+/// Whether a directory entry is a reparse point (Windows) or symbolic
+/// link (other hosts). Quota scans count the link itself but never walk its
+/// target, which may be outside the storage root or form a directory cycle.
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Recursively totals storage without following links/reparse points.
+/// An explicit worklist avoids consuming the call stack for deeply nested
+/// directory trees.
 fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
-    let at_dir = |error| (dir.to_owned(), error);
+    let mut pending = vec![dir.to_owned()];
     let mut used = 0;
-    for entry in std::fs::read_dir(dir).map_err(at_dir)? {
-        let entry = entry.map_err(at_dir)?;
-        let path = entry.path();
-        let metadata = entry.metadata().map_err(|error| (path.clone(), error))?;
-        let bytes = if metadata.is_dir() {
-            used_bytes(&path)?
-        } else {
-            metadata.len()
-        };
-        used = add_used_bytes(used, bytes, &path)?;
+    while let Some(directory) = pending.pop() {
+        let at_dir = |error| (directory.clone(), error);
+        for entry in std::fs::read_dir(&directory).map_err(at_dir)? {
+            let entry = entry.map_err(at_dir)?;
+            let path = entry.path();
+            // DirEntry::metadata follows symlinks. symlink_metadata lets us
+            // recognize symlinks and Windows junctions before descending.
+            let metadata =
+                std::fs::symlink_metadata(&path).map_err(|error| (path.clone(), error))?;
+            let bytes = if metadata.is_dir() && !is_reparse_point(&metadata) {
+                pending.push(path.clone());
+                0
+            } else {
+                metadata.len()
+            };
+            used = add_used_bytes(used, bytes, &path)?;
+        }
     }
     Ok(used)
 }
@@ -221,6 +248,45 @@ mod tests {
         std::fs::write(dir.path().join("index"), b"abc").unwrap();
         std::fs::write(nested.join("data"), b"12345").unwrap();
         assert_eq!(used_bytes(dir.path()).unwrap(), 8);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn storage_quota_does_not_follow_directory_links_or_cycles() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("local.dat"), b"1234567").unwrap();
+        std::fs::write(outside.path().join("external.dat"), [0u8; 4096]).unwrap();
+
+        let external_link = root.path().join("external");
+        if let Err(error) = symlink_dir(outside.path(), &external_link) {
+            // Windows runners without the symbolic-link privilege cannot
+            // create this fixture; the implementation remains covered by
+            // the platform-specific metadata check in normal CI runners.
+            #[cfg(windows)]
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create directory-link fixture: {error}");
+        }
+
+        let cycle_link = root.path().join("cycle");
+        if let Err(error) = symlink_dir(root.path(), &cycle_link) {
+            #[cfg(windows)]
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create directory-cycle fixture: {error}");
+        }
+
+        let link_bytes = std::fs::symlink_metadata(&external_link).unwrap().len()
+            + std::fs::symlink_metadata(&cycle_link).unwrap().len();
+        assert_eq!(used_bytes(root.path()).unwrap(), 7 + link_bytes);
     }
 
     #[test]
