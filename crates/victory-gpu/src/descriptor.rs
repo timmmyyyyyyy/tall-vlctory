@@ -2089,7 +2089,7 @@ mod shader_heap_registry_tests {
 
     #[test]
     fn heap_range_registration_reports_capacity_overflow_as_out_of_memory() {
-        let mut ranges = Vec::new();
+        let mut ranges: Vec<(u64, u64, usize)> = Vec::new();
         assert_eq!(
             ranges.try_reserve(usize::MAX).map_err(|_| E_OUTOFMEMORY),
             Err(E_OUTOFMEMORY)
