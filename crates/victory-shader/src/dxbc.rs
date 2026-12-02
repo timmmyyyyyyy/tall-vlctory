@@ -144,19 +144,22 @@ impl<'a> Container<'a> {
 }
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
-    data.get(at..at + 2)
+    let end = at.checked_add(2).ok_or(ShaderError::Malformed("truncated"))?;
+    data.get(at..end)
         .map(|b| u16::from_le_bytes(b.try_into().expect("2 bytes")))
         .ok_or(ShaderError::Malformed("truncated"))
 }
 
 pub(crate) fn u32_at(data: &[u8], at: usize) -> Result<u32, ShaderError> {
-    data.get(at..at + 4)
+    let end = at.checked_add(4).ok_or(ShaderError::Malformed("truncated"))?;
+    data.get(at..end)
         .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
         .ok_or(ShaderError::Malformed("truncated"))
 }
 
 pub(crate) fn u64_at(data: &[u8], at: usize) -> Result<u64, ShaderError> {
-    data.get(at..at + 8)
+    let end = at.checked_add(8).ok_or(ShaderError::Malformed("truncated"))?;
+    data.get(at..end)
         .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
         .ok_or(ShaderError::Malformed("truncated"))
 }
@@ -265,6 +268,14 @@ mod tests {
             Container::parse(&bytes),
             Err(ShaderError::Malformed("part offset table out of bounds"))
         ));
+    }
+
+    #[test]
+    fn integer_reads_reject_offsets_that_overflow_usize() {
+        let data = [0u8; 8];
+        assert_eq!(u16_at(&data, usize::MAX), Err(ShaderError::Malformed("truncated")));
+        assert_eq!(u32_at(&data, usize::MAX - 2), Err(ShaderError::Malformed("truncated")));
+        assert_eq!(u64_at(&data, usize::MAX - 4), Err(ShaderError::Malformed("truncated")));
     }
 
     #[test]
