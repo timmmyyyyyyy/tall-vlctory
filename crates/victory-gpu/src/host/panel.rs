@@ -1053,11 +1053,11 @@ mod tests {
     fn missing_video_memory_samples_stay_unknown() {
         assert_eq!(
             video_memory_lines(None, Some(0), Some(0)),
-            ["LOCAL N/A | DXGI N/A GiB", "DED CAP 0.0 | NON-LOCAL 0.0 GiB"],
+            ["PROC LOCAL N/A | DXGI N/A GiB", "DED CAP 0.0 | NON-LOCAL 0.0 GiB"],
         );
         assert_eq!(
             video_memory_lines(Some((0, 1 << 30)), None, None),
-            ["LOCAL 0.0 | DXGI 1.0 GiB", "DED CAP N/A | NON-LOCAL N/A GiB"],
+            ["PROC LOCAL 0.0 | DXGI 1.0 GiB", "DED CAP N/A | NON-LOCAL N/A GiB"],
         );
     }
 
