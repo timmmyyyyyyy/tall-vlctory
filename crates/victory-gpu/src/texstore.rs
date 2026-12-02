@@ -710,7 +710,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let blob_path = folder.path().join("blob.lv");
         let index = Mutex::new(Index::default());
-        let shape = {
+        let shape = Shape {
             dimension: 3,
             alignment: 0,
             width: 64,
@@ -734,11 +734,11 @@ mod tests {
         let entries = [(key, entry)];
 
         assert!(!publish_entries_if_blob_exists(&index, &blob_path, &entries));
-        assert!(index.lock().unwrap().is_empty());
+        assert!(index.lock().unwrap().entries.is_empty());
 
         std::fs::write(&blob_path, b"complete blob").unwrap();
         assert!(publish_entries_if_blob_exists(&index, &blob_path, &entries));
-        assert_eq!(index.lock().unwrap().get(&key).map(|entry| entry.blob), Some(entry.blob));
+        assert_eq!(index.lock().unwrap().entries.get(&key).map(|entry| entry.blob), Some(entry.blob));
     }
 
     #[test]
