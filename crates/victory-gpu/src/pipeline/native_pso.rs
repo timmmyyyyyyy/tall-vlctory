@@ -28,7 +28,7 @@ const MAX_PAIR_BYTES: usize = 16 << 20;
 const MAX_INDEX_BYTES: usize = 64 << 20;
 const MAX_HASH_ENTRIES: usize = 250_000;
 const MAX_CODE_ENTRIES: usize = 500_000;
-const MAX_CONTAINER_BYTES: u64 = 64 << 20;
+const MAX_CONTAINER_BYTES: u64 = 256 << 20;
 
 fn index_file_size_allowed(size: u64) -> bool {
     size <= MAX_INDEX_BYTES as u64
