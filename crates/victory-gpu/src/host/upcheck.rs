@@ -289,6 +289,46 @@ struct Known {
 
 static KNOWN: Mutex<BTreeMap<u64, Known>> = Mutex::new(BTreeMap::new());
 
+fn forget_copy_in(
+    noted: &mut BTreeMap<u64, Vec<Taken>>,
+    known: &mut BTreeMap<u64, Known>,
+    copy: u64,
+) {
+    noted.remove(&copy);
+    known.remove(&copy);
+}
+
+/// A host copy is being released; discard its diagnostic snapshots and
+/// per-copy write/fetch history rather than retaining them for the process.
+pub(crate) fn forget(copy: u64) {
+    if !on() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    forget_copy_in(&mut noted, &mut known, copy);
+}
+
+#[cfg(test)]
+mod copy_lifetime_tests {
+    use super::{Known, Taken, forget_copy_in};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn dropping_a_copy_releases_both_upcheck_registries() {
+        let mut noted = BTreeMap::from([
+            (1, vec![Taken { at: 0, was: vec![1, 2, 3, 4], new: vec![5, 6, 7, 8] }]),
+            (2, vec![Taken { at: 4, was: vec![9, 10, 11, 12], new: vec![13, 14, 15, 16] }]),
+        ]);
+        let mut known = BTreeMap::from([(1, Known::default()), (2, Known::default())]);
+        forget_copy_in(&mut noted, &mut known, 1);
+        assert!(!noted.contains_key(&1));
+        assert!(!known.contains_key(&1));
+        assert!(noted.contains_key(&2));
+        assert!(known.contains_key(&2));
+    }
+}
+
 /// Offsets `[from, to)` of a copy were declared as written.
 pub(super) fn declared(copy: u64, from: usize, to: usize) {
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
