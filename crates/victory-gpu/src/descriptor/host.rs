@@ -5417,12 +5417,12 @@ mod changed_records_tests {
     }
 }
 
-/// Whether both are views of one texture the title placed in memory:
-/// the same address and resource description, whatever access kind or
-/// subresource each view describes.
+/// Whether both are shader views of one texture the title placed in
+/// memory: the same address and the same resource description, whatever
+/// part of it each shows.
 fn same_placed_texture(a: &View, b: &View) -> bool {
     match (a, b) {
-        (View::Placed(_, resource, desc), View::Placed(_, other, other_desc)) => {
+        (View::Placed(false, resource, desc), View::Placed(false, other, other_desc)) => {
             // (Words 1 and 13 are the filler of the description's layout, not
             // part of what a texture is: `crate::resource::texture_at`.)
             let same = |from: usize, to: usize| resource[from..to] == other[from..to];
