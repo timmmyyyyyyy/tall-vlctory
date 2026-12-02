@@ -2402,6 +2402,10 @@ impl<'a> Lower<'a> {
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
+            Shape::Lane(src, lane) => {
+                let value = self.i32_of(src)?;
+                return self.console_lane_read(value, self.s.m.i32(lane));
+            }
             Shape::Active(op, src, mask, ident) => (op, src, mask, ident, None),
             Shape::ActiveF64(lo, hi, mask, high) => {
                 return self.active_f64_sum(lo, hi, mask, high);
@@ -4710,6 +4714,43 @@ impl<'a> Lower<'a> {
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
+    /// Read the value held by a particular console lane, including when
+    /// a console wave is split across two host waves.
+    fn console_lane_read(&mut self, value: V, lane: V) -> Result<V, Why> {
+        if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
+            if self.local && self.local_any {
+                let k31 = self.s.m.i32(31);
+                let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
+                return Ok(self.read_lane(value, here));
+            }
+            if self.local {
+                return Err("a lane read in a half-wave");
+            }
+            if self.exchange.as_ref().is_some_and(|e| e.1) {
+                return Ok(self.read_lane(value, lane));
+            }
+            if !self.all_lanes(self.cur_ir) {
+                need(self.cur_ir);
+                return Err("a lane read where not every lane runs");
+            }
+            let console_lane = self.console_lane();
+            let is_source = self.s.m.cmp(self.cur, pred::EQ, console_lane, lane);
+            let slot_index = self.exchange_pair(slot);
+            let guarded = self.begin_guarded(Some(is_source));
+            let lds = self.s.lds();
+            let pointer = self.s.m.element(self.cur, lds, slot_index);
+            self.s.m.store(self.cur, pointer, value);
+            self.end_guarded(guarded, &[]);
+            let after_store = self.cur;
+            self.group_sync(after_store);
+            let pointer = self.s.m.element(after_store, lds, slot_index);
+            let result = self.s.m.load(after_store, pointer);
+            self.group_sync(after_store);
+            return Ok(result);
+        }
+        Ok(self.read_lane(value, lane))
+    }
+
     fn console_lane(&mut self) -> V {
         if self.exchange.is_none() {
             return self.lane_index();
