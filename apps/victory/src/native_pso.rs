@@ -16,7 +16,7 @@ use victory_core::Config;
 use victory_shader::{Container, FourCC, HwStage, native_programs};
 use walkdir::WalkDir;
 
-const CACHE_HEADER: &str = "# native_pso_cache 1";
+const CACHE_HEADER: &str = "# native_pso_cache 2";
 const HASH_HEADER: &str = "# native_pso_hashes 1";
 const CODE_HEADER: &str = "# native_codes 1";
 const MAX_ARCHIVE_BYTES: u64 = 8 << 30;
@@ -229,8 +229,13 @@ fn find_shader_archives(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Inflate one raw-DEFLATE RPF payload to exactly the size recorded beside it.
-/// The extra-byte probe is required because a stream that fills the output
-/// buffer exactly can need one more inflate call to consume its end marker.
+///
+/// Mandy's retail carver accepts a completed raw-DEFLATE stream even when the
+/// stored-length field includes bytes after the stream (zlib exposes those as
+/// unused input). Do not require the inflater to consume the whole RPF field:
+/// require a real stream end and the exact advertised output size instead.
+/// The extra-byte probe handles streams that fill the output buffer exactly
+/// before the inflater has consumed the end marker.
 fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
     use zlib_rs::{Inflate, InflateFlush, Status};
 
@@ -244,12 +249,12 @@ fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
     let status = inflater
         .decompress(input, &mut output, InflateFlush::NoFlush)
         .ok()?;
-    let consumed = inflater.total_in() as usize;
-    let produced = inflater.total_out() as usize;
+    let consumed = usize::try_from(inflater.total_in()).ok()?;
+    let produced = usize::try_from(inflater.total_out()).ok()?;
     if status == Status::StreamEnd {
-        return (consumed == input.len() && produced == expected).then_some(output);
+        return (produced == expected).then_some(output);
     }
-    if produced != expected {
+    if produced != expected || consumed > input.len() {
         return None;
     }
     let mut extra = [0u8; 1];
@@ -257,8 +262,7 @@ fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
         .decompress(&input[consumed..], &mut extra, InflateFlush::NoFlush)
         .ok()?;
     (status == Status::StreamEnd
-        && inflater.total_in() as usize == input.len()
-        && inflater.total_out() as usize == expected)
+        && usize::try_from(inflater.total_out()).ok()? == expected)
         .then_some(output)
 }
 
@@ -570,6 +574,10 @@ mod tests {
     use super::*;
 
     fn rpf_entry(name: &[u8], kind: u8, payload: &[u8]) -> Vec<u8> {
+        rpf_entry_with_tail(name, kind, payload, &[])
+    }
+
+    fn rpf_entry_with_tail(name: &[u8], kind: u8, payload: &[u8], tail: &[u8]) -> Vec<u8> {
         use zlib_rs::{DeflateConfig, ReturnCode, compress_bound, compress_slice};
         let mut compressed = vec![0u8; compress_bound(payload.len())];
         let config = DeflateConfig {
@@ -578,7 +586,7 @@ mod tests {
         };
         let (compressed, result) = compress_slice(&mut compressed, payload, config);
         assert_eq!(result, ReturnCode::Ok);
-        let stored = compressed.len() as u32;
+        let stored = (compressed.len() + tail.len()) as u32;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(name);
         bytes.push(0);
@@ -588,6 +596,7 @@ mod tests {
         bytes.extend_from_slice(&stored.to_le_bytes());
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         bytes.extend_from_slice(compressed);
+        bytes.extend_from_slice(tail);
         bytes
     }
 
@@ -618,6 +627,22 @@ mod tests {
         );
         assert_eq!(stats.candidates, 2);
         assert_eq!(stats.rejected, 1);
+    }
+
+    #[test]
+    fn rpf_scan_accepts_trailing_bytes_after_a_complete_raw_deflate_stream() {
+        let payload = b"DXBC padded compressed payload with enough bytes for the test";
+        let padding = [0u8; 16];
+        let archive = rpf_entry_with_tail(b"PS_padded", 0, payload, &padding);
+        let mut carved = Vec::new();
+        let stats = scan_archive(&archive, |data| {
+            carved.push(data.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(carved, [payload.to_vec()]);
+        assert_eq!(stats.candidates, 1);
+        assert_eq!(stats.rejected, 0);
     }
 
     #[test]
