@@ -176,13 +176,14 @@ fn end_process() -> ! {
 fn end_other_threads(keep: &[u32]) {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenThread, THREAD_QUERY_INFORMATION,
-        THREAD_SYNCHRONIZE, THREAD_TERMINATE, TerminateThread, WaitForSingleObject, WAIT_OBJECT_0,
+        THREAD_SYNCHRONIZE, THREAD_TERMINATE, TerminateThread, WaitForSingleObject,
     };
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
