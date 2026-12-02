@@ -1456,6 +1456,12 @@ fn bc6(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn record_buffer_allocation_is_fallible_and_zeroed() {
+        assert_eq!(zeroed_records(4).unwrap(), [0; 4]);
+        assert!(zeroed_records(usize::MAX).is_err());
+    }
+
+    #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
     }
