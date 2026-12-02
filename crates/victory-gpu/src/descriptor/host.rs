@@ -988,10 +988,42 @@ fn forget_texture_start_in(
     short.1.remove(&start);
 }
 
+fn forget_level_remakes_in(
+    after: &mut std::collections::BTreeMap<u64, u64>,
+    now: &mut std::collections::BTreeSet<u64>,
+    start: u64,
+) {
+    after.remove(&start);
+    now.remove(&start);
+}
+
+#[cfg(test)]
+mod level_remake_lifetime_tests {
+    use super::forget_level_remakes_in;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn releasing_the_last_texture_owner_removes_pending_mip_remakes() {
+        let mut after = BTreeMap::from([(0x1000, 4), (0x2000, 7)]);
+        let mut now = BTreeSet::from([0x1000, 0x3000]);
+        forget_level_remakes_in(&mut after, &mut now, 0x1000);
+        assert_eq!(after, BTreeMap::from([(0x2000, 7)]));
+        assert_eq!(now, BTreeSet::from([0x3000]));
+    }
+}
+
 pub(crate) fn forget_texture_start(start: u64) {
-    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
-    forget_texture_start_in(&mut waiting, &mut short, start);
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
+        forget_texture_start_in(&mut waiting, &mut short, start);
+    }
+    // Use the same lock order as texture_views_remade: after-map first,
+    // then ready-set. The last resource/staging owner is gone, so no future
+    // pass can use these address-keyed mip-remake notifications.
+    let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    forget_level_remakes_in(&mut after, &mut now, start);
 }
 
 /// Title memory by the placed texture views that describe it: per span of
