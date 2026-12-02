@@ -369,7 +369,7 @@ fn longest_hex_literal_run(content: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{check, read_file, walk_files};
 
     /// Enforces the policy wherever tests run, even in clones without the hook.
     #[test]
@@ -379,17 +379,31 @@ mod tests {
 
     #[test]
     fn fallback_walk_fails_when_the_root_cannot_be_read() {
-        let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("missing");
+        let root = test_root();
+        let missing = root.join("missing");
         let error = walk_files(&missing).unwrap_err();
         assert!(error.to_string().contains("walking"));
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
     fn missing_policy_candidate_is_an_error_not_a_silent_skip() {
-        let root = tempfile::tempdir().unwrap();
-        let error = read_file(root.path(), "missing.rs", false).unwrap_err();
+        let root = test_root();
+        let error = read_file(&root, "missing.rs", false).unwrap_err();
         assert!(error.to_string().contains("reading"));
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    fn test_root() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "victory-policy-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
     }
 
     #[test]
