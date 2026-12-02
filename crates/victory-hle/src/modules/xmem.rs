@@ -419,6 +419,13 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// Byte size accepted by `slice::from_raw_parts`: besides multiplication
+/// overflow, Rust requires a single slice's byte length to fit in isize.
+fn checked_raw_array_bytes<T>(count: usize) -> Option<usize> {
+    let bytes = count.checked_mul(std::mem::size_of::<T>())?;
+    (bytes <= isize::MAX as usize).then_some(bytes)
+}
+
 /// Byte length of a physical-page mapping, rejecting multiplication or
 /// exclusive-end overflow before the range is used by the mapping code.
 fn physical_mapping_len(base: usize, pages: usize) -> Option<usize> {
@@ -791,14 +798,24 @@ fn allocate_page_numbers(table: &mut Pages, count: usize) -> Option<usize> {
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
-    if pages.is_null() {
+    if pages.is_null() || checked_raw_array_bytes::<usize>(n).is_none() {
         return 0;
     }
-    // SAFETY: the title passes `n` page numbers.
-    let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
+    // Reserve before removing anything: allocation failure must not leave a
+    // partially freed page list, and the removed slices are dropped unlocked.
+    let mut gone = Vec::new();
+    if gone.try_reserve_exact(n).is_err() {
+        return 0;
+    }
+    // SAFETY: the title passes `n` page numbers and the byte length above
+    // satisfies the slice size requirement.
+    let numbers = unsafe { std::slice::from_raw_parts(pages, n) };
     let mut table = page_table_mut();
-    // Dropped without the lock: the last page of a section unmaps its window.
-    let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+    for number in numbers {
+        if let Some(slice) = table.pages.remove(number) {
+            gone.push(slice);
+        }
+    }
     drop(table);
     drop(gone);
     1
@@ -1343,22 +1360,64 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
-    if addresses.is_null() {
+    if addresses.is_null()
+        || checked_raw_array_bytes::<*mut c_void>(n).is_none()
+        || (!pages.is_null() && checked_raw_array_bytes::<usize>(n).is_none())
+    {
         return 0;
+    }
+    if n == 0 {
+        return 1;
     }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
-        let wanted: Vec<(usize, usize)> = (0..n)
-            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
-            .collect();
-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
+        let mut wanted = Vec::new();
+        if wanted.try_reserve_exact(n).is_err() {
+            return 0;
+        }
+        for i in 0..n {
+            // SAFETY: the byte lengths above validate the title's two arrays.
+            let (to, page) = unsafe {
+                (
+                    *addresses.add(i) as usize,
+                    if pages.is_null() { 0 } else { *pages.add(i) },
+                )
+            };
+            if to.checked_add(PAGE).is_none() {
+                tracing::warn!(address = format_args!("{to:#x}"), "scatter page destination overflows the host address space");
+                return 0;
+            }
+            wanted.push((to, page));
+        }
+        if wanted.iter().all(|w| w.0.is_multiple_of(PAGE)) {
             return scatter(&wanted).into();
+        }
+        // Keep the fallback on the already-validated snapshot. Passing a
+        // pointer to the local page value is safe: XMemMapPhysicalPages
+        // consumes it synchronously before this iteration ends.
+        for (to, page) in wanted {
+            let page = if page == 0 { std::ptr::null() } else { &page };
+            if XMemMapPhysicalPages(to as *mut c_void, 1, page).is_null() {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    // Validate the entire destination list before the first unmap. The
+    // single-threaded fallback would otherwise partially apply a batch whose
+    // last address wraps at the end of the host address space.
+    for i in 0..n {
+        // SAFETY: the byte length above validates the title's address array.
+        let to = unsafe { *addresses.add(i) as usize };
+        if to.checked_add(PAGE).is_none() {
+            tracing::warn!(address = format_args!("{to:#x}"), "scatter page destination overflows the host address space");
+            return 0;
         }
     }
     for i in 0..n {
-        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+        // SAFETY: the byte lengths above validate the title's arrays.
         let (address, page) = unsafe {
             (
                 *addresses.add(i),
@@ -2978,6 +3037,17 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
     }
+    #[test]
+    fn raw_physical_page_arrays_must_fit_slice_addressing_rules() {
+        assert_eq!(checked_raw_array_bytes::<usize>(0), Some(0));
+        assert_eq!(checked_raw_array_bytes::<usize>(4), Some(4 * std::mem::size_of::<usize>()));
+        assert!(checked_raw_array_bytes::<usize>(usize::MAX).is_none());
+        assert!(checked_raw_array_bytes::<*mut c_void>(usize::MAX).is_none());
+        assert!(checked_raw_array_bytes::<usize>(
+            (isize::MAX as usize / std::mem::size_of::<usize>()) + 1
+        ).is_none());
+    }
+
     #[test]
     fn physical_page_ranges_reject_offset_and_length_overflow() {
         assert_eq!(physical_mapping_len(0x1_0000, 2), Some(2 * PAGE));
