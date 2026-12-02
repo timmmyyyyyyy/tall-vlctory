@@ -116,7 +116,7 @@ struct CodeRef {
     verify_source_code: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PipelineCodeRef {
     digest: [u8; 16],
     stage: &'static str,
