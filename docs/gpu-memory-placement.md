@@ -58,13 +58,14 @@ never place them in system RAM.
 
 ## Intentional L0 resources
 
-On discrete adapters, the normal aggregate L0 staging admission cap is
-4 GiB, further bounded by 90% of the DXGI non-local budget and the
-per-allocation host physical-RAM/commit headroom checks. A temporary 15 GiB
-cap was used for diagnostics to test whether the smaller L0 allowance was
-contributing to the observed issue; it is not the production limit. The
-limit is independent of local VRAM; it never increases the local-segment
-allocation budget.
+On discrete adapters, the active aggregate L0 staging admission cap is
+15 GiB, further bounded by 90% of the DXGI non-local budget and the
+per-allocation host physical-RAM/commit headroom checks. This value originated
+as a diagnostic experiment; reducing it to 4 GiB caused the current runtime
+to crash at startup, so the 15 GiB allowance is retained for operational
+stability pending a separately validated fix. It is an upper bound, not a
+target or guarantee. The limit is independent of local VRAM; it never
+increases the local-segment allocation budget.
 
 L0 remains appropriate where the CPU must directly inspect or update the
 resource, or where it is a transfer resource rather than the shader's main
