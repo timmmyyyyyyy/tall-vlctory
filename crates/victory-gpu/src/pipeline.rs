@@ -572,6 +572,9 @@ pub(crate) fn builder_runs() -> bool {
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
     b.whole = true;
+    // Once the complete set is ready it is immutable for this process; no
+    // builder candidate references are needed after this point.
+    b.pipelines.clear();
     true
 }
 
