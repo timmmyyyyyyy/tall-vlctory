@@ -294,9 +294,14 @@ impl LoadedImage {
             }
             // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
             unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
+            let mut restored = 0;
             // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+            if unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut restored) } == 0 {
+                bail!(
+                    "VirtualProtect(restore IAT slot {rva:#x}) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
         Ok(())
     }
