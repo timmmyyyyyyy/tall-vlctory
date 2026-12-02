@@ -746,7 +746,7 @@ mod tests {
         data[0x28] = 1;
         data[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
         data.extend_from_slice(&8u32.to_le_bytes());
-        data.extend_from_slice(b"POSITION\\0");
+        data.extend_from_slice(b"POSITION\0");
         for value in [0u32, 28, 0, 0, 0, 0] {
             data.extend_from_slice(&value.to_le_bytes());
         }
@@ -779,9 +779,9 @@ mod tests {
     #[test]
     fn hash_map_parser_rejects_conflicts_and_accepts_duplicate_identity() {
         let digest = "00112233445566778899aabbccddeeff";
-        let one = format!("{NATIVE_HASHES_HEADER}\\n{digest}\\tvs\\t../dxbc/a.dxbc\\n{digest}\\tvs\\t../dxbc/a.dxbc\\n");
+        let one = format!("{NATIVE_HASHES_HEADER}\n{digest}\tvs\t../dxbc/a.dxbc\n{digest}\tvs\t../dxbc/a.dxbc\n");
         assert_eq!(parse_hash_map(&one).unwrap().len(), 1);
-        let conflict = format!("{NATIVE_HASHES_HEADER}\\n{digest}\\tvs\\t../dxbc/a.dxbc\\n{digest}\\tps\\t../dxbc/b.dxbc\\n");
+        let conflict = format!("{NATIVE_HASHES_HEADER}\n{digest}\tvs\t../dxbc/a.dxbc\n{digest}\tps\t../dxbc/b.dxbc\n");
         assert!(parse_hash_map(&conflict).is_err());
     }
 
