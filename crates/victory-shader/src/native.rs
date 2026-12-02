@@ -446,7 +446,10 @@ fn copy_native_bytes(bytes: &[u8]) -> Result<Vec<u8>, ShaderError> {
 /// ([`fspx_program`]); empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if part.starts_with(b"FSPX") {
-        return Ok(vec![fspx_program(part)?]);
+        let program = fspx_program(part)?;
+        let mut programs = reserve_vec(1, "FSPX native program list")?;
+        programs.push(program);
+        return Ok(programs);
     }
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());
@@ -548,7 +551,15 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     if !remainder.is_empty() {
         return Err(Malformed("truncated FSPX metadata record"));
     }
-    let resources = records.iter().filter(|entry| le32(entry, 0) == 0x41).count();
+    let mut resources = 0usize;
+    for entry in records {
+        match le32(entry, 0) {
+            0x41 => resources += 1,
+            0x42 => {}
+            0x43 => break,
+            _ => return Err(Malformed("unknown FSPX metadata record")),
+        }
+    }
     let mut layout: Vec<RootParam> =
         reserve_vec(resources.min(256), "FSPX root parameters")?;
     let mut used: Vec<UsedResource> = reserve_vec(resources, "FSPX used-resource table")?;
