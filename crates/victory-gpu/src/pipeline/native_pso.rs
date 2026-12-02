@@ -994,6 +994,18 @@ mod tests {
     }
 
     #[test]
+    fn dxil_program_stage_uses_shader_kind_from_high_version_bits() {
+        let mut dxil = [0u8; 24];
+        dxil[8..12].copy_from_slice(b"DXIL");
+        dxil[..4].copy_from_slice(&(13u32 << 16 | 0x60).to_le_bytes());
+        assert_eq!(dxil_program_stage(&dxil), Some("ms"));
+        dxil[..4].copy_from_slice(&(5u32 << 16 | 0x60).to_le_bytes());
+        assert_eq!(dxil_program_stage(&dxil), Some("cs"));
+        dxil[8..12].copy_from_slice(b"NOPE");
+        assert_eq!(dxil_program_stage(&dxil), None);
+    }
+
+    #[test]
     fn digest_records_only_take_aligned_0x43_words() {
         let digest = [0x5au8; 16];
         let mut records = vec![0u8; 24];
