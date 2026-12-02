@@ -364,7 +364,15 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+                if std::fs::hard_link(from, &path).is_err() {
+                    // Hard-link limits are platform-specific. Fall back to a
+                    // bounded-memory copy rather than reading an entire save
+                    // blob into a temporary Vec before writing it.
+                    let mut source = std::fs::File::open(from)?;
+                    let mut destination = std::fs::File::create(path)?;
+                    std::io::copy(&mut source, &mut destination)?;
+                    destination.sync_all()?;
+                }
             }
         }
         step();
@@ -433,12 +441,14 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
             let Some(blob) = entry.file_name().to_str().and_then(decode) else {
                 continue;
             };
-            blobs.push((blob, read_regular_file(&path)?));
+            // Retain paths here. commit() hard-links each immutable source
+            // into the new version, with a streaming copy fallback.
+            blobs.push((blob, path));
         }
-        blobs.sort();
+        blobs.sort_by(|a, b| a.0.cmp(&b.0));
         let sources: Vec<_> = blobs
             .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
+            .map(|(n, path)| (n.as_str(), Source::Kept(path.clone())))
             .collect();
         commit(&dir, 1, name, &display, &sources)?;
     }
