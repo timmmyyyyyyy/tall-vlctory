@@ -574,6 +574,18 @@ impl Xma {
     }
 }
 
+/// Address of a block in the title's APU output ring. Validate both the
+/// offset and the entire block range before converting back to the 32-bit
+/// APU address space; truncating an overflowing sum could target another
+/// allocation near the end of that address space.
+fn output_block_address(base: u32, write: u32) -> Option<u32> {
+    let block_bytes = u32::try_from(BLOCK_BYTES).ok()?;
+    let offset = write.checked_mul(block_bytes)?;
+    let address = base.checked_add(offset)?;
+    address.checked_add(block_bytes)?;
+    Some(address)
+}
+
 fn pump(context: Context, voice: &mut Voice) {
     let size = context.field(0, 22, 5);
     if size == 0 {
@@ -600,8 +612,11 @@ fn pump(context: Context, voice: &mut Voice) {
         // The write block is the title's too: taken modulo the ring before
         // the first write, which would otherwise land past the ring's end.
         let write = context.field(0, 27, 5) % size;
-        let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-        let Some(mut out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+        let Some(address) = output_block_address(context.get(7), write) else {
+            tracing::warn!(index = context.field(3, 27, 5), base = format_args!("{:#x}", context.get(7)), write, "XMA output ring block address overflows APU address space");
+            return;
+        };
+        let Some(mut out) = heap_bytes(address, BLOCK_BYTES) else {
             return;
         };
         for pair in out.as_chunks_mut::<2>().0 {
@@ -1054,6 +1069,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xma_output_block_address_rejects_32_bit_wraparound() {
+        assert_eq!(output_block_address(0x1000, 2), Some(0x1200));
+        assert_eq!(output_block_address(0x1000, 0), Some(0x1000));
+        assert_eq!(output_block_address(u32::MAX - 0x100, 0), Some(u32::MAX - 0x100));
+        assert_eq!(output_block_address(u32::MAX - 0xff, 0), None);
+        assert_eq!(output_block_address(u32::MAX - 0x1ff, 1), None);
+        assert_eq!(output_block_address(u32::MAX - 0x200, 1), Some(u32::MAX - 0x100));
+    }
 
     #[test]
     fn xma_frame_scratch_reserves_one_maximum_stereo_frame() {
