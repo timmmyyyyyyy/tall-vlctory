@@ -45,20 +45,39 @@ struct Thread {
     start: String,
     name: String,
     /// Its processor time, 100 ns: at first, when last chosen, now.
-    first: u64,
-    last: u64,
+    first: Option<u64>,
+    last: Option<u64>,
     now: u64,
     samples: u64,
 }
 
-fn cpu(thread: HANDLE) -> u64 {
+impl Drop for Thread {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: Thread owns the handle returned by OpenThread.
+            let _ = unsafe { CloseHandle(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+fn cpu(thread: HANDLE) -> Option<u64> {
     // SAFETY: zeroed is a valid FILETIME, and the calls write them.
     let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
     let [a, b, c, d] = &mut t;
     // SAFETY: an open thread; the pointers are to the structures above.
-    unsafe { GetThreadTimes(thread, a, b, c, d) };
+    if unsafe { GetThreadTimes(thread, a, b, c, d) } == 0 {
+        return None;
+    }
     let of = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
-    of(&t[2]) + of(&t[3])
+    of(&t[2]).checked_add(of(&t[3]))
+}
+
+/// A failed sample is skipped. A counter that appears to move backwards
+/// contributes zero rather than underflowing the busy-thread ranking.
+fn sampled_cpu_delta(last: Option<u64>, now: Option<u64>) -> Option<(u64, u64)> {
+    let now = now?;
+    Some((last.map_or(0, |last| now.saturating_sub(last)), now))
 }
 
 /// The windows a `VICTORY_PROFILE` list asks for, and the entries that
@@ -194,23 +213,26 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
             // profile's life, so the id stays its own.
             let handle =
                 unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
-            let first = if handle.is_null() { 0 } else { cpu(handle) };
+            let first = if handle.is_null() { None } else { cpu(handle) };
             Thread {
                 handle,
                 start: if handle.is_null() { String::new() } else { locate(start_of(handle)) },
                 name: if handle.is_null() { String::new() } else { name_of(handle) },
                 first,
                 last: first,
-                now: first,
+                now: first.unwrap_or(0),
                 samples: 0,
             }
         });
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
-        t.now = cpu(t.handle);
-        ran.push((t.now - t.last, id));
-        t.last = t.now;
+        if let Some((delta, now)) = sampled_cpu_delta(t.last, cpu(t.handle)) {
+            t.first.get_or_insert(now);
+            t.now = now;
+            t.last = Some(now);
+            ran.push((delta, id));
+        }
     }
     ran.sort_unstable_by(|a, b| b.cmp(a));
     *chosen = ran.into_iter().take(BUSIEST).map(|(_, id)| id).collect();
@@ -230,11 +252,10 @@ fn write(
     }
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {
-        writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
-        if !t.handle.is_null() {
-            // SAFETY: opened by `choose`.
-            unsafe { CloseHandle(t.handle) };
-        }
+        let cpu_ms = t
+            .first
+            .map_or(0, |first| t.now.saturating_sub(first) / 10_000);
+        writeln!(out, "thread {id} {} {cpu_ms} {} {}", t.start, t.samples, t.name)?;
     }
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;
@@ -250,6 +271,14 @@ fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_thread_cpu_samples_are_skipped_without_underflow() {
+        assert_eq!(sampled_cpu_delta(Some(100), None), None);
+        assert_eq!(sampled_cpu_delta(Some(100), Some(90)), Some((0, 90)));
+        assert_eq!(sampled_cpu_delta(Some(100), Some(140)), Some((40, 140)));
+        assert_eq!(sampled_cpu_delta(None, Some(140)), Some((0, 140)));
+    }
 
     #[test]
     fn what_is_asked_is_read_whole_or_not_at_all() {
