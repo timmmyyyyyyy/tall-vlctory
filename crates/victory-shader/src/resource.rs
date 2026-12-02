@@ -3177,6 +3177,7 @@ pub(crate) mod tests {
     fn root_address_phi_is_resolved_on_the_only_reaching_edge() {
         let r = track_words(
             &[
+                0xBE81_0380,
                 0xBE83_0380,
                 0xBF06_8001,
                 0xBF85_0004,
@@ -3186,7 +3187,6 @@ pub(crate) mod tests {
                 0xBF80_0000,
                 0x8002_FF00,
                 0x0000_0040,
-                0xBF84_0005,
                 0x8004_FF02,
                 0x0000_0010,
                 0xBE85_0380,
