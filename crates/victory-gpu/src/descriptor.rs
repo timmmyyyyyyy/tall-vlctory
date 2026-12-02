@@ -39,10 +39,46 @@ pub(crate) struct HeapDesc {
 /// bytes, or a null address to have the heap allocate (inferred from the
 /// title's call sites; older titles pass the plain description).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Placement {
     address: u64,
     size: u64,
+}
+
+/// The console title sometimes appends a placement pair after HeapDesc,
+/// while other callers pass only the documented 16-byte structure. Do not
+/// dereference beyond that structure in Rust on Windows: read the optional
+/// adjacent ABI extension through the OS so an inaccessible next page is a
+/// normal "not extended" result rather than an access violation.
+#[cfg(windows)]
+fn read_heap_placement(desc_ptr: *const HeapDesc) -> Option<Placement> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let address = (desc_ptr as usize).checked_add(std::mem::size_of::<HeapDesc>())?;
+    let mut placement = Placement { address: 0, size: 0 };
+    let mut read = 0usize;
+    // SAFETY: ReadProcessMemory copies from this process into our initialized
+    // local value and reports inaccessible/incomplete source ranges.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const std::ffi::c_void,
+            (&mut placement as *mut Placement).cast(),
+            std::mem::size_of::<Placement>(),
+            &mut read,
+        )
+    };
+    (ok != 0 && read == std::mem::size_of::<Placement>()).then_some(placement)
+}
+
+/// Non-Windows unit tests construct the extended value directly. The
+/// application runtime is Windows-only; retain that test representation.
+#[cfg(not(windows))]
+fn read_heap_placement(desc_ptr: *const HeapDesc) -> Option<Placement> {
+    let address = (desc_ptr as usize).checked_add(std::mem::size_of::<HeapDesc>())?;
+    // SAFETY: callers in the non-Windows test harness pass an Extended value.
+    Some(unsafe { (address as *const Placement).read_unaligned() })
 }
 
 #[repr(C)]
@@ -1738,16 +1774,13 @@ pub(crate) extern "system" fn create_heap(
     else {
         return E_INVALIDARG;
     };
-    // SAFETY: read only as a hint: a title that passes the plain
-    // description has its own stack or data after it.
-    let placement = unsafe { desc_ptr.add(1).cast::<Placement>().read_unaligned() };
-    // shortcut: a placement is recognised by its size matching the count,
-    // since the plain and extended descriptions share the slot and the
-    // interface version; find the flag that tells them apart if a title
-    // trips over this.
-    let placed = placement.address != 0 && placement.size == size;
+    // The optional console ABI extension is only accepted when the
+    // adjacent memory can be read in full and its size matches this heap.
+    let placement = read_heap_placement(desc_ptr)
+        .filter(|placement| placement.address != 0 && placement.size == size);
+    let placed = placement.is_some();
     tracing::debug!(?desc, placed, "descriptor heap");
-    let (start, memory) = if placed {
+    let (start, memory) = if let Some(placement) = placement {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;
         }
@@ -1919,6 +1952,19 @@ mod tests {
         assert_eq!(descriptor_index(start, start + 96, count, step), None);
         assert_eq!(descriptor_index(start, start - 1, count, step), None);
         assert_eq!(descriptor_index(start, start, count, 0), None);
+    }
+
+    #[test]
+    fn heap_placement_reader_recognizes_only_a_complete_extension() {
+        let extended = Extended(
+            HeapDesc { kind: 0, count: 4, flags: 1, nodes: 0 },
+            Placement { address: 0x1000, size: 128 },
+        );
+        assert_eq!(read_heap_placement(&extended.0), Some(extended.1));
+        assert_eq!(
+            read_heap_placement((usize::MAX - 8) as *const HeapDesc),
+            None
+        );
     }
 
     #[test]
