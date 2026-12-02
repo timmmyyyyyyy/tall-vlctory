@@ -6,15 +6,47 @@
 //! rename is atomic within the directory, and the staging file is removed
 //! if publication fails.
 
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 
+/// Compare in bounded chunks: prepared images can be large, and reading
+/// the existing copy into a second full-size Vec needlessly doubles peak RAM.
+fn contents_match(path: &Path, expected: &[u8]) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if u64::try_from(expected.len()).ok() != Some(metadata.len()) {
+        return false;
+    }
+
+    let mut offset = 0;
+    let mut chunk = [0u8; 64 * 1024];
+    while offset < expected.len() {
+        let len = (expected.len() - offset).min(chunk.len());
+        if file.read_exact(&mut chunk[..len]).is_err()
+            || chunk[..len] != expected[offset..offset + len]
+        {
+            return false;
+        }
+        offset += len;
+    }
+
+    // A concurrent external writer may have changed the file after metadata
+    // was read. Require EOF so the comparison is for the exact byte sequence.
+    let mut extra = [0u8; 1];
+    matches!(file.read(&mut extra), Ok(0))
+}
+
 /// Writes `bytes` to `path` unless it is already there, using a staging file
 /// unique to this process and call.
 pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if contents_match(path, bytes) {
         return Ok(());
     }
     let name = path
@@ -37,6 +69,17 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contents_match_compares_exact_bytes_without_loading_the_entire_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.bin");
+        std::fs::write(&path, b"same bytes").unwrap();
+        assert!(contents_match(&path, b"same bytes"));
+        assert!(!contents_match(&path, b"same byteS"));
+        assert!(!contents_match(&path, b"same bytes plus"));
+        assert!(!contents_match(&path, b""));
+    }
 
     /// Two publishers staging the same destination at once both succeed,
     /// and neither leaves a staging file behind.
