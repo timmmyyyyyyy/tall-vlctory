@@ -72,3 +72,18 @@ payloads.
 The change is committed directly to `Tall-vlctory-main`. A Windows build and
 game replay are still required for runtime confirmation; no successful CI run
 or in-game validation is claimed here.
+
+## Follow-up: CI validation cleanup
+
+The first Windows CI pass exposed three pre-existing repository issues outside
+the new shader-signature and derived-PSO code:
+
+- Removed a needless `return` in the Windows resource-allocation branch.
+- Collapsed the nested stale-copy diagnostic condition as Clippy requires.
+- Corrected the loose-invalidation test's start address: its eight-window
+  lower-bound case previously subtracted 32 MiB from a 12 MiB start and failed
+  at compile time. The test now starts at eight windows, preserving the
+  intended overlap boundary without unsigned underflow.
+
+These fixes are on `Tall-vlctory-main`. The initial CI run predates this cleanup;
+a new run is needed before claiming the workspace checks pass.
