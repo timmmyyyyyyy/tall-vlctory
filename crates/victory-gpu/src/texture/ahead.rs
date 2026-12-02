@@ -338,6 +338,15 @@ mod byte_admission_tests {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     #[test]
+    fn device_removed_fence_sentinel_is_not_treated_as_upload_completion() {
+        assert_eq!(fence_state(0, 1), FenceState::Pending);
+        assert_eq!(fence_state(1, 1), FenceState::Complete);
+        assert_eq!(fence_state(2, 1), FenceState::Complete);
+        assert_eq!(fence_state(u64::MAX, 1), FenceState::DeviceRemoved);
+        assert_eq!(fence_state(u64::MAX, u64::MAX), FenceState::DeviceRemoved);
+    }
+
+    #[test]
     fn a_timed_out_ahead_upload_is_not_reported_as_landed() {
         let entries = Mutex::new(vec![7u64]);
         let landed = Condvar::new();
@@ -455,6 +464,25 @@ mod worker_start_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FenceState {
+    Pending,
+    Complete,
+    DeviceRemoved,
+}
+
+/// D3D12 reports device removal by setting a fence's completed value to
+/// UINT64_MAX. Do not treat that sentinel as completion of submitted copies.
+fn fence_state(completed: u64, target: u64) -> FenceState {
+    if completed == u64::MAX {
+        FenceState::DeviceRemoved
+    } else if completed >= target {
+        FenceState::Complete
+    } else {
+        FenceState::Pending
+    }
+}
+
 impl Worker {
     fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
         // SAFETY: plain object creation.
@@ -524,27 +552,34 @@ impl Worker {
             // wait (for example, because it cannot allocate the kernel wait
             // entry), poll the fence instead of permanently abandoning this
             // worker and its queued uploads.
-            if let Err(error) = self
+            let wait_error = self
                 .fence
                 .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
-            {
+                .err();
+            if let Some(error) = &wait_error {
                 tracing::warn!(
                     error = %error,
                     value,
                     "uploads ahead: fence wait registration failed; polling completion"
                 );
-                loop {
-                    let completed = self.fence.GetCompletedValue();
-                    // D3D12 reserves UINT64_MAX to report device removal. No
-                    // submitted work can still be using these resources then,
-                    // so fail the jobs through the ordinary recovery path.
-                    if completed == u64::MAX {
+            }
+            // Check the completion value after BOTH the event wait and the
+            // fallback polling path. On device removal D3D12 signals fences
+            // with UINT64_MAX, which would otherwise look like success here
+            // and let finish() publish textures whose copies never completed.
+            loop {
+                match fence_state(self.fence.GetCompletedValue(), value) {
+                    FenceState::Complete => break,
+                    FenceState::Pending => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    FenceState::DeviceRemoved => {
+                        let error = windows::core::Error::new(
+                            windows::core::HRESULT(0x887A0005u32 as i32),
+                            "D3D12 device removed while waiting for an ahead texture upload",
+                        );
                         return Err((error, false));
                     }
-                    if completed >= value {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
         }
