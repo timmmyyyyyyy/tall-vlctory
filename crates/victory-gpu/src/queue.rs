@@ -1229,6 +1229,42 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// Validate and calculate one console page-mapping range without touching
+/// address space. The returned tuple is (byte length, destination end,
+/// source start); kinds 2 and 3 do not use a source.
+fn page_mapping_addresses(
+    kind: u32,
+    start: u32,
+    count: u32,
+    destination: u64,
+    pool: u64,
+    pool_pages: u32,
+) -> Option<(u64, u64, u64)> {
+    let len = u64::from(count).checked_mul(PAGE)?;
+    let destination_end = destination.checked_add(len)?;
+    let source = match kind {
+        0 => {
+            if start.checked_add(count)? > pool_pages {
+                return None;
+            }
+            let source = pool.checked_add(u64::from(start).checked_mul(PAGE)?)?;
+            source.checked_add(len)?;
+            source
+        }
+        1 => {
+            if start.checked_add(1)? > pool_pages {
+                return None;
+            }
+            let source = pool.checked_add(u64::from(start).checked_mul(PAGE)?)?;
+            source.checked_add(PAGE)?;
+            source
+        }
+        2 | 3 => 0,
+        _ => return None,
+    };
+    Some((len, destination_end, source))
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
@@ -1243,7 +1279,7 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     _flags: u32,
 ) -> HRESULT {
-    let Some(map) = crate::resource::page_mapper() else {
+    let Some(map_page) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
     if batches.is_null() && count > 0 {
@@ -1254,7 +1290,30 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
-    let mut ok = true;
+
+    // Validate every range before changing any mappings. In particular,
+    // neither the destination cursor nor a source address may wrap midway
+    // through a batch after earlier pages have already been remapped.
+    for batch in batches.into_iter().flatten() {
+        if batch.ranges.is_null() {
+            if batch.count != 0 {
+                return E_INVALIDARG;
+            }
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(batch.ranges, batch.count as usize) };
+        let mut destination = batch.destination;
+        for range in ranges {
+            let Some((_, end, _)) = page_mapping_addresses(
+                range.kind, range.start, range.count, destination, pool, pool_pages,
+            ) else {
+                return E_INVALIDARG;
+            };
+            destination = end;
+        }
+    }
+
     let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
     let mut map = |to: u64, from: u64, len: u64| match many {
@@ -1262,27 +1321,32 @@ extern "system" fn copy_page_mappings(
             gathered.push((to, from, len));
             true
         }
-        None => map(to, from, len),
+        None => map_page(to, from, len),
     };
-    for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
+    let mut ok = true;
+    for batch in batches.into_iter().flatten() {
+        if batch.count == 0 {
             continue;
         }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let mut at = b.destination;
-        for r in ranges {
-            let len = u64::from(r.count) * PAGE;
-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
+        // SAFETY: the range pointer was checked and validated above.
+        let ranges = unsafe { std::slice::from_raw_parts(batch.ranges, batch.count as usize) };
+        let mut destination = batch.destination;
+        for range in ranges {
+            let Some((len, end, source)) = page_mapping_addresses(
+                range.kind, range.start, range.count, destination, pool, pool_pages,
+            ) else {
+                return E_INVALIDARG;
             };
-            at += len;
+            let mapped = match range.kind {
+                0 => map(destination, source, len),
+                1 => (0..u64::from(range.count))
+                    .all(|k| map(destination + k * PAGE, source, PAGE)),
+                2 => map(destination, 0, len),
+                3 => true,
+                _ => unreachable!("range kinds were validated before mapping"),
+            };
+            ok &= mapped;
+            destination = end;
         }
     }
     if let Some(many) = many {
@@ -1291,8 +1355,35 @@ extern "system" fn copy_page_mappings(
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        return 0x8000_4005_u32 as HRESULT; // E_FAIL
     }
     S_OK
+}
+
+#[cfg(test)]
+mod page_mapping_address_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_destination_wrap_before_mapping() {
+        assert!(page_mapping_addresses(2, 0, 2, u64::MAX - PAGE + 1, 0, 0).is_none());
+    }
+
+    #[test]
+    fn rejects_source_wrap_before_mapping() {
+        assert!(page_mapping_addresses(0, 0, 1, 0, u64::MAX - PAGE + 1, 1).is_none());
+    }
+
+    #[test]
+    fn rejects_pool_page_range_overflow() {
+        assert!(page_mapping_addresses(0, u32::MAX, 2, 0, 0, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn accepts_valid_repeated_source_and_unmapped_ranges() {
+        assert_eq!(page_mapping_addresses(1, 3, 4, PAGE, 2 * PAGE, 4), Some((4 * PAGE, 5 * PAGE, 5 * PAGE)));
+        assert_eq!(page_mapping_addresses(2, 0, 2, PAGE, 0, 0), Some((2 * PAGE, 3 * PAGE, 0)));
+    }
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
