@@ -175,7 +175,10 @@ mod tests {
     fn timestamp_conversion_handles_backward_and_large_qpc_values() {
         assert_eq!(frames_at(10_000_000, 0), 48_000);
         assert_eq!(frames_at(50, 100), 0);
-        assert_eq!(frames_at(u64::MAX, 0), (u128::from(u64::MAX) * 48_000 / 10_000_000) as u64);
+        assert_eq!(
+            frames_at(u64::MAX, 0),
+            (u128::from(u64::MAX) * 48_000 / 10_000_000) as u64
+        );
     }
 }
 

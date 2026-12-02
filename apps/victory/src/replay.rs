@@ -219,6 +219,18 @@ pub(crate) struct Replay {
     debug_layer: bool,
 }
 
+/// Scales a pixel coordinate without overflowing intermediate u32 math.
+fn scale_coordinate(value: u32, actual: u32, requested: u32) -> Result<u32> {
+    let scaled = u64::from(value) * u64::from(actual) / u64::from(requested.max(1));
+    u32::try_from(scaled).context("scaled pixel coordinate exceeds the 32-bit range")
+}
+
+/// Replay output contains data derived from the captured title.
+fn check_output_path(path: &std::path::Path) -> Result<()> {
+    victory_core::ensure_outside_repo(path)?;
+    Ok(())
+}
+
 /// `3..7` (both included) or `5`.
 fn range(text: &str) -> Option<(u32, u32)> {
     match text.split_once("..") {
@@ -234,6 +246,35 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
+    // Check every replay destination before a helper creates directories or
+    // writes images, shader dumps, extracted containers, or translated DXIL.
+    if r.dump.is_some() {
+        let capture = play::find(&r.folder)?;
+        check_output_path(&capture.join("shaders"))?;
+    }
+    if let Some(folder) = &r.images {
+        check_output_path(folder)?;
+    }
+    if let Some(into) = &r.retranslate {
+        let capture = play::find(&r.folder)?;
+        // retranslate stores containers beside the selected capture folder,
+        // not underneath it (with_file_name("containers")).
+        check_output_path(&capture.with_file_name("containers"))?;
+        check_output_path(into)?;
+    }
+    if r.dump.is_none() && r.images.is_none() && r.retranslate.is_none()
+        && r.listing.is_none() && r.flow.is_none() && r.slots.is_none()
+        && !r.check_written && !r.upcopies && r.pixel.is_empty()
+    {
+        let capture = play::find(&r.folder)?;
+        let default_image = capture.join("replay.png");
+        check_output_path(r.image.as_deref().unwrap_or(&default_image))?;
+        if r.compare {
+            // Compare mode can save an unchanged pass when any experiment or
+            // alternate shader source is active; always reserve its path.
+            check_output_path(&capture.join("replay-unchanged.png"))?;
+        }
+    }
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
             println!("{line}");
@@ -350,8 +391,8 @@ pub(crate) fn run(r: Replay) -> Result<()> {
                 None => {
                     let (mut x, mut y) = pair(text, ',').with_context(bad)?;
                     if let (Some((w, h)), Some((pw, ph))) = (of, player.picture_size()) {
-                        x = x * pw / w.max(1);
-                        y = y * ph / h.max(1);
+                        x = scale_coordinate(x, pw, w)?;
+                        y = scale_coordinate(y, ph, h)?;
                     }
                     pixels.points.push((x, y));
                 }
@@ -447,14 +488,11 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         .collect();
     if !missing.is_empty() {
         println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
+        let mut scan =
+            crate::shader::scan::FileScan::new(crate::shader::MAX_FILE, false);
         for root in crate::default_paths(Vec::new())? {
-            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
-                let size = entry.metadata().map_or(0, |m| m.len());
-                if missing.is_empty() || !entry.file_type().is_file() || size > crate::shader::MAX_FILE {
-                    continue;
-                }
-                let Ok(data) = std::fs::read(entry.path()) else { continue };
-                for source in crate::shader::sources(&data) {
+            for (_, data) in scan.files(&root) {
+                for source in crate::shader::sources(&data)? {
                     let Some(bytes) = source.bytes() else { continue };
                     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
                     if missing.remove(hash.as_str()) {
@@ -463,6 +501,12 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
                 }
             }
         }
+        let report = scan.to_string();
+        anyhow::ensure!(
+            !report.contains("incomplete (I/O errors"),
+            "shader container scan {report}"
+        );
+        println!("{report}");
     }
     println!("{} containers not found", missing.len());
     victory_shader::emit::set_host_max_wave(64);
@@ -495,6 +539,25 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pixel_coordinate_scaling_uses_wide_intermediates() {
+        assert_eq!(super::scale_coordinate(100, 1920, 1280).unwrap(), 150);
+        assert_eq!(super::scale_coordinate(100, 1080, 0).unwrap(), 108_000);
+        assert!(super::scale_coordinate(u32::MAX, u32::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn replay_output_path_rejects_the_repository() {
+        let inside = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(super::check_output_path(&inside).is_err());
+
+        let outside = std::env::temp_dir().join(format!(
+            "victory-replay-output-test-{}.png",
+            std::process::id()
+        ));
+        assert!(super::check_output_path(&outside).is_ok());
+    }
+
     #[test]
     fn ranges() {
         assert_eq!(super::range("3..7"), Some((3, 7)));
