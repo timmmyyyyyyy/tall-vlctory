@@ -749,7 +749,7 @@ mod tests {
         data[0x26] = 3;
         data[0x28] = 1;
         data[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
-        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&9u32.to_le_bytes());
         data.extend_from_slice(b"POSITION\0");
         for value in [0u32, 28, 0, 0, 0, 0] {
             data.extend_from_slice(&value.to_le_bytes());
