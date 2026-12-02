@@ -4850,8 +4850,8 @@ fn view_state(view: Option<&View>) -> String {
         None => "no view".into(),
         Some(View::Placed(false, r, d)) if r[0] != 1 => {
             let address = u64::from(d[10]) | u64::from(d[11]) << 32;
-            let state = match crate::resource::texture_at_made(address, r) {
-                Some(this) => texture_state(this),
+            let state = match crate::resource::with_texture_at_made(address, r, texture_state) {
+                Some(state) => state,
                 None => format!(
                     "{}x{} f{} levels={} resource=none {}",
                     u64::from(r[4]) | u64::from(r[5]) << 32,
