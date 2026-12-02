@@ -11468,7 +11468,12 @@ fn local_reservation_growth_request(
 /// but can be lower than physical capacity when Windows limits this process.
 /// UMA adapters retain their live DXGI budget because local memory is shared.
 fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64, uma: bool) -> u64 {
-    if !uma && dedicated_vram > 0 {
+    // A zero DXGI budget means the OS has not granted this process a usable
+    // local-memory budget. Physical capacity must never turn that into an
+    // allocation grant; keep the admission path fail-closed until DXGI recovers.
+    if dxgi_budget == 0 {
+        0
+    } else if !uma && dedicated_vram > 0 {
         dedicated_vram
     } else {
         dxgi_budget
@@ -13219,6 +13224,8 @@ mod local_vram_budget_tests {
         const GIB: u64 = 1 << 30;
         assert_eq!(local_vram_budget(9 * GIB, 16 * GIB, true), 9 * GIB);
         assert_eq!(local_vram_budget(9 * GIB, 0, false), 9 * GIB);
+        assert_eq!(local_vram_budget(0, 16 * GIB, false), 0);
+        assert_eq!(local_vram_budget(0, 0, true), 0);
     }
 
     #[test]
@@ -13455,18 +13462,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn local_and_non_local_memory_queries_are_independent() {
         use super::video_memory_from_segments;
         assert_eq!(
-            video_memory_from_segments(Some((100, 40)), None, 0),
+            video_memory_from_segments(Some((100, 40)), None, 0, false),
             Some([100, 40, 0, 0]),
             "a failed non-local query must preserve local telemetry"
         );
         assert_eq!(
-            video_memory_from_segments(None, Some((200, 80)), 0),
+            video_memory_from_segments(None, Some((200, 80)), 0, false),
             None,
             "a non-local result cannot stand in for local VRAM telemetry"
         );
-        assert_eq!(video_memory_from_segments(None, None, 0), None);
+        assert_eq!(video_memory_from_segments(None, None, 0, false), None);
         assert_eq!(
-            video_memory_from_segments(Some((100, 40)), Some((200, 80)), 0),
+            video_memory_from_segments(Some((100, 40)), Some((200, 80)), 0, false),
             Some([100, 40, 200, 80])
         );
     }
