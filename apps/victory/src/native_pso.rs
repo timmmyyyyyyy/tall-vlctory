@@ -25,13 +25,15 @@ const MAX_CONTAINER_BYTES: usize = 256 << 20;
 struct MappedFile {
     pointer: *const u8,
     length: usize,
+    view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
 }
 
 impl MappedFile {
     fn open(path: &Path) -> Result<Self> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS,
+            PAGE_READONLY,
         };
 
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -54,14 +56,16 @@ impl MappedFile {
         anyhow::ensure!(!mapping.is_null(), "CreateFileMappingW failed for {}", path.display());
 
         // SAFETY: mapping is a live read-only mapping; size 0 maps the whole file.
-        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+        let view: MEMORY_MAPPED_VIEW_ADDRESS =
+            unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
         // SAFETY: the mapped view remains valid after its mapping handle is closed.
         unsafe { CloseHandle(mapping) };
-        anyhow::ensure!(!view.is_null(), "MapViewOfFile failed for {}", path.display());
+        anyhow::ensure!(!view.Value.is_null(), "MapViewOfFile failed for {}", path.display());
 
         Ok(Self {
-            pointer: view.cast(),
+            pointer: view.Value.cast(),
             length,
+            view,
         })
     }
 
@@ -76,7 +80,7 @@ impl Drop for MappedFile {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         // SAFETY: pointer is the live view returned by MapViewOfFile.
-        unsafe { UnmapViewOfFile(self.pointer.cast()) };
+        unsafe { UnmapViewOfFile(self.view) };
     }
 }
 
