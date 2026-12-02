@@ -897,14 +897,34 @@ pub(crate) extern "system" fn copyable_footprints(
     let mut end = base;
     let mut known = desc.is_some();
     for i in 0..count {
-        let one = desc.and_then(|d| subresource(d, first + i));
+        // Once a subresource is unknown, later offsets cannot be computed
+        // because they depend on its size. Reject index and arithmetic
+        // overflow instead of wrapping or panicking on title-supplied data.
+        let one = if known {
+            first.checked_add(i).and_then(|index| desc.and_then(|d| subresource(d, index)))
+        } else {
+            None
+        };
         let (layout, row_count, row_size) = match one {
             Some((mut footprint, row_count, row_size)) => {
-                footprint.offset = end.next_multiple_of(PLACEMENT);
-                let pitch = u64::from(footprint.row_pitch);
-                let lines = u64::from(row_count) * u64::from(footprint.depth);
-                end = footprint.offset + pitch * lines.saturating_sub(1) + row_size;
-                (footprint, row_count, row_size)
+                let lines = u64::from(row_count).checked_mul(u64::from(footprint.depth));
+                let span = lines
+                    .and_then(|lines| {
+                        u64::from(footprint.row_pitch).checked_mul(lines.saturating_sub(1))
+                    })
+                    .and_then(|bytes| bytes.checked_add(row_size));
+                let next = end
+                    .checked_next_multiple_of(PLACEMENT)
+                    .zip(span)
+                    .and_then(|(offset, bytes)| offset.checked_add(bytes).map(|next| (offset, next)));
+                if let Some((offset, next_end)) = next {
+                    footprint.offset = offset;
+                    end = next_end;
+                    (footprint, row_count, row_size)
+                } else {
+                    known = false;
+                    (NO_FOOTPRINT, u32::MAX, u64::MAX)
+                }
             }
             None => {
                 known = false;
@@ -930,7 +950,7 @@ pub(crate) extern "system" fn copyable_footprints(
     }
     if !total.is_null() {
         // SAFETY: checked non-null.
-        unsafe { total.write(if known { end - base } else { u64::MAX }) };
+        unsafe { total.write(if known { end.checked_sub(base).unwrap_or(u64::MAX) } else { u64::MAX }) };
     }
 }
 
@@ -4314,6 +4334,82 @@ mod tests {
         assert_eq!((r[0], s[0]), (16, 128));
         let (_, _, _, t) = footprints(&texture(64, 64, 71, 1), 1, 1);
         assert_eq!(t, u64::MAX, "no second subresource");
+    }
+
+    #[test]
+    fn upload_footprints_report_unknown_for_index_offset_and_size_overflow() {
+        let mut layouts = [NO_FOOTPRINT; 2];
+        let (mut rows, mut sizes, mut total) = ([0; 2], [0; 2], 0);
+
+        // Aligning a near-maximum base address would overflow u64.
+        copyable_footprints(
+            std::ptr::null(),
+            &buffer(256),
+            0,
+            1,
+            u64::MAX - 1,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            &mut total,
+        );
+        assert_eq!(layouts[0], NO_FOOTPRINT);
+        assert_eq!(rows[0], u32::MAX);
+        assert_eq!(sizes[0], u64::MAX);
+        assert_eq!(total, u64::MAX);
+
+        // A 3D R8 texture can have individually representable row and
+        // height fields whose total pitched footprint exceeds u64.
+        let huge = ResourceDesc {
+            dimension: TEXTURE_3D,
+            width: u64::from(u32::MAX - 255),
+            height: u32::MAX,
+            depth_or_array_size: u16::MAX,
+            mip_levels: 1,
+            format: 60,
+            sample_count: 1,
+            ..buffer(1)
+        };
+        layouts = [NO_FOOTPRINT; 2];
+        rows = [0; 2];
+        sizes = [0; 2];
+        total = 0;
+        copyable_footprints(
+            std::ptr::null(),
+            &huge,
+            0,
+            1,
+            0,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            &mut total,
+        );
+        assert_eq!(layouts[0], NO_FOOTPRINT);
+        assert_eq!(rows[0], u32::MAX);
+        assert_eq!(sizes[0], u64::MAX);
+        assert_eq!(total, u64::MAX);
+
+        // The subresource index must not wrap when first + i exceeds u32.
+        layouts = [NO_FOOTPRINT; 2];
+        rows = [0; 2];
+        sizes = [0; 2];
+        total = 0;
+        copyable_footprints(
+            std::ptr::null(),
+            &buffer(256),
+            u32::MAX,
+            2,
+            0,
+            layouts.as_mut_ptr(),
+            rows.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+            &mut total,
+        );
+        assert_eq!(layouts, [NO_FOOTPRINT; 2]);
+        assert_eq!(rows, [u32::MAX; 2]);
+        assert_eq!(sizes, [u64::MAX; 2]);
+        assert_eq!(total, u64::MAX);
     }
 
     #[test]
