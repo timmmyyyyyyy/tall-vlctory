@@ -390,7 +390,9 @@ fn insert_bad_key(keys: &mut HashSet<String>, key: &str) {
 
 pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     let mut keys = HashSet::new();
-    for line in text.lines() {
+    // warm-bad.txt is append-only: retain the newest entries when the
+    // bounded history is larger than our in-memory quarantine set.
+    for line in text.lines().rev() {
         let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -744,8 +746,8 @@ mod tests {
             .join("\n");
         let keys = parse_bad_keys(&entries, "0000000000000000");
         assert_eq!(keys.len(), MAX_BAD_KEYS);
-        assert!(keys.contains(&format!("{:032x}", 0)));
-        assert!(!keys.contains(&format!("{:032x}", MAX_BAD_KEYS + 31)));
+        assert!(!keys.contains(&format!("{:032x}", 0)));
+        assert!(keys.contains(&format!("{:032x}", MAX_BAD_KEYS + 31)));
 
         let huge = "k".repeat(MAX_BAD_KEY_BYTES + 1);
         assert!(parse_bad_keys(&format!("{huge} reason"), "0000000000000000").is_empty());
