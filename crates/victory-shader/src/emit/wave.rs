@@ -213,6 +213,93 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
     out
 }
 
+/// Whether a value written inside a whole-wave section is dead by the time code
+/// reads it after that section. Reduction trees leave partial sums in scratch
+/// VGPRs; the next tree overwrites those registers in every lane before it
+/// reads them. A zero placeholder is therefore observationally irrelevant.
+pub(crate) fn unseen_after(
+    p: &Program,
+    sections: &HashMap<usize, HashMap<usize, Section>>,
+    (b, start, end): (usize, usize, usize),
+    reg: Reg,
+    value: Value,
+) -> bool {
+    let Reg::V(r) = reg else {
+        return false;
+    };
+    if !p.wave64 {
+        return false;
+    }
+    let overwrite = |block_index: usize, instruction_index: usize, old: Value| {
+        let block = &p.blocks[block_index];
+        let inst = &block.insts[instruction_index];
+        let Fields::Valu(f) = &inst.fields else {
+            return false;
+        };
+        let names_register = |op: &Operand| {
+            matches!(*op, Operand::Vector { reg, dwords }
+                if (u16::from(reg)..u16::from(reg) + u16::from(dwords))
+                    .contains(&u16::from(r)))
+        };
+        matches!(
+            inst.name(),
+            "v_mov_b32" | "v_cndmask_b32" | "v_permlanex16_b32" | "v_permlane16_b32"
+        ) && matches!(f.dst, Some(Operand::Vector { reg, dwords: 1 }) if reg == r)
+            && f.dpp.is_none()
+            && f.sdwa.is_none()
+            && f.opsel == 0
+            && !f.src.iter().any(names_register)
+            && inst.reads.iter().all(|&(read_reg, read_value)| {
+                read_value != old || read_reg == reg
+            })
+            && inst.write(reg).is_some()
+            && sections.get(&block_index).is_some_and(|by_start| {
+                by_start.iter().any(|(&section_start, section)| {
+                    section_start < instruction_index
+                        && instruction_index < section.end
+                        && block.insts[section_start].name().ends_with("_b64")
+                        && block.insts[section_start + 1..instruction_index]
+                            .iter()
+                            .all(|i| {
+                                i.write(Reg::S(EXEC)).is_none()
+                                    && i.write(Reg::S(EXEC + 1)).is_none()
+                            })
+                })
+            })
+    };
+
+    let mut todo = vec![value];
+    let mut seen = HashSet::new();
+    while let Some(current) = todo.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        for (block_index, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                if phi.args.contains(&current) {
+                    if phi.reg != reg {
+                        return false;
+                    }
+                    todo.push(phi.value);
+                }
+            }
+            for (instruction_index, inst) in block.insts.iter().enumerate() {
+                let inside = current == value
+                    && block_index == b
+                    && instruction_index > start
+                    && instruction_index < end;
+                if !inside
+                    && inst.reads.iter().any(|&(_, read)| read == current)
+                    && !overwrite(block_index, instruction_index, current)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn saved_code(inst: &Inst) -> u8 {
     match &inst.fields {
         Fields::Sop {
