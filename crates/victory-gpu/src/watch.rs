@@ -2786,7 +2786,7 @@ mod landed_reclamation_tests {
 
     #[test]
     fn partial_cleanup_keeps_a_piece_until_its_final_live_page_is_forgotten() {
-        let mut piece = Box::new(LandedPiece {
+        let piece = Box::new(LandedPiece {
             stamps: [const { AtomicU32::new(0) }; Landed::PAGES],
             live: AtomicUsize::new(2),
         });
