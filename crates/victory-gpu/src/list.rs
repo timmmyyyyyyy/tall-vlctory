@@ -1748,6 +1748,9 @@ mod state {
                 return;
             };
             let Some(host_heap) = title_heap.host_owner() else { return };
+            // ClearUAV requires the GPU handle's shader-visible heap to be
+            // bound on this native command list, even without a preceding draw.
+            state.bind_heaps(list);
             let Some(view) = host_heap.mirror(index, cpu_handle, true) else { return };
             if !matches!(view, crate::descriptor::View::Unordered(view_resource, _, _) if view_resource == resource as usize) {
                 static ONCE: std::sync::Once = std::sync::Once::new();
