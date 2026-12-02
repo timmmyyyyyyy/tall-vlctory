@@ -3944,6 +3944,90 @@ impl PlacedTexture {
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), PlacedTexture>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Cursor for the incremental placed-texture reclamation pass. The cache can
+/// contain tens of thousands of streamed textures; checking every backing
+/// page in one submission would put thousands of kernel queries on the
+/// render thread.
+#[cfg(windows)]
+static PLACED_TEXTURE_PRUNE_CURSOR: std::sync::Mutex<Option<(u64, [u32; 14])>> =
+    std::sync::Mutex::new(None);
+
+type PlacedTextureKey = (u64, [u32; 14]);
+
+/// The next bounded batch of keys after the cursor, wrapping once at the end.
+fn placed_texture_scan_batch(
+    map: &std::collections::BTreeMap<PlacedTextureKey, PlacedTexture>,
+    cursor: Option<PlacedTextureKey>,
+    most: usize,
+) -> Option<Vec<PlacedTextureKey>> {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(most.min(map.len())).ok()?;
+    if most == 0 || map.is_empty() {
+        return Some(keys);
+    }
+
+    if let Some(cursor) = cursor {
+        keys.extend(
+            map.range((Excluded(cursor), Unbounded))
+                .take(most)
+                .map(|(&key, _)| key),
+        );
+        if keys.len() < most {
+            keys.extend(
+                map.range(..=cursor)
+                    .take(most - keys.len())
+                    .map(|(&key, _)| key),
+            );
+        }
+    } else {
+        keys.extend(map.iter().take(most).map(|(&key, _)| key));
+    }
+    Some(keys)
+}
+
+#[cfg(test)]
+mod placed_texture_scan_tests {
+    use super::{PlacedTexture, placed_texture_scan_batch};
+    use std::collections::BTreeMap;
+
+    fn map() -> BTreeMap<(u64, [u32; 14]), PlacedTexture> {
+        (1..=5)
+            .map(|address| ((address, [0; 14]), PlacedTexture::new(address as usize, &[0; 14], false)))
+            .collect()
+    }
+
+    #[test]
+    fn scan_batch_is_bounded_and_advances_after_the_cursor() {
+        let map = map();
+        assert_eq!(
+            placed_texture_scan_batch(&map, Some((2, [0; 14])), 2).unwrap(),
+            [(3, [0; 14]), (4, [0; 14])],
+        );
+    }
+
+    #[test]
+    fn scan_batch_wraps_without_repeating_keys() {
+        let map = map();
+        assert_eq!(
+            placed_texture_scan_batch(&map, Some((4, [0; 14])), 3).unwrap(),
+            [(5, [0; 14]), (1, [0; 14]), (2, [0; 14])],
+        );
+    }
+
+    #[test]
+    fn scan_batch_handles_removed_cursor_and_short_maps() {
+        let mut map = map();
+        map.remove(&(2, [0; 14]));
+        assert_eq!(
+            placed_texture_scan_batch(&map, Some((2, [0; 14])), 8).unwrap(),
+            [(3, [0; 14]), (4, [0; 14]), (5, [0; 14]), (1, [0; 14])],
+        );
+        assert!(placed_texture_scan_batch(&map, None, 0).unwrap().is_empty());
+    }
+}
+
 /// Only reclaim a placed resource after its backing memory has been
 /// decommitted, it has been idle for 30 seconds / 60 frames, and the cache is
 /// its only remaining COM owner. The host-resource checks below additionally
@@ -4000,30 +4084,47 @@ fn placed_texture_is_stale(entry: &PlacedTexture, address: u64) -> bool {
 /// updates the global texture tables and may retire its host resources.
 #[cfg(windows)]
 fn prune_unmapped_placed_textures() -> usize {
+    const PER_SWEEP: usize = 512;
+
+    let mut cursor = PLACED_TEXTURE_PRUNE_CURSOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let retired: Vec<This> = {
         let mut placed = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(keys) = placed_texture_scan_batch(&placed, *cursor, PER_SWEEP) else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!("placed-texture reclamation deferred: could not reserve its scan batch");
+            });
+            return 0;
+        };
+        if let Some(&last) = keys.last() {
+            *cursor = Some(last);
+        }
+
         let mut retired = Vec::new();
-        // Reclamation runs under memory pressure too. Reserve all possible
-        // entries up front so pushing a stale object cannot trigger an
-        // infallible Vec growth and abort the process.
-        if retired.try_reserve(placed.len()).is_err() {
+        if retired.try_reserve(keys.len()).is_err() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!("placed-texture reclamation deferred: could not reserve its retirement list");
             });
             return 0;
         }
-        placed.retain(|(address, _), entry| {
-            if placed_texture_is_stale(entry, *address) {
+
+        for key in keys {
+            let stale = placed
+                .get(&key)
+                .is_some_and(|entry| placed_texture_is_stale(entry, key.0));
+            if stale && let Some(entry) = placed.remove(&key) {
                 retired.push(entry.resource as This);
-                false
-            } else {
-                true
             }
-        });
+        }
         retired
     };
+    drop(cursor);
 
+    // Resource::drop updates the global texture tables, so release the cache
+    // references only after both the placed map and scan cursor are unlocked.
     let count = retired.len();
     for resource in retired {
         object::release_boxed::<Resource>(resource);
