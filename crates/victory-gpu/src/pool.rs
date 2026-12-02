@@ -947,7 +947,7 @@ mod tests {
     fn room_sweep_releases_empty_local_texture_heaps_without_residency() {
         let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
         for block in 0..8 {
-            pool.add(block, 0);
+            pool.add_sized(block, 0, BLOCK);
         }
         // A local-VRAM pressure tick lowers the retention target to the
         // ordinary two spares. This reclaim is independent of system-RAM
