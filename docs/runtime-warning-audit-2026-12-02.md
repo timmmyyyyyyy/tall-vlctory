@@ -42,3 +42,12 @@ A shader hash and byte offset identify where translation stopped, but do not con
 ## Validation status
 
 The source and interface layouts were audited, but no Windows build, GPU debug-layer run, or game replay was available in this editing session. The ClearUAV handler still needs a Windows `cargo test`/diagnostics build and runtime capture to verify the exact title ABI and resource-state behavior. Shader translation refusals and the PSO slot remain open, intentionally.
+
+
+## Follow-up: validate the actual VirtualAlloc2 result
+
+The resource fallback uses `upload::reserve_aligned` to obtain storage inside the raw-address directory `[4 GiB, 2^37)`. Windows address requirements are now treated as a request, not as proof: the returned base, full requested extent, and alignment are checked before the pointer is exposed. An invalid returned range is released with `VirtualFree(MEM_RELEASE)` and the allocation fails rather than being handed to a resource or shader. The check uses checked addition to reject address overflow and ranges crossing the exclusive upper bound.
+
+A unit test covers the lower and upper boundaries, misalignment, invalid alignment, extent crossing, and integer overflow.
+
+This is a defensive correctness fix for the allocation path implicated by the out-of-window warning. It does not establish that this change alone fixes the reported access violation: the crash address is not the same as the rejected allocator address, and the Windows runtime/game replay is still required to identify the faulting caller and verify the fix.
