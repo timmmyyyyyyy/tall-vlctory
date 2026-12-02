@@ -219,10 +219,49 @@ impl Blob {
         {
             return Blob::Mapped(file);
         }
-        match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
-            _ => Blob::None,
+
+        // A serialized pipeline library can exceed a gigabyte. If file
+        // mapping is disabled or fails, refusing a very large cache is safer
+        // than committing a second process-owned copy for the whole run.
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(_) => return Blob::None,
+        };
+        let size = match file.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(_) => return Blob::None,
+        };
+        if size == 0 {
+            return Blob::None;
         }
+        if !held_blob_size_allowed(size) {
+            tracing::warn!(
+                library_mib = size >> 20,
+                maximum_mib = HELD_BLOB_MAX_BYTES >> 20,
+                "pipeline library mapping unavailable; oversized in-memory fallback skipped"
+            );
+            return Blob::None;
+        }
+        let capacity = match usize::try_from(size) {
+            Ok(capacity) => capacity,
+            Err(_) => return Blob::None,
+        };
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(capacity).is_err() {
+            tracing::warn!(
+                library_mib = size >> 20,
+                "pipeline library in-memory fallback refused by the allocator"
+            );
+            return Blob::None;
+        }
+        let mut reader = std::io::Read::take(file, HELD_BLOB_MAX_BYTES + 1);
+        if std::io::Read::read_to_end(&mut reader, &mut bytes).is_err()
+            || !held_blob_size_allowed(bytes.len() as u64)
+        {
+            tracing::warn!("pipeline library in-memory fallback could not be read within its limit");
+            return Blob::None;
+        }
+        Blob::Held(bytes)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -441,6 +480,33 @@ const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+
+/// Largest process-owned pipeline-library blob accepted when a file
+/// mapping cannot be created. The normal mapped path has no equivalent cap.
+const HELD_BLOB_MAX_BYTES: u64 = 256 << 20;
+/// Largest process-owned serialization buffer used if the output file cannot
+/// be mapped. Larger libraries skip that save rather than allocate another
+/// full-size private copy.
+const SERIALIZE_BUFFER_MAX_BYTES: usize = 256 << 20;
+/// Early-pipeline keys are small metadata; bound both the file and each key.
+const EARLY_FILE_MAX_BYTES: u64 = 16 << 20;
+const EARLY_KEY_MAX_BYTES: usize = 128;
+
+fn held_blob_size_allowed(size: u64) -> bool {
+    size > 0 && size <= HELD_BLOB_MAX_BYTES
+}
+
+fn serialize_buffer_size_allowed(size: usize) -> bool {
+    size <= SERIALIZE_BUFFER_MAX_BYTES
+}
+
+fn early_file_size_allowed(size: u64) -> bool {
+    size <= EARLY_FILE_MAX_BYTES
+}
+
+fn early_key_allowed(key: &str) -> bool {
+    !key.is_empty() && key.len() <= EARLY_KEY_MAX_BYTES
+}
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -674,7 +740,14 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    if !serialize_buffer_size_allowed(size) {
+        return Err(std::io::Error::other(format!(
+            "pipeline library serialization needs {size} bytes; in-memory fallback is limited to {SERIALIZE_BUFFER_MAX_BYTES} bytes"
+        )));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(std::io::Error::other)?;
+    bytes.resize(size, 0);
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     std::fs::write(tmp, &bytes)
@@ -817,9 +890,26 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     if used.is_none() {
         let listed = DIR
             .get()
-            .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
+            .and_then(|dir| {
+                let path = dir.join(EARLY_FILE);
+                let size = std::fs::metadata(&path).ok()?.len();
+                if !early_file_size_allowed(size) {
+                    tracing::warn!(
+                        list_mib = size >> 20,
+                        maximum_mib = EARLY_FILE_MAX_BYTES >> 20,
+                        "oversized early-pipeline sidecar ignored"
+                    );
+                    return None;
+                }
+                std::fs::read_to_string(path).ok()
+            })
             .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        let set: HashSet<String> = listed
+            .lines()
+            .take(EARLY_MAX)
+            .filter(|key| early_key_allowed(key))
+            .map(str::to_owned)
+            .collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
         *used = Some(set);
     }
@@ -843,8 +933,40 @@ pub(crate) fn wanted_early(key: &str) -> bool {
 pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+    if set.len() < EARLY_MAX && early_key_allowed(key) && set.insert(key.to_owned()) {
         USED_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod pipeline_cache_memory_limit_tests {
+    use super::{
+        EARLY_FILE_MAX_BYTES, EARLY_KEY_MAX_BYTES, HELD_BLOB_MAX_BYTES,
+        SERIALIZE_BUFFER_MAX_BYTES, early_file_size_allowed, early_key_allowed,
+        held_blob_size_allowed, serialize_buffer_size_allowed,
+    };
+
+    #[test]
+    fn private_pipeline_library_blob_fallback_is_bounded() {
+        assert!(held_blob_size_allowed(1));
+        assert!(held_blob_size_allowed(HELD_BLOB_MAX_BYTES));
+        assert!(!held_blob_size_allowed(0));
+        assert!(!held_blob_size_allowed(HELD_BLOB_MAX_BYTES + 1));
+    }
+
+    #[test]
+    fn private_pipeline_library_save_buffer_is_bounded() {
+        assert!(serialize_buffer_size_allowed(SERIALIZE_BUFFER_MAX_BYTES));
+        assert!(!serialize_buffer_size_allowed(SERIALIZE_BUFFER_MAX_BYTES + 1));
+    }
+
+    #[test]
+    fn early_pipeline_sidecar_and_keys_are_bounded() {
+        assert!(early_file_size_allowed(EARLY_FILE_MAX_BYTES));
+        assert!(!early_file_size_allowed(EARLY_FILE_MAX_BYTES + 1));
+        assert!(early_key_allowed(&"k".repeat(EARLY_KEY_MAX_BYTES)));
+        assert!(!early_key_allowed(&"k".repeat(EARLY_KEY_MAX_BYTES + 1)));
+        assert!(!early_key_allowed(""));
     }
 }
 
