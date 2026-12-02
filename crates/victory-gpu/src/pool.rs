@@ -828,6 +828,43 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
 /// Textures made in the last second ([`fresh`]), and when.
 static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
 
+fn prune_recent_entries(recent: &mut VecDeque<(usize, u64)>, now: u64) -> usize {
+    let before = recent.len();
+    while recent.front().is_some_and(|entry| now.saturating_sub(entry.1) > 1000) {
+        recent.pop_front();
+    }
+    before - recent.len()
+}
+
+/// Release expired recent-texture keys even when texture creation has gone
+/// quiet. Without a periodic pass, the last burst of a world load remains in
+/// this process-lifetime queue indefinitely despite every entry being stale.
+pub(crate) fn sweep_recent() {
+    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    prune_recent_entries(&mut recent, now());
+}
+
+#[cfg(test)]
+mod recent_texture_registry_tests {
+    use super::prune_recent_entries;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn idle_maintenance_releases_old_texture_addresses() {
+        let mut recent = VecDeque::from([
+            (0x1000usize, 100u64),
+            (0x2000usize, 500u64),
+            (0x3000usize, 1_000u64),
+            (0x4000usize, 1_001u64),
+        ]);
+        assert_eq!(prune_recent_entries(&mut recent, 2_001), 2);
+        assert_eq!(recent, VecDeque::from([(0x3000, 1_000), (0x4000, 1_001)]));
+        assert_eq!(prune_recent_entries(&mut recent, 2_001), 0);
+        assert_eq!(prune_recent_entries(&mut recent, 2_002), 1);
+        assert_eq!(recent, VecDeque::from([(0x4000, 1_001)]));
+    }
+}
+
 /// Whether `texture` was made in a block in the last second.
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     let raw = texture.as_raw() as usize;
@@ -889,9 +926,7 @@ fn made_now(texture: &ID3D12Resource) {
         // lets a delayed thread append an older timestamp after a newer one,
         // breaking both newest-first lookup and oldest-first pruning.
         let now = now();
-        while recent.front().is_some_and(|r| now.saturating_sub(r.1) > 1000) {
-            recent.pop_front();
-        }
+        prune_recent_entries(&mut recent, now);
         if recent.try_reserve(1).is_ok() {
             recent.push_back((raw, now));
         } else {
