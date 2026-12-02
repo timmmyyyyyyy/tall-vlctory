@@ -1275,15 +1275,15 @@ fn console_gpu_range(address: u64, size: u64, alignment: u64) -> bool {
 }
 
 impl Memory {
-    /// A committed resource's memory: from the title's allocator if the
-    /// runtime named one, else our own; zeroed either way.
+    /// A committed resource's memory. Windows must use our own low-address
+    /// backing; non-Windows may use the registered title allocator.
     fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
         // On Windows the title allocator is not a usable backing allocator:
         // its returned process-heap addresses are outside [4 GiB, 2^37), the
         // address window used by the raw GPU-address directory. Calling its
-        // free callback on those rejected blocks also leaves the title's
-        // allocator-owned address range immediately unmapped; the title can
-        // still have in-flight raw-address work referring to that range.
+        // free callback on a rejected block is unsafe to rely on during
+        // resource creation: the rejected pointer is not a valid GPU address
+        // and must never become visible to the title or its raw-address path.
         // Use the runtime's write-watched VirtualAlloc2 backing directly so
         // the address returned by GetGPUVirtualAddress is the allocation we
         // keep alive and register in the directory.
