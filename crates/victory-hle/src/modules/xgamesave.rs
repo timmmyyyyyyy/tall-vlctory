@@ -907,7 +907,20 @@ extern "system" fn write_blob(
     if name.is_empty() || (data.is_null() && size > 0) {
         return E_INVALIDARG;
     }
-    if size > MAX_UPDATE {
+    // Replacing a name supersedes its previous staged payload. Count the
+    // other pending payloads before copying so repeated writes cannot retain
+    // unbounded data until submit.
+    let staged = update
+        .changes
+        .iter()
+        .filter(|(old, _)| old != &name)
+        .try_fold(0usize, |total, (_, pending)| {
+            total.checked_add(pending.as_ref().map_or(0, Vec::len))
+        });
+    if staged
+        .and_then(|bytes| bytes.checked_add(size))
+        .is_none_or(|bytes| bytes > MAX_UPDATE)
+    {
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
@@ -916,7 +929,7 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    set_change(update, name, Some(data));
     S_OK
 }
 
@@ -924,10 +937,20 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            set_change(update, name, None);
             S_OK
         }
         _ => E_INVALIDARG,
+    }
+}
+
+/// Keeps one pending operation per blob name. A later write or deletion
+/// replaces the earlier one and releases any superseded byte buffer.
+fn set_change(update: &mut Update, name: String, data: Option<Vec<u8>>) {
+    if let Some((_, previous)) = update.changes.iter_mut().find(|(old, _)| old == &name) {
+        *previous = data;
+    } else {
+        update.changes.push((name, data));
     }
 }
 
@@ -1488,5 +1511,47 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn repeated_blob_changes_coalesce_and_release_superseded_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut update = Update {
+            name: "Slot".into(),
+            dir: container_dir(dir.path(), "Slot"),
+            display: None,
+            changes: Vec::new(),
+        };
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"blob".as_ptr(), b"first".as_ptr(), 5), S_OK);
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"blob".as_ptr(), b"second".as_ptr(), 6), S_OK);
+        assert_eq!(update.changes.len(), 1);
+        assert_eq!(update.changes[0], ("blob".into(), Some(b"second".to_vec())));
+
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"blob".as_ptr()), S_OK);
+        assert_eq!(update.changes.len(), 1);
+        assert_eq!(update.changes[0], ("blob".into(), None));
+    }
+
+    #[test]
+    fn staged_blob_data_is_bounded_before_the_title_copies_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut update = Update {
+            name: "Slot".into(),
+            dir: container_dir(dir.path(), "Slot"),
+            display: None,
+            changes: Vec::new(),
+        };
+        let full = vec![0u8; MAX_UPDATE];
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), full.as_ptr(), full.len()), S_OK);
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"b".as_ptr(), b"x".as_ptr(), 1), UPDATE_TOO_BIG);
+
+        // Replacing or deleting the existing name releases its old payload,
+        // so another name can then be staged within the same update budget.
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"tiny".as_ptr(), 4), S_OK);
+        assert_eq!(update.changes.len(), 1);
+        assert_eq!(update.changes[0], ("a".into(), Some(b"tiny".to_vec())));
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"a".as_ptr()), S_OK);
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"b".as_ptr(), b"x".as_ptr(), 1), S_OK);
+        assert_eq!(update.changes.len(), 2);
     }
 }
