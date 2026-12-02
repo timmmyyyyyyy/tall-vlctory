@@ -336,7 +336,8 @@ struct CopyArgs<'a> {
     layout: &'a Layout,
     mip: u32,
     slice: u32,
-    tiled: usize,
+    tiled_offset: usize,
+    tiled_len: usize,
     linear: usize,
 }
 
@@ -351,14 +352,40 @@ fn copy_args(
     let l = &p.layout;
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
     let m = l.mips.get(mip as usize)?;
-    let bytes = m.width as usize * l.desc.element_bytes as usize;
-    let depths = l.subresource_depth(mip) as usize;
-    let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
+    let bytes = usize::try_from(m.width)
+        .ok()?
+        .checked_mul(usize::try_from(l.desc.element_bytes).ok()?)?;
+    let heights = usize::try_from(m.height.checked_sub(1)?).ok()?;
+    let slice_bytes = heights
+        .checked_mul(row as usize)?
+        .checked_add(bytes)?;
+    let depths = usize::try_from(l.subresource_depth(mip)).ok()?;
+    if row as usize < bytes || depths == 0 || (depths > 1 && depth as usize < slice_bytes) {
+        return None;
+    }
+    // Match Layout::walk's exact footprint, and reject it before creating
+    // Rust slices from title pointers. A bad pitch must not create a slice
+    // whose claimed range is too short or overflows before tile/detile can
+    // return Error::TooSmall.
+    let linear = depths
+        .checked_sub(1)?
+        .checked_mul(depth as usize)?
+        .checked_add(slice_bytes)?;
+    let tiled_offset = usize::try_from(p.offset).ok()?;
+    let tiled_end = usize::try_from(p.offset.checked_add(l.size)?).ok()?;
+    let tiled_len = tiled_end.checked_sub(tiled_offset)?;
+    if linear > isize::MAX as usize
+        || tiled_offset > isize::MAX as usize
+        || tiled_len > isize::MAX as usize
+    {
+        return None;
+    }
     Some(CopyArgs {
         layout: l,
         mip,
         slice,
-        tiled: (p.offset + l.size) as usize,
+        tiled_offset,
+        tiled_len,
         linear,
     })
 }
@@ -388,11 +415,11 @@ extern "system" fn copy_into(
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
-    // SAFETY: the title's memory holds the whole texture and its rows.
+    // SAFETY: copy_args has validated the implied spans; the title supplies
+    // backing allocations for the texture and linear rows.
     let (tiled, linear) = unsafe {
         (
-            std::slice::from_raw_parts_mut(tiled.add(offset), a.tiled - offset),
+            std::slice::from_raw_parts_mut(tiled.add(a.tiled_offset), a.tiled_len),
             std::slice::from_raw_parts(linear, a.linear),
         )
     };
@@ -425,11 +452,11 @@ extern "system" fn copy_from(
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
-    // SAFETY: the title's memory holds the whole texture and its rows.
+    // SAFETY: copy_args has validated the implied spans; the title supplies
+    // backing allocations for the texture and linear rows.
     let (tiled, linear) = unsafe {
         (
-            std::slice::from_raw_parts(tiled.add(offset), a.tiled - offset),
+            std::slice::from_raw_parts(tiled.add(a.tiled_offset), a.tiled_len),
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
@@ -769,6 +796,33 @@ mod tests {
             ),
             E_FAIL
         );
+        assert_eq!(release(c), 0);
+    }
+
+    #[test]
+    fn copy_rejects_row_pitch_before_constructing_title_slices() {
+        type Into =
+            extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        let c = create(&desc(128, 4, 1, 11, 0x100));
+        let copy: Into = slot(c, 8);
+        let invalid = 1usize as *mut u8;
+        assert_eq!(copy(c, invalid, 0, 0, invalid.cast_const(), 0, 0), E_INVALIDARG);
+        assert_eq!(release(c), 0);
+    }
+
+    #[test]
+    fn copy_rejects_short_3d_depth_pitch_before_constructing_title_slices() {
+        type Into =
+            extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        let mut d = desc(128, 4, 1, 11, 0x105);
+        d.dimension = TEXTURE_3D;
+        d.depth_or_array = 4;
+        let c = create(&d);
+        let copy: Into = slot(c, 8);
+        let invalid = 1usize as *mut u8;
+        // The pitch is zero although this mip has four depth slices. Before
+        // validating it, copy_args claimed only one slice of linear memory.
+        assert_eq!(copy(c, invalid, 0, 0, invalid.cast_const(), 1024, 0), E_INVALIDARG);
         assert_eq!(release(c), 0);
     }
 
