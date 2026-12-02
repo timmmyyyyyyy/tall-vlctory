@@ -292,7 +292,11 @@ mod byte_admission_tests {
             })
             .collect();
         gate.wait();
-        let admitted = threads.into_iter().filter(|thread| thread.join().unwrap()).count();
+        let admitted = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|admitted| *admitted)
+            .count();
         assert_eq!(admitted, 4);
         assert_eq!(bytes.load(Relaxed), 64);
     }
