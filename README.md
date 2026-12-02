@@ -52,7 +52,7 @@ the frame now is the one thread that submits the title's work to the card
 | Intel Arc B580 (12 GB), revision unreported | Startup and initial menu navigation worked. Further menu interaction slowed to about 0.7 fps before D3D12 device removal. [Crash report](https://github.com/Belobug/VIctory-Belobug-AMD/issues/98) |
 
 The 10.5 GB of VRAM in the RX 7900 XTX table is the usage reported for that run.
-Memory use and frame time depend on the scene and settings. The [ray-tracing notes](docs/fork-ray-tracing.md)
+Memory use and frame time depend on the scene and settings. The [ray-tracing notes](docs/graphics/fork-ray-tracing.md)
 describe which lighting paths run and the remaining rendering issues.
 
 ### Renderer patches (off by default while they are tested)
@@ -155,12 +155,11 @@ pipeline recording enabled before expecting `warm --used` to have a list of
 pipelines to prebuild. The native graphics source catalog is generated from
 your own `shaders.rpf` under the configured cache directory; no game shader
 files are stored in this repository. See
-[docs/graphics-pso-native.md](docs/graphics-pso-native.md). An explicit
+[docs/graphics-pso-native.md](docs/graphics/graphics-pso-native.md). An explicit
 `VICTORY_NATIVE_SHADER_INDEX` can override the generated catalog.
 
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
-described in a comment where it is read.
+Command-line options are available through `victory --help` and each
+`VICTORY_...` switch is documented beside the code that reads it.
 
 ## What is different here
 
