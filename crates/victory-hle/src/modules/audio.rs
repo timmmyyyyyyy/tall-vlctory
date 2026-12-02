@@ -1616,6 +1616,13 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            cached: false,
+            cached_reader: None,
+            cache_key: None,
+            cache_dir: None,
+            cache_channels: 2,
+            cache_rate: 48_000,
+            cache_pcm: Vec::new(),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
