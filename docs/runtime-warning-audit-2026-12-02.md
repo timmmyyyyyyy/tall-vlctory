@@ -51,3 +51,24 @@ The resource fallback uses `upload::reserve_aligned` to obtain storage inside th
 A unit test covers the lower and upper boundaries, misalignment, invalid alignment, extent crossing, and integer overflow.
 
 This is a defensive correctness fix for the allocation path implicated by the out-of-window warning. It does not establish that this change alone fixes the reported access violation: the crash address is not the same as the rejected allocator address, and the Windows runtime/game replay is still required to identify the faulting caller and verify the fix.
+
+## Follow-up: derived graphics-pipeline state records (device slot 0x1b8)
+
+The warning `derived pipeline record is unsupported or its base state is absent`
+with `tag=0` was caused by an incorrect presence check in
+`GraphicsState::apply_derived_patch`. The stream parser deliberately
+initializes omitted subobjects to the effective host defaults, but the derived
+record handler rejected an override unless the base stream had explicitly
+contained that subobject. That also rejected native graphics PSOs created by
+slot `0x1c8`, whose `fixed_graphics_state` starts from those defaults.
+
+The presence gates have been removed. Supported records (depth, rasterizer,
+blend, sample mask, and stencil masks) now patch the effective base state,
+whether it came from an explicit stream subobject or the initialized default.
+The payload-length checks and unknown-tag rejection remain. A regression test
+covers all five supported tags against a default state and rejects truncated
+payloads.
+
+The change is committed directly to `Tall-vlctory-main`. A Windows build and
+game replay are still required for runtime confirmation; no successful CI run
+or in-game validation is claimed here.
