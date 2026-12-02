@@ -3095,9 +3095,10 @@ impl<'a> Lower<'a> {
         let flat = self.s.m.bin(c, Bin::Add, tx, flat);
         let wave_index = self.s.m.bin(c, Bin::UDiv, flat, wave_size);
 
-        // RDNA2 layout: bit 31 first_wave, bits 24:20 wave_id_in_group,
-        // bits 17:6 ordered_append_term (zero), bits 5:0 size_in_waves.
-        let shift = self.s.m.i32(20);
+        // AMD's TG_SIZE SGPR layout: bit 31 first_wavefront,
+        // bits 11:6 wave_id_in_group, bits 5:0 work_group_size_in_waves.
+        // ordered_append_term is zero because GDS ordered append is not used.
+        let shift = self.s.m.i32(6);
         let wave_bits = self.s.m.bin(c, Bin::Shl, wave_index, shift);
         let is_first_wave = self.s.m.cmp(c, pred::EQ, wave_index, zero);
         let first_wave_bit = self.s.m.i32(1 << 31);
@@ -14430,6 +14431,23 @@ mod tests {
     mod size_handles;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn compute_group_info_uses_wave_id_bits_six_through_eleven() {
+        // TG_SIZE = first_wavefront[31] | wave_id_in_group[11:6]
+        //          | work_group_size_in_waves[5:0].
+        let encode = |flat_thread: u32, wave: u32, count: u32| {
+            let wave_id = flat_thread / wave;
+            (u32::from(wave_id == 0) << 31) | (wave_id << 6) | count
+        };
+        assert_eq!(encode(0, 32, 3), 0x8000_0003);
+        assert_eq!(encode(31, 32, 3), 0x8000_0003);
+        assert_eq!(encode(32, 32, 3), 0x0000_0043);
+        assert_eq!(encode(64, 32, 3), 0x0000_0083);
+        assert_eq!(encode(63, 64, 2), 0x8000_0002);
+        assert_eq!(encode(64, 64, 2), 0x0000_0042);
+        assert_eq!(encode(95, 64, 2), 0x0000_0042);
+    }
 
     #[test]
     fn compute_group_info_wave_count_matches_rdna2_sgpr_layout() {
