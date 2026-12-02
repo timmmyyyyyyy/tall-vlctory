@@ -1485,6 +1485,18 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
         // the two together.
         let high_half = name == "v_add_f16" && v.opsel != 0;
         let modifiers = v.abs != 0 || v.neg != 0 || high_half || v.clamp || v.omod != 0 || v.sdwa.is_some();
+
+        // A VOPC writes VCC (one bit per lane), not an ordinary uniform
+        // scalar. Keep its SSA value as a recognised lane mask so the
+        // following v_cndmask can retain the per-lane source/identity pair
+        // used by the reduction tree. The bit pattern itself is intentionally
+        // not guessed; scalar numeric uses of VCC still remain Unknown.
+        for &(reg, value) in &inst.writes {
+            if matches!(reg, Reg::S(crate::ir::VCC) | Reg::S(x) if x == crate::ir::VCC + 1) {
+                uni.insert(value, Sym::Unknown);
+                masked.push(value);
+            }
+        }
         if name == "v_readlane_b32" || name == "v_readfirstlane_b32" {
             let (Some(Operand::Scalar { code, .. }), Some(src)) = (v.dst, v.src.first()) else {
                 continue;
@@ -2073,6 +2085,28 @@ mod tests {
         let scc = insts[3].write(Reg::Scc).unwrap();
         let (_, uni) = simulate(insts, 32, Value(u32::MAX));
         assert_eq!(uni.get(&scc), Some(&Sym::K(1)));
+    }
+
+    #[test]
+    fn vector_compare_mask_is_recognised_by_the_whole_wave_cndmask() {
+        // v_cmp_eq_u32 vcc, 0, v0; v_cndmask_b32 v1, 0, v2, vcc.
+        // The compare's actual per-lane truth bits need not be constants:
+        // the simulator must still preserve the select as mask ? v2 : 0.
+        let p = build(&[0x7D84_0080, 0x0202_0480], false);
+        let insts = &p.blocks[0].insts;
+        let compare = insts[0].write(Reg::S(crate::ir::VCC)).unwrap();
+        let dst = insts[1].write(Reg::V(1)).unwrap();
+        let (vec, _) = simulate(insts, 32, Value(u32::MAX));
+        assert_eq!(
+            vec.get(&dst).and_then(|lanes| lanes.first()).copied(),
+            Some(Sym::Red {
+                op: None,
+                src: p.inputs.iter().find(|(r, _)| *r == Reg::V(2)).unwrap().1,
+                mask: compare,
+                ident: 0,
+                lanes: 1,
+            })
+        );
     }
 
     #[test]
