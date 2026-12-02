@@ -140,10 +140,96 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     {
         anyhow::bail!("subdirectory must be a relative path without `.` or `..` components");
     }
-    let dir = root.join(sub);
-    ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(dir)
+
+    // Resolve the configured root once: it is the authority the caller chose,
+    // so a symlink used as the root itself is allowed. Descendants are walked
+    // one component at a time and must remain ordinary directories inside it.
+    ensure_outside_repo(root)?;
+    std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("resolving {}", root.display()))?;
+    ensure_outside_repo(&canonical_root)?;
+
+    let mut current = canonical_root.clone();
+    for component in sub.components() {
+        let Component::Normal(name) = component else {
+            anyhow::bail!("subdirectory must contain only normal path components");
+        };
+        current.push(name);
+        ensure_outside_repo(&current)?;
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if is_link_or_reparse_point(&metadata) {
+                    anyhow::bail!(
+                        "refusing cache/data subdirectory {} because it is a symlink or reparse point",
+                        current.display()
+                    );
+                }
+                if !metadata.is_dir() {
+                    anyhow::bail!(
+                        "cache/data subdirectory {} is not a directory",
+                        current.display()
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Create only this component. create_dir_all would follow a
+                // replaced intermediate link and could escape the chosen root.
+                std::fs::create_dir(&current)
+                    .or_else(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    })
+                    .with_context(|| format!("creating {}", current.display()))?;
+                let metadata = std::fs::symlink_metadata(&current)
+                    .with_context(|| format!("checking {}", current.display()))?;
+                if is_link_or_reparse_point(&metadata) || !metadata.is_dir() {
+                    anyhow::bail!(
+                        "cache/data subdirectory {} was replaced by a link or non-directory",
+                        current.display()
+                    );
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("checking {}", current.display()));
+            }
+        }
+
+        current = current
+            .canonicalize()
+            .with_context(|| format!("resolving {}", current.display()))?;
+        if !current.starts_with(&canonical_root) {
+            anyhow::bail!(
+                "cache/data subdirectory {} resolves outside {}",
+                current.display(),
+                canonical_root.display()
+            );
+        }
+        ensure_outside_repo(&current)?;
+    }
+    Ok(current)
+}
+
+/// Whether an existing path component redirects traversal through a link.
+/// Windows junctions and other mount-point reparse records are included.
+fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// `%LOCALAPPDATA%/victory/<name>` on Windows; elsewhere use the
@@ -283,6 +369,43 @@ mod tests {
         assert!(!tmp.path().join("outside").exists());
         assert!(!cache.join("../outside").exists());
         assert!(!data.join("../outside").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_and_data_subdirectories_reject_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, root.join("redirect")).unwrap();
+
+        let cfg = Config {
+            cache_dir: root.clone(),
+            data_dir: root.clone(),
+            ..Default::default()
+        };
+        assert!(cfg.cache_subdir("redirect/generated").is_err());
+        assert!(cfg.data_subdir("redirect/generated").is_err());
+        assert!(!outside.join("generated").exists());
+    }
+
+    #[test]
+    fn cache_and_data_subdirectories_create_nested_directories_inside_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let cfg = Config {
+            cache_dir: cache.clone(),
+            data_dir: cache.clone(),
+            ..Default::default()
+        };
+        let nested = cfg.cache_subdir("shaders/translated").unwrap();
+        assert!(nested.is_dir());
+        assert!(nested.starts_with(cache.canonicalize().unwrap()));
+        assert_eq!(cfg.data_subdir("assets/textures").unwrap(), cache.join("assets/textures").canonicalize().unwrap());
     }
 
     #[test]
