@@ -4094,10 +4094,16 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let stub = crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.stub);
+            // A no-op stub has no index or vertex input layout. Use the same
+            // number of non-indexed vertices rather than consume a stale IB.
             // SAFETY: an open list with everything set.
             unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                if stub {
+                    list.list.DrawInstanced(indices, instances, 0, first_instance);
+                } else {
+                    list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance);
+                }
             };
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4218,7 +4224,10 @@ impl State {
         };
         // Mandy's stub contract: do not clamp arguments or record compute
         // and mesh indirect work for a diagnostic no-op pipeline.
-        if p.stub && matches!(kind, DISPATCH | MESH) {
+        if p.stub && matches!(kind, INDEXED | DISPATCH | MESH) {
+            // No indexed input layout exists in a stub, and compute/mesh
+            // work is never recorded. Plain non-indexed graphics draws may
+            // safely run against the off-screen stub vertex shader.
             return true;
         }
         // Indirect rectangles (the title's tiled lighting, 256
