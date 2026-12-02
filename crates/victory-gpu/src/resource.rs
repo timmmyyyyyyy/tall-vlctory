@@ -148,10 +148,12 @@ impl ResourceDesc {
     #[allow(clippy::wrong_self_convention)]
     fn from_level(&self, base: u32) -> ResourceDesc {
         let mut d = *self;
+        let mips = mip_count(self);
+        let base = base.min(mips.saturating_sub(1));
         if base > 0 {
-            d.width = (d.width >> base).max(1);
-            d.height = (d.height >> base).max(1);
-            d.mip_levels -= base as u16;
+            d.width = d.width.checked_shr(base).unwrap_or(0).max(1);
+            d.height = d.height.checked_shr(base).unwrap_or(0).max(1);
+            d.mip_levels = mips.saturating_sub(base).max(1) as u16;
         }
         d
     }
@@ -1584,8 +1586,9 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         _ => 256,
     });
     let mut skip = 0u32;
+    let mips = mip_count(desc);
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
-        if skip + 1 >= u32::from(desc.mip_levels) {
+        if skip >= mips.saturating_sub(1) {
             break;
         }
         skip += 1;
@@ -1604,7 +1607,7 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
         || desc.depth_or_array_size != 1
-        || desc.mip_levels <= 1
+        || mip_count(desc) <= 1
         || desc.sample_count > 1
     {
         return 0;
@@ -1617,7 +1620,7 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
         return 0;
     }
     let block = u64::from(layout.desc.block.max(1));
-    let mut base = read_from(layout, first).min(u32::from(desc.mip_levels) - 1);
+    let mut base = read_from(layout, first).min(mip_count(desc).saturating_sub(1));
     let whole = |side: u64| side != 0 && side.is_multiple_of(block);
     while base > 0 && !(whole(desc.width >> base) && whole(u64::from(desc.height) >> base)) {
         base -= 1;
@@ -1671,7 +1674,7 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
         return None;
     }
     let level = read_from(layout, first);
-    let len = crate::texstore::key_levels(layout, u32::from(r.desc.mip_levels))
+    let len = crate::texstore::key_levels(layout, mip_count(&r.desc))
         .into_iter()
         .find(|&(k, _)| k == level)?
         .1 as usize;
@@ -1702,7 +1705,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
-    if r.desc.mip_levels > 1 {
+    if mip_count(&r.desc) > 1 {
         crate::texlate::viewed(this as usize, first);
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -1962,7 +1965,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let shape_fits = fills(&r.desc)
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
-            && r.desc.mip_levels > 1
+            && mip_count(&r.desc) > 1
             && r.desc.sample_count <= 1;
         // The tiled allocator has its own heap-growth path; keep it out
         // of existing-only admission until it supports the same restriction.
@@ -1990,7 +1993,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
-                .and_then(|((t, _), host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+                .and_then(|((t, _), host)| crate::tiles::Tiled::make(&host.device, t, mip_count(&r.desc)));
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
