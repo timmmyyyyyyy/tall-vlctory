@@ -11226,9 +11226,10 @@ fn host_ram_allocation_fits(
 
 // Discrete L0 is system-memory staging, not extra VRAM. Keep its aggregate
 // working set bounded independently of the much larger non-local DXGI budget.
-// Four GiB permits large shader-write readbacks on 64 GiB hosts while the
-// per-allocation physical-RAM and commit-headroom checks remain in force.
-const DISCRETE_L0_STAGING_LIMIT: u64 = 4096 * 1024 * 1024;
+// Diagnostic-only 15 GiB allowance for discrete L0 staging. Per-allocation
+// physical-RAM and commit-headroom checks remain in force; DXGI's non-local
+// budget can still impose a lower ceiling.
+const DISCRETE_L0_STAGING_LIMIT: u64 = 15 * 1024 * 1024 * 1024;
 
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
     if budget == 0 || total_physical == 0 {
@@ -13309,12 +13310,12 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 
     #[test]
-    fn discrete_non_local_memory_has_a_bounded_2_5_gib_staging_budget() {
+    fn discrete_non_local_memory_has_a_bounded_15_gib_staging_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
         // Even on a 64 GiB host, discrete L0 staging is capped independently of
         // the much larger DXGI non-local budget.
-        let cap = 2_560 * MIB;
+        let cap = 15 * 1024 * MIB;
         assert!(super::host_visible_memory_fits(16 * GIB, 1_536 * MIB, 1_024 * MIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, 1_536 * MIB, 1_024 * MIB + 1, 64 * GIB, false));
         assert!(super::host_visible_memory_fits(16 * GIB, 0, cap, 64 * GIB, false));
@@ -13333,18 +13334,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         const MIB: u64 = 1 << 20;
         assert_eq!(
             super::host_visible_memory_limit(32 * GIB, 64 * GIB, false),
-            Some(u128::from(4_096 * MIB)),
+            Some(u128::from(15 * 1024 * MIB)),
         );
         assert!(super::host_visible_memory_fits(
             32 * GIB,
-            4_096 * MIB - MIB,
+            15 * 1024 * MIB - MIB,
             MIB,
             64 * GIB,
             false,
         ));
         assert!(!super::host_visible_memory_fits(
             32 * GIB,
-            4_096 * MIB,
+            15 * 1024 * MIB,
             1,
             64 * GIB,
             false,
