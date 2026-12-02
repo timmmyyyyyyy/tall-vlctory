@@ -4194,17 +4194,21 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
-/// The resource [`texture_at`] made for a texture placed at `address` with
-/// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
+/// Inspect a placed texture for the frame listing without letting its raw
+/// Resource pointer escape the cache lock. The reclamation pass removes and
+/// releases cache-owned resources under the same lock.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
+pub(crate) fn with_texture_at_made<R>(
+    address: u64,
+    desc: &[u32; 14],
+    inspect: impl FnOnce(This) -> R,
+) -> Option<R> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(found.resource as This)
+    Some(inspect(found.resource as This))
 }
 
 /// From which level on the title texture's host copy was filled, and from
