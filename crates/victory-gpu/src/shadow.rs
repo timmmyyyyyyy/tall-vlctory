@@ -946,8 +946,9 @@ static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// The most bytes of windows outside buffers that lie in the card's memory
 /// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; one
-/// 30% of the adapter budget, clamped to 512 MiB–4 GiB by default, 0
-/// disables it): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU-side mirror,
+/// sixteenth of detected local capacity by default, with a 256 MiB fallback
+/// when capacity is unknown; 0 disables it): one buffer
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU-side mirror,
 /// no copy to send and no list of changes, unlike [`window_card_most`].
 /// The CPU only writes them, as no shader is declared to write a window; if
 /// one were, its snapshot and compare would read through the bus, right but
@@ -956,16 +957,20 @@ static LOCAL_WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 ///
 /// Loose shader windows use this path exclusively; no DEFAULT-heap staging
 /// or system-memory shader fallback is permitted.
+fn default_window_mapped_budget_bytes(local_vram_budget: Option<u64>) -> u64 {
+    const UNKNOWN: u64 = 256 << 20;
+    local_vram_budget.map_or(UNKNOWN, |budget| budget / 16)
+}
+
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        // Start with a fixed 1 GiB GPU_UPLOAD loose-window working set.
-        // Keep the environment override so hardware-specific testing can tune it.
-        const DEFAULT_MAPPED_WINDOW_MIB: u64 = 1024;
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map(|m| m[0]);
+        let default = default_window_mapped_budget_bytes(budget);
         std::env::var("VICTORY_WINDOWS_BAR_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(DEFAULT_MAPPED_WINDOW_MIB << 20, |mb| mb.saturating_mul(1 << 20))
+            .map_or(default, |mb| mb.saturating_mul(1 << 20))
     })
 }
 
@@ -7440,6 +7445,30 @@ mod window_card_admission_tests {
         assert_eq!(default_window_card_budget_bytes(Some(16 * GIB)), 5_153_960_755);
         assert_eq!(default_window_card_budget_bytes(Some(32 * GIB)), 10_307_921_510);
         assert_eq!(default_window_card_budget_bytes(Some(64 * GIB)), 20_615_843_020);
+    }
+}
+
+#[cfg(test)]
+mod mapped_window_budget_tests {
+    use super::default_window_mapped_budget_bytes;
+
+    #[test]
+    fn mapped_gpu_upload_window_cap_scales_with_detected_vram() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_window_mapped_budget_bytes(None), 256 << 20);
+        for (gib, expected) in [
+            (1, GIB / 16),
+            (2, GIB / 8),
+            (4, GIB / 4),
+            (8, GIB / 2),
+            (16, GIB),
+            (24, 3 * GIB / 2),
+            (32, 2 * GIB),
+            (64, 4 * GIB),
+            (80, 5 * GIB),
+        ] {
+            assert_eq!(default_window_mapped_budget_bytes(Some(gib * GIB)), expected, "{gib} GiB");
+        }
     }
 }
 
