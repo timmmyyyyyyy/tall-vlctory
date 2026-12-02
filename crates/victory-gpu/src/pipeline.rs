@@ -54,6 +54,102 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Device method 0x218's console compute-pipeline cache record. The first
+/// four pointer/size pairs are the FSPX sections observed at the call site:
+/// packet, hash, native code, and native metadata. The later console fields
+/// are not needed by the host pipeline implementation.
+#[repr(C)]
+pub(crate) struct DeserializeComputeHead {
+    root: This,
+    packet: *const u8,
+    packet_size: usize,
+    hash: *const u8,
+    hash_size: usize,
+    code: *const u8,
+    code_size: usize,
+    metadata: *const u8,
+    metadata_size: usize,
+}
+
+const FSPX_MAX_SECTION: usize = 16 << 20;
+const FSPX_HEADER: usize = 0x10;
+const FSPX_ENTRY: usize = 0x10;
+
+fn align_fspx(value: usize) -> Option<usize> {
+    value.checked_add(15).map(|n| n & !15)
+}
+
+/// Wraps the console's four FSPX sections as an ACCC shader container.
+fn compute_fspx_container(desc: &DeserializeComputeHead) -> Result<Vec<u8>, HRESULT> {
+    let section = |kind: u32, data: *const u8, size: usize, required: bool| {
+        if data.is_null() || size == 0 {
+            return if required || (!data.is_null() && size != 0) {
+                Err(E_INVALIDARG)
+            } else {
+                Ok(None)
+            };
+        }
+        if size > FSPX_MAX_SECTION {
+            return Err(E_INVALIDARG);
+        }
+        // SAFETY: the title provides each section pointer and byte count.
+        Ok(Some((kind, unsafe { std::slice::from_raw_parts(data, size) })))
+    };
+
+    let packet = section(0, desc.packet, desc.packet_size, true)?;
+    let hash = section(1, desc.hash, desc.hash_size, false)?;
+    let code = section(6, desc.code, desc.code_size, true)?;
+    let metadata = section(7, desc.metadata, desc.metadata_size, true)?;
+    let packet = packet.ok_or(E_INVALIDARG)?;
+    let code = code.ok_or(E_INVALIDARG)?;
+    let metadata = metadata.ok_or(E_INVALIDARG)?;
+    if packet.1.len() < 0x1c || code.1.is_empty() || code.1.len() % 4 != 0 || metadata.1.len() < 0x18 {
+        return Err(E_INVALIDARG);
+    }
+
+    let mut sections = [None; 4];
+    sections[0] = Some(packet);
+    sections[1] = hash;
+    sections[2] = Some(code);
+    sections[3] = Some(metadata);
+    let count = sections.iter().filter(|section| section.is_some()).count();
+    let table_end = FSPX_HEADER
+        .checked_add(count.checked_mul(FSPX_ENTRY).ok_or(E_INVALIDARG)?)
+        .ok_or(E_INVALIDARG)?;
+    let mut total = table_end;
+    for (_, data) in sections.iter().flatten() {
+        total = align_fspx(total).ok_or(E_INVALIDARG)?;
+        total = total.checked_add(data.len()).ok_or(E_INVALIDARG)?;
+    }
+    let total_u32 = u32::try_from(total).map_err(|_| E_INVALIDARG)?;
+
+    let mut fspx = Vec::new();
+    fspx.try_reserve_exact(total).map_err(|_| E_INVALIDARG)?;
+    fspx.resize(table_end, 0);
+    fspx[..4].copy_from_slice(b"FSPX");
+    fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fspx[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+    fspx[12..16].copy_from_slice(&total_u32.to_le_bytes());
+
+    let mut index = 0usize;
+    for (kind, data) in sections.into_iter().flatten() {
+        let offset = align_fspx(fspx.len()).ok_or(E_INVALIDARG)?;
+        fspx.resize(offset, 0);
+        let entry = FSPX_HEADER + index * FSPX_ENTRY;
+        let offset_u32 = u32::try_from(offset).map_err(|_| E_INVALIDARG)?;
+        let size_u32 = u32::try_from(data.len()).map_err(|_| E_INVALIDARG)?;
+        fspx[entry..entry + 4].copy_from_slice(&kind.to_le_bytes());
+        fspx[entry + 4..entry + 8].copy_from_slice(&offset_u32.to_le_bytes());
+        fspx[entry + 8..entry + 12].copy_from_slice(&size_u32.to_le_bytes());
+        fspx.extend_from_slice(data);
+        index += 1;
+    }
+    debug_assert_eq!(fspx.len(), total);
+    let container = victory_shader::dxbc::build_checked(&[(victory_shader::FourCC::ACCC, &fspx)])
+        .map_err(|_| E_INVALIDARG)?;
+    Ok(container)
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -704,6 +800,34 @@ pub(crate) extern "system" fn create_compute_x(
     create_compute(this, desc, iid, out)
 }
 
+/// Device method 0x218: deserializes the console's FSPX compute shader
+/// record into a host-consumable ACCC container.
+pub(crate) extern "system" fn deserialize_compute_x(
+    _: This,
+    desc: *const DeserializeComputeHead,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title passes the record (null is rejected).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let container = match compute_fspx_container(desc) {
+        Ok(container) => container,
+        Err(error) => {
+            tracing::warn!(error = format_args!("{error:#x}"), "invalid console FSPX compute-pipeline record");
+            return error;
+        }
+    };
+    hand_out(
+        vec![shader("compute", &container)],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
+}
+
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
@@ -878,6 +1002,47 @@ pub fn save_pipeline_cache() {
 #[cfg(test)]
 mod tests {
     #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn console_fspx_compute_records_become_accc_shader_containers() {
+        let packet = [0u8; 0x1c];
+        let hash = [0x5au8; 0x14];
+        let code = [0x01u8, 0x02, 0x03, 0x04];
+        let mut metadata = [0u8; 0x18];
+        metadata[..4].copy_from_slice(&0x403u32.to_le_bytes());
+        metadata[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let desc = DeserializeComputeHead {
+            root: std::ptr::null(),
+            packet: packet.as_ptr(),
+            packet_size: packet.len(),
+            hash: hash.as_ptr(),
+            hash_size: hash.len(),
+            code: code.as_ptr(),
+            code_size: code.len(),
+            metadata: metadata.as_ptr(),
+            metadata_size: metadata.len(),
+        };
+        let container = compute_fspx_container(&desc).unwrap();
+        let parsed = victory_shader::Container::parse(&container).unwrap();
+        let accc = parsed.part(victory_shader::FourCC::ACCC).unwrap();
+        assert_eq!(victory_shader::native_programs(accc.data).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn console_fspx_compute_records_reject_missing_required_sections() {
+        let desc = DeserializeComputeHead {
+            root: std::ptr::null(),
+            packet: std::ptr::null(),
+            packet_size: 0,
+            hash: std::ptr::null(),
+            hash_size: 0,
+            code: std::ptr::null(),
+            code_size: 0,
+            metadata: std::ptr::null(),
+            metadata_size: 0,
+        };
+        assert_eq!(compute_fspx_container(&desc), Err(E_INVALIDARG));
+    }
+
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
