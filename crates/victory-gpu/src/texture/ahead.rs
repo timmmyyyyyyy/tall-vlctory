@@ -182,9 +182,35 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     Some(Taken::New(job))
 }
 
-/// Sends a job of [`take`] on its way.
+/// Push a job only after the queue has reserved its slot. This is split
+/// out so admission failure can be tested without forcing allocator failure.
+fn enqueue_with<T>(
+    queue: &mut VecDeque<T>,
+    value: T,
+    reserve: impl FnOnce(&mut VecDeque<T>) -> bool,
+) -> bool {
+    if !reserve(queue) {
+        return false;
+    }
+    queue.push_back(value);
+    true
+}
+
+/// Sends a job of [`take`] on its way. If the queue cannot grow, return the
+/// texture to the ordinary list-upload path instead of aborting on allocation
+/// failure after its descriptor has already been marked as waiting.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !enqueue_with(&mut queue, job.clone(), |queue| queue.try_reserve(1).is_ok()) {
+        drop(queue);
+        tracing::warn!(
+            bytes = job.staging.read,
+            "uploads ahead: could not allocate queue entry; falling back to list upload"
+        );
+        fail(std::slice::from_ref(job));
+        return;
+    }
+    drop(queue);
     QUEUE.1.notify_one();
 }
 
@@ -299,6 +325,16 @@ mod byte_admission_tests {
             .count();
         assert_eq!(admitted, 4);
         assert_eq!(bytes.load(Relaxed), 64);
+    }
+
+    #[test]
+    fn queued_upload_admission_is_fallible_and_does_not_publish_on_failure() {
+        let mut queue = VecDeque::new();
+        assert!(!enqueue_with(&mut queue, 1, |_| false));
+        assert!(queue.is_empty());
+
+        assert!(enqueue_with(&mut queue, 2, |queue| queue.try_reserve(1).is_ok()));
+        assert_eq!(queue.pop_front(), Some(2));
     }
 
     #[test]

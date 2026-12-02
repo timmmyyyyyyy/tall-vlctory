@@ -122,7 +122,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -168,6 +168,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -211,6 +214,9 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -700,7 +706,7 @@ fn walls_trace() -> u8 {
 
 /// A file name for the optional walls trace. Only the read path supplies one;
 /// requests that never reached a file read are labelled unknown.
-fn walls_file_name(request: &Request, source_name: Option<&str>) -> &str {
+fn walls_file_name<'a>(request: &Request, source_name: Option<&'a str>) -> &'a str {
     if request.options & MEMORY_SOURCE != 0 {
         "memory"
     } else {
@@ -1524,7 +1530,10 @@ fn execute(request: &Request, source_name: &mut Option<String>) -> Result<(), HR
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            .map_err(|e| {
+                let hr = if e.is_out_of_memory() { E_OUTOFMEMORY } else { INVALID_DATA };
+                fail(hr, &e.to_string())
+            }),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -2176,6 +2185,40 @@ mod tests {
         assert!(
             FileRef::for_request(&memory_request).is_none(),
             "memory-backed sources are not file COM objects"
+        );
+    }
+
+    #[test]
+    fn factories_reject_null_outputs_before_opening_or_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bin");
+        let wide: Vec<u16> = missing.as_os_str().encode_wide().chain([0]).collect();
+        assert_eq!(
+            open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                1,
+                c"test".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 16,
+            priority: 0,
+            name: c"test".as_ptr(),
+            unknown: 0,
+        };
+        assert_eq!(
+            create_queue(std::ptr::null(), &desc, std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
         );
     }
 
