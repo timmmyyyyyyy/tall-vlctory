@@ -1492,7 +1492,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
         // used by the reduction tree. The bit pattern itself is intentionally
         // not guessed; scalar numeric uses of VCC still remain Unknown.
         for &(reg, value) in &inst.writes {
-            if matches!(reg, Reg::S(crate::ir::VCC) | Reg::S(x) if x == crate::ir::VCC + 1) {
+            if matches!(reg, Reg::S(code) if code == crate::ir::VCC || code == crate::ir::VCC + 1) {
                 uni.insert(value, Sym::Unknown);
                 masked.push(value);
             }
