@@ -162,7 +162,7 @@ fn decode_entities(text: &str) -> String {
     [
         ("&lt;", "<"),
         ("&gt;", ">"),
-        ("&quot;", "\\""),
+        ("&quot;", "\""),
         ("&apos;", "'"),
         ("&amp;", "&"),
     ]
@@ -307,6 +307,11 @@ fn ahead_of_other_programs() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_predefined_entities_once() {
+        assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp; &amp;lt;"), "<>\"'& &lt;");
+    }
 
     #[test]
     fn a_quoted_angle_bracket_does_not_end_its_tag() {
