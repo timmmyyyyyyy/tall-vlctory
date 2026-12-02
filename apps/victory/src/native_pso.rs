@@ -29,7 +29,7 @@ const MAX_PIPELINE_ITEMS: usize = 1_000_000;
 const PIPELINE_NONE: u32 = u32::MAX;
 const MAX_ARCHIVE_BYTES: u64 = 8 << 30;
 const MAX_STORED_BYTES: usize = 64 << 20;
-const MAX_CONTAINER_BYTES: usize = 64 << 20;
+const MAX_CONTAINER_BYTES: usize = 256 << 20;
 
 struct MappedFile {
     pointer: *const u8,
@@ -563,11 +563,11 @@ fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
 }
 
 fn previous_printable_run(bytes: &[u8], nul: usize) -> Option<(usize, &str)> {
-    // Match Mandy's RPF carver: the complete name is a 3..=200 byte printable
-    // ASCII run immediately followed by NUL. Reject longer runs rather than
-    // accepting an arbitrary 200-byte suffix.
+    // Match Mandy's regex window: the match may be the final 200 printable
+    // bytes of a longer run immediately before NUL.
+    let floor = nul.saturating_sub(200);
     let mut start = nul;
-    while start > 0 && (0x21..=0x7e).contains(&bytes[start - 1]) {
+    while start > floor && (0x21..=0x7e).contains(&bytes[start - 1]) {
         start -= 1;
     }
     let length = nul.checked_sub(start)?;
@@ -1005,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn printable_name_scan_matches_mandys_complete_200_byte_name_limit() {
+    fn printable_name_scan_matches_mandys_regex_suffix_window() {
         let mut bytes = vec![0];
         bytes.extend(std::iter::repeat_n(b'A', 200));
         bytes.push(0);
@@ -1013,10 +1013,17 @@ mod tests {
         assert_eq!(name.len(), 200);
         assert_eq!(&bytes[start..start + 3], b"AAA");
 
-        let mut too_long = vec![0];
-        too_long.extend(std::iter::repeat_n(b'A', 201));
-        too_long.push(0);
-        assert!(previous_printable_run(&too_long, too_long.len() - 1).is_none());
+        let mut longer = vec![0];
+        longer.extend(std::iter::repeat_n(b'A', 201));
+        longer.push(0);
+        let (start, name) = previous_printable_run(&longer, longer.len() - 1).unwrap();
+        assert_eq!(name.len(), 200);
+        assert_eq!(&longer[start..start + 3], b"AAA");
+
+        let mut too_short = vec![0];
+        too_short.extend_from_slice(b"AB");
+        too_short.push(0);
+        assert!(previous_printable_run(&too_short, too_short.len() - 1).is_none());
     }
 
     #[test]
