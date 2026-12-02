@@ -238,19 +238,20 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 /// Remove the run cached for a host view heap that is being destroyed.
 /// The key is the address of the HostHeap wrapper, not the D3D12 heap: that
 /// wrapper's address can be reused for a different descriptor heap.
+fn forget_heap_binding(heaps: &mut HashMap<usize, (u32, u32)>, heap: usize) -> bool {
+    heaps.remove(&heap).is_some()
+}
+
 pub(crate) fn forget_heap(heap: usize) {
     if let Some(memory) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        memory.heaps.remove(&heap);
+        forget_heap_binding(&mut memory.heaps, heap);
     }
 }
 
 #[cfg(test)]
 mod heap_lifetime_tests {
+    use super::forget_heap_binding;
     use std::collections::HashMap;
-
-    fn forget_heap_binding(heaps: &mut HashMap<usize, (u32, u32)>, heap: usize) -> bool {
-        heaps.remove(&heap).is_some()
-    }
 
     #[test]
     fn dropping_a_view_heap_removes_its_address_key_for_reuse() {
