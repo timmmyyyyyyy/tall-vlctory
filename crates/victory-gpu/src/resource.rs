@@ -2745,18 +2745,12 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// The next use makes the host copy anew and uploads the title's memory
 /// again (its staging state goes with it). The title resource stays: its
 /// address is what views and lists name.
-/// shortcut: [`host_resource`] hands out the host texture without holding
-/// it; a thread that asked for it and has not yet recorded its use (which
-/// makes the list or the slot hold it) is protected by that idle time alone.
-/// Every caller uses it at once, within the title's call.
-/// Called before a submission starts, by the thread that submits.
-/// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 /// Retire replaced host copies and stale cache-owned placed textures.
+/// This bookkeeping cleanup is separate from optional idle-texture eviction
 /// These are known-unreferenced resource records, so this bookkeeping cleanup
 /// runs even when the optional idle-texture sweep is disabled.
 #[cfg(windows)]
 pub(crate) fn reclaim_unreferenced_records() {
-    use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     // Copies replaced by ones with more levels must be retired even when
     // the optional idle-texture sweep is disabled. Otherwise every streamed
