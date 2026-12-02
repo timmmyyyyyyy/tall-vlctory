@@ -2213,7 +2213,12 @@ mod released_list_wait_tests {
             (0x1000, ValueWait { address: 7, comparison: 1, reference: 9, wide: false }),
         ];
         forget_waits_from(&mut waits, 0x1000);
-        assert_eq!(waits, [(0x2000, ValueWait { address: 4, comparison: 5, reference: 6, wide: true })]);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].0, 0x2000);
+        assert_eq!(waits[0].1.address, 4);
+        assert_eq!(waits[0].1.comparison, 5);
+        assert_eq!(waits[0].1.reference, 6);
+        assert!(waits[0].1.wide);
         forget_waits_from(&mut waits, 0x1000);
         assert_eq!(waits.len(), 1);
     }
