@@ -362,9 +362,20 @@ pub(crate) fn round_mark() -> u64 {
 /// Whether `[at, at + len)` touches the title memory of a placed
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
+fn overlaps_shader_heap(at: usize, len: usize, start: u64, end: u64) -> bool {
+    let Some(to) = at.checked_add(len) else {
+        return false;
+    };
+    (at as u64) < end && start < to as u64
+}
+
+#[cfg(windows)]
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
-    let (from, to) = (at as u64, at as u64 + len as u64);
-    SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
+    SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(start, end, _)| overlaps_shader_heap(at, len, start, end))
 }
 
 #[cfg(windows)]
@@ -1843,6 +1854,15 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn shader_heap_overlap_rejects_wrapping_ranges() {
+        assert!(overlaps_shader_heap(100, 10, 105, 120));
+        assert!(overlaps_shader_heap(100, 10, 90, 105));
+        assert!(!overlaps_shader_heap(100, 10, 110, 120));
+        assert!(!overlaps_shader_heap(usize::MAX - 3, 8, 0, u64::MAX));
+        assert!(!overlaps_shader_heap(100, 0, 90, 110));
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.
