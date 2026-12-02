@@ -24,7 +24,7 @@
 //! A texture shown wrong would be one of two such. Files are never trimmed.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead as _, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 
 const MAX_INDEX_LINE_BYTES: usize = 512;
 
@@ -145,7 +145,7 @@ struct Key {
 
 /// Levels `0..levels` of a texture as the host lays them out, by the
 /// digest of the whole texture they came from.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
     blob: u128,
     levels: u32,
@@ -430,25 +430,30 @@ fn insert_index_bounded(index: &mut Index, key: Key, entry: Entry, limit: usize)
     if limit == 0 {
         return;
     }
-    if !index.contains_key(&key) {
-        if index.len() >= limit
-            && let Some(oldest) = index.keys().next().copied()
-        {
-            index.remove(&oldest);
-        }
-        // Index population is optional cache work. Do not process-abort if
-        // the bounded map cannot grow under host-memory pressure.
-        if index.try_reserve(1).is_err() {
+    // Repeated rows update the current value without duplicating the FIFO
+    // eviction key or consuming another index slot.
+    if index.entries.contains_key(&key) {
+        index.entries.insert(key, entry);
+        return;
+    }
+    // Reserve both data structures before evicting anything. On allocation
+    // failure the existing index is left intact and this optional cache row
+    // is skipped.
+    if index.entries.len() < limit {
+        if index.entries.try_reserve(1).is_err() || index.order.try_reserve(1).is_err() {
             return;
         }
-    }
-    while index.entries.len() >= limit {
-        let Some(oldest) = index.order.pop_front() else {
+    } else {
+        // At capacity a map insertion reuses the slot freed below, so no map
+        // growth is required. Find a live FIFO entry before mutating either
+        // structure; stale order entries are harmless and skipped.
+        let Some(position) = index.order.iter().position(|oldest| index.entries.contains_key(oldest)) else {
             return;
         };
-        if index.entries.remove(&oldest).is_some() {
-            break;
-        }
+        let Some(oldest) = index.order.remove(position) else {
+            return;
+        };
+        index.entries.remove(&oldest);
     }
     index.entries.insert(key, entry);
     index.order.push_back(key);
