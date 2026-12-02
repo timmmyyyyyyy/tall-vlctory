@@ -332,7 +332,7 @@ unsafe impl Send for Worker {}
 
 #[cfg(test)]
 mod byte_admission_tests {
-    use super::{enqueue_with, reserve_bytes, wait_until_removed};
+    use super::{FenceState, enqueue_with, fence_state, reserve_bytes, wait_until_removed};
     use std::collections::VecDeque;
     use std::sync::{Arc, Barrier, Condvar, Mutex};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
