@@ -989,6 +989,7 @@ impl<'a> Tracer<'a> {
         // it, where that is a constant or what a register held on entry
         // (the code clears a table address's high half inside a branch
         // and uses the address after the join).
+        let lo = self.live(lo);
         let hi = match self.live(hi) {
             t @ Term::Const(_) => t,
             Term::Value(v) if self.inputs[v.0 as usize].is_some() => Term::Value(v),
@@ -3159,6 +3160,32 @@ pub(crate) mod tests {
                 what: "a descriptor changed after loading"
             }
         );
+    }
+
+    #[test]
+    fn root_address_phi_is_resolved_on_the_only_reaching_edge() {
+        let r = track_words(
+            &[
+                0xBE83_0380,
+                0xBF06_8001,
+                0xBF85_0004,
+                0x8002_FF00,
+                0x0000_0040,
+                0xBF82_0003,
+                0xBF80_0000,
+                0x8002_FF00,
+                0x0000_0080,
+                0xF400_0203,
+                0xFA00_0000,
+                S_ENDPGM,
+            ],
+            &[param(Table, 0, 1)],
+            HwStage::Cs,
+        );
+        assert_eq!(r.scalar.len(), 1);
+        let address = r.scalar[0].1;
+        assert_eq!(address.param, 0, "{address:?}");
+        assert!(matches!(address.offset, 0x40 | 0x80), "{address:?}");
     }
 
     #[test]
