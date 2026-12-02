@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
@@ -776,7 +776,7 @@ pub fn XTaskQueueTerminate(
         if let Some(task) = immediate {
             task.run();
         }
-        queue.notify_monitors(COMPLETION as u32);
+        queue.notify_monitors(COMPLETION);
         // Manual dispatch must stay alive until the termination callback
         // itself is visible on the completion port.
         end_dispatch(&queue);
@@ -784,7 +784,7 @@ pub fn XTaskQueueTerminate(
 
     if wait {
         queue.activity.wait();
-        schedule(queue, callback, context as usize, done);
+        schedule(queue, callback, context, done);
         let _ = finished.expect("wait=true has a completion receiver").recv();
     } else {
         let finish = queue.clone();
@@ -1731,7 +1731,7 @@ mod pool_spawn_tests {
             .expect("capacity overflow returns the callback without enqueueing");
         assert!(tasks.is_empty());
         fallback.run();
-        assert_eq!(*lock(&queue.activity.state).count, 0);
+        assert_eq!(lock(&queue.activity.state).count, 0);
     }
 
     #[test]
@@ -1752,7 +1752,8 @@ mod pool_spawn_tests {
             provider,
             context: 0,
             identity: 0,
-            done: Mutex::new(false),
+            block: 0,
+            state: Mutex::new(CallState::default()),
             finished: Condvar::new(),
             _keepalive: None,
         });
@@ -1798,9 +1799,9 @@ mod pool_spawn_tests {
             )
             .expect("failed worker creation returns the queued task");
         assert!(lock(&pool.state).0.is_empty());
-        assert_eq!(*lock(&activity.state).count, 1);
+        assert_eq!(lock(&activity.state).count, 1);
         fallback.run();
-        assert_eq!(*lock(&activity.state).count, 0);
+        assert_eq!(lock(&activity.state).count, 0);
     }
 
     #[test]
@@ -1844,7 +1845,7 @@ mod pool_spawn_tests {
             _keepalive: None,
         };
         drop(task);
-        assert_eq!(*lock(&activity.state).count, 0);
+        assert_eq!(lock(&activity.state).count, 0);
     }
 }
 
@@ -1884,7 +1885,7 @@ mod tests {
             queue.submit(WORK, 0, Task::new(std::ptr::null_mut(), noop)),
             S_OK
         );
-        assert_eq!(*lock(&queue.activity.state).count, 0);
+        assert_eq!(lock(&queue.activity.state).count, 0);
     }
 
 
@@ -1940,7 +1941,7 @@ mod tests {
         queue.finish_delivery(WORK, Some(task));
 
         assert_eq!(canceled.load(Ordering::SeqCst), 1);
-        assert_eq!(*lock(&queue.activity.state).count, 0);
+        assert_eq!(lock(&queue.activity.state).count, 0);
     }
 
     #[test]
@@ -1960,7 +1961,7 @@ mod tests {
         task.run();
 
         assert_eq!(canceled.load(Ordering::SeqCst), 0);
-        assert_eq!(*lock(&queue.activity.state).count, 0);
+        assert_eq!(lock(&queue.activity.state).count, 0);
     }
 
     #[test]
@@ -2086,7 +2087,10 @@ mod tests {
 
         let (entered, has_entered) = std::sync::mpsc::channel();
         let (release, may_release) = std::sync::mpsc::channel();
-        let context = Box::into_raw(Box::new(Gate { entered, release }));
+        let context = Box::into_raw(Box::new(Gate {
+            entered,
+            release: may_release,
+        }));
         let mut block = AsyncBlock {
             queue: std::ptr::null(),
             context: std::ptr::null_mut(),
@@ -2107,7 +2111,7 @@ mod tests {
         // OP_CLEANUP is deliberately blocked. The result must already be
         // published, rather than appearing as E_PENDING with no CALLS entry.
         assert_eq!(XAsyncGetStatus(&mut block, true), E_ABORT);
-        may_release.send(()).unwrap();
+        release.send(()).unwrap();
         completing.join().unwrap();
     }
 
@@ -2144,6 +2148,7 @@ mod tests {
         // Before the manual completion port is dispatched, changing the
         // callback field must not redirect the already-published completion.
         block.callback = Some(second);
+        assert_eq!(block.callback.map(|callback| callback as usize), Some(second as usize));
         assert!(XTaskQueueDispatch(queue, COMPLETION, 0));
         assert_eq!(FIRST.load(Ordering::SeqCst), 1);
         assert_eq!(SECOND.load(Ordering::SeqCst), 0);
@@ -2395,7 +2400,12 @@ mod tests {
             cleanups: AtomicU32::new(0),
         });
         let context = Box::into_raw(Box::new(gate.clone())).cast();
-        let mut block = fresh();
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
         assert_eq!(
             XAsyncBegin(&mut block, context, std::ptr::null(), std::ptr::null(), Some(provider)),
             S_OK
