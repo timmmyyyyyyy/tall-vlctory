@@ -13476,6 +13476,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             video_memory_from_segments(Some((100, 40)), Some((200, 80)), 0, false),
             Some([100, 40, 200, 80])
         );
+        assert_eq!(
+            video_memory_from_segments(Some((0, 40)), Some((200, 80)), 16 * (1 << 30), false),
+            Some([0, 40, 200, 80]),
+            "physical VRAM must not override a zero DXGI process budget"
+        );
     }
 
     #[test]
