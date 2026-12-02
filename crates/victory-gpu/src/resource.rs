@@ -2352,7 +2352,10 @@ mod placed_texture_reclaim_tests {
 
 #[cfg(test)]
 mod texture_room_admission_tests {
-    use super::{texture_room_admitted, texture_sweep_effective_usage, TextureRoomAdmission};
+    use super::{
+        default_targets_room_bytes, targets_room_bytes, texture_room_admitted,
+        texture_sweep_effective_usage, TextureRoomAdmission,
+    };
 
     fn room(budget: u64, used: u64, filled: u64, limit: Option<u64>, floor: u64, percent: u64) -> TextureRoomAdmission {
         TextureRoomAdmission {
@@ -2443,6 +2446,18 @@ mod texture_room_admission_tests {
     #[test]
     fn zero_budget_never_admits() {
         assert!(!texture_room_admitted(room(0, 0, 0, None, 0, 90)));
+    }
+
+    #[test]
+    fn render_target_headroom_scales_with_every_known_adapter_size() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_targets_room_bytes(None), 3 * GIB);
+        for gib in [2, 4, 8, 12, 16, 24, 32, 48, 64] {
+            assert_eq!(default_targets_room_bytes(Some(gib * GIB)), gib * GIB / 5, "{gib} GiB");
+        }
+        // Explicit values are no longer silently capped at 8 GiB.
+        assert_eq!(targets_room_bytes(Some(64 * GIB), Some(16 * 1024)), 16 * GIB);
+        assert_eq!(targets_room_bytes(Some(16 * GIB), Some(u64::MAX)), u64::MAX);
     }
 }
 
