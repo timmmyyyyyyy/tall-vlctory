@@ -582,7 +582,15 @@ impl Layout {
         // offset inside the tail block.
         let y = y + m.tail.map_or(0, |t| t.y);
         let blocks = u64::from(y / bh) * u64::from(m.pitch / bw);
-        (blocks << log2) + u64::from(self.pattern[1][(y % bh) as usize] | self.pattern[2][z as usize])
+        // Thin 2D layouts have no Z coordinate bits in their swizzle
+        // pattern; their split depth is always zero. Thick 3D layouts do
+        // carry a Z axis and use the supplied in-block depth coordinate.
+        let z = if self.pattern[2].is_empty() {
+            0
+        } else {
+            self.pattern[2][z as usize]
+        };
+        (blocks << log2) + u64::from(self.pattern[1][(y % bh) as usize] | z)
     }
 
     /// The part of an address that depends on the column.
@@ -1014,6 +1022,19 @@ mod tests {
 
     /// Every element of every mip and slice lands on its own address, inside
     /// the texture, and tiling then detiling gives the rows back.
+    #[test]
+    fn thin_2d_swizzles_do_not_require_a_z_axis_pattern() {
+        for swizzle in [
+            Swizzle::SW_256B_S,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_64KB_S,
+        ] {
+            let layout = Layout::new(&desc(73, 39, 1, 4, swizzle)).unwrap();
+            assert!(layout.pattern[2].is_empty());
+            assert!(layout.offset(0, 72, 38, 0).is_ok());
+        }
+    }
+
     #[test]
     fn addresses_are_a_bijection_and_copies_round_trip() {
         let cases = [
