@@ -218,11 +218,18 @@ fn version_number(file: &str) -> Option<u64> {
 /// The names in version folder `dir`: container, display, blobs; `None` if
 /// its manifest is missing or does not parse.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    let path = dir.join(MANIFEST);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
+    // The manifest controls which blob names are exposed by the save API.
+    // Treat it as untrusted data and never follow a link/reparse point.
+    if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)?;
     let Some(mut names) = parse_manifest(&bytes) else {
         return Ok(None);
     };
@@ -1339,6 +1346,40 @@ mod tests {
             "updates must fail closed when old blob accounting is incomplete"
         );
         assert!(!slot.join("v2").exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn current_does_not_follow_linked_manifest_files() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("data"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        let manifest_path = slot.join("v1").join(MANIFEST);
+        std::fs::remove_file(&manifest_path).unwrap();
+
+        // A valid manifest outside the version directory would be accepted
+        // if load() followed the link.
+        let outside = root.join("outside.manifest");
+        std::fs::write(&outside, manifest("Slot", "external", &[])).unwrap();
+        if let Err(error) = symlink_file(&outside, &manifest_path) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked manifest fixture: {error}");
+        }
+
+        assert_eq!(
+            current_named(&slot, "Slot").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData,
+            "a linked manifest must not be accepted as a committed version"
+        );
     }
 
     /// The per-user quota and the host disk fail with their own errors.
