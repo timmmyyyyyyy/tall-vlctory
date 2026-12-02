@@ -158,25 +158,86 @@ pub(crate) fn translation() -> [u8; 32] {
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
+/// Whether to validate translated host DXIL before handing it to D3D12.
+/// This is deliberately opt-in: set VICTORY_VALIDATE=1 to reject invalid
+/// translations before they can reach a vendor shader compiler.
+fn validate_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VALIDATE").is_some_and(|v| v == "1"))
+}
+
+/// Translate one container and, when requested, validate the resulting host
+/// DXIL before returning it. Validation uses a thread-local DXC validator:
+/// its COM object is Send but is not shared between worker threads.
+fn translate(container: &[u8]) -> Result<HostShader, String> {
+    let mut shader = victory_shader::emit::translate(container).map_err(|e| e.to_string())?;
+    if validate_enabled() {
+        validate_host_dxil(&mut shader)?;
+    }
+    Ok(shader)
+}
+
+#[cfg(windows)]
+fn validate_host_dxil(shader: &mut HostShader) -> Result<(), String> {
+    use std::cell::RefCell;
+    use victory_shader::emit::validator::Validator;
+
+    thread_local! {
+        static VALIDATOR: RefCell<Option<Result<Validator, String>>> = const { RefCell::new(None) };
+    }
+
+    VALIDATOR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let path = Validator::default_path();
+            *slot = Some(Validator::load(path.as_deref()));
+        }
+        match slot.as_mut().expect("validator initialized") {
+            Ok(validator) => validator
+                .validate(&mut shader.dxil)
+                .map_err(|error| format!("DXIL validator rejected the translated shader: {error}")),
+            Err(error) => Err(format!(
+                "VICTORY_VALIDATE=1 but the DXIL validator could not be loaded: {error}"
+            )),
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn validate_host_dxil(_: &mut HostShader) -> Result<(), String> {
+    Err("VICTORY_VALIDATE=1 requires Windows DXIL validation".into())
+}
+
+/// Puts the translation of a container into the cache before any title asks
+/// for it. With validation enabled, the persistent cache is bypassed: every
+/// candidate is validated, and an older unvalidated entry can never reach
+/// the host compiler.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
-        None => translate(container)?,
-    };
+    if validate_enabled() {
+        translate(container)?;
+    } else {
+        let convert = |c: &[u8]| translate(c);
+        match CACHE.get() {
+            Some(cache) => cached(cache, &build(), container, convert, true)?,
+            None => convert(container)?,
+        }
+    }
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
+/// there is one. Validation mode deliberately bypasses cached translations.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    if validate_enabled() {
+        return translate(container);
+    }
+    let convert = |c: &[u8]| translate(c);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
-        None => translate(container),
+        Some(cache) => cached(cache, &build(), container, convert, refresh_in_runs()),
+        None => convert(container),
     }
 }
 
