@@ -1891,6 +1891,7 @@ mod tests {
 
     use super::*;
     use std::sync::atomic::AtomicU32;
+    use std::time::Instant;
 
     fn slot<F: Copy>(offset: usize) -> F {
         crate::modules::xgameruntime::method(&OBJECT, offset)

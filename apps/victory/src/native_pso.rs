@@ -503,9 +503,7 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     let _containers = cfg.cache_subdir("native-pso/containers")?;
     let stamp = archive_stamp(&archives)?;
     let stamp_file = directory.join("source-stamp.txt");
-    if cache_stamp_matches(&stamp_file, &stamp)
-        && cached_index_valid(&directory, &stamp)
-    {
+    if cached_index_valid(&directory, &stamp) {
         let index = directory.join("native_hashes.txt");
         tracing::info!(
             entries = fs::read_to_string(&index)
