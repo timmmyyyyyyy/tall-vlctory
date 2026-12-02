@@ -18,7 +18,15 @@ use walkdir::WalkDir;
 
 const CACHE_HEADER: &str = "# native_pso_cache 2";
 const HASH_HEADER: &str = "# native_pso_hashes 1";
-const CODE_HEADER: &str = "# native_codes 1";
+const CODE_HEADER: &str = "# native_codes 2";
+const PIPELINE_LIBRARY_MAGIC: &[u8; 4] = b"PS\0\x09";
+const PIPELINE_LIBRARY_HEADER: usize = 0x80;
+const PIPELINE_GRAPHICS_RECORD: usize = 0x70;
+const PIPELINE_COMPUTE_RECORD: usize = 24;
+const PIPELINE_BLOCK_BYTES: usize = 1 << 16;
+const MAX_PIPELINE_LIBRARY_BYTES: usize = 512 << 20;
+const MAX_PIPELINE_ITEMS: usize = 1_000_000;
+const PIPELINE_NONE: u32 = u32::MAX;
 const MAX_ARCHIVE_BYTES: u64 = 8 << 30;
 const MAX_STORED_BYTES: usize = 64 << 20;
 const MAX_CONTAINER_BYTES: usize = 64 << 20;
@@ -98,6 +106,40 @@ struct CarveStats {
     rejected: usize,
     containers: usize,
     native_programs: usize,
+    pipeline_programs: usize,
+    pipeline_code_hashes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeRef {
+    digest: [u8; 16],
+    verify_source_code: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PipelineCodeRef {
+    digest: [u8; 16],
+    stage: &'static str,
+}
+
+struct PipelineCodeIndex {
+    codes: HashMap<[u8; 32], PipelineCodeRef>,
+    ambiguous: HashSet<[u8; 32]>,
+    programs: usize,
+}
+
+struct PipelineLayout {
+    graphics: usize,
+    compute: usize,
+    blobs: usize,
+    programs: usize,
+    compute_table: usize,
+    blob_table: usize,
+    program_table: usize,
+    blob_data: usize,
+    code_data: usize,
+    blob_bytes: usize,
+    code_bytes: usize,
 }
 
 fn stage_name(stage: HwStage) -> &'static str {
@@ -111,6 +153,247 @@ fn stage_name(stage: HwStage) -> &'static str {
         HwStage::Ls => "ls",
         HwStage::Es => "es",
     }
+}
+
+/// DXIL program-kind values from the DXBC DXIL part header.
+fn dxil_stage_name(dxil: &[u8]) -> Option<&'static str> {
+    let kind = u16::from_le_bytes([*dxil.get(2)?, *dxil.get(3)?]);
+    Some(match kind {
+        0 => "ps",
+        1 => "vs",
+        2 => "gs",
+        3 => "hs",
+        4 => "ds",
+        5 => "cs",
+        13 => "ms",
+        14 => "as",
+        _ => return None,
+    })
+}
+
+fn insert_code_ref(
+    codes: &mut HashMap<[u8; 32], CodeRef>,
+    ambiguous: &mut HashSet<[u8; 32]>,
+    code_hash: [u8; 32],
+    digest: [u8; 16],
+    verify_source_code: bool,
+) -> Result<()> {
+    if ambiguous.contains(&code_hash) {
+        return Ok(());
+    }
+    if let Some(previous) = codes.get_mut(&code_hash) {
+        if previous.digest != digest {
+            codes.remove(&code_hash);
+            ambiguous.insert(code_hash);
+        } else {
+            previous.verify_source_code |= verify_source_code;
+        }
+    } else {
+        codes.try_reserve(1).context("reserving native code index")?;
+        codes.insert(code_hash, CodeRef { digest, verify_source_code });
+    }
+    Ok(())
+}
+
+fn pipeline_library_size(header: &[u8]) -> Option<usize> {
+    if header.get(..4)? != PIPELINE_LIBRARY_MAGIC || header.len() < PIPELINE_LIBRARY_HEADER {
+        return None;
+    }
+    let graphics = next_u32(header, 0x50)? as usize;
+    let compute = next_u32(header, 0x54)? as usize;
+    let blobs = next_u32(header, 0x58)? as usize;
+    let programs = next_u32(header, 0x5c)? as usize;
+    let blob_bytes = next_u32(header, 0x60)? as usize;
+    let code_bytes = next_u32(header, 0x64)? as usize;
+    if [graphics, compute, blobs, programs].into_iter().any(|n| n > MAX_PIPELINE_ITEMS) {
+        return None;
+    }
+    let compute_table = PIPELINE_LIBRARY_HEADER
+        .checked_add(graphics.checked_mul(PIPELINE_GRAPHICS_RECORD)?)?;
+    let blob_table = compute_table.checked_add(compute.checked_mul(PIPELINE_COMPUTE_RECORD)?)?;
+    let program_table = blob_table.checked_add(blobs.checked_mul(8)?)?;
+    let blob_data = program_table.checked_add(programs.checked_mul(8)?)?;
+    let code_data = blob_data.checked_add(blob_bytes)?;
+    let end = code_data.checked_add(code_bytes)?;
+    (end <= MAX_PIPELINE_LIBRARY_BYTES).then_some(end)
+}
+
+fn pipeline_layout(bytes: &[u8]) -> Option<PipelineLayout> {
+    let expected = pipeline_library_size(bytes)?;
+    if expected != bytes.len() {
+        return None;
+    }
+    let graphics = next_u32(bytes, 0x50)? as usize;
+    let compute = next_u32(bytes, 0x54)? as usize;
+    let blobs = next_u32(bytes, 0x58)? as usize;
+    let programs = next_u32(bytes, 0x5c)? as usize;
+    let blob_bytes = next_u32(bytes, 0x60)? as usize;
+    let code_bytes = next_u32(bytes, 0x64)? as usize;
+    let compute_table = PIPELINE_LIBRARY_HEADER.checked_add(graphics.checked_mul(PIPELINE_GRAPHICS_RECORD)?)?;
+    let blob_table = compute_table.checked_add(compute.checked_mul(PIPELINE_COMPUTE_RECORD)?)?;
+    let program_table = blob_table.checked_add(blobs.checked_mul(8)?)?;
+    let blob_data = program_table.checked_add(programs.checked_mul(8)?)?;
+    let code_data = blob_data.checked_add(blob_bytes)?;
+    Some(PipelineLayout {
+        graphics, compute, blobs, programs, compute_table, blob_table,
+        program_table, blob_data, code_data, blob_bytes, code_bytes,
+    })
+}
+
+fn pipeline_table_entry(bytes: &[u8], table: usize, index: usize) -> Option<(usize, usize)> {
+    let at = table.checked_add(index.checked_mul(8)?)?;
+    Some((next_u32(bytes, at)? as usize, next_u32(bytes, at.checked_add(4)?)? as usize))
+}
+
+fn pipeline_section<'a>(
+    bytes: &'a [u8], section: usize, section_size: usize, offset: usize, size: usize,
+) -> Option<&'a [u8]> {
+    let end = offset.checked_add(size)?;
+    if end > section_size { return None; }
+    let start = section.checked_add(offset)?;
+    bytes.get(start..start.checked_add(size)?)
+}
+
+/// Mandy's stage resource-layout blob ends with a 0x43 record carrying the
+/// 16-byte HASH digest of its source DXBC container.
+fn pipeline_stage_digest(blob: &[u8]) -> Option<[u8; 16]> {
+    let head = match *blob.first()? { 2 => 16, 3 => 24, _ => return None };
+    if blob.len() < head || blob.get(head - 4) != Some(&0x40) { return None; }
+    let mut offset = head;
+    while offset.checked_add(4)? <= blob.len() {
+        match next_u32(blob, offset)? {
+            0x41 | 0x42 => offset = offset.checked_add(32)?,
+            0x43 => {
+                let digest = blob.get(offset.checked_add(4)?..offset.checked_add(20)?)?;
+                return Some(digest.try_into().ok()?);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
+    let layout = pipeline_layout(bytes)?;
+    for index in 0..layout.blobs {
+        let (offset, size) = pipeline_table_entry(bytes, layout.blob_table, index)?;
+        pipeline_section(bytes, layout.blob_data, layout.blob_bytes, offset, size)?;
+    }
+    for index in 0..layout.programs {
+        let (offset, size) = pipeline_table_entry(bytes, layout.program_table, index)?;
+        pipeline_section(bytes, layout.code_data, layout.code_bytes, offset, size)?;
+    }
+    for index in 0..layout.compute {
+        let at = layout.compute_table.checked_add(index.checked_mul(PIPELINE_COMPUTE_RECORD)?)?;
+        let state = next_u32(bytes, at.checked_add(8)?)?;
+        let blob = next_u32(bytes, at.checked_add(12)?)?;
+        let program = next_u32(bytes, at.checked_add(16)?)?;
+        let layout_blob = next_u32(bytes, at.checked_add(20)?)?;
+        if [state, blob, layout_blob].into_iter().any(|i| i != PIPELINE_NONE && i as usize >= layout.blobs)
+            || (program != PIPELINE_NONE && program as usize >= layout.programs) {
+            return None;
+        }
+    }
+
+    let mut codes = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    let mut seen_programs = HashSet::new();
+    for index in 0..layout.graphics {
+        let at = PIPELINE_LIBRARY_HEADER.checked_add(index.checked_mul(PIPELINE_GRAPHICS_RECORD)?)?;
+        for slot in 0..7usize {
+            let pair = at.checked_add(56)?.checked_add(slot.checked_mul(8)?)?;
+            let program = next_u32(bytes, pair)?;
+            let blob = next_u32(bytes, pair.checked_add(4)?)?;
+            if (program != PIPELINE_NONE && program as usize >= layout.programs)
+                || (blob != PIPELINE_NONE && blob as usize >= layout.blobs) {
+                return None;
+            }
+            let stage = match slot { 0 => "ps", 1 => "vs", 2 => "ms", _ => continue };
+            if program == PIPELINE_NONE || blob == PIPELINE_NONE { continue; }
+            let (blob_offset, blob_size) = pipeline_table_entry(bytes, layout.blob_table, blob as usize)?;
+            let stage_blob = pipeline_section(bytes, layout.blob_data, layout.blob_bytes, blob_offset, blob_size)?;
+            let Some(digest) = pipeline_stage_digest(stage_blob) else { continue; };
+            let (code_offset, code_size) = pipeline_table_entry(bytes, layout.program_table, program as usize)?;
+            let code = pipeline_section(bytes, layout.code_data, layout.code_bytes, code_offset, code_size)?;
+            if code.len() < 36 || code.len() % 4 != 0 { continue; }
+            let hash = *blake3::hash(code).as_bytes();
+            seen_programs.insert((program, stage));
+            if ambiguous.contains(&hash) { continue; }
+            let candidate = PipelineCodeRef { digest, stage };
+            if let Some(previous) = codes.get(&hash) {
+                if previous.digest != digest || previous.stage != stage {
+                    codes.remove(&hash);
+                    ambiguous.insert(hash);
+                }
+            } else {
+                codes.try_reserve(1).ok()?;
+                codes.insert(hash, candidate);
+            }
+        }
+    }
+    Some(PipelineCodeIndex { codes, ambiguous, programs: seen_programs.len() })
+}
+
+fn inflate_zlib_block(input: &[u8]) -> Option<(Vec<u8>, usize)> {
+    use zlib_rs::{Inflate, InflateFlush, Status};
+    let capacity = PIPELINE_BLOCK_BYTES.checked_add(1)?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(capacity).ok()?;
+    output.resize(capacity, 0);
+    let mut inflater = Inflate::new(true, 15);
+    let status = inflater.decompress(input, &mut output, InflateFlush::NoFlush).ok()?;
+    let mut consumed = usize::try_from(inflater.total_in()).ok()?;
+    let mut produced = usize::try_from(inflater.total_out()).ok()?;
+    let mut status = status;
+    if status != Status::StreamEnd {
+        if produced != PIPELINE_BLOCK_BYTES || consumed > input.len() { return None; }
+        let mut extra = [0u8; 1];
+        status = inflater.decompress(&input[consumed..], &mut extra, InflateFlush::NoFlush).ok()?;
+        consumed = usize::try_from(inflater.total_in()).ok()?;
+        produced = usize::try_from(inflater.total_out()).ok()?;
+    }
+    if status != Status::StreamEnd || produced > PIPELINE_BLOCK_BYTES || consumed == 0 { return None; }
+    output.truncate(produced);
+    Some((output, consumed))
+}
+
+/// Reassemble Mandy's appended pipeline library: one independent zlib stream
+/// per 64 KiB block, following the raw-DEFLATE DXBC entries in shaders.rpf.
+fn find_pipeline_library(archive: &[u8]) -> Option<Vec<u8>> {
+    let mut cursor = 0usize;
+    let mut library: Option<Vec<u8>> = None;
+    let mut expected = None;
+    while cursor < archive.len() {
+        let Some(relative) = memchr::memchr(0x78, &archive[cursor..]) else { break; };
+        let start = cursor.checked_add(relative)?;
+        if !matches!(archive.get(start + 1).copied(), Some(0x01 | 0x5e | 0x9c | 0xda)) {
+            cursor = start + 1;
+            continue;
+        }
+        let input_end = start.saturating_add(2 * PIPELINE_BLOCK_BYTES).min(archive.len());
+        let Some((block, consumed)) = inflate_zlib_block(&archive[start..input_end]) else {
+            cursor = start + 1;
+            continue;
+        };
+        if let Some(out) = library.as_mut() {
+            let limit = expected?;
+            if out.len().checked_add(block.len())? > limit { return None; }
+            out.try_reserve(block.len()).ok()?;
+            out.extend_from_slice(&block);
+        } else if block.starts_with(PIPELINE_LIBRARY_MAGIC) && block.len() >= PIPELINE_LIBRARY_HEADER {
+            let size = pipeline_library_size(&block)?;
+            if block.len() > size { return None; }
+            let mut out = Vec::new();
+            out.try_reserve_exact(size).ok()?;
+            out.extend_from_slice(&block);
+            expected = Some(size);
+            library = Some(out);
+        }
+        cursor = start.checked_add(consumed)?;
+        if library.as_ref().is_some_and(|out| Some(out.len()) == expected) { break; }
+    }
+    let out = library?;
+    (Some(out.len()) == expected).then_some(out)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -352,7 +635,7 @@ fn add_container(
     directory: &Path,
     entries: &mut HashMap<[u8; 16], CatalogEntry>,
     ambiguous_hashes: &mut HashSet<[u8; 16]>,
-    code_map: &mut HashMap<[u8; 32], [u8; 16]>,
+    code_map: &mut HashMap<[u8; 32], CodeRef>,
     ambiguous_codes: &mut HashSet<[u8; 32]>,
     stats: &mut CarveStats,
 ) -> Result<()> {
@@ -376,21 +659,14 @@ fn add_container(
     let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)) else {
         return Ok(());
     };
-    let programs = match native_programs(dxil.data) {
-        Ok(programs) if !programs.is_empty() => programs,
-        _ => return Ok(()),
-    };
-    let mut stages = HashSet::new();
-    for program in &programs {
-        stages.insert(stage_name(program.stage));
-    }
-    if stages.len() != 1 {
-        // A digest must resolve to one host-translatable stage. A combined
-        // or otherwise ambiguous container is intentionally not catalogued.
-        stats.rejected += 1;
+    let programs = native_programs(dxil.data).unwrap_or_default();
+    let program_stages: HashSet<_> = programs.iter().map(|program| stage_name(program.stage)).collect();
+    let stage = dxil_stage_name(dxil.data)
+        .or_else(|| (program_stages.len() == 1).then(|| *program_stages.iter().next().expect("one stage")))
+        .or_else(|| (programs.len() == 1).then(|| stage_name(programs[0].stage)));
+    let Some(stage) = stage else {
         return Ok(());
-    }
-    let stage = *stages.iter().next().expect("one stage was checked");
+    };
     let container_hash = *blake3::hash(bytes).as_bytes();
     let digest_hex = hex(&digest);
     let relative = format!("containers/{digest_hex}.dxbc");
@@ -437,14 +713,7 @@ fn add_container(
         if ambiguous_codes.contains(&code_hash) {
             continue;
         }
-        if let Some(previous) = code_map.get(&code_hash) {
-            if previous != &digest {
-                code_map.remove(&code_hash);
-                ambiguous_codes.insert(code_hash);
-            }
-        } else {
-            code_map.insert(code_hash, digest);
-        }
+        insert_code_ref(code_map, ambiguous_codes, code_hash, digest, true)?;
     }
     stats.native_programs += programs.len();
     Ok(())
@@ -453,7 +722,7 @@ fn add_container(
 fn write_catalogs(
     directory: &Path,
     entries: &HashMap<[u8; 16], CatalogEntry>,
-    code_map: &HashMap<[u8; 32], [u8; 16]>,
+    code_map: &HashMap<[u8; 32], CodeRef>,
 ) -> Result<PathBuf> {
     let mut hashes = String::from(HASH_HEADER);
     hashes.push('\n');
@@ -469,8 +738,13 @@ fn write_catalogs(
     let mut ordered_codes: Vec<_> = code_map.iter().collect();
     ordered_codes.sort_by_key(|(hash, _)| **hash);
     for (hash, digest) in ordered_codes {
-        if entries.contains_key(digest) {
-            codes.push_str(&format!("{}\t{}\n", hex(hash), hex(digest)));
+        if entries.contains_key(&digest.digest) {
+            codes.push_str(&format!(
+                "{}\t{}\t{}\n",
+                hex(hash),
+                hex(&digest.digest),
+                u8::from(digest.verify_source_code)
+            ));
         }
     }
     write_atomic(&directory.join("native_codes.txt"), codes.as_bytes())?;
@@ -546,6 +820,43 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
         );
         total.candidates += stats.candidates;
         total.rejected += stats.rejected;
+
+        if let Some(library) = find_pipeline_library(mapped.bytes()) {
+            if let Some(index) = parse_pipeline_library(&library) {
+                total.pipeline_programs += index.programs;
+                let mut linked = 0usize;
+                for (code_hash, reference) in index.codes {
+                    if entries.get(&reference.digest).is_some_and(|entry| entry.stage == reference.stage) {
+                        insert_code_ref(
+                            &mut code_map,
+                            &mut ambiguous_codes,
+                            code_hash,
+                            reference.digest,
+                            false,
+                        )?;
+                        linked += 1;
+                    }
+                }
+                total.pipeline_code_hashes += linked;
+                tracing::info!(
+                    archive = %archive.display(),
+                    programs = index.programs,
+                    code_hashes = linked,
+                    ambiguous = index.ambiguous.len(),
+                    "indexed Mandy FSPX graphics pipeline-library programs"
+                );
+            } else {
+                tracing::warn!(
+                    archive = %archive.display(),
+                    "found the appended pipeline-library stream but its header or graphics tables were malformed"
+                );
+            }
+        } else {
+            tracing::debug!(
+                archive = %archive.display(),
+                "no appended FSPX graphics pipeline library found in shaders.rpf"
+            );
+        }
     }
 
     if entries.is_empty() {
@@ -562,6 +873,8 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     tracing::info!(
         containers = entries.len(),
         code_hashes = code_map.len(),
+        fspx_gfx_programs = total.pipeline_programs,
+        fspx_gfx_code_hashes = total.pipeline_code_hashes,
         ambiguous_hashes = ambiguous_hashes.len(),
         ambiguous_code_hashes = ambiguous_codes.len(),
         "native graphics shader catalog ready"
