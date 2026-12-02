@@ -804,16 +804,23 @@ static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
 /// Whether `texture` was made in a block in the last second.
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     let raw = texture.as_raw() as usize;
+    // Sample time while holding the same lock used by made_now: this queue
+    // is traversed newest-first and pruned oldest-first, so its timestamps
+    // must follow insertion order even when textures are made concurrently.
+    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     let since = now().saturating_sub(1000);
-    RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
+    recent.iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
 }
 
 fn made_now(texture: &ID3D12Resource) {
-    let now = now();
     let raw = texture.as_raw() as usize;
     {
         let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        while recent.front().is_some_and(|r| r.1 + 1000 < now) {
+        // Capture time only after taking the lock. Capturing it beforehand
+        // lets a delayed thread append an older timestamp after a newer one,
+        // breaking both newest-first lookup and oldest-first pruning.
+        let now = now();
+        while recent.front().is_some_and(|r| now.saturating_sub(r.1) > 1000) {
             recent.pop_front();
         }
         recent.push_back((raw, now));
