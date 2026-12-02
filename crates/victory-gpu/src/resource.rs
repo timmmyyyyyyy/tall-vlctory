@@ -220,7 +220,10 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
         depth_or_array: u32::from(desc.depth_or_array_size),
-        mips: u32::from(desc.mip_levels),
+        // D3D12's zero means the full mip chain, not zero mips. Keep the
+        // console-layout path consistent with copyable_footprints and the
+        // native host resource's automatically sized mip chain.
+        mips: mip_count(desc),
         format: desc.format,
         samples: desc.sample_count.max(1),
         swizzle,
@@ -4273,6 +4276,7 @@ mod tests {
         // the console.
         let layout = |d: &ResourceDesc| texture_layout(d).unwrap().size;
         let rgba = texture(256, 256, 28, 0);
+        assert_eq!(texture_layout(&rgba).unwrap().planes[0].layout.mips.len(), 9);
         assert_eq!(size(&rgba), Some(layout(&rgba).next_multiple_of(4096)));
         let bc7 = footprint(&texture(512, 512, 98, 10));
         let console = AllocationInfo {
