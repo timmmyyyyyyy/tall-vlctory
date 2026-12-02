@@ -339,31 +339,31 @@ fn decode_with(
             lanes,
             dst,
             block,
-            plain(&t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            plain(&t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack, history(Plain::default())?),
         ),
         3 => blocks(
             t,
             lanes,
             dst,
             block,
-            plain(&t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            plain(&t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack, history(Plain::default())?),
         ),
         4 => blocks(
             t,
             lanes,
             dst,
             block,
-            plain(&t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            plain(&t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack, history(Plain::default())?),
         ),
         5 => blocks(
             t,
             lanes,
             dst,
             block,
-            plain(&t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            plain(&t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack, history(Plain::default())?),
         ),
-        6 => blocks(t, lanes, dst, block, bc6(&t.bc6)),
-        _ => blocks(t, lanes, dst, block, bc7(t)),
+        6 => blocks(t, lanes, dst, block, bc6(&t.bc6, history((Bc6Ep::default(), Bc6Ix::default()))?)),
+        _ => blocks(t, lanes, dst, block, bc7(t, history((Bc7Ep::default(), Bc7Ix::default()))?)),
     }
 }
 
@@ -784,8 +784,8 @@ fn plain<'a>(
     w: &'a Widths,
     residual: impl Fn(&[u8]) -> Plain + 'a,
     pack: fn(&Plain, &mut [u8]),
+    mut history: Vec<Plain>,
 ) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a {
-    let mut history = history(Plain::default())?;
     let zero = Plain::default();
     let (ep_mask, ix_mask) = (
         w.ep.map(|bits| ((1u16 << bits) - 1) as u8),
@@ -1036,8 +1036,10 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
 }
 
 /// Makes the blocks of BC7 (block `i` from its record).
-fn bc7(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
-    let mut history = history((Bc7Ep::default(), Bc7Ix::default()))?;
+fn bc7(
+    t: &Tables,
+    mut history: Vec<(Bc7Ep, Bc7Ix)>,
+) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     move |i, s, block| {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1344,8 +1346,8 @@ fn bc6_index_bits(mode: u8) -> u8 {
 /// Makes the blocks of BC6H (block `i` from its record).
 fn bc6(
     dictionary: &[(Bc6Ep, Bc6Ix)],
+    mut history: Vec<(Bc6Ep, Bc6Ix)>,
 ) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
-    let mut history = history((Bc6Ep::default(), Bc6Ix::default()))?;
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
