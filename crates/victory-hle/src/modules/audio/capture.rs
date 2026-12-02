@@ -74,13 +74,13 @@ impl Drop for TargetProcess {
 }
 
 /// Interpret a process-handle wait without treating API failure as "still running".
-fn process_wait_result(result: u32) -> io::Result<bool> {
+fn process_wait_result(result: windows::Win32::Foundation::WAIT_EVENT) -> io::Result<bool> {
     match result {
         WAIT_OBJECT_0 => Ok(true),
         WAIT_TIMEOUT => Ok(false),
         WAIT_FAILED => Err(io::Error::last_os_error()),
         other => Err(io::Error::other(format!(
-            "waiting for audio capture target returned {other:#x}"
+            "waiting for audio capture target returned {:#x}", other.0
         ))),
     }
 }
