@@ -913,7 +913,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(copy) = crate::resource::host_copy(resource) else {
         return;
     };
-    ahead::listed(&copy);
+    if !ahead::listed(&copy) {
+        // The copy queue did not finish within the bounded wait. A direct
+        // list upload here could race that in-flight write to the same
+        // resource; the ahead job's completion callback will publish it.
+        return;
+    }
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
