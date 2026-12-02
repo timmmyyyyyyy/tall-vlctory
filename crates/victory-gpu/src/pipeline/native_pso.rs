@@ -26,7 +26,38 @@ use windows::core::PCSTR;
 
 const MAX_PAIR_BYTES: usize = 16 << 20;
 const MAX_INDEX_BYTES: usize = 64 << 20;
+const MAX_HASH_ENTRIES: usize = 250_000;
+const MAX_CODE_ENTRIES: usize = 500_000;
 const MAX_CONTAINER_BYTES: u64 = 64 << 20;
+
+fn index_file_size_allowed(size: u64) -> bool {
+    size <= MAX_INDEX_BYTES as u64
+}
+
+/// Read one native index sidecar with a hard byte limit, including if the file
+/// grows between its metadata query and the actual read.
+fn read_index_file(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if !index_file_size_allowed(size) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("native shader index exceeds the {} MiB safety limit", MAX_INDEX_BYTES >> 20),
+        ));
+    }
+    let capacity = usize::try_from(size).map_err(std::io::Error::other)?;
+    let mut text = String::new();
+    text.try_reserve_exact(capacity).map_err(std::io::Error::other)?;
+    let mut reader = std::io::Read::take(file, MAX_INDEX_BYTES as u64 + 1);
+    std::io::Read::read_to_string(&mut reader, &mut text)?;
+    if !index_file_size_allowed(text.len() as u64) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("native shader index grew beyond the {} MiB safety limit while being read", MAX_INDEX_BYTES >> 20),
+        ));
+    }
+    Ok(text)
+}
 const NATIVE_HASHES_HEADER: &str = "# native_pso_hashes 1";
 const NATIVE_CODES_HEADER: &str = "# native_codes 1";
 
@@ -243,17 +274,14 @@ impl NativeIndex {
             .unwrap_or(&base_dir)
             .canonicalize()
             .map_err(|e| format!("cannot resolve native shader workspace: {e}"))?;
-        let metadata = std::fs::metadata(&index_file).map_err(|e| format!("cannot stat native_hashes.txt: {e}"))?;
-        if metadata.len() > MAX_INDEX_BYTES as u64 {
-            return Err("native_hashes.txt exceeds the 64 MiB safety limit".into());
-        }
-        let text = std::fs::read_to_string(&index_file)
-            .map_err(|e| format!("cannot read native_hashes.txt: {e}"))?;
+        let text = read_index_file(&index_file)
+            .map_err(|e| format!("cannot read bounded native_hashes.txt: {e}"))?;
         let entries = parse_hash_map(&text)?;
-        let codes = match std::fs::read_to_string(base_dir.join("native_codes.txt")) {
+        let codes_path = base_dir.join("native_codes.txt");
+        let codes = match read_index_file(&codes_path) {
             Ok(text) => parse_code_map(&text, &entries)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(error) => return Err(format!("cannot read native_codes.txt: {error}")),
+            Err(error) => return Err(format!("cannot read bounded native_codes.txt: {error}")),
         };
         Ok(Self {
             index_file,
@@ -384,6 +412,10 @@ fn parse_hash_map(text: &str) -> Result<HashMap<[u8; 16], ShaderRef>, String> {
                 return Err(format!("native_hashes.txt line {} conflicts with an earlier digest", line_index + 2));
             }
         } else {
+            if map.len() >= MAX_HASH_ENTRIES {
+                return Err(format!("native_hashes.txt exceeds the {MAX_HASH_ENTRIES} entry safety limit"));
+            }
+            map.try_reserve(1).map_err(|_| "unable to allocate native_hashes.txt index".to_owned())?;
             map.insert(digest, entry);
         }
     }
@@ -416,10 +448,16 @@ fn parse_code_map(
         if !entries.contains_key(&digest) {
             return Err(format!("native_codes.txt line {} names a digest absent from native_hashes.txt", line_index + 2));
         }
-        if let Some(previous) = map.insert(code_hash, digest)
-            && previous != digest
-        {
-            return Err(format!("native_codes.txt line {} conflicts with an earlier code hash", line_index + 2));
+        if let Some(previous) = map.get(&code_hash) {
+            if *previous != digest {
+                return Err(format!("native_codes.txt line {} conflicts with an earlier code hash", line_index + 2));
+            }
+        } else {
+            if map.len() >= MAX_CODE_ENTRIES {
+                return Err(format!("native_codes.txt exceeds the {MAX_CODE_ENTRIES} code-hash safety limit"));
+            }
+            map.try_reserve(1).map_err(|_| "unable to allocate native_codes.txt code-hash index".to_owned())?;
+            map.insert(code_hash, digest);
         }
     }
     Ok(map)
@@ -733,6 +771,24 @@ pub(crate) extern "system" fn deserialize_graphics_x(
         "resolved native graphics pipeline through the HASH catalog"
     );
     hand_out(shaders, Some(graphics), iid, out)
+}
+
+#[cfg(test)]
+mod native_index_memory_limit_tests {
+    use super::{MAX_CODE_ENTRIES, MAX_HASH_ENTRIES, MAX_INDEX_BYTES, index_file_size_allowed};
+
+    #[test]
+    fn native_index_sidecar_bytes_are_bounded() {
+        assert!(index_file_size_allowed(0));
+        assert!(index_file_size_allowed(MAX_INDEX_BYTES as u64));
+        assert!(!index_file_size_allowed(MAX_INDEX_BYTES as u64 + 1));
+    }
+
+    #[test]
+    fn native_index_entry_limits_are_finite() {
+        assert_eq!(MAX_HASH_ENTRIES, 250_000);
+        assert_eq!(MAX_CODE_ENTRIES, 500_000);
+    }
 }
 
 #[cfg(test)]
