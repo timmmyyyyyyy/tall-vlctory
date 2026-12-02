@@ -496,7 +496,9 @@ fn store() -> Option<&'static Store> {
                         // find() rejects a wrong-sized file, so replace it
                         // before publishing an index row that points to it.
                         if !blob_file_has_size(&path, bytes.len() as u64) {
-                            if path.exists() && std::fs::remove_file(&path).is_err() {
+                            if std::fs::symlink_metadata(&path).is_ok()
+                                && std::fs::remove_file(&path).is_err()
+                            {
                                 continue;
                             }
                             let Some(part) = write_blob_part(&to, blob, &bytes) else {
