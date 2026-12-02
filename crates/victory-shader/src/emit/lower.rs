@@ -5677,7 +5677,8 @@ impl<'a> Lower<'a> {
                 p,
                 count,
             );
-            let old = self.end_guarded(at, &[(old, self.s.m.i32(0))])[0];
+            let zero = self.s.m.i32(0);
+            let old = self.end_guarded(at, &[(old, zero)])[0];
             let old = self.read_lane(old, first_lane);
             let reg = dst_reg.ok_or("an LDS append/consume result")?;
             self.write(inst, Reg::V(reg), old, guard);
