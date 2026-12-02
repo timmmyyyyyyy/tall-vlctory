@@ -2044,14 +2044,92 @@ impl HostHeap {
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
         const BLOCK: u32 = 1 << 16;
         let Some(host) = host() else { return Ok(()) };
-        // SAFETY: plain heap creation and copies inside live heaps.
-        unsafe {
-            let block: ID3D12DescriptorHeap =
+        // Descriptor initialization is correctness-critical: never leave a
+        // shader-visible slot undefined because the scratch CPU heap could
+        // not be allocated. Retry progressively smaller scratch heaps before
+        // falling back to direct null-descriptor creation.
+        let mut block_size = BLOCK;
+        let block: ID3D12DescriptorHeap = loop {
+            // SAFETY: plain CPU-only descriptor heap creation.
+            match unsafe {
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
-                })?;
+                })
+            } {
+                Ok(block) => break block,
+                Err(error) if block_size > 1 => {
+                    tracing::warn!(%error, block_size, "descriptor null-fill scratch heap allocation failed; retrying smaller");
+                    block_size = (block_size / 4).max(1);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, total, sampler = self.sampler, "descriptor null-fill scratch heap unavailable; filling directly");
+                    let ends = if self.raw == 0 { [total, total] } else { [self.raw.min(total), total] };
+                    let sampler_desc = D3D12_SAMPLER_DESC {
+                        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+                        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        MaxAnisotropy: 1,
+                        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                        ..Default::default()
+                    };
+                    let view_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MipLevels: 1,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    let buffer_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV {
+                                NumElements: 1,
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    let mut done = 0;
+                    for (twin, end) in ends.into_iter().enumerate() {
+                        for index in done..end {
+                            let destination = self.cpu(index);
+                            // SAFETY: destination is a slot in this live host heap;
+                            // null resources are valid for these descriptors.
+                            unsafe {
+                                if self.sampler {
+                                    host.device.CreateSampler(&sampler_desc, destination);
+                                } else if twin == 1 {
+                                    host.device.CreateShaderResourceView(
+                                        None::<&ID3D12Resource>,
+                                        Some(&buffer_desc),
+                                        destination,
+                                    );
+                                } else {
+                                    host.device.CreateShaderResourceView(
+                                        None::<&ID3D12Resource>,
+                                        Some(&view_desc),
+                                        destination,
+                                    );
+                                }
+                            }
+                        }
+                        done = end;
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        // SAFETY: the scratch heap and destination heap are both live.
+        unsafe {
             let start = block.GetCPUDescriptorHandleForHeapStart();
             let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: start.ptr + (i * self.step) as usize,
@@ -2071,13 +2149,13 @@ impl HostHeap {
                     null_view(start);
                 }
                 let mut filled = 1;
-                while filled < BLOCK {
-                    let n = filled.min(BLOCK - filled);
+                while filled < block_size {
+                    let n = filled.min(block_size - filled);
                     host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                     filled += n;
                 }
                 while done < end {
-                    let n = BLOCK.min(end - done);
+                    let n = block_size.min(end - done);
                     host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;
                 }
