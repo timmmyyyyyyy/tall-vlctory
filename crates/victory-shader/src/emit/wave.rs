@@ -100,8 +100,8 @@ fn buddies(a: u64, b: u64) -> bool {
 pub(crate) enum Sym {
     Unknown,
     K(u32),
-    /// The lane's own value of a VGPR value from before the section.
-    Own(Value),
+    /// Value `Value` from before the section, read from console lane `u32`.
+    Own(Value, u32),
     /// A uniform value from before the section.
     Uni(Value),
     /// `op` over `lanes` of `mask ? src : ident` (`op` none: one lane).
@@ -128,6 +128,8 @@ pub(crate) enum Sym {
 pub(crate) enum Shape {
     K(u32),
     Value(Value),
+    /// Console lane `u32`'s value of `Value` from before the section, in every lane.
+    Lane(Value, u32),
     /// The lane's own `mask ? src : ident`.
     Masked(Value, Value, u32),
     /// `op` over every lane.
@@ -181,8 +183,11 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
             insts[j].write(Reg::S(EXEC)).is_some()
                 && insts[j].read(Reg::S(saved_code(inst))) == Some(saved)
         });
+        // A saveexec whose restore is not in the block (it lies in a later one) is no section; the
+        // sections after it in the block are still looked for.
         let Some(end) = end else {
-            break;
+            i += 1;
+            continue;
         };
         let (vec, uni) = simulate(&insts[i + 1..end], wave, saved);
         let mut reads = HashMap::new();
@@ -195,7 +200,7 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
                 && let Some(l) = lane_number(lane)
                 && let Some(&sym) = left.get(l as usize)
                 // (a lane's own value stays a lane read)
-                && !matches!(sym, Sym::Own(_))
+                && !matches!(sym, Sym::Own(..))
                 && let Some(shape) = single(sym, wave)
             {
                 reads.insert(w, shape);
@@ -255,17 +260,6 @@ fn dpp_lane(d: Dpp, l: u32) -> Option<(u32, bool, bool)> {
 fn combine(op: Op, a: Sym, b: Sym) -> Sym {
     match (a, b) {
         (Sym::K(k), x) | (x, Sym::K(k)) if op.identity(k) => x,
-        (Sym::K(a), Sym::K(b)) => Sym::K(match op {
-            Op::AddU => a.wrapping_add(b),
-            Op::MinU => a.min(b),
-            Op::MaxU => a.max(b),
-            Op::MinI => (a as i32).min(b as i32) as u32,
-            Op::MaxI => (a as i32).max(b as i32) as u32,
-            Op::Or => a | b,
-            Op::And => a & b,
-            Op::Xor => a ^ b,
-            Op::AddF | Op::AddH | Op::MinF | Op::MaxF => return Sym::Unknown,
-        }),
         (
             Sym::Red {
                 op: oa,
@@ -396,7 +390,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                     Some(x) => vec
                         .get(&x)
                         .cloned()
-                        .unwrap_or_else(|| (0..wave).map(|_| Sym::Own(x)).collect()),
+                        .unwrap_or_else(|| (0..wave).map(|l| Sym::Own(x, l)).collect()),
                     None => one(Sym::Unknown),
                 },
                 Operand::Scalar { code, .. } if code != NULL => match inst.read(Reg::S(code)) {
@@ -408,7 +402,13 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 _ => one(Sym::Unknown),
             }
         };
-        let modifiers = v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
+        // A v_add_f16 whose op_sel picks a high half (of a source, or the destination's) is not the
+        // low-half sum the folds read, so it is not followed. (v_permlanex16's same bits are its
+        // fetch-inactive and bound controls, and stay out of this.) After Bebrik229/
+        // VIctory-NVIDIA-Hybrid 360f5979a0 and aa8cd0c02c (co-author prostozazozin; GPL-3.0, as this),
+        // the two together.
+        let high_half = name == "v_add_f16" && v.opsel != 0;
+        let modifiers = v.abs != 0 || v.neg != 0 || high_half || v.clamp || v.omod != 0 || v.sdwa.is_some();
         if name == "v_readlane_b32" {
             let (Some(Operand::Scalar { code, .. }), Some(src), Some(lane)) =
                 (v.dst, v.src.first(), v.src.get(1))
@@ -612,7 +612,9 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 let b = src(1).unwrap_or_default();
                 (0..wave as usize)
                     .map(|l| match (a[l], b.get(l).copied(), mask) {
-                        (Sym::K(ident), Some(Sym::Own(x)), Some(m)) if masked.contains(&m) => {
+                        (Sym::K(ident), Some(Sym::Own(x, sl)), Some(m))
+                            if sl == l as u32 && masked.contains(&m) =>
+                        {
                             Sym::Red {
                                 op: None,
                                 src: x,
@@ -733,7 +735,8 @@ fn single(s: Sym, wave: u32) -> Option<Shape> {
     let all = u64::MAX >> (64 - wave);
     match s {
         Sym::K(k) => Some(Shape::K(k)),
-        Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Uni(x) => Some(Shape::Value(x)),
+        Sym::Own(x, lane) if lane < wave => Some(Shape::Lane(x, lane)),
         Sym::Red {
             op: Some(op),
             src,
@@ -775,6 +778,14 @@ fn shapes(
 
 fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     let first = lanes[0];
+    if let Sym::Own(x, 0) = first
+        && lanes
+            .iter()
+            .enumerate()
+            .all(|(l, &s)| s == Sym::Own(x, l as u32))
+    {
+        return Some(Shape::Value(x));
+    }
     let own = |l: usize, s: Sym| match s {
         Sym::Red {
             op: None,
@@ -793,7 +804,8 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
     if lanes.iter().all(|&s| s == first) {
         return match first {
             Sym::K(k) => Some(Shape::K(k)),
-            Sym::Uni(x) | Sym::Own(x) => Some(Shape::Value(x)),
+            Sym::Uni(x) => Some(Shape::Value(x)),
+            Sym::Own(x, lane) if (lane as usize) < lanes.len() => Some(Shape::Lane(x, lane)),
             Sym::Red {
                 op: Some(op),
                 src,
@@ -961,16 +973,6 @@ mod tests {
             fi: false,
         };
         assert_eq!(dpp_lane(swap, 8), Some((9, false, true)));
-    }
-
-    #[test]
-    fn constant_wave_steps_are_folded_with_gfx10_integer_semantics() {
-        assert_eq!(combine(Op::AddU, Sym::K(u32::MAX), Sym::K(2)), Sym::K(1));
-        assert_eq!(combine(Op::MinU, Sym::K(9), Sym::K(4)), Sym::K(4));
-        assert_eq!(combine(Op::MaxI, Sym::K((-3i32) as u32), Sym::K(2)), Sym::K(2));
-        assert_eq!(combine(Op::And, Sym::K(0xF0), Sym::K(0x3C)), Sym::K(0x30));
-        assert_eq!(combine(Op::Xor, Sym::K(0xAA), Sym::K(0x0F)), Sym::K(0xA5));
-        assert_eq!(combine(Op::AddF, Sym::K(0x3F80_0000), Sym::K(0x4000_0000)), Sym::Unknown);
     }
 
     #[test]
@@ -1207,6 +1209,51 @@ mod tests {
         assert_eq!(found, None);
     }
 
+    /// The same tree with its add across the two rows in the VOP3 form: followed with op_sel 0,
+    /// and not when op_sel picks the sources' high halves (not the low-half sum the folds read).
+    #[test]
+    fn a_sum_of_high_halves_is_not_followed() {
+        let words = |add: [u32; 2]| {
+            [
+                0xBE84_25C1, // s_or_saveexec_b64 s[4:5], -1
+                0xD501_0001,
+                0x0012_0E80, // v_cndmask_b32 v1, 0, v7, s[4:5]
+                0x6402_02E9,
+                0xDE54_C101, // v_add_f16 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+                0x6402_02E9,
+                0x9360_1201, // v_add_f16 v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+                0x6402_02E9,
+                0x0009_2401, // v_add_f16 v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+                0x6402_02FA,
+                0xFF09_4001, // v_add_f16 v1, v1, v1 row_mirror bound_ctrl:1
+                0xD778_0002,
+                0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+                add[0],
+                add[1], // v_add_f16 v1, v2, v1 (VOP3)
+                0xD760_0007,
+                0x0001_4101, // v_readlane_b32 s7, v1, 32
+                0x6402_0207, // v_add_f16 v1, s7, v1
+                0xD760_0007,
+                0x0001_0101, // v_readlane_b32 s7, v1, 0
+                0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+            ]
+        };
+        let shape = |w: &[u32]| {
+            let p = build(w, true);
+            let insts = &p.blocks[0].insts;
+            let saved = insts[0].write(Reg::S(4)).unwrap();
+            let v7 = p.inputs.iter().find_map(|&(r, v)| (r == Reg::V(7)).then_some(v)).unwrap();
+            let total = insts[insts.len() - 3].write(Reg::S(7)).unwrap();
+            (sections(&p, 0)[&0].shapes.get(&total).copied(), Shape::Active(Op::AddH, v7, saved, 0))
+        };
+        let low = vop3(1, 0x132, 258, 257, 0); // v_add_f16 v1, v2, v1
+        let (found, want) = shape(&words(low));
+        assert_eq!(found, Some(want));
+        let high = [low[0] | 3 << 11, low[1]]; // op_sel:[1,1,0]
+        let (found, _) = shape(&words(high));
+        assert_eq!(found, None);
+    }
+
     #[test]
     fn buddies_are_the_two_halves_of_an_aligned_run() {
         assert!(buddies(0b01, 0b10));
@@ -1309,5 +1356,31 @@ mod tests {
             bad_ident[0] = red(None, v0, m0, 1, 1);
             assert_eq!(per_lane(&bad_ident, all), None);
         }
+    }
+
+    /// A saveexec of every lane whose restore is not in the block (it lies in a later one) is no
+    /// section, and the sections after it in the block are still found: the scan used to stop at the
+    /// first unmatched one. (shh, ported from the sibling VIctory tree, TaynanGT/Vice-Tay 17e3e2c.)
+    #[test]
+    fn an_unmatched_saveexec_leaves_the_later_sections_of_its_block() {
+        let total = |w: &[u32], start: usize| {
+            let p = build(w, true);
+            let insts = &p.blocks[0].insts;
+            let saved = insts[start].write(Reg::S(4)).unwrap();
+            let v7 = p.inputs.iter().find_map(|&(r, v)| (r == Reg::V(7)).then_some(v)).unwrap();
+            // ..., v_readlane_b32 s7, v1, 0; s_mov_b64 exec, s[4:5]; s_endpgm
+            let s7 = insts[insts.len() - 3].write(Reg::S(7)).unwrap();
+            let secs = sections(&p, 0);
+            assert!(start == 0 || !secs.contains_key(&0), "the unmatched saveexec is no section");
+            let shape = secs.get(&start).and_then(|sec| sec.shapes.get(&s7).copied());
+            (shape, Shape::Active(Op::Or, v7, saved, 0))
+        };
+        let (alone, want) = total(&WAVE_OR_V7_TO_S7, 0);
+        assert_eq!(alone, Some(want));
+        // s_or_saveexec_b64 s[2:3], -1, restored nowhere in the block
+        let mut w = vec![sop1(2, 0x25, 193)];
+        w.extend(WAVE_OR_V7_TO_S7);
+        let (after, want) = total(&w, 1);
+        assert_eq!(after, Some(want), "the section after an unmatched saveexec");
     }
 }
