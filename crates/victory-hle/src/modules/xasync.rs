@@ -1290,6 +1290,22 @@ static VTABLE: Methods<31> = Methods([
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn immediate_callbacks_release_the_queue_activity_lease() {
+        extern "system" fn noop(_: *mut c_void, _: bool) {}
+
+        let queue = Queue::new([
+            Port::new(Mode::Immediate),
+            Port::new(Mode::Immediate),
+        ]);
+        assert_eq!(
+            queue.submit(WORK, 0, Task::new(std::ptr::null_mut(), noop)),
+            S_OK
+        );
+        assert_eq!(*lock(&queue.activity.count), 0);
+    }
+
+
     use super::*;
     use std::sync::atomic::AtomicU32;
 
