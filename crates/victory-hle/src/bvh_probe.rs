@@ -308,7 +308,7 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
         for d in all {
             #[cfg(windows)]
             if d.desc.dest != 0 {
-                victory_gpu::raytracing::NATIVE_AS.note_destination(d.desc.dest);
+                victory_gpu::resource::note_native_acceleration_structure(d.desc.dest);
             }
             // SAFETY: as above.
             let g = unsafe { geometries(&d.desc.inputs) };
