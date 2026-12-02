@@ -497,7 +497,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             let at = FSPX_HEADER + 16 * i;
             if u32_at(part, at)? == kind {
                 let (offset, size) = (u32_at(part, at + 4)?, u32_at(part, at + 8)?);
-                if offset as usize < entries_end {
+                if (offset as usize) < entries_end {
                     return Err(Malformed("FSPX payload overlaps its entry table"));
                 }
                 return bytes(part, offset.into(), size.into())
