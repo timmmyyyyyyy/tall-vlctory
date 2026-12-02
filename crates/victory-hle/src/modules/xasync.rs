@@ -296,6 +296,8 @@ pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
+    /// Manual dispatch ends only after the final termination callback is published.
+    dispatch_ended: AtomicBool,
     /// Serializes submission admission against termination and delayed release.
     admission: Mutex<()>,
     /// Accepted callbacks remain counted until their callback returns.
@@ -312,6 +314,7 @@ impl Queue {
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
+            dispatch_ended: AtomicBool::new(false),
             admission: Mutex::default(),
             activity: Arc::new(Activity::default()),
             delayed: Mutex::default(),
@@ -504,7 +507,7 @@ pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> b
     if port.mode != Mode::Manual {
         return false;
     }
-    match port.take(timeout_ms, || queue.terminated.load(Ordering::Acquire)) {
+    match port.take(timeout_ms, || queue.dispatch_ended.load(Ordering::Acquire)) {
         Some(task) => {
             task.run();
             true
@@ -595,6 +598,12 @@ pub fn XTaskQueueTerminate(
     }
 
     let Some(callback) = callback else {
+        // No termination callback will be published later, so the ports can
+        // now report completion once their cancellation queues are drained.
+        queue.dispatch_ended.store(true, Ordering::Release);
+        for port in &queue.ports {
+            port.ready.notify_all();
+        }
         if wait {
             queue.activity.wait();
         }
@@ -623,6 +632,12 @@ pub fn XTaskQueueTerminate(
             activity: None,
         });
         queue.finish_delivery(COMPLETION as u32, immediate);
+        // Manual dispatch must stay alive until the termination callback
+        // itself is visible on the completion port.
+        queue.dispatch_ended.store(true, Ordering::Release);
+        for port in &queue.ports {
+            port.ready.notify_all();
+        }
     };
 
     if wait {
@@ -1938,7 +1953,9 @@ mod tests {
 
         assert!(XTaskQueueDispatch(q, WORK, 0));
         assert_eq!(*lock(&EVENTS), ["canceled"]);
-        assert!(XTaskQueueDispatch(q, COMPLETION, 0));
+        // The termination callback is queued after the canceled work callback
+        // releases its activity lease.
+        assert!(XTaskQueueDispatch(q, COMPLETION, INFINITE));
         assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         assert!(!XTaskQueueDispatch(q, WORK, 0));
         assert_eq!(
