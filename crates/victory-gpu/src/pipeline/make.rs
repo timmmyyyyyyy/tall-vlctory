@@ -188,10 +188,10 @@ impl DriverOomFailures {
 
     fn record(&mut self, key: &str) -> u8 {
         if !self.counts.contains_key(key) {
-            if self.order.len() >= MAX_DRIVER_OOM_KEYS {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.counts.remove(&oldest);
-                }
+            if self.order.len() >= MAX_DRIVER_OOM_KEYS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.counts.remove(&oldest);
             }
             self.order.push_back(key.to_owned());
         }
