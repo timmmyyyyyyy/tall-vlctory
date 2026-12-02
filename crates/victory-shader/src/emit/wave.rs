@@ -732,7 +732,7 @@ fn scalar_compare(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
 
 /// The known constant dword an SOP instruction writes to a scalar register.
 fn scalar_written(inst: &Inst, reg: u8, uni: &HashMap<Value, Sym>) -> Option<u32> {
-    let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } = &inst.fields else {
+    let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields else {
         return None;
     };
     let part = reg.checked_sub(*code)?;
@@ -740,11 +740,10 @@ fn scalar_written(inst: &Inst, reg: u8, uni: &HashMap<Value, Sym>) -> Option<u32
         return None;
     }
     if inst.name().starts_with("s_mov_b") {
-        let value = constant(inst)?;
-        if inst.name() == "s_mov_b64" {
-            return Some((value >> (32 * u32::from(part))) as u32);
-        }
-        return (part == 0).then_some(value as u32);
+        return match scalar_operand(inst, src.first()?, part, inst.name().ends_with("_b64"), uni) {
+            Sym::K(value) => Some(value),
+            _ => None,
+        };
     }
     match scalar_result(inst, part, uni) {
         Sym::K(value) => Some(value),
@@ -789,6 +788,100 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
     let mut masked = vec![saved];
     for inst in insts {
         let name = inst.name();
+
+        // The current EXEC is an ordinary scalar source to SOP instructions.
+        // Give its SSA values the exact mask before simulating this instruction.
+        if let Some(v) = inst.read(Reg::S(EXEC)) {
+            uni.insert(v, Sym::K(exec as u32));
+        }
+        if let Some(v) = inst.read(Reg::S(EXEC + 1)) {
+            uni.insert(v, Sym::K((exec >> 32) as u32));
+        }
+
+        // Save-exec instructions write the old mask to their explicit
+        // destination and replace EXEC with a function of that mask and src0.
+        if name.contains("saveexec") {
+            let Fields::Sop {
+                dst: Some(Operand::Scalar { code, .. }),
+                src,
+                ..
+            } = &inst.fields else {
+                return (vec, uni);
+            };
+            let Some(source) = src.first() else {
+                return (vec, uni);
+            };
+            let old = exec;
+            let wide = name.ends_with("_b64");
+            let src_lo = match scalar_operand(inst, source, 0, wide, &uni) {
+                Sym::K(value) => value,
+                _ => return (vec, uni),
+            };
+            let src_hi = if wide {
+                match scalar_operand(inst, source, 1, true, &uni) {
+                    Sym::K(value) => value,
+                    _ => return (vec, uni),
+                }
+            } else {
+                0
+            };
+            if let Some(w) = inst.write(Reg::S(*code)) {
+                uni.insert(w, Sym::K(old as u32));
+                masked.push(w);
+            }
+            if wide
+                && let Some(w) = code.checked_add(1).and_then(|r| inst.write(Reg::S(r)))
+            {
+                uni.insert(w, Sym::K((old >> 32) as u32));
+                masked.push(w);
+            }
+            let source_mask = u64::from(src_lo) | (u64::from(src_hi) << 32);
+            let next = match name {
+                "s_and_saveexec_b32" | "s_and_saveexec_b64" => old & source_mask,
+                "s_or_saveexec_b32" | "s_or_saveexec_b64" => old | source_mask,
+                "s_xor_saveexec_b32" | "s_xor_saveexec_b64" => old ^ source_mask,
+                "s_nand_saveexec_b32" | "s_nand_saveexec_b64" => !(old & source_mask),
+                "s_nor_saveexec_b32" | "s_nor_saveexec_b64" => !(old | source_mask),
+                "s_andn2_saveexec_b32" | "s_andn2_saveexec_b64" => old & !source_mask,
+                "s_orn2_saveexec_b32" | "s_orn2_saveexec_b64" => old | !source_mask,
+                _ => return (vec, uni),
+            };
+            exec = if wide {
+                next & all
+            } else {
+                (old & !u64::from(u32::MAX)) | (next & u64::from(u32::MAX))
+            };
+            if let Some(scc) = inst.write(Reg::Scc) {
+                uni.insert(scc, Sym::K(u32::from(exec != 0)));
+            }
+            continue;
+        }
+
+        // s_wrexec replaces EXEC without saving the old mask.
+        if name == "s_wrexec_b32" || name == "s_wrexec_b64" {
+            let Fields::Sop { src, .. } = &inst.fields else {
+                return (vec, uni);
+            };
+            let Some(source) = src.first() else {
+                return (vec, uni);
+            };
+            let wide = name.ends_with("_b64");
+            let low = match scalar_operand(inst, source, 0, wide, &uni) {
+                Sym::K(value) => value,
+                _ => return (vec, uni),
+            };
+            let high = if wide {
+                match scalar_operand(inst, source, 1, true, &uni) {
+                    Sym::K(value) => value,
+                    _ => return (vec, uni),
+                }
+            } else {
+                0
+            };
+            exec = (u64::from(low) | (u64::from(high) << 32)) & all;
+            continue;
+        }
+
         if inst.write(Reg::S(EXEC)).is_some() {
             // Constant masks may be written by a move, a scalar select or
             // any other SOP result the simulator proves. Unknown dynamic
