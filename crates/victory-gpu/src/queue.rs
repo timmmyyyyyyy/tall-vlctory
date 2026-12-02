@@ -1262,6 +1262,15 @@ fn checked_page_batch_range(
     }
 }
 
+/// Reserve all batched mapper entries before any page alias is changed.
+fn reserve_page_gathers(gathered: &mut Vec<(u64, u64, u64)>, additional: usize) -> HRESULT {
+    if gathered.try_reserve(additional).is_err() {
+        E_OUTOFMEMORY
+    } else {
+        S_OK
+    }
+}
+
 /// Upper bound on the number of entries the many-range mapper will receive
 /// for one validated range. Kind 1 expands to one entry per page.
 fn page_batch_map_entries(range: &PageRange) -> Option<usize> {
@@ -1332,21 +1341,26 @@ extern "system" fn copy_page_mappings(
                 );
                 return E_INVALIDARG;
             };
-            let Some(entries) = page_batch_map_entries(range) else {
-                return E_INVALIDARG;
-            };
-            let Some(total) = gathered_count.checked_add(entries) else {
-                return E_OUTOFMEMORY;
-            };
-            gathered_count = total;
+            if many.is_some() {
+                let Some(entries) = page_batch_map_entries(range) else {
+                    return E_INVALIDARG;
+                };
+                let Some(total) = gathered_count.checked_add(entries) else {
+                    return E_OUTOFMEMORY;
+                };
+                gathered_count = total;
+            }
             at = next;
         }
     }
 
     let mut ok = true;
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    if many.is_some() && gathered.try_reserve(gathered_count).is_err() {
-        return E_OUTOFMEMORY;
+    if many.is_some() {
+        let result = reserve_page_gathers(&mut gathered, gathered_count);
+        if result != S_OK {
+            return result;
+        }
     }
     let mut map = |to: u64, from: u64, len: u64| match many {
         Some(_) => {
@@ -1392,6 +1406,13 @@ extern "system" fn copy_page_mappings(
 #[cfg(test)]
 mod page_batch_range_tests {
     use super::{PAGE, PageRange, checked_page_batch_range};
+
+    #[test]
+    fn page_batch_gather_reservation_reports_out_of_memory() {
+        let mut gathered = Vec::new();
+        assert_eq!(reserve_page_gathers(&mut gathered, usize::MAX), E_OUTOFMEMORY);
+        assert!(gathered.is_empty());
+    }
 
     #[test]
     fn page_batch_mapper_entry_count_covers_each_kind() {
