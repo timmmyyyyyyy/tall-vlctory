@@ -1967,9 +1967,10 @@ impl HostHeap {
                 }
             }
         } else if null == 0 {
-            let size = count.checked_add(extra).inspect_none(|_| {
+            let Some(size) = count.checked_add(extra) else {
                 tracing::warn!(count, extra, "host descriptor heap size overflows");
-            })?;
+                return None;
+            };
             match make(size) {
                 Ok(heap) => (heap, count, size),
                 Err(e) => {
