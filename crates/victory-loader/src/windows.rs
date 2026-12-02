@@ -82,7 +82,16 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        if let Err(error) = unsafe { crate::tls::redirect(loaded.base(), &loaded.info) } {
+            // LoadedImage has no Drop implementation because successful
+            // mappings are explicitly unloaded after title shutdown. This
+            // partially initialized mapping must not survive a failed TLS
+            // redirect.
+            // SAFETY: no title code has run and the failed mapping is not
+            // registered with the thread-notice machinery yet.
+            unsafe { FreeLibrary(module) };
+            return Err(error).context("redirecting executable static TLS");
+        }
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
