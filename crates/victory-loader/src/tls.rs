@@ -60,8 +60,9 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     if index == 0 {
         return Ok(0);
     }
-    let mut thunk_page = Some(ThunkPage(near(base, info.size_of_image as usize)?));
-    let thunks = thunks(thunk_page.as_ref().unwrap().0, index)?;
+    let thunk_address = near(base, info.size_of_image as usize)?;
+    let mut thunk_page = Some(ThunkPage(thunk_address));
+    let thunks = thunks(thunk_address, index)?;
     let mut patched = 0;
     for section in info
         .sections
