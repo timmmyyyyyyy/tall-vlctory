@@ -315,6 +315,9 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Pieces handed out but not yet returned; reserve a queue slot for
+    /// every live piece before allowing it to leave the pool.
+    outstanding: usize,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -329,15 +332,15 @@ struct Pool<B> {
 impl<B: Clone> Pool<B> {
     #[cfg(test)]
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, staging: false, retry_growth_at: 0, texture_size_classes: false }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), outstanding: 0, spare: 0, most, staging: false, retry_growth_at: 0, texture_size_classes: false }
     }
 
     const fn staging(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, staging: true, retry_growth_at: 0, texture_size_classes: false }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), outstanding: 0, spare: 0, most, staging: true, retry_growth_at: 0, texture_size_classes: false }
     }
 
     const fn textures(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, staging: false, retry_growth_at: 0, texture_size_classes: true }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), outstanding: 0, spare: 0, most, staging: false, retry_growth_at: 0, texture_size_classes: true }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -376,6 +379,10 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
+        // A piece may be returned by a COM release or staging-drop long
+        // after this call. Reserve queue capacity for every outstanding
+        // piece plus the one about to leave the pool.
+        self.reserve_return_slot()?;
         let mut found = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
@@ -407,7 +414,7 @@ impl<B: Clone> Pool<B> {
                     return None;
                 }
                 let memory = self.grow(now, block_size, &mut make)?;
-                let i = self.add_sized(memory, ripe.started, block_size);
+                let i = self.add_sized(memory, ripe.started, block_size)?;
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
         };
@@ -423,12 +430,15 @@ impl<B: Clone> Pool<B> {
                 && empty < ripe.ahead
                 && let Some(memory) = self.grow(now, block_size, &mut make)
             {
-                self.add_sized(memory, ripe.started, block_size);
+                // The main allocation already has its block slot. If this
+                // optional prewarm slot cannot grow, keep the live piece.
+                let _ = self.add_sized(memory, ripe.started, block_size);
             }
         }
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        self.outstanding += 1;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -446,20 +456,37 @@ impl<B: Clone> Pool<B> {
         block
     }
 
-    fn add_sized(&mut self, memory: B, made: u64, size: u64) -> usize {
+    fn reserve_return_slot(&mut self) -> Option<()> {
+        let additional = self.outstanding.checked_add(1)?;
+        self.resting.try_reserve(additional).ok()?;
+        Some(())
+    }
+
+    fn add_sized(&mut self, memory: B, made: u64, size: u64) -> Option<usize> {
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
+                self.blocks.try_reserve(1).ok()?;
                 self.blocks.push(None);
                 self.blocks.len() - 1
             }
         };
         self.blocks[i] = Some(Block { memory, size, free: Ranges::new(size), used_to: 0, made, since: crate::host::now_ms() });
-        i
+        Some(i)
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        if self.outstanding == 0 {
+            // Defensive recovery for a mismatched return; this path is not
+            // used by normal texture/staging ownership.
+            if self.resting.try_reserve(1).is_err() {
+                tracing::error!("pool: could not queue a returned piece; retaining it as unavailable");
+                return;
+            }
+        } else {
+            self.outstanding -= 1;
+        }
+        self.resting.push_back((now.saturating_add(REST), piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -823,16 +850,34 @@ fn made_now(texture: &ID3D12Resource) {
         while recent.front().is_some_and(|r| now.saturating_sub(r.1) > 1000) {
             recent.pop_front();
         }
-        recent.push_back((raw, now));
+        if recent.try_reserve(1).is_ok() {
+            recent.push_back((raw, now));
+        } else {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("texture pool: recent-texture tracking allocation failed"));
+        }
     }
     let begun = crate::host::submissions().0;
     NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
     let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
     let finished = crate::host::submissions().1;
-    // Those every submission begun before them has left behind are no
-    // one's concern any more (and a raw pointer may come again).
-    unseen.retain(|_, b| *b > finished);
-    unseen.insert(raw, begun);
+    // The map is queried by descriptor binding, so stale entries may be
+    // pruned once per newly completed submission, not once per texture
+    // creation. Texture-heavy loads often create thousands in one frame.
+    let swept = LAST_UNSEEN_SWEEP_FINISHED.load(Ordering::Relaxed);
+    if finished > swept {
+        unseen.retain(|_, created_at| *created_at > finished);
+        LAST_UNSEEN_SWEEP_FINISHED.store(finished, Ordering::Relaxed);
+    }
+    if unseen.try_reserve(1).is_ok() {
+        unseen.insert(raw, begun);
+    } else {
+        // Conservatively defer all texture bindings until the work that
+        // predates this allocation has completed; never omit the hazard.
+        UNKNOWN_UNSEEN_BEGUN.fetch_max(begun, Ordering::Relaxed);
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!("texture pool: per-texture submission tracking allocation failed; using conservative global deferral"));
+    }
 }
 
 /// Pooled textures made while submissions begun before them may still run:
@@ -840,6 +885,10 @@ fn made_now(texture: &ID3D12Resource) {
 static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
 /// The newest of those numbers (nothing to look up once it has finished).
 static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
+/// Last completed-submission count for which the per-texture registry was swept.
+static LAST_UNSEEN_SWEEP_FINISHED: AtomicU64 = AtomicU64::new(0);
+/// Conservative fallback when the per-texture registry cannot grow.
+static UNKNOWN_UNSEEN_BEGUN: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a texture was made in a block while a submission begun before
 /// it may still run ([`begun_before`]).
@@ -860,6 +909,10 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     }
     let finished = crate::host::submissions().1;
     let raw = texture.as_raw() as usize;
+    let unknown = UNKNOWN_UNSEEN_BEGUN.load(Ordering::Relaxed);
+    if unknown > finished {
+        return Some(unknown);
+    }
     let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
@@ -1135,7 +1188,7 @@ mod tests {
         let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, |_| Some(2)).unwrap();
         pool.give(resting, 0);
         for i in 0..12 {
-            pool.add_sized(i, 0, BLOCK);
+            pool.add_sized(i, 0, BLOCK).unwrap();
         }
         pool.reclaim(0, SPARE_KEPT, true);
         assert_eq!(pool.blocks(), STAGING_KEPT + 1);
@@ -1148,6 +1201,29 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn outstanding_piece_returns_are_reserved_before_issuance() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        let (first, _, _) = pool.take(64, 1, 0, |_| Some(1)).unwrap();
+        let (second, _, _) = pool.take(64, 1, 0, |_| Some(2)).unwrap();
+        assert_eq!(pool.outstanding, 2);
+        assert!(pool.resting.capacity() >= pool.resting.len() + pool.outstanding);
+        pool.give(first, 1);
+        assert_eq!(pool.outstanding, 1);
+        assert!(pool.resting.capacity() >= pool.resting.len() + pool.outstanding);
+        pool.give(second, 1);
+        assert_eq!(pool.outstanding, 0);
+        assert!(pool.resting.capacity() >= pool.resting.len());
+    }
+
+    #[test]
+    fn block_directory_growth_is_fallible() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        let first = pool.add_sized(1, 0, BLOCK).unwrap();
+        assert_eq!(first, 0);
+        assert!(pool.add_sized(2, 0, BLOCK).is_some());
     }
 
     #[test]
