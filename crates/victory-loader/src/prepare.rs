@@ -43,11 +43,7 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(original.len())
-        .map_err(|_| PrepareError::Patch("cannot allocate patched image"))?;
-    bytes.extend_from_slice(original);
+    let mut bytes = copy_image(original)?;
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -115,6 +111,16 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         bytes,
         original_hash: blake3::hash(original),
     })
+}
+
+/// Copies the image without making allocation failure abort the process.
+fn copy_image(original: &[u8]) -> Result<Vec<u8>, PrepareError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(original.len())
+        .map_err(|_| PrepareError::Patch("cannot allocate patched image"))?;
+    bytes.extend_from_slice(original);
+    Ok(bytes)
 }
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
@@ -204,10 +210,7 @@ mod tests {
     #[test]
     fn prepare_copy_preserves_the_original_bytes() {
         let original = b"small synthetic image payload";
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(original.len()).unwrap();
-        copy.extend_from_slice(original);
-        assert_eq!(copy, original);
+        assert_eq!(copy_image(original).unwrap(), original);
     }
 
     #[test]
