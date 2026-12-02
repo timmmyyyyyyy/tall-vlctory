@@ -1037,7 +1037,7 @@ mod tests {
     fn room_sweep_releases_empty_local_texture_heaps_without_residency() {
         let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
         for block in 0..8 {
-            pool.add_sized(block, 0, BLOCK);
+            pool.add_sized(block, 0, BLOCK).unwrap();
         }
         // A local-VRAM pressure tick lowers the retention target to the
         // ordinary two spares. This reclaim is independent of system-RAM
@@ -1219,11 +1219,12 @@ mod tests {
     }
 
     #[test]
-    fn block_directory_growth_is_fallible() {
+    fn overflowing_outstanding_return_count_refuses_a_new_piece() {
         let mut pool: Pool<u32> = Pool::new(2);
-        let first = pool.add_sized(1, 0, BLOCK).unwrap();
-        assert_eq!(first, 0);
-        assert!(pool.add_sized(2, 0, BLOCK).is_some());
+        pool.outstanding = usize::MAX;
+        assert!(pool.reserve_return_slot().is_none());
+        assert!(pool.take(64, 1, 0, |_| Some(1)).is_none());
+        assert!(pool.blocks.is_empty());
     }
 
     #[test]
@@ -1304,8 +1305,8 @@ mod tests {
     #[test]
     fn unripe_search_skips_oldest_block_when_it_cannot_fit() {
         let mut pool: Pool<u32> = Pool::new(SPARE);
-        pool.add_sized(10, 1, BLOCK);
-        pool.add_sized(20, 2, BLOCK);
+        pool.add_sized(10, 1, BLOCK).unwrap();
+        pool.add_sized(20, 2, BLOCK).unwrap();
         pool.blocks[0].as_mut().unwrap().free = Ranges(BTreeMap::from([(0, 1)]));
 
         let ripe = Ripe { started: 3, finished: 0, ahead: 1 };
