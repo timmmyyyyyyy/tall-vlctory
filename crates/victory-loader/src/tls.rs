@@ -207,8 +207,8 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
     Ok(block as usize)
 }
 
-/// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
-/// title code calls into it for the life of the process.
+/// One writable page within `rel32` reach of `[base, base + size)`. The caller
+/// owns it until every call site is patched, then retains it for the process.
 fn near(base: usize, size: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
@@ -283,7 +283,7 @@ mod tests {
             let f: extern "system" fn() -> usize = unsafe { std::mem::transmute(page.0) };
             assert_eq!(f(), tls_array() + 3 * 8, "REX {rex:#x} ModRM {modrm:#x}");
             // SAFETY: our page again.
-            unsafe { VirtualProtect(page as _, 4096, PAGE_READWRITE, &mut old) };
+            unsafe { VirtualProtect(page.0 as _, 4096, PAGE_READWRITE, &mut old) };
         }
     }
 }
