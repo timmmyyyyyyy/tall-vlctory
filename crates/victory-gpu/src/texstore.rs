@@ -245,6 +245,7 @@ fn blob_id(shape: Shape, tiled: &[u8]) -> u128 {
     u128::from_le_bytes(digest.as_bytes()[..16].try_into().expect("BLAKE3 digest is 32 bytes"))
 }
 
+#[cfg(test)]
 fn line_of(key: &Key, entry: &Entry) -> String {
     format!(
         "v3 {} {} {} {} {} {} {} {} {} {} {} {:032x} {:032x} {}",
