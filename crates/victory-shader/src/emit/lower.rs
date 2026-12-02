@@ -2433,7 +2433,8 @@ impl<'a> Lower<'a> {
             Shape::Value(v) => return self.i32_of(v),
             Shape::Lane(src, lane) => {
                 let value = self.i32_of(src)?;
-                return self.console_lane_read(value, self.s.m.i32(lane));
+                let lane = self.s.m.i32(lane);
+                return self.console_lane_read(value, lane);
             }
             Shape::Active(op, src, mask, ident) => (op, src, mask, ident, None),
             Shape::ActiveF64(lo, hi, mask, high) => {
