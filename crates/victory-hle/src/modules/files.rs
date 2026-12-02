@@ -183,19 +183,20 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
+    // An already-verbatim input or root must be assembled as a single
+    // verbatim path. Concatenating the input prefix with a root that is
+    // itself verbatim produces "\\\\?\\\\?\\..." (and an already-verbatim
+    // input with a UNC root needs the "\\\\?\\UNC\\..." conversion).
+    if !prefix.is_empty() || root.starts_with(&VERBATIM) || root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
         return Some(out);
     }
-    let separator = if prefix.is_empty() {
-        tail.iter()
-            .find(|c| SEPARATORS.contains(c))
-            .copied()
-            .unwrap_or(u16::from(b'\\'))
-    } else {
-        u16::from(b'\\')
-    };
+    let separator = tail
+        .iter()
+        .find(|c| SEPARATORS.contains(c))
+        .copied()
+        .unwrap_or(u16::from(b'\\'));
     let normalized = normalized_tail(tail, separator);
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
@@ -883,6 +884,24 @@ mod tests {
             tr(format!("{letter}:/../outside")),
             Some(format!("{root}/outside"))
         );
+        // A verbatim title path must not duplicate a root that is already
+        // verbatim, and a verbatim path over a UNC mount must use UNC syntax.
+        let extended_root = Path::new(r"\\?\\C:\\virtual-root");
+        let extended_letter = mount(extended_root).unwrap();
+        let extended = format!(r"\\?\\{extended_letter}:\\a\\b");
+        assert_eq!(
+            tr(extended),
+            Some(r"\\?\\C:\\virtual-root\\a\\b".to_owned())
+        );
+
+        let unc_root = Path::new(r"\\server\\share\\virtual-root");
+        let unc_letter = mount(unc_root).unwrap();
+        let unc = format!(r"\\?\\{unc_letter}:\\a\\b");
+        assert_eq!(
+            tr(unc),
+            Some(r"\\?\\UNC\\server\\share\\virtual-root\\a\\b".to_owned())
+        );
+
         let lower = letter.to_ascii_lowercase();
         assert_eq!(tr(format!("{lower}:\\a")), Some(format!("{root}\\a")));
         assert_eq!(tr(format!("{letter}:")), Some(format!("{root}\\")));
