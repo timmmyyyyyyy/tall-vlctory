@@ -4388,11 +4388,70 @@ impl<'a> Lower<'a> {
         }
 
         let a = source(self, src.first()?, part)?;
-        let b = if matches!(op, "not" | "mov") {
+        let b = if matches!(op, "not" | "mov" | "brev") {
             None
         } else {
             Some(source(self, src.get(1)?, part)?)
         };
+
+        // These scalar operations read a saved lane mask as its 32-bit
+        // number, not as this lane's 0 / ~0 predicate. Keep their integer
+        // semantics when the MASK_ELSEWHERE retry reaches the saved value.
+        match op {
+            "addc" | "subb" => {
+                let rhs = b?;
+                let carry_or_borrow = self.scc_in(inst)?;
+                let carry_or_borrow = self
+                    .s
+                    .m
+                    .cast(c, Cast::ZExt, carry_or_borrow, self.s.t.i32);
+                let first = self.s.m.bin(
+                    c,
+                    if op == "addc" { Bin::Add } else { Bin::Sub },
+                    a,
+                    rhs,
+                );
+                return Some(self.s.m.bin(
+                    c,
+                    if op == "addc" { Bin::Add } else { Bin::Sub },
+                    first,
+                    carry_or_borrow,
+                ));
+            }
+            "lshl" | "lshr" | "ashr" => {
+                let k31 = self.s.m.i32(31);
+                let shift = self.s.m.bin(c, Bin::And, b?, k31);
+                let kind = match op {
+                    "lshl" => Bin::Shl,
+                    "lshr" => Bin::LShr,
+                    _ => Bin::AShr,
+                };
+                return Some(self.s.m.bin(c, kind, a, shift));
+            }
+            "brev" => {
+                let mut x = a;
+                for (mask, shift) in [
+                    (0x5555_5555, 1),
+                    (0x3333_3333, 2),
+                    (0x0f0f_0f0f, 4),
+                    (0x00ff_00ff, 8),
+                ] {
+                    let k = self.s.m.i32(shift);
+                    let m = self.s.m.i32(mask);
+                    let right = self.s.m.bin(c, Bin::LShr, x, k);
+                    let right = self.s.m.bin(c, Bin::And, right, m);
+                    let left = self.s.m.bin(c, Bin::And, x, m);
+                    let left = self.s.m.bin(c, Bin::Shl, left, k);
+                    x = self.s.m.bin(c, Bin::Or, right, left);
+                }
+                let k16 = self.s.m.i32(16);
+                let right = self.s.m.bin(c, Bin::LShr, x, k16);
+                let left = self.s.m.bin(c, Bin::Shl, x, k16);
+                return Some(self.s.m.bin(c, Bin::Or, right, left));
+            }
+            _ => {}
+        }
+
         let bitwise = match op {
             "mov" => return Some(a),
             "not" => return Some(not(self, a)),
