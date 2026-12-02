@@ -52,20 +52,15 @@ impl Slots {
     /// Snapshot the words before allocating the selected-slot list. `take`
     /// later clears only bits in this snapshot, so concurrent writes to
     /// other bits are not lost.
-    fn snapshot(&self) -> Option<(Vec<u64>, usize)> {
+    fn snapshot(&self) -> Option<Vec<u64>> {
         let mut words = Vec::new();
         if words.try_reserve_exact(self.0.len()).is_err() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| tracing::warn!("descriptor slots: could not allocate the atomic word snapshot; retrying on a later pass"));
             return None;
         }
-        let mut count = 0usize;
-        for word in &self.0 {
-            let bits = word.load(std::sync::atomic::Ordering::Acquire);
-            count = count.checked_add(bits.count_ones() as usize)?;
-            words.push(bits);
-        }
-        Some((words, count))
+        words.extend(self.0.iter().map(|word| word.load(std::sync::atomic::Ordering::Acquire)));
+        Some(words)
     }
 
     fn of(n: usize, mut bits: u64, out: &mut Vec<u32>) {
@@ -78,7 +73,10 @@ impl Slots {
     /// The set slots selected by the same mask in each 64-slot word, in order.
     /// Allocation failure returns `None`; the atomic slot set is left untouched.
     fn all(&self, mask: u64) -> Option<Vec<u32>> {
-        let (words, count) = self.snapshot()?;
+        let words = self.snapshot()?;
+        let count = words.iter().try_fold(0usize, |count, bits| {
+            count.checked_add((bits & mask).count_ones() as usize)
+        })?;
         let mut out = Vec::new();
         out.try_reserve_exact(count).ok()?;
         for (n, bits) in words.into_iter().enumerate() {
@@ -103,7 +101,10 @@ impl Slots {
     /// reservation leaves the bitset intact so the caller can retry.
     fn take(&self) -> Option<Vec<u32>> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        let (words, count) = self.snapshot()?;
+        let words = self.snapshot()?;
+        let count = words.iter().try_fold(0usize, |count, bits| {
+            count.checked_add(bits.count_ones() as usize)
+        })?;
         let mut out = Vec::new();
         out.try_reserve_exact(count).ok()?;
         for (n, (word, seen)) in self.0.iter().zip(words).enumerate() {
@@ -6806,8 +6807,7 @@ mod tests {
         set.put(7);
         assert!(set.take().unwrap().contains(&7));
         set.put(11);
-        let (words, count) = set.snapshot().unwrap();
-        assert_eq!(count, 1);
+        let words = set.snapshot().unwrap();
         assert_eq!(words[0], 1 << 11);
         assert!(set.take().unwrap().contains(&11));
     }
