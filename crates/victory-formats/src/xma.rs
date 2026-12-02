@@ -1646,7 +1646,7 @@ mod tests {
                     // A clean stream: every frame is walked.
                     assert_eq!(frames, written, "round {round}");
                 }
-                decoder.flush(&mut pcm);
+                decoder.flush(&mut pcm).unwrap();
                 assert_eq!(pcm.len(), frames * per_frame + per_frame / 2);
             }
         }
@@ -1680,7 +1680,7 @@ mod tests {
                     }
                 }
                 pcm.clear();
-                decoder.flush(&mut pcm);
+                decoder.flush(&mut pcm).unwrap();
                 assert_eq!(pcm.len(), FRAME_SAMPLES / 2 * channels);
             }
         }
