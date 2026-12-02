@@ -90,10 +90,10 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         patched += patch(code, start, thunks);
         // A call site now targets this page. Retain it immediately, before
         // any later protection/flush operation can fail and unwind the guard.
-        if patched != 0 {
-            if let Some(page) = thunk_page.take() {
-                std::mem::forget(page);
-            }
+        if patched != 0
+            && let Some(page) = thunk_page.take()
+        {
+            std::mem::forget(page);
         }
         // SAFETY: restoring the protection we changed, then flushing the patched code.
         if unsafe { VirtualProtect(start as _, len, old, &mut old) } == 0 {
