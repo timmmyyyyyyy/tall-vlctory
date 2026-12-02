@@ -231,31 +231,24 @@ pub(crate) fn cards() -> bool {
     true
 }
 
-/// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
-/// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
-///
-/// - Unknown (`None`, e.g. WARP) or `<= 12 GiB`: `(0, 512)` MiB.
-/// - `> 12 GiB` and `< 20 GiB` (including 16 GB cards): `(0, 2048)` MiB.
-/// - `>= 20 GiB`: `(0, (budget_mb / 4).min(8192))` MiB.
+/// Default `(min_mb, max_mb)` for [`card_limits`] scaled to the detected
+/// local VRAM budget in bytes. The aggregate copy allowance is 25% of the
+/// available local capacity, with a 512 MiB floor for small adapters. There
+/// is no card-size tier or fixed upper MiB ceiling; unknown adapters retain
+/// the conservative 512 MiB fallback.
 ///
 /// Every 64 KiB-aligned title buffer is eligible for a device-local copy by
-/// default; the aggregate cap and live DXGI budget still decide whether it
-/// fits. A refused required copy is rejected rather than exposed as an
-/// L0 shader-visible fallback.
+/// default; the aggregate cap and live allocation accounting still decide
+/// whether it fits. A refused required copy is rejected rather than exposed
+/// as an L0 shader-visible fallback.
 fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
+    const MIB: u128 = 1 << 20;
+    const MIN_MB: u64 = 512;
     let Some(budget_bytes) = local_vram_budget else {
-        return (0, 512);
+        return (0, MIN_MB);
     };
-    let budget_mb = budget_bytes >> 20;
-    const TWELVE_GIB_MB: u64 = 12 * 1024;
-    const TWENTY_GIB_MB: u64 = 20 * 1024;
-    if budget_mb <= TWELVE_GIB_MB {
-        (0, 512)
-    } else if budget_mb < TWENTY_GIB_MB {
-        (0, 2048)
-    } else {
-        (0, (budget_mb / 4).min(8192))
-    }
+    let scaled_mb = (u128::from(budget_bytes) / 4 / MIB).min(u128::from(u64::MAX)) as u64;
+    (0, scaled_mb.max(MIN_MB))
 }
 
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
@@ -906,14 +899,13 @@ fn note_carded(shadow: &Arc<Shadow>) {
 }
 
 /// Default byte cap for loose title-memory windows placed in local VRAM:
-/// 30% of the current local budget, clamped to 512 MiB–4 GiB by default.
+/// 30% of detected local capacity, with a 512 MiB floor. It scales beyond
+/// 4 GiB on larger adapters instead of flattening at a fixed maximum.
 /// `VICTORY_CARD_WINDOWS_MB` can override the cap.
 fn default_window_card_budget_bytes(local_vram_budget: Option<u64>) -> u64 {
-    const MIB: u64 = 1 << 20;
-    const MIN: u64 = 512 * MIB;
-    const MAX: u64 = 4096 * MIB;
+    const MIN: u64 = 512 << 20;
     local_vram_budget.map_or(MIN, |budget| {
-        ((u128::from(budget) * 30 / 100).min(u128::from(u64::MAX)) as u64).clamp(MIN, MAX)
+        ((u128::from(budget) * 30 / 100).min(u128::from(u64::MAX)) as u64).max(MIN)
     })
 }
 
@@ -7418,13 +7410,15 @@ mod window_card_admission_tests {
     }
 
     #[test]
-    fn default_local_window_cap_scales_with_adapter_budget() {
+    fn default_local_window_cap_scales_proportionally_without_a_fixed_upper_tier() {
         const GIB: u64 = 1 << 30;
         assert_eq!(default_window_card_budget_bytes(None), 512 << 20);
+        assert_eq!(default_window_card_budget_bytes(Some(2 * GIB)), 512 << 20);
+        assert_eq!(default_window_card_budget_bytes(Some(4 * GIB)), 1_288_490_188);
         assert_eq!(default_window_card_budget_bytes(Some(8 * GIB)), 2_576_980_377);
-        assert_eq!(default_window_card_budget_bytes(Some(12 * GIB)), 3_865_470_566);
-        assert_eq!(default_window_card_budget_bytes(Some(16 * GIB)), 4 * GIB);
-        assert_eq!(default_window_card_budget_bytes(Some(32 * GIB)), 4 * GIB);
+        assert_eq!(default_window_card_budget_bytes(Some(16 * GIB)), 5_153_960_755);
+        assert_eq!(default_window_card_budget_bytes(Some(32 * GIB)), 10_307_921_510);
+        assert_eq!(default_window_card_budget_bytes(Some(64 * GIB)), 20_615_843_020);
     }
 }
 
@@ -7512,27 +7506,22 @@ mod window_tests {
     }
 
     #[test]
-    fn card_limits_scale_with_local_vram_budget() {
+    fn card_buffer_caps_scale_proportionally_for_all_detected_vram_sizes() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure) and <= 12 GiB keep the 512 MiB cap.
+        // Unknown (WARP / query failure) retains the conservative fallback.
         assert_eq!(default_card_limits_mb(None), (0, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (0, 512));
-        assert_eq!(default_card_limits_mb(Some(11 * GIB)), (0, 512));
-        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (0, 512));
 
-        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (0, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (0, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (0, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (0, 2048));
-
-        // 24–32+ GB tier (>= 20 GiB): 25% of budget capped at 8192 MiB.
-        assert_eq!(default_card_limits_mb(Some(20 * GIB)), (0, 5120));
-        assert_eq!(default_card_limits_mb(Some(24 * GIB)), (0, 6144));
-        assert_eq!(default_card_limits_mb(Some(32 * GIB)), (0, 8192));
-        assert_eq!(default_card_limits_mb(Some(48 * GIB)), (0, 8192));
+        // The default cap is 25% of detected VRAM, with a 512 MiB floor
+        // and no fixed 2/8 GiB tier or upper cap.
+        for (gib, expected_mb) in [
+            (2, 512), (4, 1024), (6, 1536), (8, 2048),
+            (12, 3072), (16, 4096), (20, 5120), (24, 6144),
+            (32, 8192), (48, 12288), (64, 16384), (80, 20480),
+        ] {
+            assert_eq!(default_card_limits_mb(Some(gib * GIB)), (0, expected_mb), "{gib} GiB");
+        }
 
         // Explicit overrides always win; the minimum is clamped to one
         // D3D12 buffer alignment unit, and byte conversion saturates.
