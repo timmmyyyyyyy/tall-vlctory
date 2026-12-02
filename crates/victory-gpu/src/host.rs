@@ -5363,6 +5363,7 @@ impl Host {
                 }
                 (shadow, kept)
             })
+            .filter(|(_, ranges)| !ranges.is_empty())
             .collect();
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
