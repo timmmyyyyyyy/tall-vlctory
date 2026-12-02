@@ -2529,8 +2529,8 @@ pub(crate) fn room_lately() -> bool {
 
 /// The share of the card's budget, in percent, up to which host copies of
 /// textures picked by index are made ([`room`]). The default and maximum
-/// follow the adapter's local-VRAM admission watermark: 85% on ordinary
-/// adapters, or 95% of detected physical dedicated capacity on discrete GPUs.
+/// follow the adapter's local-VRAM admission watermark: 85% on UMA/unknown
+/// adapters, or 95% of the live DXGI budget bounded by physical capacity on discrete GPUs.
 /// `VICTORY_TEXTURE_ROOM_PERCENT` may lower that threshold, but cannot
 /// raise it above the adapter-specific watermark.
 #[cfg(windows)]
