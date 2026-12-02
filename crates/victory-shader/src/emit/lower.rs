@@ -5609,7 +5609,18 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
-        let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
+        let a = if name.ends_with("_addtid_b32") {
+            // ADD_TID uses M0 + (console lane * 4) as its implicit byte
+            // address; unlike ordinary DS operations it has no VGPR address.
+            let lane = self.console_lane();
+            let four = self.s.m.i32(4);
+            let tid = self.s.m.bin(c, Bin::Mul, lane, four);
+            let m0 = inst.read(Reg::S(124)).ok_or("an ADD_TID instruction without M0")?;
+            let m0 = self.i32_of(m0)?;
+            self.s.m.bin(c, Bin::Add, tid, m0)
+        } else {
+            self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0]
+        };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
         // (out-of-bounds console accesses read 0 and drop writes).
         let dword = |l: &mut Self, bytes: u32| -> V {
@@ -5715,7 +5726,7 @@ impl<'a> Lower<'a> {
         if let Some(rest) = name.strip_prefix("ds_read") {
             let elements = if rest.starts_with('2') {
                 pair(name)
-            } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
+            } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128" | "_addtid_b32") {
                 vec![(offset, width(name))]
             } else {
                 return Err("an LDS read of bytes or halves");
@@ -5735,7 +5746,7 @@ impl<'a> Lower<'a> {
         if let Some(rest) = name.strip_prefix("ds_write") {
             let elements = if rest.starts_with('2') {
                 pair(name)
-            } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
+            } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128" | "_addtid_b32") {
                 vec![(offset, width(name))]
             } else {
                 return Err("an LDS write of bytes or halves");
