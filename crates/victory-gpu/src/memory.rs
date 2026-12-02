@@ -1319,22 +1319,6 @@ mod trace {
         u64::from_le_bytes(b)
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::note_asked;
-
-        #[test]
-        fn pending_size_observations_have_a_hard_limit() {
-            let mut asked = Vec::new();
-            assert!(note_asked(&mut asked, (1, 2, 3, 4), 2));
-            assert!(note_asked(&mut asked, (2, 3, 4, 5), 2));
-            assert_eq!(asked.len(), 2);
-            // The production bound is large; exercise the fallible helper
-            // with the same invariant by filling only up to the fixed cap.
-            assert!(!note_asked(&mut asked, (3, 4, 5, 6), 2));
-        }
-    }
-
     impl Trace {
         fn say(&mut self, text: String) {
             self.said += 1;
@@ -1404,6 +1388,23 @@ mod trace {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::note_asked;
+
+        #[test]
+        fn pending_size_observations_have_a_hard_limit() {
+            let mut asked = Vec::new();
+            assert!(note_asked(&mut asked, (1, 2, 3, 4), 2));
+            assert!(note_asked(&mut asked, (2, 3, 4, 5), 2));
+            assert_eq!(asked.len(), 2);
+            // The production bound is large; exercise the fallible helper
+            // with the same invariant by filling only up to the fixed cap.
+            assert!(!note_asked(&mut asked, (3, 4, 5, 6), 2));
+        }
+    }
+
 }
 
 /// `VICTORY_MEMORY_DUMP=<folder>`: when a file `go` appears there, the arenas
