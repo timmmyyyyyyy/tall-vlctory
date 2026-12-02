@@ -14606,20 +14606,26 @@ mod tests {
             S_ENDPGM,
         ];
         let layout = || vec![root(RootType::Table, 0, 0), root(RootType::Constants, 1, 1)];
-        // Both are structured buffers of dwords in the table's range.
+        // Both are structured buffers of dwords in the table's range,
+        // but this native record omits the stride. Recover it from the host's
+        // per-slot metadata table after the SCC-selected descriptor join.
         let used = || {
             vec![UsedResource {
                 kind: ResourceType::Srv,
                 root: RootType::Table,
                 table_offset_dwords: 0,
                 lower_bound: 0,
-                stride: 4,
+                stride: 0,
                 dwords: 4,
                 user_data: 0,
                 slot: 0,
             }]
         };
-        lower_with(&words, layout(), used()).unwrap();
+        let lowered = lower_with(&words, layout(), used()).unwrap();
+        assert!(
+            lowered.root_srvs.contains(&super::shader::SLOT_STRIDES),
+            "an omitted table-buffer stride must read the host's per-slot stride metadata"
+        );;
     }
 
     /// Tables of 2D textures at s0 and samplers at s1.
