@@ -319,7 +319,7 @@ fn fence_reached(completed: u64, target: u64) -> bool {
 /// Wait for a D3D12 fence without treating an event-registration or
 /// event-wait failure as proof that the GPU has finished. Auto-reset events
 /// can wake for an earlier value, so every wake is checked against the target.
-fn wait_d3d12_fence(
+pub(crate) fn wait_d3d12_fence(
     device: &ID3D12Device,
     fence: &ID3D12Fence,
     target: u64,
