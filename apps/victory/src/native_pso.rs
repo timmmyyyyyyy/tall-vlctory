@@ -402,12 +402,26 @@ fn find_pipeline_library(archive: &[u8]) -> Option<Vec<u8>> {
         };
         if let Some(out) = library.as_mut() {
             let limit = expected?;
-            if out.len().checked_add(block.len())? > limit { return None; }
+            let remaining = limit.checked_sub(out.len())?;
+            let expected_block = remaining.min(PIPELINE_BLOCK_BYTES);
+            // Mandy's file is a chain of independent 64 KiB zlib blocks
+            // (the final block is the exact remainder). Ignore a coincidental
+            // zlib stream in a small inter-block gap instead of appending it.
+            if block.len() != expected_block {
+                cursor = start + 1;
+                continue;
+            }
             out.try_reserve(block.len()).ok()?;
             out.extend_from_slice(&block);
         } else if block.starts_with(PIPELINE_LIBRARY_MAGIC) && block.len() >= PIPELINE_LIBRARY_HEADER {
-            let size = pipeline_library_size(&block)?;
-            if block.len() > size { return None; }
+            let Some(size) = pipeline_library_size(&block) else {
+                cursor = start + 1;
+                continue;
+            };
+            if block.len() != size.min(PIPELINE_BLOCK_BYTES) {
+                cursor = start + 1;
+                continue;
+            }
             let mut out = Vec::new();
             out.try_reserve_exact(size).ok()?;
             out.extend_from_slice(&block);
@@ -1153,7 +1167,10 @@ mod tests {
         library.extend(std::iter::repeat_n(0xa5, PIPELINE_BLOCK_BYTES));
 
         let mut archive = Vec::new();
-        for block in library.chunks(PIPELINE_BLOCK_BYTES) {
+        for (index, block) in library.chunks(PIPELINE_BLOCK_BYTES).enumerate() {
+            if index != 0 {
+                archive.extend_from_slice(&[0xa5; 7]);
+            }
             let mut buffer = vec![0u8; compress_bound(block.len())];
             let (compressed, status) =
                 compress_slice(&mut buffer, block, DeflateConfig::new(6));
