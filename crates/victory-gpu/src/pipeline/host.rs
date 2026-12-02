@@ -1122,8 +1122,8 @@ pub(crate) fn runtime_refuses(flags: D3D12_ROOT_SIGNATURE_FLAGS) -> Option<Strin
     }
 }
 
-// Credit: ProjectLeonida/mandy, runtime/src/stub_pipeline.h and
-// LEONIDA_STUB_PIPELINES (GPL-3.0). This is the host-D3D12 adaptation:
+// Credit: Mike7581, ProjectLeonida/mandy commit 78159b88658f5a923a67b1b5c5380258a669ca39;
+// runtime/src/stub_pipeline.h and LEONIDA_STUB_PIPELINES (GPL-3.0). This is the host-D3D12 adaptation:
 // graphics draws use an off-screen vertex shader; compute and mesh work
 // is not dispatched. Stubs are diagnostic only and never run title code.
 fn compile_stub_shader(source: &'static str, target: &'static [u8]) -> Result<Vec<u8>, String> {
