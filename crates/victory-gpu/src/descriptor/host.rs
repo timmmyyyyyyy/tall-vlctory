@@ -5456,9 +5456,7 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
-    if !*unordered {
-        crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    }
+    crate::resource::want_level(texture, crate::resource::first_mip(desc));
     placed_texture_view(*unordered, texture as usize, desc)
 }
 
