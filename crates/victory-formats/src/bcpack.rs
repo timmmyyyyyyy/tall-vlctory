@@ -252,6 +252,17 @@ impl Tables {
     }
 }
 
+/// Allocates the symbol stream buffer without turning large input sizes
+/// into a process-aborting allocation failure.
+fn zeroed_records(bytes: usize) -> Result<Vec<u8>, Error> {
+    let mut records = Vec::new();
+    records
+        .try_reserve_exact(bytes)
+        .map_err(|_| Error("not enough memory for BCpack records"))?;
+    records.resize(bytes, 0);
+    Ok(records)
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
@@ -274,7 +285,8 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    let record_bytes = blocks.checked_mul(stride).ok_or(Error("record buffer size overflows"))?;
+    let mut records = zeroed_records(record_bytes)?;
     let mut next = src.iter().copied();
     lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
     let records = records.chunks_exact(stride);
@@ -1339,6 +1351,12 @@ mod tests {
         w.put(1, 1);
         w.put(1, 1);
         assert_eq!(dst, w.v.to_le_bytes());
+    }
+
+    #[test]
+    fn record_buffer_allocation_is_fallible_and_zeroed() {
+        assert_eq!(zeroed_records(4).unwrap(), [0; 4]);
+        assert!(zeroed_records(usize::MAX).is_err());
     }
 
     #[test]

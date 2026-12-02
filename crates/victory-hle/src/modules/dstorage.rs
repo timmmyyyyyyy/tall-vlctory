@@ -145,16 +145,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let trace_name = (walls_trace() != 0).then(|| name.clone());
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, trace_name },
+    );
     if stream_log::on() {
-        stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
+        stream_log::line(format_args!("F\t{:x}\t{name}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
 
@@ -288,6 +290,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Kept only for the optional walls trace; released with the COM file object.
+    trace_name: Option<String>,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -675,10 +679,6 @@ fn walls_trace() -> u8 {
     })
 }
 
-/// The files opened, by the address of our file object, with their paths
-/// (for the walls trace: a request names its file by that address).
-static WALLS_FILES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
-
 /// The walls trace's line for a request that is done.
 fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::time::Instant) {
     let level = walls_trace();
@@ -686,11 +686,17 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
         return;
     }
     let file = if request.options & MEMORY_SOURCE != 0 {
-        "memory".to_string()
+        "memory"
     } else {
-        let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
+        // The title keeps this DirectStorage file object alive until its
+        // requests complete; read_into uses the same object for the file.
+        // Keeping the trace name here couples its lifetime to that owner,
+        // rather than retaining every opened path in a process-wide map.
+        unsafe { &*request.source.cast::<Instance<File>>() }
+            .state
+            .trace_name
+            .as_deref()
+            .unwrap_or("?")
     };
     let hr = match result {
         Ok(()) => 0,
@@ -979,16 +985,32 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Upper bound on temporary heap storage a request can hold while it
+/// runs. File-backed compressed reads keep their source buffer; zlib followed
+/// by BCPack also keeps the intermediate output; page destinations may need
+/// a full destination staging buffer when their physical pages are not one
+/// writable window. Raw page reads use that same source-sized staging buffer
+/// directly, including for memory sources.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
+    let options = request.options;
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let mut bytes = 0u64;
+
+    if compressed && options & MEMORY_SOURCE == 0 {
+        bytes += u64::from(request.source_size);
     }
+    if options & (ZLIB | BCPACK) == (ZLIB | BCPACK) {
+        bytes += u64::from(request.intermediate_size);
+    }
+    if options & PAGE_DESTINATION != 0 {
+        let staging = if compressed {
+            request.destination_size
+        } else {
+            request.source_size
+        };
+        bytes += u64::from(staging);
+    }
+    bytes
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1642,16 +1664,17 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        let filled = fill(out);
+        let notified = write_notification_bytes(&filled, len);
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
-            victory_gpu::kernel_will_write(request.destination as usize, len);
+            victory_gpu::kernel_will_write(request.destination as usize, notified);
         } else {
-            victory_gpu::title_memory_written(request.destination as usize, len, false);
+            victory_gpu::title_memory_written(request.destination as usize, notified, false);
         }
-        return filled;
+        return filled.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -2363,6 +2386,40 @@ mod tests {
         assert_eq!(started[1] + started[2], 300, "{started:?}");
         assert_eq!(started[0], 30, "{started:?}");
         assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+    }
+
+    #[test]
+    fn staging_accounts_for_every_simultaneous_temporary_buffer() {
+        let mut request = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        request.source_size = 17;
+        request.intermediate_size = 23;
+        request.destination_size = 31;
+
+        assert_eq!(staging_bytes(&request), 0, "raw address reads write in place");
+
+        request.options = PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 17, "raw page writes use one source-sized staging buffer");
+
+        request.options = MEMORY_SOURCE | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 17, "raw memory-to-page writes still need page staging");
+
+        request.options = ZLIB;
+        assert_eq!(staging_bytes(&request), 17, "compressed file source");
+
+        request.options = MEMORY_SOURCE | ZLIB;
+        assert_eq!(staging_bytes(&request), 0, "compressed memory source is borrowed");
+
+        request.options = ZLIB | BCPACK;
+        assert_eq!(staging_bytes(&request), 40, "file source plus zlib intermediate");
+
+        request.options = MEMORY_SOURCE | ZLIB | BCPACK;
+        assert_eq!(staging_bytes(&request), 23, "memory source plus zlib intermediate");
+
+        request.options = ZLIB | BCPACK | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 71, "file source, intermediate, and page output");
+
+        request.options = MEMORY_SOURCE | ZLIB | BCPACK | PAGE_DESTINATION;
+        assert_eq!(staging_bytes(&request), 54, "intermediate plus page output, no source copy");
     }
 
     #[test]

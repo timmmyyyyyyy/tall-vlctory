@@ -510,15 +510,18 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
+    if meta.len() < FSPX_RECORDS {
+        return Err(Malformed("truncated FSPX metadata header"));
+    }
+    let records = &meta[FSPX_RECORDS..];
+    let (records, remainder) = records.as_chunks::<FSPX_RECORD>();
+    if !remainder.is_empty() {
+        return Err(Malformed("truncated FSPX metadata record"));
+    }
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
-    for e in meta
-        .get(FSPX_RECORDS..)
-        .unwrap_or(&[])
-        .as_chunks::<FSPX_RECORD>()
-        .0
-    {
-        match e[0] {
+    for e in records {
+        match le32(e, 0) {
             0x41 => {}
             0x42 => continue,
             0x43 => break,
@@ -599,6 +602,17 @@ fn unpack(blob: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(out)
 }
 
+/// Grows a decompression buffer without turning an untrusted package's
+/// declared output size into a process-aborting allocation failure.
+fn grow_zeroed(out: &mut Vec<u8>, len: usize) -> Option<()> {
+    if len < out.len() {
+        return None;
+    }
+    out.try_reserve_exact(len - out.len()).ok()?;
+    out.resize(len, 0);
+    Some(())
+}
+
 /// Inflates a zlib stream incrementally up to `expected` bytes, rejecting
 /// truncated, corrupt, under-filled, or oversized streams without eagerly
 /// allocating the full declared size up front.
@@ -626,7 +640,7 @@ fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
             } else {
                 out.len().saturating_mul(2).min(expected)
             };
-            out.resize(next_len, 0);
+            grow_zeroed(&mut out, next_len)?;
         }
         let status = state
             .decompress(
@@ -1107,6 +1121,45 @@ mod tests {
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).is_err());
     }
 
+    fn fspx_with_metadata(meta: &[u8]) -> Vec<u8> {
+        let packet = vec![0u8; PACKET_RSRC2 + 4];
+        let code = [0u8; 4];
+        let entries: [(u32, &[u8]); 3] = [
+            (FSPX_PACKET, &packet),
+            (FSPX_CODE, &code),
+            (FSPX_METADATA, meta),
+        ];
+        let total = FSPX_HEADER + entries.len() * 16
+            + entries.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+        let mut part = vec![0u8; FSPX_HEADER + entries.len() * 16];
+        part[..4].copy_from_slice(b"FSPX");
+        part[4..8].copy_from_slice(&FSPX_VERSION.to_le_bytes());
+        part[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        part[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+        for (i, (kind, bytes)) in entries.iter().enumerate() {
+            let at = FSPX_HEADER + i * 16;
+            let offset = part.len() as u32;
+            part[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            part[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
+            part[at + 8..at + 12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            part.extend_from_slice(bytes);
+        }
+        part
+    }
+
+    #[test]
+    fn rejects_truncated_fspx_metadata_headers_and_records() {
+        let mut short_header = vec![0u8; 12];
+        short_header[..4].copy_from_slice(&0x403u32.to_le_bytes());
+        short_header[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(fspx_program(&fspx_with_metadata(&short_header)).is_err());
+
+        let mut partial_record = vec![0u8; FSPX_RECORDS + 1];
+        partial_record[..4].copy_from_slice(&0x403u32.to_le_bytes());
+        partial_record[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(fspx_program(&fspx_with_metadata(&partial_record)).is_err());
+    }
+
     #[test]
     fn finds_mesh_and_compute_programs() {
         for stage in [HwStage::Ms, HwStage::Cs] {
@@ -1242,6 +1295,15 @@ mod tests {
         let at = FSSM_HEADER + slot(HwStage::Ls);
         bad_record[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(native_programs(&part(&[(KIND_NATIVE, &xbch(&bad_record))])).is_err());
+    }
+
+    #[test]
+    fn decompression_growth_is_zeroed_and_fails_fallibly() {
+        let mut output = Vec::new();
+        assert_eq!(grow_zeroed(&mut output, 4), Some(()));
+        assert_eq!(output, [0; 4]);
+        assert_eq!(grow_zeroed(&mut output, 2), None);
+        assert_eq!(grow_zeroed(&mut output, usize::MAX), None);
     }
 
     #[test]

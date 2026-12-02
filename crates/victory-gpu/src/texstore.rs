@@ -385,12 +385,32 @@ fn store() -> Option<&'static Store> {
                             continue;
                         };
                         let path = to.join(format!("{blob:032x}.lv"));
-                        if !path.exists() {
-                            let part = to.join(format!("{blob:032x}.part"));
-                            if std::fs::write(&part, &bytes[..]).is_err() || std::fs::rename(&part, &path).is_err() {
+                        if !path.is_file() {
+                            let Some(part) = write_blob_part(&to, blob, &bytes) else {
                                 continue;
+                            };
+                            match std::fs::rename(&part, &path) {
+                                Ok(()) => {
+                                    STATS[5].fetch_add(bytes.len() as u64, Relaxed);
+                                }
+                                // Another process using this store may have
+                                // published the same content-addressed blob.
+                                Err(_) if path.is_file() => {
+                                    let _ = std::fs::remove_file(&part);
+                                }
+                                Err(_) => {
+                                    let _ = std::fs::remove_file(&part);
+                                    continue;
+                                }
                             }
-                            STATS[5].fetch_add(bytes.len() as u64, Relaxed);
+                        }
+                        // Do not make a cache key visible to find() until its
+                        // blob is on disk. Otherwise a concurrent lookup can
+                        // observe the key, miss the not-yet-published file (or
+                        // an over-budget in-memory copy), and lose the only
+                        // opportunity to prefill this texture.
+                        if !publish_entries_if_blob_exists(&store.index, &path, &keys) {
+                            continue;
                         }
                         let text: String = keys.iter().map(|(k, e)| line_of(k, e) + "\n").collect();
                         let _ = index.write_all(text.as_bytes());
@@ -623,6 +643,53 @@ mod tests {
         );
         assert_eq!(index.len(), 2);
         assert_eq!(index.get(&Key { shape, level: 3, digest: 3 }).unwrap().blob, 99);
+    }
+
+    #[test]
+    fn blob_part_files_are_unique_for_concurrent_writers() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = write_blob_part(folder.path(), 0x1234, b"same content").unwrap();
+        let second = write_blob_part(folder.path(), 0x1234, b"same content").unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"same content");
+        assert_eq!(std::fs::read(second).unwrap(), b"same content");
+    }
+
+    #[test]
+    fn cache_keys_are_not_published_before_their_blob_file_exists() {
+        let folder = tempfile::tempdir().unwrap();
+        let blob_path = folder.path().join("blob.lv");
+        let index = Mutex::new(HashMap::new());
+        let shape = Shape {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 7,
+            format: 71,
+            samples: 1,
+            layout: 0x105,
+            flags: 0,
+        };
+        let key = Key {
+            shape,
+            level: 2,
+            digest: 0x1234,
+        };
+        let entry = Entry {
+            blob: 0x5678,
+            levels: 2,
+        };
+        let entries = [(key, entry)];
+
+        assert!(!publish_entries_if_blob_exists(&index, &blob_path, &entries));
+        assert!(index.lock().unwrap().is_empty());
+
+        std::fs::write(&blob_path, b"complete blob").unwrap();
+        assert!(publish_entries_if_blob_exists(&index, &blob_path, &entries));
+        assert_eq!(index.lock().unwrap().get(&key).map(|entry| entry.blob), Some(entry.blob));
     }
 
     #[test]

@@ -460,7 +460,7 @@ struct Section {
     /// host gave none.
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
-    committed: Box<[std::sync::atomic::AtomicU64]>,
+    committed: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl Section {
@@ -725,6 +725,19 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     };
+    // Allocate the per-page commit bitmap fallibly before creating or
+    // publishing any section. A title-controlled large request must fail
+    // cleanly rather than letting Vec::collect abort the process on OOM.
+    let bitmap_words = n.div_ceil(64);
+    let mut committed = Vec::new();
+    if let Err(error) = committed.try_reserve_exact(bitmap_words) {
+        tracing::warn!(n, %error, "XMemAllocatePhysicalPages could not allocate its commit bitmap");
+        // SAFETY: count was checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    }
+    committed.extend((0..bitmap_words).map(|_| std::sync::atomic::AtomicU64::new(0)));
+
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
@@ -755,32 +768,38 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    let first = {
-        let mut table = page_table_mut();
-        let Some(first) = allocate_page_numbers(&mut table, n) else {
-            let next_page = table.next_page;
-            drop(table);
-            tracing::warn!(n, next_page, MAX_PAGE_NUMBER, "XMemAllocatePhysicalPages exhausted the title's physical page-number range");
-            // SAFETY: this handle was created by this call.
-            unsafe { CloseHandle(handle) };
-            // SAFETY: count was checked non-null.
-            unsafe { count.write(0) };
-            return 0;
-        };
-        first
-    };
     // Do not call into the GPU census while holding the page-table lock:
     // its lock ordering is independent of XMem's mapping locks.
-    // Register only after page numbers are successfully reserved, so
-    // failure cleanup cannot unregister an allocation never registered.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
     let section = Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        committed,
     });
+    // Check the title's encodable page-number range before reserving a
+    // potentially large hash table. Then reserve all capacity before
+    // consuming numbers, holding the write lock through insertion so
+    // concurrent allocations cannot use the capacity first.
     let mut table = page_table_mut();
+    let next_page = table.next_page;
+    let Some((first, next)) = page_number_range(next_page, n) else {
+        drop(table);
+        tracing::warn!(n, next_page, MAX_PAGE_NUMBER, "XMemAllocatePhysicalPages exhausted the title's physical page-number range");
+        drop(section);
+        // SAFETY: count was checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    };
+    if let Err(error) = table.pages.try_reserve(n) {
+        drop(table);
+        tracing::warn!(n, %error, "XMemAllocatePhysicalPages could not reserve page-table entries");
+        drop(section);
+        // SAFETY: count was checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    }
+    table.next_page = next;
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -791,6 +810,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
+    drop(section);
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
@@ -809,17 +829,20 @@ const MAX_PAGE_NUMBER: usize = ((1usize << 21) - 1) * FRAMES;
 /// Reserves a consecutive range of title-encodable page numbers. Numbers
 /// are deliberately not recycled: a stale title or storage reference must
 /// never alias a later physical allocation.
-fn allocate_page_numbers(table: &mut Pages, count: usize) -> Option<usize> {
+fn page_number_range(next_page: usize, count: usize) -> Option<(usize, usize)> {
     if count == 0 {
         return None;
     }
     let span = count.checked_mul(FRAMES)?;
-    let last = table.next_page.checked_add(span.checked_sub(FRAMES)?)?;
+    let last = next_page.checked_add(span.checked_sub(FRAMES)?)?;
     if last > MAX_PAGE_NUMBER {
         return None;
     }
-    let next = last.checked_add(FRAMES)?;
-    let first = table.next_page;
+    Some((next_page, last.checked_add(FRAMES)?))
+}
+
+fn allocate_page_numbers(table: &mut Pages, count: usize) -> Option<usize> {
+    let (first, next) = page_number_range(table.next_page, count)?;
     table.next_page = next;
     Some(first)
 }
@@ -1400,7 +1423,17 @@ pub extern "system" fn XMemMapPhysicalPages(
             tracing::warn!(pages = pages.len(), "XMemMapPhysicalPages could not pin its pages");
             return std::ptr::null_mut();
         }
-        slices.extend(pages.iter().map(|page| table.pages[page].clone()));
+        for page in pages {
+            // XMemFreePhysicalPages may remove a page after the earlier
+            // preflight check. The page-table read lock keeps each clone
+            // stable, but a missing key here must fail the mapping rather
+            // than panic through HashMap indexing.
+            let Some(slice) = table.pages.get(page) else {
+                tracing::warn!(page, "XMemMapPhysicalPages: page was freed before it could be pinned");
+                return std::ptr::null_mut();
+            };
+            slices.push(slice.clone());
+        }
         Some(slices)
     } else {
         None
@@ -2421,6 +2454,13 @@ mod tests {
         let mut reservations = vec![(0x1000, 0x2000), (0x5000, 0x3000)];
         forget_low_reservation(&mut reservations, 0x1000);
         assert_eq!(reservations, [(0x5000, 0x3000)]);
+    }
+
+    #[test]
+    fn physical_page_commit_bitmap_allocation_is_fallible() {
+        assert_eq!(usize::MAX.div_ceil(64), usize::MAX / 64 + 1);
+        let mut bitmap = Vec::<std::sync::atomic::AtomicU64>::new();
+        assert!(bitmap.try_reserve_exact(usize::MAX.div_ceil(64)).is_err());
     }
 
     #[test]
