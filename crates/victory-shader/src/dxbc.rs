@@ -82,18 +82,43 @@ impl<'a> Container<'a> {
         if count > MAX_PARTS {
             return Err(ShaderError::Malformed("implausible part count"));
         }
+        // The offset table is part of the fixed container header. A part
+        // must not alias its own or another part's offset entry.
+        let table_end = HEADER_SIZE
+            .checked_add(
+                count
+                    .checked_mul(4)
+                    .ok_or(ShaderError::Malformed("part offset table size overflow"))?,
+            )
+            .filter(|&end| end <= data.len())
+            .ok_or(ShaderError::Malformed("part offset table out of bounds"))?;
+
         let mut parts = Vec::with_capacity(count);
         for i in 0..count {
             let offset = u32_at(data, HEADER_SIZE + 4 * i)? as usize;
+            if offset < table_end {
+                return Err(ShaderError::Malformed(
+                    "part overlaps the header or offset table",
+                ));
+            }
+            let fourcc_end = offset
+                .checked_add(4)
+                .ok_or(ShaderError::Malformed("part header offset overflow"))?;
+            let header_end = offset
+                .checked_add(8)
+                .ok_or(ShaderError::Malformed("part header offset overflow"))?;
             let fourcc = FourCC(
-                data.get(offset..offset + 4)
+                data.get(offset..fourcc_end)
                     .ok_or(ShaderError::Malformed("part header out of bounds"))?
                     .try_into()
                     .expect("4 bytes"),
             );
-            let size = u32_at(data, offset + 4)? as usize;
+            let size = u32_at(data, fourcc_end)? as usize;
+            let body_end = header_end
+                .checked_add(size)
+                .ok_or(ShaderError::Malformed("part data offset overflow"))?;
             let body = data
-                .get(offset + 8..offset + 8 + size)
+                .get(header_end..body_end)
                 .ok_or(ShaderError::Malformed("part data out of bounds"))?;
             parts.push(Part {
                 fourcc,
@@ -168,6 +193,32 @@ mod tests {
         assert_eq!(c.part(FourCC::SFI0).unwrap().data, &[1, 2, 3, 4]);
         assert_eq!(c.part(FourCC::HASH).unwrap().data.len(), 20);
         assert!(c.part(FourCC::DXIL).is_none());
+    }
+
+    #[test]
+    fn rejects_chunks_that_overlap_the_offset_table() {
+        // A zero FourCC and empty payload otherwise makes the offset-table
+        // bytes themselves appear to be a valid empty chunk header.
+        let mut bytes = build(&[(FourCC([0; 4]), &[])]);
+        bytes[HEADER_SIZE..HEADER_SIZE + 4]
+            .copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+
+        assert!(matches!(
+            Container::parse(&bytes),
+            Err(ShaderError::Malformed("part overlaps the header or offset table"))
+        ));
+    }
+
+    #[test]
+    fn rejects_a_truncated_offset_table_before_reading_entries() {
+        let mut bytes = build(&[(FourCC::SFI0, &[])]);
+        bytes.truncate(HEADER_SIZE);
+        bytes[0x18..0x1C].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+
+        assert!(matches!(
+            Container::parse(&bytes),
+            Err(ShaderError::Malformed("part offset table out of bounds"))
+        ));
     }
 
     #[test]
