@@ -302,25 +302,41 @@ impl LoadedImage {
             }
         }
 
+        // Keep the generated page and its ImportSite records owned until
+        // every IAT slot has been written. A failed protection change midway
+        // through write_slots must not leak allocations for an image that the
+        // caller is about to abandon.
+        let mut pending_thunks: Option<(ThunkBlock, Vec<Box<ImportSite>>)> = None;
         if !unresolved.is_empty() {
             let mut block = ThunkBlock::new(unresolved.len())?;
+            let mut sites = Vec::with_capacity(unresolved.len());
             for (slot, dll, symbol) in unresolved {
-                let site: &'static ImportSite = Box::leak(Box::new(ImportSite {
+                let site = Box::new(ImportSite {
                     dll: dll.to_owned(),
                     symbol: symbol.to_string(),
                     policy,
                     calls: AtomicU64::new(0),
-                }));
-                slots.push((slot, block.emit(site)?));
+                });
+                slots.push((slot, block.emit_pending(&site)?));
                 report.missing.push(MissingImport {
                     dll: site.dll.clone(),
                     symbol: site.symbol.clone(),
                 });
+                sites.push(site);
             }
-            block.seal()?;
+            block.seal_pending()?;
+            pending_thunks = Some((block, sites));
         }
 
         self.write_slots(&slots)?;
+        if let Some((mut block, sites)) = pending_thunks {
+            // The title image is not runnable until its binding sequence
+            // returns. Make callback metadata immortal before the thunk page.
+            for site in sites {
+                let _ = Box::leak(site);
+            }
+            block.publish();
+        }
         tracing::info!(
             hle = report.hle,
             host = report.host,
