@@ -594,6 +594,15 @@ impl Physical {
     }
 }
 
+/// A missing source is an error, not the same thing as the explicit
+/// `from == 0` unmap operation.
+fn alias_source(physical: &Physical, from: Option<usize>) -> Result<Option<Slice>, usize> {
+    match from {
+        None => Ok(None),
+        Some(at) => physical.slice_at(at).map(Some).ok_or(at),
+    }
+}
+
 /// The title's pages by number.
 struct Pages {
     next_page: usize,
@@ -1566,10 +1575,20 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
                 break;
             }
-            let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
+            let slice = match alias_source(&physical, from) {
+                Ok(slice) => slice,
+                Err(source) => {
+                    tracing::warn!(
+                        source = format_args!("{source:#x}"),
+                        "page-mapping alias source is not mapped physical memory"
+                    );
+                    // Do not pass None to Op::new: None means an intentional
+                    // unmap and would discard the destination's existing page.
+                    return false;
+                }
+            };
             touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
+            ops.push(Op::new(to, slice));
             at += 1;
         }
         let _changing = victory_gpu::title_memory_remapping();
@@ -2846,6 +2865,13 @@ mod tests {
             }
         }
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn missing_alias_sources_are_not_unmaps() {
+        let physical = Physical::default();
+        assert!(matches!(alias_source(&physical, None), Ok(None)));
+        assert!(matches!(alias_source(&physical, Some(PAGE)), Err(PAGE)));
     }
 
     #[test]
