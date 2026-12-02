@@ -1,0 +1,44 @@
+# GPU runtime warning audit — 2026-12-02
+
+## Fixes made
+
+The command-list warning for slot `0x1a8` was traced by interface ordering: the existing table maps `0x198` to ClearDepthStencilView and `0x1a0` to ClearRenderTargetView. The next slot is the best-supported mapping for `ClearUnorderedAccessViewUint`.
+
+Implemented that handler in both normal and `VICTORY_THIN` command-list tables. The handler:
+- validates the CPU/GPU handles against the currently bound, non-sampler title heap and requires both to identify the same slot;
+- mirrors the current title UAV before use and checks its resource identity and descriptor generation;
+- copies the host descriptor into a parallel CPU-only D3D12 descriptor heap, because the native ClearUAV API does not accept a CPU handle from a shader-visible heap;
+- holds the descriptor slot lock through descriptor copying and the native call, and keeps heap/resource/shadow owners alive;
+- orders UAV access with barriers, marks buffer shadows as GPU-written for copyback, and registers texture/twin writes for texture readback;
+- in thin mode, flushes preceding recorded commands and executes the clear synchronously before the title can rewrite its descriptor record.
+
+A regression test checks that slot 53 (byte offset `0x1a8`) resolves to the new method in both command-list table variants. The thin method is included in the existing table-coverage test.
+
+## Shader translation warnings still requiring shader evidence
+
+The reported errors are explicit safety refusals in the GFX10 converter, and the same rejection categories are present in the Mandy shader path inspected during this audit. They cannot be fixed safely by deleting the checks or substituting zero values.
+
+| Error | Required evidence for a correct implementation |
+|---|---|
+| Hardware SGPR input unsupported | The decoded instruction, hardware SGPR number, stage ABI and preceding writes/initialization |
+| Descriptor address or format read as data | The exact descriptor-load sequence and guest descriptor layout/format semantics |
+| Address not from a root parameter | The instruction sequence that forms the pointer and whether it names a resource, heap-relative address or ordinary data |
+| Descriptor changed after loading | The exact loads, descriptor identity/version and dependent address arithmetic |
+| Lane mask read as data | The relevant EXEC/VCC operations and whether they are Wave32 or Wave64 |
+| Whole-wave section step unsupported | The complete section's control flow and values that escape it |
+| Structured buffer of unknown stride | The resource/view record that supplies the structure stride |
+
+A shader hash and byte offset identify where translation stopped, but do not contain the missing instruction bytes or descriptor metadata. Do not loosen these checks without the captured DXIL/GFX10 shader container and its resource bindings.
+
+## Other runtime warnings
+
+- Texture re-upload after an earlier upload is currently a content-change/invalidation diagnostic. It is not, by itself, proof of a lost update.
+- A GPU address above 40 bits must not be masked or truncated. It needs a valid guest-to-host GPU virtual-address mapping.
+- A missing buffer view with a zero element count may be a null/empty descriptor. The logged words alone do not prove that the view should exist.
+- Texture copyback tiling failure is a format/layout conversion limitation. A raw untiled copy would corrupt data.
+- The 256-byte CBV alignment warning is intentional rejection of a host address that cannot be represented as a D3D12 CBV. The existing raw-CBV renderer port is opt-in; it should not be enabled globally without a game/runtime validation pass.
+- Pipeline-state slot `0x58` remains unimplemented. The observed slot is outside the known PSO methods; its Xbox-specific signature and return type were not established, so adding a guessed function would risk ABI corruption.
+
+## Validation status
+
+The source and interface layouts were audited, but no Windows build, GPU debug-layer run, or game replay was available in this editing session. The ClearUAV handler still needs a Windows `cargo test`/diagnostics build and runtime capture to verify the exact title ABI and resource-state behavior. Shader translation refusals and the PSO slot remain open, intentionally.
