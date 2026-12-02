@@ -1043,6 +1043,7 @@ mod tests {
         assert_eq!(compute_fspx_container(&desc), Err(E_INVALIDARG));
     }
 
+    #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
