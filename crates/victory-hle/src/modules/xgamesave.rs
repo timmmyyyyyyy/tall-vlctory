@@ -65,6 +65,16 @@ pub const BLOB_NOT_FOUND: HRESULT = 0x8083_0008_u32 as i32;
 const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
+
+/// The public XGameSave limit applies to each blob as well as to the
+/// aggregate update (GS_MAX_BLOB_SIZE).
+fn checked_blob_size(size: u64) -> Result<u32, HRESULT> {
+    if size > MAX_UPDATE as u64 {
+        return Err(UPDATE_TOO_BIG);
+    }
+    u32::try_from(size).map_err(|_| UPDATE_TOO_BIG)
+}
+
 const MANIFEST: &str = "manifest";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
@@ -151,21 +161,32 @@ impl Version {
     }
 
     fn sizes(&self) -> std::io::Result<Vec<(String, u64)>> {
-        self.blobs
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let path = self.blob(i);
-                let metadata = std::fs::symlink_metadata(&path)?;
-                if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("save blob is not a regular file: {}", path.display()),
-                    ));
-                }
-                Ok((name.clone(), metadata.len()))
-            })
-            .collect()
+        let mut sizes = Vec::new();
+        sizes
+            .try_reserve_exact(self.blobs.len())
+            .map_err(out_of_memory)?;
+        for (i, name) in self.blobs.iter().enumerate() {
+            let path = self.blob(i);
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("save blob is not a regular file: {}", path.display()),
+                ));
+            }
+            let size = metadata.len();
+            if size > MAX_UPDATE as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("save blob exceeds the 16 MiB XGameSave limit: {}", path.display()),
+                ));
+            }
+            let mut owned_name = String::new();
+            owned_name.try_reserve_exact(name.len()).map_err(out_of_memory)?;
+            owned_name.push_str(name);
+            sizes.push((owned_name, size));
+        }
+        Ok(sizes)
     }
 }
 
@@ -186,27 +207,103 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
-/// The manifest: length-prefixed strings (u32 LE): container name, display
-/// name, then each blob name.
-fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for s in [name, display].into_iter().chain(blobs.iter().copied()) {
-        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        out.extend_from_slice(s.as_bytes());
-    }
-    out
+/// Convert allocation failures in on-disk save parsing/writing into an I/O
+/// error so callers can report NO_ACCESS instead of aborting the process.
+fn out_of_memory(error: std::collections::TryReserveError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
 }
 
-fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
+/// The encoded size of one length-prefixed string, rejecting values which
+/// cannot be represented by the manifest's u32 length field.
+fn manifest_field_size(bytes: u64) -> std::io::Result<usize> {
+    u32::try_from(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest string exceeds its u32 length field",
+        )
+    })?;
+    let bytes = usize::try_from(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest string does not fit the host address space",
+        )
+    })?;
+    bytes.checked_add(4).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest size overflow",
+        )
+    })
+}
+
+/// The manifest: length-prefixed strings (u32 LE): container name, display
+/// name, then each blob name. Size is checked and reserved before writing.
+fn manifest<'a>(
+    name: &'a str,
+    display: &'a str,
+    blobs: impl Iterator<Item = &'a str> + Clone,
+) -> std::io::Result<Vec<u8>> {
+    let fields = std::iter::once(name)
+        .chain(std::iter::once(display))
+        .chain(blobs.clone());
+    let mut total = 0usize;
+    for field in fields {
+        let length = u64::try_from(field.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest string length conversion failed",
+            )
+        })?;
+        total = total.checked_add(manifest_field_size(length)?).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest total size overflow",
+            )
+        })?;
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(out_of_memory)?;
+    let fields = std::iter::once(name)
+        .chain(std::iter::once(display))
+        .chain(blobs);
+    for field in fields {
+        let length = u32::try_from(field.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest string exceeds its u32 length field",
+            )
+        })?;
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    Ok(out)
+}
+
+/// Malformed manifests are ignored as unreadable versions; allocation
+/// failures remain distinguishable and are propagated to the caller.
+fn parse_manifest(bytes: &[u8]) -> std::io::Result<Option<Vec<String>>> {
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
-        let (len, tail) = rest.split_first_chunk::<4>()?;
-        let len = u32::from_le_bytes(*len) as usize;
-        out.push(String::from_utf8(tail.get(..len)?.to_vec()).ok()?);
+        let Some((encoded_len, tail)) = rest.split_first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_le_bytes(*encoded_len) as usize;
+        let Some(encoded) = tail.get(..len) else {
+            return Ok(None);
+        };
+        let Ok(value) = std::str::from_utf8(encoded) else {
+            return Ok(None);
+        };
+        out.try_reserve(1).map_err(out_of_memory)?;
+        let mut owned = String::new();
+        owned.try_reserve_exact(value.len()).map_err(out_of_memory)?;
+        owned.push_str(value);
+        out.push(owned);
         rest = &tail[len..];
     }
-    (out.len() >= 2).then_some(out)
+    Ok((out.len() >= 2).then_some(out))
 }
 
 /// The number of a version folder exactly as [`commit`] names it (`v1`,
@@ -273,9 +370,35 @@ fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = open_regular_file(path)?;
+    let file = open_regular_file(path)?;
+    let size = usize::try_from(file.metadata()?.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file size does not fit the host address space",
+        )
+    })?;
+    let reserve = size.checked_add(1).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file size overflow",
+        )
+    })?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    bytes.try_reserve_exact(reserve).map_err(out_of_memory)?;
+    let limit = u64::try_from(reserve).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save read limit does not fit u64",
+        )
+    })?;
+    let mut bounded = file.take(limit);
+    bounded.read_to_end(&mut bytes)?;
+    if bytes.len() != size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file changed while being read",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -287,7 +410,7 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let Some(mut names) = parse_manifest(&bytes) else {
+    let Some(mut names) = parse_manifest(&bytes)? else {
         return Ok(None);
     };
     let blobs = names.split_off(2);
@@ -437,8 +560,8 @@ fn commit(
         }
         step();
     }
-    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    let encoded = manifest(name, display, blobs.iter().map(|(n, _)| *n))?;
+    write(staged.join(MANIFEST), &encoded)?;
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     step();
@@ -501,6 +624,15 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
             let Some(blob) = entry.file_name().to_str().and_then(decode) else {
                 continue;
             };
+            if metadata.len() > MAX_UPDATE as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "legacy save blob exceeds the 16 MiB XGameSave limit: {}",
+                        path.display()
+                    ),
+                ));
+            }
             // Retain paths here. commit() hard-links each immutable source
             // into the new version, with a streaming copy fallback.
             blobs.push((blob, path));
@@ -806,8 +938,8 @@ fn read_layout(
         if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
             return Err(NO_ACCESS);
         }
-        let size_u32 = u32::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
-        let size = usize::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
+        let size_u32 = checked_blob_size(metadata.len())?;
+        let size = usize::try_from(u64::from(size_u32)).map_err(|_| UPDATE_TOO_BIG)?;
         total = total
             .checked_add(name.len())
             .and_then(|bytes| bytes.checked_add(1))
@@ -1175,10 +1307,14 @@ extern "system" fn enumerate_blobs(
         }
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let size = match checked_blob_size(size) {
+            Ok(size) => size,
+            Err(error) => return error,
+        };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1979,6 +2115,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn manifest_round_trips_without_collecting_blob_names() {
+        let encoded = manifest("slot", "display", ["alpha", "βeta"].into_iter()).unwrap();
+        assert_eq!(
+            parse_manifest(&encoded).unwrap(),
+            Some(vec!["slot".into(), "display".into(), "alpha".into(), "βeta".into()])
+        );
+    }
+
+    #[test]
+    fn manifest_parser_rejects_truncated_lengths_and_invalid_utf8() {
+        assert_eq!(parse_manifest(&[1, 2, 3]).unwrap(), None);
+        let mut invalid = 1u32.to_le_bytes().to_vec();
+        invalid.push(0xff);
+        assert_eq!(parse_manifest(&invalid).unwrap(), None);
+    }
+
+    #[test]
+    fn manifest_field_length_rejects_values_outside_u32() {
+        assert!(manifest_field_size(u64::from(u32::MAX)).is_ok());
+        assert!(manifest_field_size(u64::from(u32::MAX) + 1).is_err());
+    }
+
+    #[test]
+    fn oversized_legacy_blob_is_rejected_instead_of_truncating_its_size() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("Legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::File::create(legacy.join("oversized"))
+            .unwrap()
+            .set_len(MAX_UPDATE as u64 + 1)
+            .unwrap();
+
+        assert_eq!(
+            migrate(root.path(), "Legacy", &legacy).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(legacy.join("oversized").exists());
+    }
+
+    #[test]
+    fn read_layout_rejects_blobs_over_the_public_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let container = Container {
+            name: "Slot".into(),
+            dir: container_dir(root.path(), "Slot"),
+        };
+        let version = container.dir.join("v1");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(
+            version.join(MANIFEST),
+            manifest("Slot", "", std::iter::once("large")).unwrap(),
+        )
+        .unwrap();
+        std::fs::File::create(version.join("0"))
+            .unwrap()
+            .set_len(MAX_UPDATE as u64 + 1)
+            .unwrap();
+
+        assert_eq!(
+            read_layout(&container, None, 0, None).unwrap_err(),
+            UPDATE_TOO_BIG
+        );
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn manifests_and_legacy_files_must_be_regular_files() {
@@ -1991,7 +2192,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(
             outside.path().join("manifest"),
-            manifest("Slot", "outside", &[]),
+            manifest("Slot", "outside", std::iter::empty()).unwrap(),
         )
         .unwrap();
         std::fs::write(outside.path().join("display"), b"outside display").unwrap();
@@ -2097,7 +2298,7 @@ mod tests {
         std::fs::create_dir(&real_container).unwrap();
         let external_version = outside.path().join("v1");
         std::fs::create_dir(&external_version).unwrap();
-        std::fs::write(external_version.join(MANIFEST), manifest("real-container", "", &[])).unwrap();
+        std::fs::write(external_version.join(MANIFEST), manifest("real-container", "", std::iter::empty()).unwrap()).unwrap();
         if let Err(error) = symlink_dir(&external_version, real_container.join("v1")) {
             #[cfg(windows)]
             if error.kind() == std::io::ErrorKind::PermissionDenied {
