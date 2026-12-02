@@ -1580,7 +1580,7 @@ mod tests {
             &[
                 0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
                 0xBEFE_0480, // s_mov_b64 exec, 0
-                0xBF87_0001, // s_cbranch_vccnz -> 20
+                0xBF87_0001, // s_cbranch_vccnz -> 16
                 0x7E02_0280, // v_mov_b32 v1, 0
                 0x7E04_0280, // 20: v_mov_b32 v2, 0
                 S_ENDPGM,
