@@ -65,6 +65,14 @@ const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
+
+/// The public XGameSave API caps each blob at GS_MAX_BLOB_SIZE (16 MiB).
+fn checked_blob_size(size: u64) -> Result<u32, HRESULT> {
+    if size > MAX_UPDATE as u64 {
+        return Err(UPDATE_TOO_BIG);
+    }
+    u32::try_from(size).map_err(|_| UPDATE_TOO_BIG)
+}
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -162,7 +170,14 @@ impl Version {
                         format!("save blob is not a regular file: {}", path.display()),
                     ));
                 }
-                Ok((name.clone(), metadata.len()))
+                let size = metadata.len();
+                if size > MAX_UPDATE as u64 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("save blob exceeds the 16 MiB XGameSave limit: {}", path.display()),
+                    ));
+                }
+                Ok((name.clone(), size))
             })
             .collect()
     }
@@ -598,6 +613,12 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
             let Some(blob) = entry.file_name().to_str().and_then(decode) else {
                 continue;
             };
+            if metadata.len() > MAX_UPDATE as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("legacy save blob exceeds the 16 MiB XGameSave limit: {}", path.display()),
+                ));
+            }
             // Retain paths here. commit() hard-links each immutable source
             // into the new version, with a streaming copy fallback.
             blobs.push((blob, path));
@@ -903,8 +924,8 @@ fn read_layout(
         if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
             return Err(NO_ACCESS);
         }
-        let size_u32 = u32::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
-        let size = usize::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
+        let size_u32 = checked_blob_size(metadata.len())?;
+        let size = usize::try_from(u64::from(size_u32)).map_err(|_| UPDATE_TOO_BIG)?;
         total = total
             .checked_add(name.len())
             .and_then(|bytes| bytes.checked_add(1))
@@ -1272,10 +1293,14 @@ extern "system" fn enumerate_blobs(
         }
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let size = match checked_blob_size(size) {
+            Ok(size) => size,
+            Err(error) => return error,
+        };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -2080,6 +2105,48 @@ mod tests {
     fn manifest_field_length_rejects_values_outside_u32() {
         assert!(manifest_field_size(u64::from(u32::MAX)).is_ok());
         assert!(manifest_field_size(u64::from(u32::MAX) + 1).is_err());
+    }
+
+    #[test]
+    fn oversized_legacy_blob_is_rejected_instead_of_truncating_its_size() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("Legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::File::create(legacy.join("oversized"))
+            .unwrap()
+            .set_len(MAX_UPDATE as u64 + 1)
+            .unwrap();
+
+        assert_eq!(
+            migrate(root.path(), "Legacy", &legacy).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(legacy.join("oversized").exists());
+    }
+
+    #[test]
+    fn read_layout_rejects_blobs_over_the_public_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let container = Container {
+            name: "Slot".into(),
+            dir: container_dir(root.path(), "Slot"),
+        };
+        let version = container.dir.join("v1");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(
+            version.join(MANIFEST),
+            manifest("Slot", "", std::iter::once("large")).unwrap(),
+        )
+        .unwrap();
+        std::fs::File::create(version.join("0"))
+            .unwrap()
+            .set_len(MAX_UPDATE as u64 + 1)
+            .unwrap();
+
+        assert_eq!(
+            read_layout(&container, None, 0, None).unwrap_err(),
+            UPDATE_TOO_BIG
+        );
     }
 
     #[test]
