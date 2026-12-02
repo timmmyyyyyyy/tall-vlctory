@@ -668,6 +668,28 @@ fn slow_limit() -> usize {
     })
 }
 
+/// Bound speculative, unrequested pipeline work. If the queue is full,
+/// leave the Pending in NOT_QUEUED state: a later draw can still promote it
+/// into the requested queue, which is never discarded.
+const MAX_EARLY_QUEUE: usize = 8192;
+
+fn early_queue_has_room(early: usize, slow: usize) -> bool {
+    early.saturating_add(slow) < MAX_EARLY_QUEUE
+}
+
+#[cfg(test)]
+mod early_queue_limit_tests {
+    use super::{MAX_EARLY_QUEUE, early_queue_has_room};
+
+    #[test]
+    fn speculative_queue_has_a_hard_bound_without_affecting_requested_work() {
+        assert!(early_queue_has_room(0, 0));
+        assert!(early_queue_has_room(MAX_EARLY_QUEUE - 2, 1));
+        assert!(!early_queue_has_room(MAX_EARLY_QUEUE - 1, 1));
+        assert!(!early_queue_has_room(usize::MAX, 1));
+    }
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -701,6 +723,15 @@ impl Queue {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
+        }
+        if priority != REQUESTED {
+            // Promotion leaves an obsolete speculative entry behind until a
+            // worker reaches it. Remove those before counting the hard cap.
+            self.early.retain(|queued| queued.queue_state.load(Ordering::Relaxed) == EARLY);
+            self.slow.retain(|queued| queued.queue_state.load(Ordering::Relaxed) == EARLY);
+            if !early_queue_has_room(self.early.len(), self.slow.len()) {
+                return None;
+            }
         }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
