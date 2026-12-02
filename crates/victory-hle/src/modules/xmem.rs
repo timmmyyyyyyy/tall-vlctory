@@ -939,6 +939,30 @@ impl Drop for View {
 /// each), as runs of consecutive slices of one section: each run's first
 /// slice and its length in pages. One look at the page table. `None`
 /// if a page is unknown or `pages` ends early.
+/// Append a page to its run, returning false when the run count overflows
+/// or its metadata cannot be reserved.
+fn append_run_with(
+    runs: &mut Vec<(Slice, usize)>,
+    slice: Slice,
+    reserve: impl FnOnce(&mut Vec<(Slice, usize)>) -> bool,
+) -> bool {
+    if let Some((first, count)) = runs.last_mut()
+        && Arc::ptr_eq(&first.section, &slice.section)
+        && first.index.checked_add(*count) == Some(slice.index)
+    {
+        let Some(next) = count.checked_add(1) else {
+            return false;
+        };
+        *count = next;
+        return true;
+    }
+    if !reserve(runs) {
+        return false;
+    }
+    runs.push((slice, 1));
+    true
+}
+
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
@@ -949,14 +973,9 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
             tracing::warn!(page, offset, len, "a physical page the title does not own (any more)");
             return None;
         };
-        match runs.last_mut() {
-            Some((first, n))
-                if Arc::ptr_eq(&first.section, &slice.section)
-                    && slice.index == first.index + *n =>
-            {
-                *n += 1;
-            }
-            _ => runs.push((slice.clone(), 1)),
+        if !append_run_with(&mut runs, slice.clone(), |runs| runs.try_reserve(1).is_ok()) {
+            tracing::warn!(offset, len, "could not allocate physical page run metadata");
+            return None;
         }
     }
     Some(runs)
@@ -2533,6 +2552,37 @@ mod tests {
         let mut reservations = vec![(0x1000, 0x2000), (0x5000, 0x3000)];
         forget_low_reservation(&mut reservations, 0x1000);
         assert_eq!(reservations, [(0x5000, 0x3000)]);
+    }
+
+    #[test]
+    fn physical_page_runs_reserve_metadata_fallibly() {
+        let section = Arc::new(Section {
+            handle: std::ptr::null_mut(),
+            pages: 4,
+            window: std::sync::OnceLock::new(),
+            committed: vec![std::sync::atomic::AtomicU64::new(0)],
+        });
+        let mut runs = Vec::new();
+        let first = Slice {
+            section: section.clone(),
+            index: 0,
+        };
+        assert!(append_run_with(&mut runs, first, |runs| runs.try_reserve(1).is_ok()));
+        let second = Slice {
+            section: section.clone(),
+            index: 1,
+        };
+        assert!(append_run_with(&mut runs, second, |runs| runs.try_reserve(1).is_ok()));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].1, 2);
+
+        let non_contiguous = Slice {
+            section,
+            index: 3,
+        };
+        assert!(!append_run_with(&mut runs, non_contiguous, |_| false));
+        assert_eq!(runs.len(), 1, "failed reservation must not mutate the run list");
+        assert_eq!(runs[0].1, 2);
     }
 
     #[test]
