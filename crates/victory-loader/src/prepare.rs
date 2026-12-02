@@ -116,6 +116,11 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 
+/// A relocation target must fit in the PE's 32-bit RVA space.
+fn relocation_target(page_rva: u32, within_page: u16) -> Option<u32> {
+    page_rva.checked_add(u32::from(within_page))
+}
+
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
 fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
@@ -147,8 +152,10 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
                 break;
             };
             let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64 {
-                out.push((entry, page + u32::from(e & 0xFFF)));
+            if e >> 12 == DIR64
+                && let Some(target) = relocation_target(page, e & 0xFFF)
+            {
+                out.push((entry, target));
             }
         }
         at += block;
@@ -171,6 +178,19 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(test)]
+mod relocation_target_tests {
+    use super::relocation_target;
+
+    #[test]
+    fn rejects_relocation_rvas_that_overflow() {
+        assert_eq!(relocation_target(0x1000, 0xfff), Some(0x1fff));
+        assert_eq!(relocation_target(u32::MAX - 0xfff, 0xfff), Some(u32::MAX));
+        assert_eq!(relocation_target(u32::MAX - 0xffe, 0xfff), None);
+        assert_eq!(relocation_target(u32::MAX, 1), None);
+    }
 }
 
 #[cfg(test)]
