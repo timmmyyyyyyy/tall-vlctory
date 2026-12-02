@@ -7,8 +7,9 @@
 //! port into VIctory's existing shader and host-pipeline path.
 //!
 //! The runtime catalog is generated outside the repository from the user's
-//! own game assets. Set VICTORY_NATIVE_SHADER_INDEX to the resulting
-//! native_hashes.txt. No game shader data is bundled here.
+//! own game assets before title code runs. VICTORY_NATIVE_SHADER_INDEX can
+//! override the generated native_hashes.txt path. No game shader data is
+//! bundled here.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
