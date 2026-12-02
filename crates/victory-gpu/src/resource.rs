@@ -153,6 +153,9 @@ impl ResourceDesc {
         if base > 0 {
             d.width = d.width.checked_shr(base).unwrap_or(0).max(1);
             d.height = d.height.checked_shr(base).unwrap_or(0).max(1);
+            if d.dimension == TEXTURE_3D {
+                d.depth_or_array_size = d.depth_or_array_size.checked_shr(base).unwrap_or(0).max(1);
+            }
             d.mip_levels = mips.saturating_sub(base).max(1) as u16;
         }
         d
@@ -866,10 +869,13 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
         return None;
     }
     let plane = index / mips / slices;
-    let depth_stencil = matches!(desc.format, 19..=22 | 44..=47);
+    let console_depth_stencil = (118..=120).contains(&desc.format);
+    let depth_stencil = matches!(desc.format, 19..=22 | 44..=47) || console_depth_stencil;
     // Each plane contains all the mip levels and array slices. Depth and
-    // stencil copies use separate formats and 512-byte row alignment.
+    // stencil copies use separate formats and 512-byte row alignment. The
+    // console's 16-bit depth formats use R16_TYPELESS instead of R32_TYPELESS.
     let (format, pitch_alignment) = match (depth_stencil, plane) {
+        (true, 0) if console_depth_stencil => (53, 512), // DXGI_FORMAT_R16_TYPELESS
         (true, 0) => (39, 512), // DXGI_FORMAT_R32_TYPELESS
         (true, 1) => (60, 512), // DXGI_FORMAT_R8_TYPELESS
         (false, 0) => (desc.format, PITCH),
@@ -1660,6 +1666,33 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
 #[cfg(windows)]
 static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec::new());
 
+/// The optional texture-store lookup is only a cache optimization. A
+/// large title texture must fall back to the ordinary upload path if its
+/// snapshot cannot be allocated, rather than aborting the process on OOM.
+#[cfg(windows)]
+fn texture_read_buffer(len: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    Some(bytes)
+}
+
+#[cfg(all(test, windows))]
+mod texture_read_buffer_tests {
+    use super::texture_read_buffer;
+
+    #[test]
+    fn texture_read_buffer_is_zero_initialized() {
+        assert_eq!(texture_read_buffer(32).unwrap(), [0; 32]);
+        assert!(texture_read_buffer(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn impossible_texture_snapshot_size_falls_back_without_aborting() {
+        assert!(texture_read_buffer(usize::MAX).is_none());
+    }
+}
+
 /// The larger levels of placed texture `r`, first viewed from level
 /// `first`, if the store has them (`crate::texstore`): the level the title's
 /// memory is read from, and the levels below it as the host lays them out.
@@ -1674,15 +1707,54 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
         return None;
     }
     let level = read_from(layout, first);
-    let len = crate::texstore::key_levels(layout, mip_count(&r.desc))
-        .into_iter()
-        .find(|&(k, _)| k == level)?
-        .1 as usize;
-    let mut smaller = vec![0u8; len];
+    let len = usize::try_from(
+        crate::texstore::key_levels(layout, mip_count(&r.desc))
+            .into_iter()
+            .find(|&(k, _)| k == level)?
+            .1,
+    )
+    .ok()?;
+    let mut smaller = texture_read_buffer(len)?;
     if crate::host::read_there(r.data().cast_const(), &mut smaller) != len {
         return None;
     }
-    crate::texstore::find(r.desc.shape(), level, &smaller).map(|bytes| (level, bytes))
+
+    // The store contains the host-layout prefix before the requested mip.
+    // Derive its exact size from D3D12 rather than trusting the cache file's
+    // length; this lets the reader reject corrupt/oversized files before
+    // allocating their contents.
+    let host = crate::host::host()?;
+    let subresources = level.checked_add(1)?;
+    let count = usize::try_from(subresources).ok()?;
+    let index = usize::try_from(level).ok()?;
+    let mut desc = r.desc.host_desc();
+    desc.MipLevels = u16::try_from(mip_count(&r.desc)).ok()?;
+    let mut footprints = Vec::new();
+    footprints.try_reserve_exact(count).ok()?;
+    footprints.resize(
+        count,
+        windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+    );
+    let mut total = 0;
+    // SAFETY: outputs cover every subresource through the requested mip.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            &desc,
+            0,
+            subresources,
+            0,
+            Some(footprints.as_mut_ptr()),
+            None,
+            None,
+            Some(&mut total),
+        );
+    }
+    let expected_bytes = footprints.get(index)?.Offset;
+    if expected_bytes == 0 || expected_bytes > total {
+        return None;
+    }
+    crate::texstore::find(r.desc.shape(), level, &smaller, expected_bytes)
+        .map(|bytes| (level, bytes))
 }
 
 /// Since the start: host copies made with a first level other than the
@@ -3548,12 +3620,92 @@ pub(crate) extern "system" fn create_committed3(
 }
 
 /// Registered page pools (64 KiB pages the title maps into tiled
-/// resources by page index): first address and page count; a handle is an
-/// index plus one, a removed pool leaves `None`.
-static PAGE_POOLS: std::sync::Mutex<Vec<Option<(u64, u32)>>> = std::sync::Mutex::new(Vec::new());
+/// resources by page index). Handles are opaque, monotonically increasing
+/// IDs so a stale handle can never name a later registration.
+#[derive(Default)]
+struct PagePools {
+    next_handle: usize,
+    entries: std::collections::HashMap<usize, (u64, u32)>,
+}
 
-fn page_pools() -> std::sync::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
+impl PagePools {
+    fn register(&mut self, address: u64, pages: u32) -> Result<usize, HRESULT> {
+        let handle = self.next_handle.checked_add(1).ok_or(E_OUTOFMEMORY)?;
+        // This table tracks live registrations only. Repeated register /
+        // unregister cycles do not leave permanent tombstones behind.
+        self.entries.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        self.entries.insert(handle, (address, pages));
+        self.next_handle = handle;
+        Ok(handle)
+    }
+
+    fn unregister(&mut self, handle: usize) -> bool {
+        self.entries.remove(&handle).is_some()
+    }
+}
+
+static PAGE_POOLS: std::sync::LazyLock<std::sync::Mutex<PagePools>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PagePools::default()));
+
+fn page_pools() -> std::sync::MutexGuard<'static, PagePools> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The byte range described by a registered 64 KiB page pool.
+fn page_pool_bytes(address: u64, pages: u32) -> Option<u64> {
+    if pages == 0 || !address.is_multiple_of(KIB_64) {
+        return None;
+    }
+    let bytes = u64::from(pages).checked_mul(KIB_64)?;
+    address.checked_add(bytes)?;
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod page_pool_registration_tests {
+    use super::{PagePools, page_pool_bytes, E_OUTOFMEMORY};
+
+    #[test]
+    fn page_pool_ranges_must_be_aligned_nonempty_and_representable() {
+        assert_eq!(page_pool_bytes(0x1_0000, 1), Some(0x1_0000));
+        assert_eq!(page_pool_bytes(0x1_0000, 0), None);
+        assert_eq!(page_pool_bytes(0x1_0001, 1), None);
+        assert_eq!(page_pool_bytes(u64::MAX - 0xffff, 1), None);
+        assert_eq!(page_pool_bytes(0x1_0000, u32::MAX), Some(u64::from(u32::MAX) * 0x1_0000));
+    }
+
+    #[test]
+    fn unregister_removes_entries_without_growing_tombstones() {
+        let mut pools = PagePools::default();
+        for _ in 0..10_000 {
+            let handle = pools.register(0x1_0000, 1).unwrap();
+            assert!(pools.unregister(handle));
+            assert!(!pools.unregister(handle));
+        }
+        assert!(pools.entries.is_empty());
+        assert!(pools.entries.capacity() <= 8);
+    }
+
+    #[test]
+    fn stale_page_pool_handles_never_alias_new_registrations() {
+        let mut pools = PagePools::default();
+        let first = pools.register(0x1_0000, 1).unwrap();
+        assert!(pools.unregister(first));
+        let second = pools.register(0x2_0000, 2).unwrap();
+        assert_ne!(first, second);
+        assert!(!pools.unregister(first));
+        assert!(pools.unregister(second));
+    }
+
+    #[test]
+    fn exhausted_handle_space_returns_out_of_memory_without_mutating_table() {
+        let mut pools = PagePools {
+            next_handle: usize::MAX,
+            ..Default::default()
+        };
+        assert_eq!(pools.register(0x1_0000, 1), Err(E_OUTOFMEMORY));
+        assert!(pools.entries.is_empty());
+    }
 }
 
 /// Device method 0x250: `(address, page count, handle out)`.
@@ -3563,25 +3715,28 @@ pub(crate) extern "system" fn register_page_pool(
     pages: u32,
     out: *mut usize,
 ) -> HRESULT {
-    if out.is_null() || pages == 0 || !address.is_multiple_of(KIB_64) {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if page_pool_bytes(address, pages).is_none() {
         return E_INVALIDARG;
     }
     tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
-    let mut pools = page_pools();
-    pools.push(Some((address, pages)));
+    let handle = match page_pools().register(address, pages) {
+        Ok(handle) => handle,
+        Err(error) => return error,
+    };
     // SAFETY: checked non-null; the title passes room for a handle.
-    unsafe { out.write(pools.len()) };
+    unsafe { out.write(handle) };
     S_OK
 }
 
 /// Device method 0x258.
 pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
-    match page_pools().get_mut(handle.wrapping_sub(1)) {
-        Some(pool @ Some(_)) => {
-            *pool = None;
-            S_OK
-        }
-        _ => E_INVALIDARG,
+    if page_pools().unregister(handle) {
+        S_OK
+    } else {
+        E_INVALIDARG
     }
 }
 
@@ -3606,6 +3761,27 @@ pub(crate) extern "system" fn create_at_address(
         return E_INVALIDARG;
     };
     if address == 0 {
+        return E_INVALIDARG;
+    }
+    // The address is title-controlled, unlike committed and placed
+    // resources whose backing ranges we allocate ourselves. Reject a range
+    // whose console footprint would wrap before it is registered in the
+    // buffer-shadow index or used by texture upload paths.
+    let Some(info) = footprint(&desc).filter(|info| info.size != 0) else {
+        return E_INVALIDARG;
+    };
+    if address.checked_add(info.size).is_none()
+        || usize::try_from(address)
+            .ok()
+            .zip(usize::try_from(info.size).ok())
+            .and_then(|(start, len)| start.checked_add(len))
+            .is_none()
+    {
+        tracing::warn!(
+            address = format_args!("{address:#x}"),
+            size = info.size,
+            "resource-at-address range overflows the host address space"
+        );
         return E_INVALIDARG;
     }
     tracing::debug!(
@@ -4263,10 +4439,28 @@ mod tests {
         assert_eq!(slot::<Release>(r, 0x10)(r), 0);
         // The title's memory is still there after the release.
         assert_eq!(memory[0xffff], 0);
-        assert_ne!(
+        r = std::ptr::null();
+        assert_eq!(
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
-            0
+            E_INVALIDARG
         );
+        assert!(r.is_null());
+        // The console footprint of this buffer is 64 KiB. It must fit in
+        // the title address range before the host registers its shadow.
+        r = std::ptr::null();
+        assert_eq!(
+            create(
+                device,
+                u64::MAX - 0x7fff,
+                &buffer(1),
+                u32::MAX,
+                null,
+                &RESOURCE_IIDS[0],
+                &mut r,
+            ),
+            E_INVALIDARG
+        );
+        assert!(r.is_null());
     }
 
     #[test]
@@ -4283,6 +4477,23 @@ mod tests {
         assert_eq!(rgba.shape().mips, 9);
         let smaller = rgba.from_level(3);
         assert_eq!((smaller.width, smaller.height, smaller.mip_levels), (32, 32, 6));
+
+        let volume = ResourceDesc {
+            dimension: TEXTURE_3D,
+            depth_or_array_size: 64,
+            ..texture(128, 64, 28, 0)
+        };
+        let smaller_volume = volume.from_level(3);
+        assert_eq!(
+            (
+                smaller_volume.width,
+                smaller_volume.height,
+                smaller_volume.depth_or_array_size,
+                smaller_volume.mip_levels,
+            ),
+            (16, 8, 8, 5),
+            "3D mip dimensions must shrink on all three axes",
+        );
         assert_eq!(size(&rgba), Some(layout(&rgba).next_multiple_of(4096)));
         let bc7 = footprint(&texture(512, 512, 98, 10));
         let console = AllocationInfo {
@@ -4560,6 +4771,52 @@ mod tests {
             );
             assert_eq!(rows, [8, 4, 8, 4, 8, 4, 8, 4], "format {format}");
             assert_eq!(sizes, [64, 32, 64, 32, 16, 8, 16, 8], "format {format}");
+            assert_eq!(total, 24_072, "format {format}");
+            assert!(subresource(&desc, 8).is_none(), "format {format}");
+        }
+    }
+
+    #[test]
+    fn xbox_depth_stencil_footprints_use_16_bit_depth_and_8_bit_stencil_planes() {
+        for format in 118..=120 {
+            let desc = ResourceDesc {
+                depth_or_array_size: 2,
+                ..texture(16, 8, format, 2)
+            };
+            let mut layouts = [NO_FOOTPRINT; 8];
+            let (mut rows, mut sizes, mut total) = ([0; 8], [0; 8], 0);
+            copyable_footprints(
+                std::ptr::null(),
+                &desc,
+                0,
+                8,
+                512,
+                layouts.as_mut_ptr(),
+                rows.as_mut_ptr(),
+                sizes.as_mut_ptr(),
+                &mut total,
+            );
+
+            assert_eq!(
+                layouts.map(|layout| (layout.offset, layout.format, layout.width, layout.height)),
+                [
+                    (512, 53, 16, 8),
+                    (4_608, 53, 8, 4),
+                    (6_656, 53, 16, 8),
+                    (10_752, 53, 8, 4),
+                    (12_800, 60, 16, 8),
+                    (16_896, 60, 8, 4),
+                    (18_944, 60, 16, 8),
+                    (23_040, 60, 8, 4),
+                ],
+                "format {format}"
+            );
+            assert!(
+                layouts.iter().all(|layout| layout.depth == 1 && layout.row_pitch == 512),
+                "format {format}"
+            );
+            assert_eq!(rows, [8, 4, 8, 4, 8, 4, 8, 4], "format {format}");
+            assert_eq!(sizes, [32, 16, 32, 16, 16, 8, 16, 8], "format {format}");
             assert_eq!(total, 24_072, "format {format}");
             assert!(subresource(&desc, 8).is_none(), "format {format}");
         }

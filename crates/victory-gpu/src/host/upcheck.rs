@@ -499,7 +499,11 @@ fn look_for_stale() {
 }
 
 /// Sends `list` (recorded by `f`) and waits for it.
-fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
+fn run<K>(
+    host: &Host,
+    f: impl FnOnce(&ID3D12GraphicsCommandList),
+    keep: &mut Option<K>,
+) -> Option<()> {
     let (allocator, list) = host.make_prelude()?;
     // SAFETY: objects of our own, waited for before they go.
     unsafe {
@@ -508,14 +512,44 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
         f(&list);
         list.Close().ok()?;
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let command_list = list.cast().ok()?;
         let event = CreateEventW(None, false, false, None).ok()?;
-        host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
-        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
-        if done.is_ok() {
-            WaitForSingleObject(event, INFINITE);
+        let queue = host.queue.clone();
+        queue.ExecuteCommandLists(&[Some(command_list)]);
+        let done = queue.Signal(&fence, 1).and_then(|()| {
+            crate::host::wait_d3d12_fence(
+                &host.device,
+                &fence,
+                1,
+                event,
+                std::time::Duration::from_secs(30),
+            )
+        });
+        if let Err(error) = done {
+            let completed = fence.GetCompletedValue();
+            if completed == u64::MAX || completed < 1 {
+                tracing::error!(
+                    %error,
+                    completed,
+                    "up-copy diagnostic work may still be in flight; retaining its D3D12 objects until process exit"
+                );
+                std::mem::forget((
+                    host.device.clone(),
+                    queue,
+                    allocator,
+                    list,
+                    fence,
+                    keep.take(),
+                    event,
+                ));
+            } else {
+                let _ = CloseHandle(event);
+                tracing::warn!(%error, "up-copy diagnostic work could not be confirmed");
+            }
+            return None;
         }
         let _ = CloseHandle(event);
-        done.ok()
+        Some(())
     }
 }
 
@@ -568,6 +602,13 @@ fn look(host: &Host) -> Option<u64> {
             );
         }
     }
+    let mut keep_first = Some((
+        reference.clone(),
+        found.clone(),
+        _reference_local_reservation,
+        _found_local_reservation,
+        pieces.iter().map(|(shadow, _, _, _)| shadow.clone()).collect::<Vec<_>>(),
+    ));
     run(host, |list| {
         // SAFETY: an open list; live buffers (held by pieces) and mapped
         // local GPU_UPLOAD resources retained until this synchronous run ends.
@@ -589,7 +630,7 @@ fn look(host: &Host) -> Option<u64> {
                 list.Dispatch((*n / 4).div_ceil(64) as u32, 1, 1);
             }
         }
-    })?;
+    }, &mut keep_first)?;
     // SAFETY: the mapping holds an answer for each; the card has run.
     let answers = unsafe { std::slice::from_raw_parts(answers as *const [u32; 4], pieces.len()) };
     let differs: Vec<Differs> = pieces
@@ -603,6 +644,11 @@ fn look(host: &Host) -> Option<u64> {
             words: a[0],
         })
         .collect();
+    // The answer buffer has been read; release its reservation before making
+    // the second diagnostic copy below.
+    drop(reference);
+    drop(found);
+    drop(keep_first);
     let bytes: u64 = reference_bytes as u64;
     let words: u64 = differs.iter().map(|d| u64::from(d.words)).sum();
     tracing::info!(
@@ -619,12 +665,16 @@ fn look(host: &Host) -> Option<u64> {
     const SHOWN: usize = 64;
     let shown = &differs[..differs.len().min(SHOWN)];
     let (held, data) = host.shared_buffer((SHOWN * PIECE) as u64)?;
+    let mut keep_second = Some((
+        held.clone(),
+        shown.iter().map(|d| d.shadow.clone()).collect::<Vec<_>>(),
+    ));
     run(host, |list| {
         for (i, d) in shown.iter().enumerate() {
             // SAFETY: an open list; live buffers, the ranges in them.
             unsafe { list.CopyBufferRegion(&held, (i * PIECE) as u64, &d.shadow.buffer, d.at as u64, d.len as u64) };
         }
-    })?;
+    }, &mut keep_second)?;
     let mut by: BTreeMap<(u64, u64), (u64, usize, Vec<String>)> = BTreeMap::new();
     for d in &differs {
         let e = by.entry(d.shadow.span()).or_default();
@@ -775,8 +825,9 @@ mod tests {
     /// What the card's side holds, nothing being in the air.
     fn card(host: &Host, shadow: &Shadow) -> Vec<u8> {
         let (held, data) = host.shared_buffer(LEN as u64).unwrap();
+        let mut keep = Some((held.clone(), shadow.buffer.clone()));
         // SAFETY: an open list; live buffers.
-        run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }).unwrap();
+        run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }, &mut keep).unwrap();
         // SAFETY: the mapping; the copy has run.
         unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
     }
