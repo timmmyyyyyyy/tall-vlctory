@@ -238,8 +238,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if parts > ALIAS_PARTS || Some(parts) != subresource_count(&of_to) {
                     return false;
                 }
-                let mut rows = [(); 2]
-                    .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+                let (Some(mut from_rows), Some(mut to_rows)) =
+                    (footprint_array(parts), footprint_array(parts))
+                else {
+                    return false;
+                };
                 let mut bytes = [0u64; 2];
                 // SAFETY: plain queries; the out pointers are ours and
                 // hold `parts` layouts each.
@@ -249,7 +252,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         0,
                         parts,
                         0,
-                        Some(rows[0].as_mut_ptr()),
+                        Some(from_rows.as_mut_ptr()),
                         None,
                         None,
                         Some(&mut bytes[0]),
@@ -259,13 +262,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         0,
                         parts,
                         0,
-                        Some(rows[1].as_mut_ptr()),
+                        Some(to_rows.as_mut_ptr()),
                         None,
                         None,
                         Some(&mut bytes[1]),
                     );
                 }
-                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                let alike = from_rows.iter().zip(&to_rows).all(|(a, b)| {
                     let (fa, fb) = (a.Footprint, b.Footprint);
                     a.Offset == b.Offset
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
@@ -325,11 +328,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     read_as = of_to.Format.0,
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
-                let [of_written, of_read] = rows;
+                let mut paired = Vec::new();
+                if paired.try_reserve_exact(parts as usize).is_err()
+                    || map.try_reserve(1).is_err()
+                {
+                    return false;
+                }
+                paired.extend(from_rows.into_iter().zip(to_rows));
                 let through = Arc::new(Through {
                     buffer,
                     _reservation: reservation,
-                    parts: of_written.into_iter().zip(of_read).collect(),
+                    parts: paired,
                 });
                 map.insert(placed as usize, through.clone());
                 through
@@ -397,7 +406,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    // The COM reference keeps the D3D12 allocation alive, but the
+    // admission reservation is Rust-side state owned by Through. Keep that
+    // owner with the recording too: Resource::drop can evict the global cache
+    // before this list is submitted or reset.
     list.keep(&through.buffer);
+    list.keep_owner(through.clone());
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -539,6 +553,9 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
     })
 }
 
+/// Whether title-memory reads use the kernel copy instead of a direct
+/// mapped slice (`VICTORY_TEXTURE_COPY=1`). This remains an opt-in diagnostic
+/// path because prior device-loss runs made it slower and unstable.
 fn through_copy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COPY").is_some_and(|v| v == "1"))
@@ -1548,8 +1565,6 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let Some(changed) = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
@@ -1563,9 +1578,14 @@ impl Staging {
                 self.detile(read);
                 true
             }) else {
+                // Allocation failure is temporary; do not apply the normal
+                // 30-frame partial-texture retry delay to a read never made.
                 last.asked = 0;
+                last.partial = None;
                 return 0;
             };
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             #[cfg(feature = "diagnostics")]
             if changed {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1976,10 +1996,16 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+fn checked_range_end(start: usize, len: usize) -> Option<usize> {
+    start.checked_add(len)
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
-    let end = p + len;
+    let Some(end) = checked_range_end(p, len) else {
+        return false;
+    };
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1988,7 +2014,13 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
         if n == 0 || info.State != MEM_COMMIT {
             return false;
         }
-        p = info.BaseAddress as usize + info.RegionSize;
+        let Some(region_end) = checked_range_end(info.BaseAddress as usize, info.RegionSize) else {
+            return false;
+        };
+        if region_end <= p {
+            return false;
+        }
+        p = region_end.min(end);
     }
     true
 }
@@ -2228,28 +2260,6 @@ mod texture_footprint_allocation_tests {
         let (footprints, rows) = footprint_buffers(2).unwrap();
         assert_eq!(footprints.len(), 2);
         assert_eq!(rows, [0, 0]);
-    }
-}
-
-#[cfg(test)]
-mod read_buffer_tests {
-    use super::with_read_buffer;
-
-    #[test]
-    fn oversized_read_buffer_returns_none_when_reservation_fails() {
-        let mut cache = Vec::new();
-        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
-    }
-
-    #[test]
-    fn ordinary_read_buffer_is_reused_and_zero_initialized() {
-        let mut cache = Vec::new();
-        let first = with_read_buffer(&mut cache, 32, |bytes| bytes.iter().all(|&byte| byte == 0));
-        assert_eq!(first, Some(true));
-        let capacity = cache.capacity();
-        let second = with_read_buffer(&mut cache, 16, |bytes| bytes.len());
-        assert_eq!(second, Some(16));
-        assert_eq!(cache.capacity(), capacity);
     }
 }
 
@@ -2739,9 +2749,9 @@ mod read_buffer_retention_tests {
     #[test]
     fn small_reads_reuse_a_bounded_per_thread_buffer() {
         let mut cache = Vec::new();
-        let first = with_read_buffer(&mut cache, 4096, |bytes| bytes.as_mut_ptr());
+        let first = with_read_buffer(&mut cache, 4096, |bytes| bytes.as_mut_ptr()).unwrap();
         let capacity = cache.capacity();
-        let second = with_read_buffer(&mut cache, 2048, |bytes| bytes.as_mut_ptr());
+        let second = with_read_buffer(&mut cache, 2048, |bytes| bytes.as_mut_ptr()).unwrap();
         assert_eq!(first, second);
         assert_eq!(cache.capacity(), capacity);
         assert!(cache.capacity() <= READ_CACHE_MAX);
@@ -2756,7 +2766,7 @@ mod read_buffer_retention_tests {
             assert_eq!(bytes.len(), len);
             bytes[0] = 0x5a;
             bytes[len - 1] = 0xa5;
-        });
+        }).unwrap();
         assert_eq!(cache.capacity(), before);
         assert_eq!(cache.len(), 0);
     }
@@ -2766,12 +2776,32 @@ mod read_buffer_retention_tests {
         let mut cache = Vec::with_capacity(READ_CACHE_MAX * 2);
         with_read_buffer(&mut cache, READ_CACHE_MAX + 1, |bytes| {
             assert_eq!(bytes.len(), READ_CACHE_MAX + 1);
-        });
+        }).unwrap();
         assert!(cache.capacity() <= READ_CACHE_MAX);
         assert_eq!(cache.len(), 0);
     }
+
+    #[test]
+    fn impossible_read_scratch_size_is_rejected_without_panicking() {
+        let mut cache = Vec::new();
+        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
+    }
 }
 
+
+
+#[cfg(test)]
+mod committed_range_tests {
+    use super::checked_range_end;
+
+    #[test]
+    fn committed_query_range_end_rejects_wrapping_addresses() {
+        assert_eq!(checked_range_end(0x1000, 0), Some(0x1000));
+        assert_eq!(checked_range_end(0x1000, 0x2000), Some(0x3000));
+        assert_eq!(checked_range_end(usize::MAX - 4, 4), Some(usize::MAX));
+        assert_eq!(checked_range_end(usize::MAX - 4, 5), None);
+    }
+}
 
 #[cfg(test)]
 mod prefill_retry_backoff_tests {

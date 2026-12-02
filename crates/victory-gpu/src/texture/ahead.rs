@@ -87,6 +87,26 @@ static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()
 static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Reserve the aggregate in-flight upload working set atomically. Different
+/// texture slots can be picked concurrently, so a load/check followed by
+/// fetch_add can let several callers all pass the same remaining headroom.
+fn reserve_bytes(bytes: &AtomicU64, requested: u64, limit: u64) -> bool {
+    let mut current = bytes.load(Relaxed);
+    loop {
+        let Some(next) = current.checked_add(requested) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match bytes.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -139,6 +159,11 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
+    let bytes = staging.read as u64;
+    if !reserve_bytes(&BYTES, bytes, most) {
+        copy.ahead.store(LISTED, Relaxed);
+        return turned_down();
+    }
     let job = Arc::new(Job {
         staging,
         copy,
@@ -146,14 +171,46 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         then: Mutex::new(Some(Vec::new())),
         failed: std::sync::atomic::AtomicBool::new(false),
     });
-    BYTES.fetch_add(job.staging.read as u64, Relaxed);
-    ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    if way.try_reserve(1).is_err() {
+        drop(way);
+        BYTES.fetch_sub(bytes, Relaxed);
+        job.copy.ahead.store(LISTED, Relaxed);
+        return turned_down();
+    }
+    way.push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
 }
 
-/// Sends a job of [`take`] on its way.
+/// Push a job only after the queue has reserved its slot. This is split
+/// out so admission failure can be tested without forcing allocator failure.
+fn enqueue_with<T>(
+    queue: &mut VecDeque<T>,
+    value: T,
+    reserve: impl FnOnce(&mut VecDeque<T>) -> bool,
+) -> bool {
+    if !reserve(queue) {
+        return false;
+    }
+    queue.push_back(value);
+    true
+}
+
+/// Sends a job of [`take`] on its way. If the queue cannot grow, return the
+/// texture to the ordinary list-upload path instead of aborting on allocation
+/// failure after its descriptor has already been marked as waiting.
 pub(crate) fn send(job: &Arc<Job>) {
-    QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !enqueue_with(&mut queue, job.clone(), |queue| queue.try_reserve(1).is_ok()) {
+        drop(queue);
+        tracing::warn!(
+            bytes = job.staging.read,
+            "uploads ahead: could not allocate queue entry; falling back to list upload"
+        );
+        fail(std::slice::from_ref(job));
+        return;
+    }
+    drop(queue);
     QUEUE.1.notify_one();
 }
 
@@ -238,6 +295,60 @@ struct Worker {
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
 unsafe impl Send for Worker {}
+
+#[cfg(test)]
+mod byte_admission_tests {
+    use super::reserve_bytes;
+    use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn concurrent_texture_claims_cannot_exceed_the_in_flight_budget() {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(Barrier::new(9));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let bytes = bytes.clone();
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    reserve_bytes(&bytes, 16, 64)
+                })
+            })
+            .collect();
+        gate.wait();
+        let admitted = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|admitted| *admitted)
+            .count();
+        assert_eq!(admitted, 4);
+        assert_eq!(bytes.load(Relaxed), 64);
+    }
+
+    #[test]
+    fn queued_upload_admission_is_fallible_and_does_not_publish_on_failure() {
+        let mut queue = VecDeque::new();
+        assert!(!enqueue_with(&mut queue, 1, |_| false));
+        assert!(queue.is_empty());
+
+        assert!(enqueue_with(&mut queue, 2, |queue| queue.try_reserve(1).is_ok()));
+        assert_eq!(queue.pop_front(), Some(2));
+    }
+
+    #[test]
+    fn byte_admission_rejects_overflow_and_limit_crossing() {
+        let bytes = AtomicU64::new(u64::MAX - 4);
+        assert!(!reserve_bytes(&bytes, 8, u64::MAX));
+        assert_eq!(bytes.load(Relaxed), u64::MAX - 4);
+
+        let bytes = AtomicU64::new(48);
+        assert!(!reserve_bytes(&bytes, 17, 64));
+        assert!(reserve_bytes(&bytes, 16, 64));
+        assert_eq!(bytes.load(Relaxed), 64);
+    }
+}
 
 #[cfg(test)]
 mod worker_start_tests {

@@ -307,6 +307,22 @@ fn is_fsr_4_1_2(name: &str) -> bool {
         .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Allocate the output arrays requested by the external SDK without aborting
+/// the process if its version count is corrupt or too large.
+fn version_query_buffers(count: u64) -> Result<(Vec<*const c_char>, Vec<u64>), String> {
+    let count = usize::try_from(count)
+        .map_err(|_| format!("the SDK's version count does not fit this process: {count}"))?;
+    let mut names = Vec::new();
+    names.try_reserve_exact(count)
+        .map_err(|error| format!("allocating {count} FidelityFX version names: {error}"))?;
+    names.resize(count, null());
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(count)
+        .map_err(|error| format!("allocating {count} FidelityFX version ids: {error}"))?;
+    ids.resize(count, 0);
+    Ok((names, ids))
+}
+
 /// The SDK supplies the version id to put in the context creation chain.
 fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
     let mut count = 0u64;
@@ -328,19 +344,31 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             "it offers no upscaler for the host GPU (code {code})"
         ));
     }
-    let mut names = vec![null::<c_char>(); count as usize];
-    let mut ids = vec![0u64; names.len()];
+    let capacity = count;
+    let (mut names, mut ids) = version_query_buffers(capacity)?;
     query.names = names.as_mut_ptr();
     query.ids = ids.as_mut_ptr();
-    // SAFETY: as above, with room for `count` names.
+    // The count is an in/out parameter; restore the allocated capacity before
+    // asking the SDK to fill the arrays.
+    count = capacity;
+    // SAFETY: as above, with room for the reported capacity of names and ids.
     let code = unsafe { query_fn(null_mut(), &mut query.header) };
     if code != OK {
         return Err(format!(
             "upscaler version names could not be queried (code {code})"
         ));
     }
+    if count > capacity {
+        return Err(format!(
+            "the SDK returned {count} upscaler versions for a buffer of {capacity}"
+        ));
+    }
+    let reported = usize::try_from(count)
+        .map_err(|_| "the SDK's upscaler version count is too large".to_owned())?;
     let mut offered = Vec::new();
-    for (id, name) in ids.into_iter().zip(names).take(count as usize) {
+    offered.try_reserve_exact(reported)
+        .map_err(|error| format!("allocating {reported} FidelityFX version results: {error}"))?;
+    for (id, name) in ids.into_iter().zip(names).take(reported) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
             let name = unsafe { CStr::from_ptr(name) }
@@ -861,6 +889,19 @@ mod tests {
             resolver.classify("amd_fidelityfx_loader_xbox.dll", &symbol),
             None
         );
+    }
+
+    #[test]
+    fn version_query_buffers_have_the_requested_lengths() {
+        let (names, ids) = version_query_buffers(3).unwrap();
+        assert_eq!(names.len(), 3);
+        assert!(names.iter().all(|name| name.is_null()));
+        assert_eq!(ids, [0; 3]);
+    }
+
+    #[test]
+    fn impossible_version_count_returns_an_error_instead_of_aborting() {
+        assert!(version_query_buffers(u64::MAX).is_err());
     }
 
     fn offered(names: &[&str]) -> Vec<(u64, String)> {

@@ -154,6 +154,31 @@ struct Checks {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// Every game-derived output must stay outside every VIctory source tree.
+fn check_output_path(path: &Path) -> Result<()> {
+    victory_core::ensure_outside_repo(path)?;
+    Ok(())
+}
+
+/// Checks every optional translator dump before worker threads start writing.
+fn check_translation_output_paths() -> Result<()> {
+    if let Some(path) = std::env::var_os("VICTORY_EMIT_DUMP") {
+        check_output_path(Path::new(&path))?;
+    }
+    if let Some(path) = std::env::var_os("VICTORY_FAIL_DUMP") {
+        check_output_path(Path::new(&path))?;
+    }
+    if let Some(path) = std::env::var_os("VICTORY_SHADER_CENSUS") {
+        check_output_path(Path::new(&path))?;
+    }
+    if let Ok(spec) = std::env::var("VICTORY_DUMP_MATCH")
+        && let Some((directory, _)) = spec.split_once(';')
+    {
+        check_output_path(Path::new(directory))?;
+    }
+    Ok(())
+}
+
 /// Worker threads for `--jobs`: every logical core when it is not given, as
 /// its help says, `--warm` included, and never fewer than one.
 fn worker_threads(jobs: Option<usize>) -> usize {
@@ -193,7 +218,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>, wave: Option<
     for root in &paths {
         let mut scan = FileScan::new(MAX_FILE, false);
         for (_, data) in scan.files(root) {
-            let jobs = sources(&data);
+            let jobs = sources(&data)?;
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -246,10 +271,9 @@ pub fn run(
     jobs: Option<usize>,
     wave: Option<u32>,
 ) -> Result<()> {
-    // Dumped shaders and validator reports are game-derived (rule #1).
-    if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
-        victory_core::ensure_outside_repo(Path::new(&dir))?;
-    }
+    // All optional shader dumps are game-derived (rule #1). Check every
+    // destination before any worker thread can create or append to a file.
+    check_translation_output_paths()?;
     let paths = crate::default_paths(paths)?;
     let host_caps = if pipelines {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
@@ -294,7 +318,7 @@ pub fn run(
     for root in &paths {
         let mut scan = FileScan::new(MAX_FILE, false);
         for (path, data) in scan.files(root) {
-            let jobs = sources(&data);
+            let jobs = sources(&data)?;
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -404,6 +428,9 @@ pub fn run(
 
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
+    if let Some(path) = &list {
+        check_output_path(path)?;
+    }
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
@@ -416,7 +443,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
     let mut scan = FileScan::new(MAX_FILE, false);
     for root in &paths {
         for (path, data) in scan.files(root) {
-            let jobs = sources(&data);
+            let jobs = sources(&data)?;
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -979,6 +1006,18 @@ mod tests {
         assert_eq!(super::worker_threads(None), cores);
         assert_eq!(super::worker_threads(Some(0)), 1);
         assert_eq!(super::worker_threads(Some(3)), 3);
+    }
+
+    #[test]
+    fn every_game_derived_output_path_rejects_the_repository() {
+        let inside = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(super::check_output_path(&inside).is_err());
+
+        let outside = std::env::temp_dir().join(format!(
+            "victory-translate-output-test-{}.cdxil",
+            std::process::id()
+        ));
+        assert!(super::check_output_path(&outside).is_ok());
     }
 
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.

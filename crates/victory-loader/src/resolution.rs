@@ -252,8 +252,15 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
     if site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
         return Patched::Failed("outside the image");
     }
-    // SAFETY: inside the mapped image (checked above).
-    let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
+    let Some(at) = base.checked_add(site.at) else {
+        return Patched::Failed("image address overflows");
+    };
+    if at == 0 || at.checked_add(site.bytes.len()).is_none() {
+        return Patched::Failed("image address overflows");
+    }
+    // SAFETY: the caller promises the image is mapped; both its relative
+    // range and the resulting process address were checked above.
+    let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.bytes.len()) };
     if there == site.bytes { Patched::Done } else { Patched::Differs }
 }
 
@@ -346,6 +353,17 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[test]
+    fn matches_rejects_process_address_overflow_without_dereferencing() {
+        let base = usize::MAX - OUTPUT.at + 1;
+        // SAFETY: the address check fails before any memory is read.
+        assert_eq!(
+            unsafe { matches(base, usize::MAX, &OUTPUT) },
+            Patched::Failed("image address overflows")
+        );
+    }
 
     #[test]
     fn switches_parse() {
