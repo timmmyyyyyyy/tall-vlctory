@@ -292,17 +292,8 @@ pub fn run(
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
+        let mut scan = FileScan::new(MAX_FILE, false);
+        for (path, data) in scan.files(root) {
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -321,13 +312,14 @@ pub fn run(
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            translate(job, &path, &seen, &mut t, &mut checks);
                         }
                         lock(&total).merge(t);
                     });
                 }
             });
         }
+        tracing::debug!("{scan}");
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
