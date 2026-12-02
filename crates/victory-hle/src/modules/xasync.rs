@@ -579,17 +579,25 @@ pub fn XTaskQueueTerminate(
 
     // Re-submit canceled work through its own port. Manual callbacks remain
     // manually dispatchable, while thread-pool/serialized/immediate modes
-    // retain their normal execution semantics.
-    for (port, tasks) in queue.ports.iter().zip(pending) {
+    // retain their normal execution semantics. Notify monitors for each port
+    // that gained dispatchable cancellation callbacks; manual message-loop
+    // integrations rely on these notifications to wake their dispatchers.
+    let mut notified = [false; 2];
+    for (index, (port, tasks)) in queue.ports.iter().zip(pending).enumerate() {
+        notified[index] |= !tasks.is_empty();
         for task in tasks {
             port.submit(task.cancel());
         }
     }
     for (port, task) in delayed.into_values() {
+        notified[port as usize] = true;
         queue.ports[port as usize].submit(task.cancel());
     }
-    for port in &queue.ports {
-        port.ready.notify_all();
+    for (index, was_notified) in notified.into_iter().enumerate() {
+        queue.ports[index].ready.notify_all();
+        if was_notified {
+            queue.notify_monitors(index as u32);
+        }
     }
 
     let Some(callback) = callback else {
@@ -614,12 +622,13 @@ pub fn XTaskQueueTerminate(
             context,
             done,
         });
-        queue.ports[COMPLETION].submit(OwnedTask {
+        let immediate = queue.ports[COMPLETION].enqueue(OwnedTask {
             owner: queue.id,
             task: Task::new(Box::into_raw(termination).cast(), terminated),
             canceled: false,
             activity: None,
         });
+        queue.finish_delivery(COMPLETION as u32, immediate);
     };
 
     if wait {
