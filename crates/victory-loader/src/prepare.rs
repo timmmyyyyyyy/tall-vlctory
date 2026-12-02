@@ -195,8 +195,9 @@ fn file_backed_range(
 }
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
-/// RVA it patches). The complete table must be file-backed, and malformed
-/// blocks fail preparation rather than being partially interpreted.
+/// RVA it patches). Kept for relocation-parser regression tests; production
+/// TLS preparation uses the allocation-free in-place validator below.
+#[cfg(test)]
 fn parse_dir64_relocations(
     bytes: &[u8],
     range: std::ops::Range<usize>,
@@ -317,6 +318,7 @@ fn clear_dir64_relocations(
     Ok(())
 }
 
+#[cfg(test)]
 fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Result<Vec<(usize, u32)>, PrepareError> {
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
         return Ok(Vec::new());
