@@ -397,7 +397,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    // The COM reference keeps the D3D12 allocation alive, but the
+    // admission reservation is Rust-side state owned by Through. Keep that
+    // owner with the recording too: Resource::drop can evict the global cache
+    // before this list is submitted or reset.
     list.keep(&through.buffer);
+    list.keep_owner(through.clone());
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
