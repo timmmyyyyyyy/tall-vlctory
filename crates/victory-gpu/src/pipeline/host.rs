@@ -48,9 +48,9 @@ pub(crate) struct GraphicsState {
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
     pub(super) depth_bounds: bool,
-    /// Whether the base stream actually supplied each state subobject.
-    /// Derived-pipeline records must not silently patch a default that was
-    /// never present in the base pipeline description.
+    /// Whether each state subobject was supplied by the base stream or by
+    /// a complete derived-state replacement. Partial derived records (such as
+    /// stencil-mask-only updates) require the corresponding state to exist.
     pub(super) has_blend: bool,
     pub(super) has_sample_mask: bool,
     pub(super) has_rasterizer: bool,
