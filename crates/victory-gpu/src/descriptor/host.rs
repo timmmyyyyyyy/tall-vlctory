@@ -4262,6 +4262,7 @@ fn checked_buffer_range(base: u64, first: u64, count: u32, element: u64) -> Opti
     let offset = first.checked_mul(element)?;
     let address = base.checked_add(offset)?;
     let bytes = u64::from(count).checked_mul(element)?;
+    address.checked_add(bytes)?;
     Some((address, bytes))
 }
 
@@ -6918,6 +6919,7 @@ mod checked_buffer_range_tests {
     #[test]
     fn buffer_view_ranges_use_checked_offset_address_and_length() {
         assert_eq!(checked_buffer_range(0x1000, 3, 4, 16), Some((0x1030, 64)));
+        assert_eq!(checked_buffer_range(u64::MAX - 3, 0, 2, 4), None);
         assert_eq!(checked_buffer_range(u64::MAX - 4, 1, 1, 8), None);
         assert_eq!(checked_buffer_range(0x1000, u64::MAX, 1, 4), None);
         assert_eq!(checked_buffer_range(0x1000, 0, u32::MAX, u64::MAX), None);
