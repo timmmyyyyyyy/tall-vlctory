@@ -260,6 +260,54 @@ fn xmem_flags_at(address: usize) -> Option<u64> {
     (address - base < size).then_some(flags)
 }
 
+/// Remove allocation metadata for a released reservation, including any
+/// placeholder subranges that were separately recorded after it was split.
+fn forget_xmem_allocations_in(
+    known: &mut BTreeMap<usize, (usize, u64)>,
+    base: usize,
+    len: usize,
+) {
+    if len == 0 {
+        known.remove(&base);
+        return;
+    }
+    let Some(end) = base.checked_add(len) else {
+        known.remove(&base);
+        return;
+    };
+    known.retain(|&at, &(size, _)| {
+        at.checked_add(size).is_none_or(|allocation_end| allocation_end <= base || at >= end)
+    });
+}
+
+#[cfg(test)]
+mod xmem_allocation_registry_tests {
+    use super::forget_xmem_allocations_in;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn releasing_a_parent_reservation_removes_nested_split_allocations() {
+        let mut known = BTreeMap::from([
+            (0x1000, (0x8000, 0x11)),
+            (0x3000, (0x1000, 0x22)),
+            (0x5000, (0x1000, 0x33)),
+            (0xb000, (0x1000, 0x44)),
+        ]);
+        forget_xmem_allocations_in(&mut known, 0x1000, 0x8000);
+        assert_eq!(known, BTreeMap::from([(0xb000, (0x1000, 0x44))]));
+    }
+
+    #[test]
+    fn releasing_an_unknown_range_only_removes_the_exact_record() {
+        let mut known = BTreeMap::from([
+            (0x1000, (0x1000, 0x11)),
+            (0x3000, (0x1000, 0x22)),
+        ]);
+        forget_xmem_allocations_in(&mut known, 0x1000, 0);
+        assert_eq!(known, BTreeMap::from([(0x3000, (0x1000, 0x22))]));
+    }
+}
+
 pub extern "system" fn XMemVirtualQuery(
     process: HANDLE,
     address: *const c_void,
@@ -2676,10 +2724,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
             &mut LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()),
             base,
         );
-        XMEM_FLAGS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&base);
+        forget_xmem_allocations_in(
+            &mut XMEM_FLAGS.lock().unwrap_or_else(|e| e.into_inner()),
+            base,
+            released_size,
+        );
     }
     freed
 }
