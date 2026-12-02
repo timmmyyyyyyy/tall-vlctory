@@ -736,29 +736,50 @@ fn merge_flip(existing: &mut Flip, incoming: Flip) {
     existing.asked = existing.asked.min(incoming.asked);
 }
 
-fn queue_flip_in(flips: &mut Vec<Flip>, flip: Flip) -> bool {
+fn queue_flip_in(flips: &mut Vec<Flip>, flip: Flip) -> (bool, Option<u64>) {
+    // A later write to the same descriptor slot supersedes every pending
+    // transition for its old record key. Keep only the currently written key;
+    // otherwise a long interval without a texture pass retains one dead Flip
+    // for every streamed view the title has overwritten.
+    let mut superseded = None;
+    flips.retain(|existing| {
+        if existing.heap == flip.heap
+            && existing.index == flip.index
+            && existing.key != flip.key
+        {
+            superseded = Some(existing.key);
+            false
+        } else {
+            true
+        }
+    });
     if let Some(existing) = flips.iter_mut().find(|existing| {
         (existing.heap, existing.index, existing.key)
             == (flip.heap, flip.index, flip.key)
     }) {
         merge_flip(existing, flip);
-        return true;
+        return (true, superseded);
     }
     if flips.try_reserve(1).is_err() {
-        return false;
+        return (false, superseded);
     }
     flips.push(flip);
-    true
+    (true, superseded)
 }
 
 /// Several paths (draw lookup, texture pass, and ahead upload completion)
 /// can discover the same slot before its next flip pass. They represent one
-/// pending state transition, not independent work items.
+/// pending state transition, not independent work items. The companion
+/// NEW_PENDING key is retired when its descriptor record is superseded.
 fn queue_flip(flip: Flip) -> bool {
-    let result = queue_flip_in(
-        &mut FLIPS.lock().unwrap_or_else(|e| e.into_inner()),
-        flip,
-    );
+    let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let (result, superseded) = queue_flip_in(&mut flips, flip);
+    if let Some(key) = superseded {
+        NEW_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(flip.heap, flip.index, key));
+    }
     if !result {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
@@ -779,8 +800,14 @@ mod flip_queue_tests {
     #[test]
     fn repeated_slot_updates_coalesce_and_keep_the_latest_submission_barrier() {
         let mut queued = Vec::new();
-        assert!(queue_flip_in(&mut queued, flip(4, 1, 2, 30, 9, Some(12), 100)));
-        assert!(queue_flip_in(&mut queued, flip(7, 1, 2, 31, 9, Some(15), 110)));
+        assert_eq!(
+            queue_flip_in(&mut queued, flip(4, 1, 2, 30, 9, Some(12), 100)),
+            (true, None)
+        );
+        assert_eq!(
+            queue_flip_in(&mut queued, flip(7, 1, 2, 31, 9, Some(15), 110)),
+            (true, None)
+        );
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].after, 7);
         assert_eq!(queued[0].handle, 31);
@@ -797,9 +824,26 @@ mod flip_queue_tests {
             flip(4, 1, 2, 30, 10, None, 100),
             flip(4, 2, 2, 30, 9, None, 100),
         ] {
-            assert!(queue_flip_in(&mut queued, flip));
+            let (queued_ok, _) = queue_flip_in(&mut queued, flip);
+            assert!(queued_ok);
         }
-        assert_eq!(queued.len(), 4);
+        assert_eq!(queued.len(), 3);
+        assert!(queued.iter().any(|flip| flip.heap == 1 && flip.index == 2 && flip.key == 10));
+    }
+
+    #[test]
+    fn a_new_record_retires_an_older_pending_flip_for_the_same_slot() {
+        let mut queued = vec![
+            flip(4, 1, 2, 30, 9, Some(12), 100),
+            flip(4, 1, 3, 31, 10, None, 100),
+        ];
+        let (queued_ok, superseded) =
+            queue_flip_in(&mut queued, flip(8, 1, 2, 32, 11, Some(20), 130));
+        assert!(queued_ok);
+        assert_eq!(superseded, Some(9));
+        assert_eq!(queued.len(), 2);
+        assert!(queued.iter().any(|f| f.heap == 1 && f.index == 2 && f.key == 11));
+        assert!(!queued.iter().any(|f| f.heap == 1 && f.index == 2 && f.key == 9));
     }
 
     #[test]
