@@ -131,8 +131,7 @@ fn compute_fspx_container(desc: &DeserializeComputeHead) -> Result<Vec<u8>, HRES
     fspx[8..12].copy_from_slice(&(count as u32).to_le_bytes());
     fspx[12..16].copy_from_slice(&total_u32.to_le_bytes());
 
-    let mut index = 0usize;
-    for (kind, data) in sections.into_iter().flatten() {
+    for (index, (kind, data)) in sections.into_iter().flatten().enumerate() {
         let offset = align_fspx(fspx.len()).ok_or(E_INVALIDARG)?;
         fspx.resize(offset, 0);
         let entry = FSPX_HEADER + index * FSPX_ENTRY;
@@ -142,7 +141,6 @@ fn compute_fspx_container(desc: &DeserializeComputeHead) -> Result<Vec<u8>, HRES
         fspx[entry + 4..entry + 8].copy_from_slice(&offset_u32.to_le_bytes());
         fspx[entry + 8..entry + 12].copy_from_slice(&size_u32.to_le_bytes());
         fspx.extend_from_slice(data);
-        index += 1;
     }
     debug_assert_eq!(fspx.len(), total);
     let container = victory_shader::dxbc::build_checked(&[(victory_shader::FourCC::ACCC, &fspx)])
