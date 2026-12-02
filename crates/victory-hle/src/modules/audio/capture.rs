@@ -23,7 +23,9 @@ use windows::Win32::Media::Audio::{
     VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::Win32::Foundation::WAIT_OBJECT_0;
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, Sleep, WaitForSingleObject,
 };
@@ -53,6 +55,34 @@ fn write_silence(file: &mut impl Write, frames: u64) -> io::Result<()> {
         bytes -= chunk as u64;
     }
     Ok(())
+}
+
+/// Owns the process handle used to stop the recorder if its target exits.
+struct TargetProcess(HANDLE);
+
+impl TargetProcess {
+    fn has_exited(&self) -> io::Result<bool> {
+        process_wait_result(unsafe { WaitForSingleObject(self.0, 0) })
+    }
+}
+
+impl Drop for TargetProcess {
+    fn drop(&mut self) {
+        // SAFETY: this type owns the handle returned by OpenProcess.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Interpret a process-handle wait without treating API failure as "still running".
+fn process_wait_result(result: u32) -> io::Result<bool> {
+    match result {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        other => Err(io::Error::other(format!(
+            "waiting for audio capture target returned {other:#x}"
+        ))),
+    }
 }
 
 /// Activation completes asynchronously; the recording thread polls for it.
@@ -172,6 +202,13 @@ mod tests {
     }
 
     #[test]
+    fn process_wait_results_distinguish_exit_timeout_and_failure() {
+        assert!(super::process_wait_result(windows::Win32::Foundation::WAIT_OBJECT_0).unwrap());
+        assert!(!super::process_wait_result(windows::Win32::Foundation::WAIT_TIMEOUT).unwrap());
+        assert!(super::process_wait_result(0x80).is_err());
+    }
+
+    #[test]
     fn timestamp_conversion_handles_backward_and_large_qpc_values() {
         assert_eq!(frames_at(10_000_000, 0), 48_000);
         assert_eq!(frames_at(50, 100), 0);
@@ -187,7 +224,7 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // between `GetBuffer` and `ReleaseBuffer`.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let target = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?;
+        let target = TargetProcess(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
         let params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -219,6 +256,12 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             &handler,
         )?;
         let client = loop {
+            // Activation may remain pending while the audio service/device is
+            // unavailable. Do not leave a child recorder orphaned after its
+            // target title has already exited.
+            if target.has_exited()? {
+                return Ok(());
+            }
             let (mut hr, mut client) = (HRESULT(0), None::<IUnknown>);
             // Fails (`E_ILLEGAL_METHOD_CALL`) until activation completes.
             if operation.GetActivateResult(&mut hr, &mut client).is_ok() {
@@ -254,7 +297,7 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let mut patched = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(10));
-            let ended = WaitForSingleObject(target, 0) == WAIT_OBJECT_0;
+            let ended = target.has_exited()?;
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
