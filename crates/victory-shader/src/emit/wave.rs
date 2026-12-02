@@ -470,16 +470,12 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
         "s_nand_b32" | "s_nand_b64" => scalar_not(scalar_binary(Op::And, a, b)),
         "s_nor_b32" | "s_nor_b64" => scalar_not(scalar_binary(Op::Or, a, b)),
         "s_xnor_b32" | "s_xnor_b64" => scalar_not(scalar_binary(Op::Xor, a, b)),
-        "s_andn2_b32" | "s_andn2_b64" => match b {
-            Sym::K(0) => a,
-            Sym::K(u32::MAX) => Sym::K(0),
-            _ => Sym::Unknown,
-        },
-        "s_orn2_b32" | "s_orn2_b64" => match b {
-            Sym::K(u32::MAX) => a,
-            Sym::K(0) => Sym::K(u32::MAX),
-            _ => Sym::Unknown,
-        },
+        "s_andn2_b32" | "s_andn2_b64" => {
+            scalar_binary(Op::And, a, scalar_not(b))
+        }
+        "s_orn2_b32" | "s_orn2_b64" => {
+            scalar_binary(Op::Or, a, scalar_not(b))
+        }
         "s_add_u32" | "s_add_i32" => scalar_binary(Op::AddU, a, b),
         "s_addk_i32" => {
             let k = Sym::K(imm.unwrap_or(0) as i16 as i32 as u32);
@@ -560,6 +556,38 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
             Sym::K(k) => Sym::K(k.count_ones()),
             _ => Sym::Unknown,
         },
+        "s_bcnt0_i32_b32" => match a {
+            Sym::K(k) => Sym::K((!k).count_ones()),
+            _ => Sym::Unknown,
+        },
+        "s_bcnt0_i32_b64" => {
+            let Some(source) = src.first() else { return Sym::Unknown };
+            match (
+                scalar_operand(inst, source, 0, true, uni),
+                scalar_operand(inst, source, 1, true, uni),
+            ) {
+                (Sym::K(lo), Sym::K(hi)) => {
+                    Sym::K((!lo).count_ones() + (!hi).count_ones())
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        "s_ff0_i32_b32" => match a {
+            Sym::K(k) if k == u32::MAX => Sym::K(u32::MAX),
+            Sym::K(k) => Sym::K((!k).trailing_zeros()),
+            _ => Sym::Unknown,
+        },
+        "s_ff0_i32_b64" => {
+            let Some(source) = src.first() else { return Sym::Unknown };
+            let low = scalar_operand(inst, source, 0, true, uni);
+            let high = scalar_operand(inst, source, 1, true, uni);
+            match (low, high) {
+                (Sym::K(u32::MAX), Sym::K(u32::MAX)) => Sym::K(u32::MAX),
+                (Sym::K(l), _) if l != u32::MAX => Sym::K((!l).trailing_zeros()),
+                (Sym::K(_), Sym::K(h)) => Sym::K(32 + (!h).trailing_zeros()),
+                _ => Sym::Unknown,
+            }
+        },
         "s_ff1_i32_b32" => match a {
             Sym::K(0) => Sym::K(u32::MAX),
             Sym::K(k) => Sym::K(k.trailing_zeros()),
@@ -628,6 +656,123 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
                 let offset = offset & 63;
                 let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
                 let result = mask.wrapping_shl(offset);
+                Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
+            }
+            _ => Sym::Unknown,
+        }
+        "s_abs_i32" => match a {
+            Sym::K(value) => Sym::K((value as i32).wrapping_abs() as u32),
+            _ => Sym::Unknown,
+        },
+        "s_absdiff_i32" => {
+            let difference = match (a, b) {
+                (Sym::K(x), Sym::K(y)) => {
+                    Sym::K((x.wrapping_sub(y) as i32).wrapping_abs() as u32)
+                }
+                _ => Sym::Unknown,
+            };
+            difference
+        }
+        "s_min_i32" => scalar_binary(Op::MinI, a, b),
+        "s_max_i32" => scalar_binary(Op::MaxI, a, b),
+        "s_min_u32" => scalar_binary(Op::MinU, a, b),
+        "s_max_u32" => scalar_binary(Op::MaxU, a, b),
+        "s_bfe_u32" | "s_bfe_i32" => match (a, b) {
+            (Sym::K(data), Sym::K(control)) => {
+                let offset = control & 31;
+                let width = (control >> 16) & 0x7F;
+                let result = if width == 0 {
+                    0
+                } else {
+                    let field = (data >> offset) & if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                    if name == "s_bfe_i32" && width < 32 && field & (1u32 << (width - 1)) != 0 {
+                        (field | (!0u32 << width)) as u32
+                    } else {
+                        field
+                    }
+                };
+                Sym::K(result)
+            }
+            _ => Sym::Unknown,
+        },
+        "s_bfe_u64" | "s_bfe_i64" => {
+            let Some(source) = src.first() else { return Sym::Unknown };
+            let Some(control) = src.get(1) else { return Sym::Unknown };
+            let low = scalar_operand(inst, source, 0, true, uni);
+            let high = scalar_operand(inst, source, 1, true, uni);
+            match (low, high, scalar_operand(inst, control, 0, false, uni)) {
+                (Sym::K(lo), Sym::K(hi), Sym::K(c)) => {
+                    let offset = c & 63;
+                    let width = (c >> 16) & 0x7F;
+                    let data = u64::from(lo) | (u64::from(hi) << 32);
+                    let field = if width == 0 {
+                        0
+                    } else if width >= 64 {
+                        data >> offset
+                    } else {
+                        (data >> offset) & ((1u64 << width) - 1)
+                    };
+                    let extended = if name == "s_bfe_i64" && width > 0 && width < 64
+                        && (field & (1u64 << (width - 1))) != 0
+                    {
+                        field | (!0u64 << width)
+                    } else {
+                        field
+                    };
+                    Sym::K(if part == 0 { extended as u32 } else { (extended >> 32) as u32 })
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        "s_wqm_b32" | "s_quadmask_b32" => match a {
+            Sym::K(value) => {
+                let mut result = 0u32;
+                if name == "s_wqm_b32" {
+                    for group in 0..8 {
+                        if (value >> (group * 4)) & 0xF != 0 {
+                            result |= 0xF << (group * 4);
+                        }
+                    }
+                } else {
+                    for group in 0..8 {
+                        if (value >> (group * 4)) & 0xF != 0 {
+                            result |= 1 << group;
+                        }
+                    }
+                }
+                Sym::K(result)
+            }
+            _ => Sym::Unknown,
+        },
+        "s_wqm_b64" | "s_quadmask_b64" => {
+            let Some(source) = src.first() else { return Sym::Unknown };
+            let lo = scalar_operand(inst, source, 0, true, uni);
+            let hi = scalar_operand(inst, source, 1, true, uni);
+            match (lo, hi) {
+                (Sym::K(lo), Sym::K(hi)) => {
+                    let mut value = u64::from(lo) | (u64::from(hi) << 32);
+                    let mut result = 0u64;
+                    let count = if name == "s_wqm_b64" { 16 } else { 16 };
+                    for group in 0..count {
+                        let nibble = (value >> (group * 4)) & 0xF;
+                        if nibble != 0 {
+                            result |= if name == "s_wqm_b64" { 0xFu64 } else { 1u64 } << if name == "s_wqm_b64" { group * 4 } else { group };
+                        }
+                    }
+                    value = result;
+                    Sym::K(if part == 0 { value as u32 } else { (value >> 32) as u32 })
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        "s_bitreplicate_b64_b32" => match a {
+            Sym::K(value) => {
+                let mut result = 0u64;
+                for bit in 0..32 {
+                    if (value >> bit) & 1 != 0 {
+                        result |= 3u64 << (bit * 2);
+                    }
+                }
                 Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
             }
             _ => Sym::Unknown,
