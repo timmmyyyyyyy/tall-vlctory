@@ -430,8 +430,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
+    /// The dynamic slots the list holds: their host heap owner, first,
+    /// count. Keeping the owner here makes release safe even if the title
+    /// releases its descriptor heap before this recording is retired.
     dynamic: Vec<(std::sync::Arc<crate::descriptor::host::HostHeap>, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
