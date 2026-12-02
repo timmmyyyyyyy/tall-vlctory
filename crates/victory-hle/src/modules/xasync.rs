@@ -154,6 +154,9 @@ struct OwnedTask {
     task: Task,
     canceled: bool,
     activity: Option<Arc<Activity>>,
+    /// The accepted callback keeps its queue alive until it is invoked or
+    /// discarded. Closing the caller's handle must not drop queued callbacks.
+    keepalive: Option<Arc<Queue>>,
 }
 
 impl OwnedTask {
@@ -423,6 +426,7 @@ impl Queue {
                 task,
                 canceled: false,
                 activity: Some(self.activity.clone()),
+                keepalive: Some(self.clone()),
             };
             if delay_ms == 0 {
                 (None, self.ports[port as usize].enqueue(owned))
@@ -749,6 +753,7 @@ pub fn XTaskQueueTerminate(
             task: Task::new(Box::into_raw(termination).cast(), terminated),
             canceled: false,
             activity: None,
+            keepalive: Some(queue.clone()),
         });
         // The termination callback is not subject to cancellation. It is
         // published only after accepted work has ended.
@@ -1615,6 +1620,7 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(activity.clone()),
+            keepalive: None,
         };
 
         let fallback = pool
@@ -1643,6 +1649,7 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(activity.clone()),
+            keepalive: None,
         };
 
         let fallback = pool
@@ -1667,6 +1674,7 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(activity.clone()),
+            keepalive: None,
         };
         drop(task);
         assert_eq!(*lock(&activity.state).count, 0);
@@ -1742,6 +1750,7 @@ mod tests {
             task: Task::new(std::ptr::from_ref(outcome).cast_mut().cast(), record_immediate_cancellation),
             canceled: false,
             activity: Some(queue.activity.clone()),
+            keepalive: Some(queue.clone()),
         }
     }
 
@@ -2360,6 +2369,43 @@ mod tests {
         assert!(!XTaskQueueDispatch(a, WORK, INFINITE));
         XTaskQueueCloseHandle(a);
         XTaskQueueCloseHandle(b);
+    }
+
+    #[test]
+    fn closing_a_queue_handle_does_not_drop_accepted_manual_callbacks() {
+        static RAN: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn callback(_: *mut c_void, canceled: bool) {
+            RAN.store(u32::from(canceled) + 1, Ordering::SeqCst);
+        }
+
+        RAN.store(0, Ordering::SeqCst);
+        let mut handle = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let queue_ref = queue(handle).expect("created queue handle is valid");
+        let weak = Arc::downgrade(&queue_ref);
+        drop(queue_ref);
+
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                handle,
+                WORK,
+                0,
+                std::ptr::null_mut(),
+                Some(callback),
+            ),
+            S_OK
+        );
+        XTaskQueueCloseHandle(handle);
+
+        // The only remaining strong reference is held by the queued callback.
+        let queue_ref = weak.upgrade().expect("queued callback keeps its queue alive");
+        let task = queue_ref.ports[WORK as usize]
+            .take(0, || false)
+            .expect("closing the public handle must not discard the callback");
+        drop(queue_ref);
+        task.run();
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        assert!(weak.upgrade().is_none(), "queue is released after the callback");
     }
 
     #[test]
