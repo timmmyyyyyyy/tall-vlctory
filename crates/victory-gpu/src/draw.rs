@@ -4292,7 +4292,7 @@ impl State {
         }
         let matches_kind = match kind {
             DRAW | INDEXED => {
-                (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
+                (p.stub || self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
