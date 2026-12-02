@@ -884,9 +884,20 @@ impl State {
         (self.usec() * FRAMES_PER_SECOND / 1_000_000) as u32
     }
 
-    /// Queues a registered message; a full queue drops it and counts it in
-    /// the next one that fits.
+    /// Queues a registered message; a full queue or an allocation failure
+    /// drops it and counts it in the next one that fits.
     fn post(&mut self, kind: u32, data: &[u8]) {
+        self.post_with_reserve(kind, data, |messages| messages.try_reserve(1).is_ok());
+    }
+
+    /// The reservation closure makes the allocation-failure path testable
+    /// without asking the allocator to exhaust process memory.
+    fn post_with_reserve(
+        &mut self,
+        kind: u32,
+        data: &[u8],
+        reserve: impl FnOnce(&mut VecDeque<Message>) -> bool,
+    ) {
         if self.mask & kind == 0 {
             return;
         }
@@ -895,13 +906,19 @@ impl State {
             tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
             return;
         }
+        let dropped = std::mem::take(&mut self.dropped);
         let mut message = Message {
             kind,
-            dropped: std::mem::take(&mut self.dropped),
+            dropped,
             usec: self.usec() as u32,
             data: [0; 16],
         };
         message.data[..data.len()].copy_from_slice(data);
+        if !reserve(&mut self.messages) {
+            self.dropped = dropped.saturating_add(1);
+            tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped: allocation failed");
+            return;
+        }
         self.messages.push_back(message);
     }
 }
@@ -1102,6 +1119,31 @@ mod tests {
         assert_eq!(voices.len(), 2);
         assert!(lock(&voices[0]).is_none());
         assert!(lock(&voices[1]).is_none());
+    }
+
+    #[test]
+    fn coprocessor_queue_allocation_failure_preserves_drop_count() {
+        let mut state = State {
+            connected: true,
+            mask: COMMAND_COMPLETED,
+            messages: VecDeque::new(),
+            capacity: 1,
+            dropped: 3,
+            since: Instant::now(),
+        };
+        let data = [1, 2, 3, 4];
+
+        state.post_with_reserve(COMMAND_COMPLETED, &data, |_| false);
+        assert!(state.messages.is_empty());
+        assert_eq!(state.dropped, 4);
+
+        state.post(COMMAND_COMPLETED, &data);
+        let message = state.messages.pop_front().unwrap();
+        let dropped = message.dropped;
+        let message_data = message.data;
+        assert_eq!(dropped, 4);
+        assert_eq!(&message_data[..data.len()], &data);
+        assert_eq!(state.dropped, 0);
     }
 
     #[test]
