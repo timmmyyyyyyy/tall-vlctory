@@ -3142,8 +3142,8 @@ pub(crate) mod tests {
                 0x930A_0C0A, // s_mul_i32 s10, s10, s12
                 0x880B_FF0B,
                 0x3000_0000, // s_or_b32 s11, s11, 0x30000000
-                0xEA69_0000,
-                0x8002_0000, // tbuffer_load_format_xy v[0:1], off, s[8:11], off
+                0xE8C1_1000,
+                0x8002_0000, // tbuffer_load_format_xy v[0:1], v0, s[8:11], off (format 24)
                 S_ENDPGM,
             ]
             .iter()
