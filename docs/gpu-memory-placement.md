@@ -58,10 +58,11 @@ never place them in system RAM.
 
 ## Intentional L0 resources
 
-On discrete adapters, the aggregate L0 staging admission cap is 15 GiB,
-further bounded by 90% of the DXGI non-local budget and the per-allocation
-host physical-RAM/commit headroom checks. The 15 GiB cap is an upper bound,
-not a target or a guarantee that this much staging can be allocated. The
+On discrete adapters, the normal aggregate L0 staging admission cap is
+4 GiB, further bounded by 90% of the DXGI non-local budget and the
+per-allocation host physical-RAM/commit headroom checks. A temporary 15 GiB
+cap was used for diagnostics to test whether the smaller L0 allowance was
+contributing to the observed issue; it is not the production limit. The
 limit is independent of local VRAM; it never increases the local-segment
 allocation budget.
 
