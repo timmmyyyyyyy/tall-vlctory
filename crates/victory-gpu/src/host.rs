@@ -1295,15 +1295,33 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-/// Admit up to 95% of physical dedicated VRAM on 15-17 GiB adapters.
-/// DXGI's per-process Budget is retained as telemetry, but it is not used as
-/// the capacity ceiling for this adapter class: on this machine it was
-/// shrinking a 16 GiB card to an approximately 11 GiB admission pool.
+/// Query the adapter architecture rather than guessing from a nonzero
+/// DedicatedVideoMemory value: integrated adapters can report a small
+/// dedicated segment while still using unified system memory.
+fn device_is_uma(device: &ID3D12Device) -> bool {
+    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: the device writes the feature structure of the supplied size.
+    let query_succeeded = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE,
+                (&raw mut architecture).cast(),
+                size_of_val(&architecture) as u32,
+            )
+            .is_ok()
+    };
+    query_succeeded && architecture.UMA.as_bool()
+}
+
+/// Admit up to 95% of detected physical VRAM on every discrete adapter.
+/// DXGI's per-process Budget remains telemetry for discrete cards: it can be
+/// lower than physical capacity when Windows limits this process. UMA devices
+/// continue to use the shared DXGI budget because their local segment is
+/// system memory rather than a separate pool of dedicated VRAM.
 /// CurrentUsage and the shared reservation ledger still account for existing
 /// local allocations; D3D12 allocation failures remain authoritative.
-fn local_vram_admission_percent_for(dedicated_vram: u64) -> u64 {
-    const GIB: u64 = 1 << 30;
-    if (15 * GIB..17 * GIB).contains(&dedicated_vram) {
+fn local_vram_admission_percent_for(dedicated_vram: u64, uma: bool) -> u64 {
+    if !uma && dedicated_vram > 0 {
         95
     } else {
         crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT
@@ -1312,7 +1330,7 @@ fn local_vram_admission_percent_for(dedicated_vram: u64) -> u64 {
 
 pub(crate) fn local_vram_admission_percent() -> u64 {
     host().map_or(crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT, |h| {
-        local_vram_admission_percent_for(h.dedicated_vram)
+        local_vram_admission_percent_for(h.dedicated_vram, h.unified_memory())
     })
 }
 
@@ -1321,13 +1339,18 @@ mod local_vram_admission_tests {
     use super::local_vram_admission_percent_for;
 
     #[test]
-    fn sixteen_gib_adapters_admit_ninety_five_percent_of_physical_vram() {
+    fn every_discrete_adapter_uses_the_physical_vram_admission_watermark() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(local_vram_admission_percent_for(16 * GIB), 95);
-        assert_eq!(local_vram_admission_percent_for(15 * GIB), 95);
-        assert_eq!(local_vram_admission_percent_for(16 * GIB + (512 << 20)), 95);
-        assert_eq!(local_vram_admission_percent_for(17 * GIB), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
-        assert_eq!(local_vram_admission_percent_for(8 * GIB), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
+        for gib in [2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 80] {
+            assert_eq!(local_vram_admission_percent_for(gib * GIB, false), 95, "{gib} GiB");
+        }
+    }
+
+    #[test]
+    fn uma_and_unknown_adapters_keep_the_conservative_default() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(local_vram_admission_percent_for(16 * GIB, true), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
+        assert_eq!(local_vram_admission_percent_for(0, false), crate::shadow::LOCAL_VRAM_ADMISSION_PERCENT);
     }
 }
 
@@ -1400,14 +1423,14 @@ fn create() -> windows::core::Result<Host> {
         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let dedicated_vram = adapter_desc.as_ref().map_or(0, |desc| desc.DedicatedVideoMemory);
         let mut reservation_rollback: Option<LocalReservationRollback> = None;
-        if let Some(target_reservation) = local_vram_physical_ceiling(dedicated_vram as u64)
+        let uma = device_is_uma(&device);
+        if !uma
+            && let Some(target_reservation) = local_vram_physical_ceiling(dedicated_vram as u64)
             && let Some(adapter) = adapter.as_ref()
         {
-            // The physical/reservation target is bounded by the adapter's
-            // dedicated capacity (minus 512 MiB, capped at 15,000 MiB for this budget test). This is
-            // only a working-set hint. Allocation admission for supported
-            // 16 GiB-class adapters uses the separate 95% physical-capacity
-            // ceiling; the OS's live DXGI Budget remains diagnostic telemetry.
+            // Scale the reservation hint to 95% of detected dedicated VRAM
+            // on every discrete adapter. DXGI's live AvailableForReservation
+            // value below remains the authoritative per-process limit.
             let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             let queried = adapter.QueryVideoMemoryInfo(
                 0,
@@ -11407,16 +11430,15 @@ impl Drop for NonLocalAdmission {
     }
 }
 
-/// DXGI working-set reservation target for the supported 15-17 GiB
-/// adapter band. This diagnostic test caps the hint at 15,000 MiB, separate from the
-/// 95%-of-physical-capacity allocation-admission ceiling.
+/// DXGI working-set reservation target for any discrete adapter with
+/// detected dedicated VRAM. Scale the target with physical capacity rather
+/// than imposing a card-size band or a fixed MiB ceiling. The OS-reported
+/// AvailableForReservation value remains the per-process limit.
 fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
-    const GIB: u64 = 1 << 30;
-    const DRIVER_RESERVE: u64 = 512 << 20;
-    const TARGET: u64 = 15_000 * (1 << 20);
-    (15 * GIB..17 * GIB)
-        .contains(&dedicated_vram)
-        .then(|| dedicated_vram.saturating_sub(DRIVER_RESERVE).min(TARGET))
+    const PERCENT: u128 = 95;
+    (dedicated_vram > 0).then(|| {
+        (u128::from(dedicated_vram) * PERCENT / 100).min(u128::from(u64::MAX)) as u64
+    })
 }
 
 /// Cap the physical target by DXGI's OS-reported per-process reservation limit.
@@ -11438,13 +11460,12 @@ fn local_reservation_growth_request(
     (desired > current_reservation).then_some(desired)
 }
 
-/// The admission budget for the supported 15-17 GiB discrete-adapter band.
-/// Use physical dedicated capacity as the denominator and apply the 95%
-/// admission watermark separately. DXGI Budget is still sampled and exposed
-/// in diagnostics, but must not silently turn a 16 GiB card into an 11 GiB
-/// card-wide capacity limit. Other adapters retain the live DXGI budget.
-fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64) -> u64 {
-    if local_vram_physical_ceiling(dedicated_vram).is_some() {
+/// Use detected physical dedicated capacity as the local-VRAM denominator
+/// for every discrete adapter. DXGI Budget is still sampled for telemetry,
+/// but can be lower than physical capacity when Windows limits this process.
+/// UMA adapters retain their live DXGI budget because local memory is shared.
+fn local_vram_budget(dxgi_budget: u64, dedicated_vram: u64, uma: bool) -> u64 {
+    if !uma && dedicated_vram > 0 {
         dedicated_vram
     } else {
         dxgi_budget
@@ -11455,11 +11476,12 @@ fn video_memory_from_segments(
     own: Option<(u64, u64)>,
     shared: Option<(u64, u64)>,
     dedicated_vram: u64,
+    uma: bool,
 ) -> Option<[u64; 4]> {
     let (dxgi_budget, local_used) = own?;
     let (shared_budget, shared_used) = shared.unwrap_or_default();
     Some([
-        local_vram_budget(dxgi_budget, dedicated_vram),
+        local_vram_budget(dxgi_budget, dedicated_vram, uma),
         local_used,
         shared_budget,
         shared_used,
@@ -11587,17 +11609,18 @@ impl Host {
             own.map(|m| (m.Budget, m.CurrentUsage)),
             shared.map(|m| (m.Budget, m.CurrentUsage)),
             dedicated_vram,
+            self.unified_memory(),
         );
-        static LOGGED_16_GIB_BUDGET: AtomicBool = AtomicBool::new(false);
+        static LOGGED_PHYSICAL_VRAM_BUDGET: AtomicBool = AtomicBool::new(false);
         if let (Some(memory), Some(dxgi)) = (memory, own)
             && memory[0] != dxgi.Budget
-            && !LOGGED_16_GIB_BUDGET.swap(true, Ordering::Relaxed)
+            && !LOGGED_PHYSICAL_VRAM_BUDGET.swap(true, Ordering::Relaxed)
         {
             tracing::info!(
                 dxgi_budget_mb = dxgi.Budget >> 20,
                 admission_capacity_mb = memory[0] >> 20,
                 dedicated_vram_mb = dedicated_vram >> 20,
-                "using 95% of physical dedicated VRAM for 16 GiB-class admission; DXGI budget remains telemetry"
+                "using detected physical dedicated VRAM for discrete-adapter admission; DXGI budget remains telemetry"
             );
         }
         memory
@@ -11636,6 +11659,9 @@ impl Host {
     /// reservable local memory. Never lower an existing reservation here:
     /// this path only repairs a reservation that fell short at initialization.
     fn refresh_local_reservation(&self, info: &DXGI_QUERY_VIDEO_MEMORY_INFO) {
+        if self.unified_memory() {
+            return;
+        }
         let Some(target) = local_vram_physical_ceiling(self.dedicated_vram) else {
             return;
         };
@@ -11784,20 +11810,7 @@ impl Host {
 
     pub(crate) fn unified_memory(&self) -> bool {
         static UMA: OnceLock<bool> = OnceLock::new();
-        *UMA.get_or_init(|| {
-            let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-            // SAFETY: the device writes the feature structure of the supplied size.
-            let query_succeeded = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_ARCHITECTURE,
-                        (&raw mut architecture).cast(),
-                        size_of_val(&architecture) as u32,
-                    )
-                    .is_ok()
-            };
-            query_succeeded && architecture.UMA.as_bool()
-        })
+        *UMA.get_or_init(|| device_is_uma(&self.device))
     }
 
     fn admit_non_local(
@@ -13191,38 +13204,35 @@ mod local_vram_budget_tests {
     use super::local_vram_budget;
 
     #[test]
-    fn sixteen_gib_card_uses_physical_capacity_not_the_smaller_dxgi_budget() {
+    fn every_discrete_card_uses_detected_physical_vram_instead_of_a_smaller_process_budget() {
         const GIB: u64 = 1 << 30;
-        const MIB: u64 = 1 << 20;
-        assert_eq!(local_vram_budget(11 * GIB, 16 * GIB), 16 * GIB);
-        assert_eq!(local_vram_budget(12_443 * MIB, 16 * GIB), 16 * GIB);
-        assert_eq!(local_vram_budget(15 * GIB, 16 * GIB), 16 * GIB);
-        assert_eq!(local_vram_budget(16 * GIB, 16 * GIB), 16 * GIB);
-        assert_eq!(local_vram_budget(11 * GIB, 16_191 * MIB), 16_191 * MIB);
-
-        // The separate admission watermark is 95% of physical capacity.
-        assert_eq!((16 * GIB) * 95 / 100 / MIB, 15_564);
+        for gib in [2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 80] {
+            assert_eq!(local_vram_budget(1 * GIB, gib * GIB, false), gib * GIB, "{gib} GiB");
+        }
     }
 
     #[test]
-    fn non_target_adapter_sizes_keep_the_live_dxgi_budget() {
+    fn uma_and_unknown_adapters_keep_the_live_dxgi_budget() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(local_vram_budget(9 * GIB, 8 * GIB), 9 * GIB);
-        assert_eq!(local_vram_budget(9 * GIB, 24 * GIB), 9 * GIB);
-        assert_eq!(local_vram_budget(10 * GIB, 14 * GIB), 10 * GIB);
+        assert_eq!(local_vram_budget(9 * GIB, 16 * GIB, true), 9 * GIB);
+        assert_eq!(local_vram_budget(9 * GIB, 0, false), 9 * GIB);
     }
 
     #[test]
-    fn reservation_target_is_bounded_by_physical_vram_and_dxgi_availability() {
+    fn reservation_target_scales_to_every_detected_discrete_card() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
+        for gib in [2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 80] {
+            let expected = (gib * GIB) * 95 / 100;
+            assert_eq!(super::local_vram_physical_ceiling(gib * GIB), Some(expected), "{gib} GiB");
+        }
+        assert_eq!(super::local_vram_physical_ceiling(0), None);
+        assert_eq!(super::local_vram_physical_ceiling(16 * GIB).unwrap() / MIB, 15_564);
+    }
 
-        assert_eq!(super::local_vram_physical_ceiling(16 * GIB), Some(15_000 * MIB));
-        assert_eq!(super::local_vram_physical_ceiling(15 * GIB + 256 * MIB), Some(14 * GIB + 768 * MIB));
-        assert_eq!(super::local_vram_physical_ceiling(16 * GIB + 512 * MIB), Some(15_000 * MIB));
-        assert_eq!(super::local_vram_physical_ceiling(14 * GIB), None);
-        assert_eq!(super::local_vram_physical_ceiling(17 * GIB), None);
-
+    #[test]
+    fn reservation_request_never_exceeds_physical_target_or_dxgi_availability() {
+        const GIB: u64 = 1 << 30;
         let target = super::local_vram_physical_ceiling(16 * GIB).unwrap();
         assert_eq!(super::reservation_request_bytes(target, 0), 0);
         assert_eq!(super::reservation_request_bytes(target, 7 * GIB), 7 * GIB);
@@ -13231,13 +13241,6 @@ mod local_vram_budget_tests {
         assert_eq!(super::local_reservation_growth_request(target, 12 * GIB, 7 * GIB), Some(12 * GIB));
         assert_eq!(super::local_reservation_growth_request(target, 7 * GIB, 7 * GIB), None);
         assert_eq!(super::local_reservation_growth_request(target, 4 * GIB, 7 * GIB), None);
-    }
-
-    #[test]
-    fn other_adapter_sizes_keep_the_live_dxgi_budget() {
-        const GIB: u64 = 1 << 30;
-        assert_eq!(local_vram_budget(9 * GIB, 8 * GIB), 9 * GIB);
-        assert_eq!(local_vram_budget(9 * GIB, 24 * GIB), 9 * GIB);
     }
 }
 
