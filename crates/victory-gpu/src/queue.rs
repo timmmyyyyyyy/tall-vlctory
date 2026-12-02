@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_OUTOFMEMORY, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
@@ -1262,6 +1262,26 @@ fn checked_page_batch_range(
     }
 }
 
+/// Reserve all batched mapper entries before any page alias is changed.
+fn reserve_page_gathers(gathered: &mut Vec<(u64, u64, u64)>, additional: usize) -> HRESULT {
+    if gathered.try_reserve(additional).is_err() {
+        E_OUTOFMEMORY
+    } else {
+        S_OK
+    }
+}
+
+/// Upper bound on the number of entries the many-range mapper will receive
+/// for one validated range. Kind 1 expands to one entry per page.
+fn page_batch_map_entries(range: &PageRange) -> Option<usize> {
+    match range.kind {
+        0 | 2 => Some(1),
+        1 => usize::try_from(range.count).ok(),
+        3 => Some(0),
+        _ => None,
+    }
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
@@ -1288,9 +1308,13 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
 
+    let many = crate::resource::many_page_mapper();
+    let mut gathered_count = 0usize;
+
     // Validate every range before applying any of them. A malformed later
     // range must not leave earlier aliases changed, and no wrapped address
-    // may be passed to the page mapper.
+    // may be passed to the page mapper. Count mapper entries in the same pass
+    // so the later gather can reserve once before the first mapping is applied.
     for batch in batches.into_iter().flatten() {
         if batch.ranges.is_null() {
             if batch.count != 0 {
@@ -1317,13 +1341,27 @@ extern "system" fn copy_page_mappings(
                 );
                 return E_INVALIDARG;
             };
+            if many.is_some() {
+                let Some(entries) = page_batch_map_entries(range) else {
+                    return E_INVALIDARG;
+                };
+                let Some(total) = gathered_count.checked_add(entries) else {
+                    return E_OUTOFMEMORY;
+                };
+                gathered_count = total;
+            }
             at = next;
         }
     }
 
     let mut ok = true;
-    let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
+    if many.is_some() {
+        let result = reserve_page_gathers(&mut gathered, gathered_count);
+        if result != S_OK {
+            return result;
+        }
+    }
     let mut map = |to: u64, from: u64, len: u64| match many {
         Some(_) => {
             gathered.push((to, from, len));
@@ -1368,6 +1406,37 @@ extern "system" fn copy_page_mappings(
 #[cfg(test)]
 mod page_batch_range_tests {
     use super::{PAGE, PageRange, checked_page_batch_range};
+
+    #[test]
+    fn page_batch_gather_reservation_reports_out_of_memory() {
+        let mut gathered = Vec::new();
+        assert_eq!(reserve_page_gathers(&mut gathered, usize::MAX), E_OUTOFMEMORY);
+        assert!(gathered.is_empty());
+    }
+
+    #[test]
+    fn page_batch_mapper_entry_count_covers_each_kind() {
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 0, start: 0, count: 9 }),
+            Some(1)
+        );
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 1, start: 0, count: 9 }),
+            Some(9)
+        );
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 2, start: 0, count: 9 }),
+            Some(1)
+        );
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 3, start: 0, count: 9 }),
+            Some(0)
+        );
+        assert_eq!(
+            page_batch_map_entries(&PageRange { kind: 4, start: 0, count: 9 }),
+            None
+        );
+    }
 
     #[test]
     fn page_batch_ranges_check_destination_and_source_endpoints() {

@@ -46,25 +46,64 @@ fn is_ours(id: *const c_char) -> bool {
     text(id).is_some_and(|id| id == identifier())
 }
 
-/// Bytes in the package folder, counted once.
-fn package_bytes() -> u64 {
-    fn size(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        entries
-            .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
-                Err(_) => 0,
-            })
-            .sum()
+/// Whether this entry redirects traversal outside the package directory.
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes()
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+}
+
+/// Count package bytes without following links or consuming the call stack
+/// for deeply nested directory trees.
+fn package_size(root: &Path) -> std::io::Result<u64> {
+    let root_metadata = std::fs::symlink_metadata(root)?;
+    if !root_metadata.is_dir() || is_reparse_point(&root_metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "package root is not a regular directory",
+        ));
     }
+
+    let mut pending = vec![root.to_owned()];
+    let mut total = 0u64;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.is_dir() && !is_reparse_point(&metadata) {
+                pending.push(path);
+            } else {
+                total = total.checked_add(metadata.len()).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "package byte count overflow",
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Bytes in the package folder, counted once. A failed/incomplete scan is
+/// reported as unknown (zero) rather than recursively following a link or
+/// silently treating unreadable subtrees as empty.
+fn package_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
         let exe = runtime::main_image().and_then(runtime::image_path);
-        exe.as_deref().and_then(Path::parent).map_or(0, size)
+        let Some(root) = exe.as_deref().and_then(Path::parent) else {
+            return 0;
+        };
+        match package_size(root) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(path = %root.display(), %error, "could not read package size");
+                0
+            }
+        }
     })
 }
 
@@ -325,6 +364,43 @@ static VTABLE: Methods<40> = Methods([
 mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn package_size_counts_nested_files_without_following_directory_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("content").join("assets");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(root.join("main.exe"), b"1234").unwrap();
+        std::fs::write(nested.join("data.bin"), b"123456").unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            let link = root.join("linked-back-to-root");
+            if symlink_dir(root, &link).is_ok() {
+                assert_eq!(package_size(root).unwrap(), 10);
+                return;
+            }
+        }
+
+        assert_eq!(package_size(root).unwrap(), 10);
+    }
+
+    #[test]
+    fn package_size_rejects_a_link_as_the_package_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("package");
+        std::fs::create_dir(&root).unwrap();
+        let link = dir.path().join("package-link");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            if symlink_dir(&root, &link).is_ok() {
+                assert!(package_size(&link).is_err());
+            }
+        }
+    }
 
     #[test]
     fn completed_installation_unregisters_progress_immediately() {

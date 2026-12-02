@@ -1663,9 +1663,9 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
 #[cfg(windows)]
 static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec::new());
 
-/// The optional texture-store lookup is only a cache optimization. A large
-/// title texture must fall back to the ordinary upload path if its snapshot
-/// cannot be allocated, rather than aborting the process on OOM.
+/// The optional texture-store lookup is only a cache optimization. A
+/// large title texture must fall back to the ordinary upload path if its
+/// snapshot cannot be allocated, rather than aborting the process on OOM.
 #[cfg(windows)]
 fn texture_read_buffer(len: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -1689,6 +1689,7 @@ mod texture_read_buffer_tests {
         assert!(texture_read_buffer(usize::MAX).is_none());
     }
 }
+
 /// The larger levels of placed texture `r`, first viewed from level
 /// `first`, if the store has them (`crate::texstore`): the level the title's
 /// memory is read from, and the levels below it as the host lays them out.
@@ -1714,7 +1715,43 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
     if crate::host::read_there(r.data().cast_const(), &mut smaller) != len {
         return None;
     }
-    crate::texstore::find(r.desc.shape(), level, &smaller).map(|bytes| (level, bytes))
+
+    // The store contains the host-layout prefix before the requested mip.
+    // Derive its exact size from D3D12 rather than trusting the cache file's
+    // length; this lets the reader reject corrupt/oversized files before
+    // allocating their contents.
+    let host = crate::host::host()?;
+    let subresources = level.checked_add(1)?;
+    let count = usize::try_from(subresources).ok()?;
+    let index = usize::try_from(level).ok()?;
+    let mut desc = r.desc.host_desc();
+    desc.MipLevels = u16::try_from(mip_count(&r.desc)).ok()?;
+    let mut footprints = Vec::new();
+    footprints.try_reserve_exact(count).ok()?;
+    footprints.resize(
+        count,
+        windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(),
+    );
+    let mut total = 0;
+    // SAFETY: outputs cover every subresource through the requested mip.
+    unsafe {
+        host.device.GetCopyableFootprints(
+            &desc,
+            0,
+            subresources,
+            0,
+            Some(footprints.as_mut_ptr()),
+            None,
+            None,
+            Some(&mut total),
+        );
+    }
+    let expected_bytes = footprints.get(index)?.Offset;
+    if expected_bytes == 0 || expected_bytes > total {
+        return None;
+    }
+    crate::texstore::find(r.desc.shape(), level, &smaller, expected_bytes)
+        .map(|bytes| (level, bytes))
 }
 
 /// Since the start: host copies made with a first level other than the
@@ -3580,12 +3617,92 @@ pub(crate) extern "system" fn create_committed3(
 }
 
 /// Registered page pools (64 KiB pages the title maps into tiled
-/// resources by page index): first address and page count; a handle is an
-/// index plus one, a removed pool leaves `None`.
-static PAGE_POOLS: std::sync::Mutex<Vec<Option<(u64, u32)>>> = std::sync::Mutex::new(Vec::new());
+/// resources by page index). Handles are opaque, monotonically increasing
+/// IDs so a stale handle can never name a later registration.
+#[derive(Default)]
+struct PagePools {
+    next_handle: usize,
+    entries: std::collections::HashMap<usize, (u64, u32)>,
+}
 
-fn page_pools() -> std::sync::MutexGuard<'static, Vec<Option<(u64, u32)>>> {
+impl PagePools {
+    fn register(&mut self, address: u64, pages: u32) -> Result<usize, HRESULT> {
+        let handle = self.next_handle.checked_add(1).ok_or(E_OUTOFMEMORY)?;
+        // This table tracks live registrations only. Repeated register /
+        // unregister cycles do not leave permanent tombstones behind.
+        self.entries.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        self.entries.insert(handle, (address, pages));
+        self.next_handle = handle;
+        Ok(handle)
+    }
+
+    fn unregister(&mut self, handle: usize) -> bool {
+        self.entries.remove(&handle).is_some()
+    }
+}
+
+static PAGE_POOLS: std::sync::LazyLock<std::sync::Mutex<PagePools>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(PagePools::default()));
+
+fn page_pools() -> std::sync::MutexGuard<'static, PagePools> {
     PAGE_POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The byte range described by a registered 64 KiB page pool.
+fn page_pool_bytes(address: u64, pages: u32) -> Option<u64> {
+    if pages == 0 || !address.is_multiple_of(KIB_64) {
+        return None;
+    }
+    let bytes = u64::from(pages).checked_mul(KIB_64)?;
+    address.checked_add(bytes)?;
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod page_pool_registration_tests {
+    use super::{PagePools, page_pool_bytes, E_OUTOFMEMORY};
+
+    #[test]
+    fn page_pool_ranges_must_be_aligned_nonempty_and_representable() {
+        assert_eq!(page_pool_bytes(0x1_0000, 1), Some(0x1_0000));
+        assert_eq!(page_pool_bytes(0x1_0000, 0), None);
+        assert_eq!(page_pool_bytes(0x1_0001, 1), None);
+        assert_eq!(page_pool_bytes(u64::MAX - 0xffff, 1), None);
+        assert_eq!(page_pool_bytes(0x1_0000, u32::MAX), Some(u64::from(u32::MAX) * 0x1_0000));
+    }
+
+    #[test]
+    fn unregister_removes_entries_without_growing_tombstones() {
+        let mut pools = PagePools::default();
+        for _ in 0..10_000 {
+            let handle = pools.register(0x1_0000, 1).unwrap();
+            assert!(pools.unregister(handle));
+            assert!(!pools.unregister(handle));
+        }
+        assert!(pools.entries.is_empty());
+        assert!(pools.entries.capacity() <= 8);
+    }
+
+    #[test]
+    fn stale_page_pool_handles_never_alias_new_registrations() {
+        let mut pools = PagePools::default();
+        let first = pools.register(0x1_0000, 1).unwrap();
+        assert!(pools.unregister(first));
+        let second = pools.register(0x2_0000, 2).unwrap();
+        assert_ne!(first, second);
+        assert!(!pools.unregister(first));
+        assert!(pools.unregister(second));
+    }
+
+    #[test]
+    fn exhausted_handle_space_returns_out_of_memory_without_mutating_table() {
+        let mut pools = PagePools {
+            next_handle: usize::MAX,
+            ..Default::default()
+        };
+        assert_eq!(pools.register(0x1_0000, 1), Err(E_OUTOFMEMORY));
+        assert!(pools.entries.is_empty());
+    }
 }
 
 /// Device method 0x250: `(address, page count, handle out)`.
@@ -3595,25 +3712,28 @@ pub(crate) extern "system" fn register_page_pool(
     pages: u32,
     out: *mut usize,
 ) -> HRESULT {
-    if out.is_null() || pages == 0 || !address.is_multiple_of(KIB_64) {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if page_pool_bytes(address, pages).is_none() {
         return E_INVALIDARG;
     }
     tracing::debug!(address = format_args!("{address:#x}"), pages, "page pool");
-    let mut pools = page_pools();
-    pools.push(Some((address, pages)));
+    let handle = match page_pools().register(address, pages) {
+        Ok(handle) => handle,
+        Err(error) => return error,
+    };
     // SAFETY: checked non-null; the title passes room for a handle.
-    unsafe { out.write(pools.len()) };
+    unsafe { out.write(handle) };
     S_OK
 }
 
 /// Device method 0x258.
 pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HRESULT {
-    match page_pools().get_mut(handle.wrapping_sub(1)) {
-        Some(pool @ Some(_)) => {
-            *pool = None;
-            S_OK
-        }
-        _ => E_INVALIDARG,
+    if page_pools().unregister(handle) {
+        S_OK
+    } else {
+        E_INVALIDARG
     }
 }
 

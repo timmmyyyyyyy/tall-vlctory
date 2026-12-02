@@ -94,7 +94,18 @@ fn root_wide(root: &Path) -> Vec<u16> {
     };
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
     let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-    while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
+    // Keep an extended-length drive root's trailing separator. Unlike a
+    // normal drive root (three UTF-16 units), its "\\\\?\\C:\\" spelling
+    // is longer than three units and must not collapse to "\\\\?\\C:".
+    let extended_drive_root = wide.starts_with(&VERBATIM)
+        && wide.len() == VERBATIM.len() + 3
+        && u8::try_from(wide[VERBATIM.len()]).is_ok_and(|letter| letter.is_ascii_alphabetic())
+        && wide[VERBATIM.len() + 1] == u16::from(b':')
+        && SEPARATORS.contains(&wide[VERBATIM.len() + 2]);
+    while wide.len() > 3
+        && !extended_drive_root
+        && wide.last().is_some_and(|c| SEPARATORS.contains(c))
+    {
         wide.pop();
     }
     wide
@@ -154,11 +165,18 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     } else {
         [&VERBATIM[..], root].concat()
     };
+    let drive_root = out.starts_with(&VERBATIM)
+        && out.len() == VERBATIM.len() + 3
+        && u8::try_from(out[VERBATIM.len()]).is_ok_and(|letter| letter.is_ascii_alphabetic())
+        && out[VERBATIM.len() + 1] == u16::from(b':')
+        && out[VERBATIM.len() + 2] == backslash;
     while out.last() == Some(&backslash) {
         out.pop();
     }
     let mut tail = normalized_tail(tail, backslash);
-    if !tail.is_empty() && tail[0] != backslash {
+    if tail.is_empty() && drive_root {
+        out.push(backslash);
+    } else if !tail.is_empty() && tail[0] != backslash {
         tail.insert(0, backslash);
     }
     out.extend(tail);
@@ -884,6 +902,23 @@ mod tests {
             tr(format!("{letter}:/../outside")),
             Some(format!("{root}/outside"))
         );
+        // An extended-length drive root must retain its trailing slash
+        // even when the title names the drive itself or normalizes back to it.
+        let drive_root = Path::new(r"\\?\C:\");
+        let drive_letter = mount(drive_root).unwrap();
+        assert_eq!(
+            tr(format!("{drive_letter}:")),
+            Some(r"\\?\C:\".to_owned())
+        );
+        assert_eq!(
+            tr(format!(r"\\?\{drive_letter}:")),
+            Some(r"\\?\C:\".to_owned())
+        );
+        assert_eq!(
+            tr(format!(r"\\?\{drive_letter}:\..")),
+            Some(r"\\?\C:\".to_owned())
+        );
+
         // A verbatim title path must not duplicate a root that is already
         // verbatim, and a verbatim path over a UNC mount must use UNC syntax.
         let extended_root = Path::new(r"\\?\C:\virtual-root");
