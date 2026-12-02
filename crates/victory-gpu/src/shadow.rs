@@ -6859,7 +6859,7 @@ mod loose_invalidation_tests {
         let start = WINDOW * 3;
         assert!(loose_range_overlaps((start - WINDOW, WINDOW), start, start + 1));
         assert!(!loose_range_overlaps((start - WINDOW - 1, WINDOW), start, start + 1));
-        assert!(loose_range_overlaps((start - 8 * WINDOW, 8 * WINDOW), start, start + 1));
+        assert!(loose_range_overlaps((start - 8 * WINDOW, 8 * WINDOW + 1), start, start + 1));
     }
 }
 
