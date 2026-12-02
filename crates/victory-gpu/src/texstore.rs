@@ -325,7 +325,7 @@ fn insert_index_bounded(
 
 fn load_index(folder: &Path) -> (HashMap<Key, Entry>, VecDeque<Key>) {
     let Ok(file) = std::fs::File::open(folder.join("index.txt")) else {
-        return HashMap::new();
+        return (HashMap::new(), VecDeque::new());
     };
     let mut blobs = HashMap::<u128, bool>::new();
     let mut index = HashMap::new();
