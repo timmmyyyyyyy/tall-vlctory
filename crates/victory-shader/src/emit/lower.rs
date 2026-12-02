@@ -66,6 +66,8 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub entry_handles: usize,
     #[cfg(test)]
+    pub block_handles: usize,
+    #[cfg(test)]
     pub join_handles: usize,
     #[cfg(test)]
     pub size_handles: usize,
@@ -2886,6 +2888,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             entry_handles: self.entry_handles.len(),
+            #[cfg(test)]
+            block_handles: self.handles.len(),
             #[cfg(test)]
             join_handles: self.join_handles.len(),
             #[cfg(test)]
