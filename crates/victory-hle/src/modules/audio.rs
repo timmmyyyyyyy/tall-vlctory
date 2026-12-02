@@ -668,8 +668,16 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
+                let tail_samples = decoder.channels() * (xma::FRAME_SAMPLES / 2);
+                if voice.pcm.try_reserve(tail_samples).is_err() {
+                    tracing::warn!("could not reserve XMA voice queue for overlap tail");
+                    return !voice.pcm.is_empty();
+                }
                 voice.scratch.clear();
-                decoder.flush(&mut voice.scratch);
+                if let Err(error) = decoder.flush(&mut voice.scratch) {
+                    tracing::warn!(%error, "could not flush XMA overlap tail");
+                    return !voice.pcm.is_empty();
+                }
                 voice.pcm.extend(voice.scratch.iter().copied());
             }
             voice.ended = true;
@@ -704,6 +712,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
     voice.scratch.clear();
+    if voice.pcm.try_reserve(xma::FRAME_SAMPLES * channels).is_err() {
+        tracing::warn!("could not reserve XMA voice queue for decoded frame");
+        return true;
+    }
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
