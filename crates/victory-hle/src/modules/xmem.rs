@@ -941,6 +941,7 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
 /// in order (for the streaming trace: whether that changed while a request
 /// wrote them).
 pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let _page_order = port_page_order();
     let Some(end) = offset.checked_add(len) else {
         return Vec::new();
     };
@@ -1372,15 +1373,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // through the completed page remap, exclude DirectStorage writers that
     // may have captured a still-uncommitted section slice.
     let _page_order = port_page_order();
-    if let Some(pages) = &pages
-        && _page_order.is_some()
-    {
-        arrange(base, pages);
-    }
-    // Validate and pin every requested page before unmapping the current
-    // destination. A bad page in the middle must not leave a partially
-    // replaced range or clear later destinations.
-    let slices = if let Some(pages) = &pages {
+    // Validate the whole request before arrange() changes any fresh slice
+    // indices. An invalid later page must not leave earlier valid page
+    // numbers backed by a different section offset after this call fails.
+    if let Some(pages) = &pages {
         let table = page_table();
         if !page_numbers_known(pages, &table.pages, false) {
             if let Some(&page) = pages.iter().find(|&&page| !table.pages.contains_key(&page)) {
@@ -1388,6 +1384,17 @@ pub extern "system" fn XMemMapPhysicalPages(
             }
             return std::ptr::null_mut();
         }
+    }
+    if let Some(pages) = &pages
+        && _page_order.is_some()
+    {
+        arrange(base, pages);
+    }
+    // Pin every requested page before unmapping the current destination.
+    // The port lock keeps arrange() from changing section offsets until the
+    // complete remap and prevents DirectStorage from writing a stale snapshot.
+    let slices = if let Some(pages) = &pages {
+        let table = page_table();
         let mut slices = Vec::new();
         if slices.try_reserve_exact(pages.len()).is_err() {
             tracing::warn!(pages = pages.len(), "XMemMapPhysicalPages could not pin its pages");
@@ -1483,6 +1490,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
     if side_by_side() > 1 && n > 1 {
+        let _page_order = port_page_order();
         return scatter(&wanted).into();
     }
     for (to, page) in wanted {
