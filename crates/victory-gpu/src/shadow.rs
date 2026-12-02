@@ -6570,69 +6570,75 @@ fn loose_if_address_lifetimes_unchanged(
     }
 }
 
+fn lookup_refuse(
+    key: (u64, usize),
+    entry_end: u64,
+    size: u64,
+    retry: BufferRetry,
+    unavailable: bool,
+) {
+    let mut map = buffers();
+    if let Some(entry) = map.get_mut(&key)
+        && entry.end == entry_end
+        && entry.shadow.is_none()
+    {
+        if unavailable {
+            entry.local_mapping_unavailable = true;
+            entry.retry = None;
+        } else {
+            entry.retry = Some(retry);
+        }
+        card_room_refuse(entry, size);
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool, allow_loose: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
-    {
+    let (key, entry_end) = {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
-            // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
-                if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
-                }
-                return Some(shadow.clone());
-            }
-            Some(_) => {}
-            None => {
-                let buffers_changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-                let loose_changed = LOOSE_EPOCH.load(Ordering::SeqCst);
-                drop(map);
-                return if allow_loose {
-                    loose_if_address_lifetimes_unchanged(
-                        address,
-                        end,
-                        len <= 1,
-                        any,
-                        buffers_changed,
-                        loose_changed,
-                    )
-                } else {
-                    None
-                };
-            }
-        }
-    }
-    let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
-    let Some(key) = key else {
-        let buffers_changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-        let loose_changed = LOOSE_EPOCH.load(Ordering::SeqCst);
-        drop(map);
-        return if allow_loose {
-            loose_if_address_lifetimes_unchanged(
-                address,
-                end,
-                len <= 1,
-                any,
-                buffers_changed,
-                loose_changed,
-            )
-        } else {
-            None
+        let Some((key, entry)) = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, entry)| entry.end >= end)
+        else {
+            let buffers_changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+            let loose_changed = LOOSE_EPOCH.load(Ordering::SeqCst);
+            drop(map);
+            return if allow_loose {
+                loose_if_address_lifetimes_unchanged(
+                    address, end, len <= 1, any, buffers_changed, loose_changed,
+                )
+            } else {
+                None
+            };
         };
+        if let Some(shadow) = &entry.shadow {
+            if quick {
+                remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+            }
+            return Some(shadow.clone());
+        }
+        (*key, entry.end)
     };
-    let entry = map.get_mut(&key)?;
-    if entry.shadow.is_none() {
+
+    // Snapshot the allocation policy while holding the map lock, then release
+    // it before any D3D12 allocation, residency query, or mapping operation.
+    // This preserves the target's local-VRAM-only shadow policy while keeping
+    // resource creation from serializing every translating thread.
+    let shader_writable = {
+        let mut map = buffers();
+        let entry = map.get_mut(&key)?;
+        if entry.end != entry_end {
+            return None;
+        }
+        if let Some(shadow) = &entry.shadow {
+            return Some(shadow.clone());
+        }
         if entry.local_mapping_unavailable {
             return None;
         }
@@ -6643,66 +6649,84 @@ fn lookup(address: u64, len: u64, any: bool, allow_loose: bool) -> Option<Arc<Sh
             }
             entry.retry = None;
         }
-        let len = entry.end - key.0;
-        // Round up so views ending in the final 256 bytes fit.
-        let size = len.next_multiple_of(1 << 16);
-        let Some(host) = host() else {
-            entry.retry = Some(buffer_retry_snapshot());
-            card_room_refuse(entry, size);
-            return None;
-        };
-        // Persistent title-buffer shadows must always be local. If the
-        // adapter cannot expose GPU_UPLOAD heaps, refuse rather than create
-        // a DEFAULT+L0 mirror or bind a system-memory resource to shaders.
-        if entry.shader_writable && !card_compare_size_supported(size) {
-            entry.local_mapping_unavailable = true;
-            card_room_refuse(entry, size);
-            return None;
-        }
-        if !entry.shader_writable && !host.mapped_card_memory() {
-            entry.local_mapping_unavailable = true;
-            return None;
-        }
-        let Some(shadow) = mapped_local_shadow(
-            host,
-            key.0,
-            len,
-            size,
-            false,
-            entry.shader_writable,
-        ) else {
-            entry.retry = Some(buffer_retry_snapshot());
-            card_room_refuse(entry, size);
-            static LOCAL_REFUSED: AtomicU64 = AtomicU64::new(0);
-            let n = LOCAL_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 16 || n.is_power_of_two() {
-                tracing::warn!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    size,
-                    shader_writable = entry.shader_writable,
-                    "refusing title buffer: local GPU_UPLOAD admission or allocation failed"
-                );
-            }
-            return None;
-        };
-        crate::host::name(&shadow.buffer, || {
-            format!(
-                "title buffer {:#x}+{len:#x} {}",
-                key.0,
-                if entry.shader_writable {
-                    "local DEFAULT with L0 writeback staging"
-                } else {
-                    "local GPU_UPLOAD"
-                }
-            )
-        });
-        let shadow = Arc::new(shadow);
-        note_carded(&shadow);
-        card_room_restore(entry);
-        entry.shadow = Some(shadow);
+        entry.shader_writable
+    };
+
+    let len = entry_end - key.0;
+    // Round up so views ending in the final 256 bytes fit.
+    let size = len.next_multiple_of(1 << 16);
+    let Some(host) = host() else {
+        lookup_refuse(key, entry_end, size, buffer_retry_snapshot(), false);
+        return None;
+    };
+
+    // Persistent title-buffer shadows must always be local. If the adapter
+    // cannot expose GPU_UPLOAD heaps, refuse rather than create a DEFAULT+L0
+    // mirror or bind a system-memory resource to shaders.
+    if shader_writable && !card_compare_size_supported(size) {
+        lookup_refuse(key, entry_end, size, buffer_retry_snapshot(), true);
+        return None;
     }
-    entry.shadow.clone()
+    if !shader_writable && !host.mapped_card_memory() {
+        lookup_refuse(key, entry_end, size, buffer_retry_snapshot(), true);
+        return None;
+    }
+    let Some(shadow) = mapped_local_shadow(
+        host,
+        key.0,
+        len,
+        size,
+        false,
+        shader_writable,
+    ) else {
+        lookup_refuse(key, entry_end, size, buffer_retry_snapshot(), false);
+        static LOCAL_REFUSED: AtomicU64 = AtomicU64::new(0);
+        let n = LOCAL_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::warn!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                size,
+                shader_writable,
+                "refusing title buffer: local GPU_UPLOAD admission or allocation failed"
+            );
+        }
+        return None;
+    };
+    crate::host::name(&shadow.buffer, || {
+        format!(
+            "title buffer {:#x}+{len:#x} {}",
+            key.0,
+            if shader_writable {
+                "local DEFAULT with L0 writeback staging"
+            } else {
+                "local GPU_UPLOAD"
+            }
+        )
+    });
+    let made = Arc::new(shadow);
+
+    // Another translator may have won while this thread allocated, or the
+    // title may have unregistered the resource. Install only into the exact
+    // still-live entry; otherwise drop our unused resource outside the lock.
+    let winner = {
+        let mut map = buffers();
+        let entry = map.get_mut(&key)?;
+        if entry.end != entry_end || entry.shader_writable != shader_writable {
+            return None;
+        }
+        if let Some(existing) = &entry.shadow {
+            existing.clone()
+        } else {
+            card_room_restore(entry);
+            entry.shadow = Some(made.clone());
+            made.clone()
+        }
+    };
+    if Arc::ptr_eq(&winner, &made) {
+        note_carded(&winner);
+    }
+    Some(winner)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
