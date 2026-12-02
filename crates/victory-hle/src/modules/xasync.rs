@@ -297,22 +297,32 @@ static POOL: Pool = Pool {
 
 impl Pool {
     fn submit(&'static self, task: OwnedTask) -> Option<OwnedTask> {
-        self.submit_with(task, || {
-            std::thread::Builder::new()
-                .spawn(move || self.work())
-                .map(drop)
-        })
+        self.submit_with(
+            task,
+            |queued| queued.try_reserve(1),
+            || {
+                std::thread::Builder::new()
+                    .spawn(move || self.work())
+                    .map(drop)
+            },
+        )
     }
 
-    /// Returns the submitted task for caller-thread execution if the OS
-    /// cannot create another worker. Existing idle workers are still woken
-    /// to service the tasks already waiting in the pool.
-    fn submit_with(
+    /// Returns the submitted task for caller-thread execution if queue
+    /// reservation or OS worker creation fails. Existing idle workers are
+    /// woken to service tasks that were already waiting in the pool.
+    fn submit_with<E: std::fmt::Display>(
         &self,
         task: OwnedTask,
+        reserve: impl FnOnce(&mut VecDeque<OwnedTask>) -> Result<(), E>,
         spawn: impl FnOnce() -> std::io::Result<()>,
     ) -> Option<OwnedTask> {
         let mut state = lock(&self.state);
+        if let Err(error) = reserve(&mut state.0) {
+            tracing::warn!(%error, "XTaskQueue worker queue allocation failed; running callback on the submitting thread");
+            self.ready.notify_all();
+            return Some(task);
+        }
         state.0.push_back(task);
         if state.0.len() > state.1 {
             if let Err(error) = spawn() {
@@ -1608,14 +1618,44 @@ mod pool_spawn_tests {
         };
 
         let fallback = pool
-            .submit_with(task, || {
-                Err(std::io::Error::other("simulated thread resource exhaustion"))
-            })
+            .submit_with(
+                task,
+                |queued| queued.try_reserve(1),
+                || Err(std::io::Error::other("simulated thread resource exhaustion")),
+            )
             .expect("failed worker creation returns the queued task");
         assert!(lock(&pool.state).0.is_empty());
         assert_eq!(*lock(&activity.state).count, 1);
         fallback.run();
         assert_eq!(*lock(&activity.state).count, 0);
+    }
+
+    #[test]
+    fn a_failed_pool_queue_reservation_falls_back_without_publishing() {
+        let pool = Pool {
+            state: Mutex::new((VecDeque::new(), 0)),
+            ready: Condvar::new(),
+        };
+        let activity = Arc::new(Activity::default());
+        activity.add();
+        let task = OwnedTask {
+            owner: 1,
+            task: Task::new(std::ptr::null_mut(), noop),
+            canceled: false,
+            activity: Some(activity.clone()),
+        };
+
+        let fallback = pool
+            .submit_with(
+                task,
+                |_| Err("simulated queue allocation failure"),
+                || panic!("worker must not be created when queue allocation fails"),
+            )
+            .expect("the unpublished callback is returned for inline execution");
+        assert!(lock(&pool.state).0.is_empty());
+        assert_eq!(lock(&activity.state).count, 1);
+        fallback.run();
+        assert_eq!(lock(&activity.state).count, 0);
     }
 
     #[test]
