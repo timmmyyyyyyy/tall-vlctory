@@ -19,15 +19,16 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
-use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put};
-#[cfg(test)]
-use super::xgameruntime::text;
+use super::xgameruntime::{
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
+};
 use super::{storage, xuser};
 use crate::runtime;
 
@@ -64,6 +65,16 @@ pub const BLOB_NOT_FOUND: HRESULT = 0x8083_0008_u32 as i32;
 const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
+
+/// The public XGameSave limit applies to each blob as well as to the
+/// aggregate update (GS_MAX_BLOB_SIZE).
+fn checked_blob_size(size: u64) -> Result<u32, HRESULT> {
+    if size > MAX_UPDATE as u64 {
+        return Err(UPDATE_TOO_BIG);
+    }
+    u32::try_from(size).map_err(|_| UPDATE_TOO_BIG)
+}
+
 const MANIFEST: &str = "manifest";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
@@ -150,21 +161,32 @@ impl Version {
     }
 
     fn sizes(&self) -> std::io::Result<Vec<(String, u64)>> {
-        self.blobs
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let path = self.blob(i);
-                let metadata = std::fs::symlink_metadata(&path)?;
-                if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("save blob is not a regular file: {}", path.display()),
-                    ));
-                }
-                Ok((name.clone(), metadata.len()))
-            })
-            .collect()
+        let mut sizes = Vec::new();
+        sizes
+            .try_reserve_exact(self.blobs.len())
+            .map_err(out_of_memory)?;
+        for (i, name) in self.blobs.iter().enumerate() {
+            let path = self.blob(i);
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("save blob is not a regular file: {}", path.display()),
+                ));
+            }
+            let size = metadata.len();
+            if size > MAX_UPDATE as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("save blob exceeds the 16 MiB XGameSave limit: {}", path.display()),
+                ));
+            }
+            let mut owned_name = String::new();
+            owned_name.try_reserve_exact(name.len()).map_err(out_of_memory)?;
+            owned_name.push_str(name);
+            sizes.push((owned_name, size));
+        }
+        Ok(sizes)
     }
 }
 
@@ -185,27 +207,103 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
-/// The manifest: length-prefixed strings (u32 LE): container name, display
-/// name, then each blob name.
-fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for s in [name, display].into_iter().chain(blobs.iter().copied()) {
-        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        out.extend_from_slice(s.as_bytes());
-    }
-    out
+/// Convert allocation failures in on-disk save parsing/writing into an I/O
+/// error so callers can report NO_ACCESS instead of aborting the process.
+fn out_of_memory(error: std::collections::TryReserveError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
 }
 
-fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
+/// The encoded size of one length-prefixed string, rejecting values which
+/// cannot be represented by the manifest's u32 length field.
+fn manifest_field_size(bytes: u64) -> std::io::Result<usize> {
+    u32::try_from(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest string exceeds its u32 length field",
+        )
+    })?;
+    let bytes = usize::try_from(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest string does not fit the host address space",
+        )
+    })?;
+    bytes.checked_add(4).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save manifest size overflow",
+        )
+    })
+}
+
+/// The manifest: length-prefixed strings (u32 LE): container name, display
+/// name, then each blob name. Size is checked and reserved before writing.
+fn manifest<'a>(
+    name: &'a str,
+    display: &'a str,
+    blobs: impl Iterator<Item = &'a str> + Clone,
+) -> std::io::Result<Vec<u8>> {
+    let fields = std::iter::once(name)
+        .chain(std::iter::once(display))
+        .chain(blobs.clone());
+    let mut total = 0usize;
+    for field in fields {
+        let length = u64::try_from(field.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest string length conversion failed",
+            )
+        })?;
+        total = total.checked_add(manifest_field_size(length)?).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest total size overflow",
+            )
+        })?;
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(out_of_memory)?;
+    let fields = std::iter::once(name)
+        .chain(std::iter::once(display))
+        .chain(blobs);
+    for field in fields {
+        let length = u32::try_from(field.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "game save manifest string exceeds its u32 length field",
+            )
+        })?;
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    Ok(out)
+}
+
+/// Malformed manifests are ignored as unreadable versions; allocation
+/// failures remain distinguishable and are propagated to the caller.
+fn parse_manifest(bytes: &[u8]) -> std::io::Result<Option<Vec<String>>> {
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
-        let (len, tail) = rest.split_first_chunk::<4>()?;
-        let len = u32::from_le_bytes(*len) as usize;
-        out.push(String::from_utf8(tail.get(..len)?.to_vec()).ok()?);
+        let Some((encoded_len, tail)) = rest.split_first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let len = u32::from_le_bytes(*encoded_len) as usize;
+        let Some(encoded) = tail.get(..len) else {
+            return Ok(None);
+        };
+        let Ok(value) = std::str::from_utf8(encoded) else {
+            return Ok(None);
+        };
+        out.try_reserve(1).map_err(out_of_memory)?;
+        let mut owned = String::new();
+        owned.try_reserve_exact(value.len()).map_err(out_of_memory)?;
+        owned.push_str(value);
+        out.push(owned);
         rest = &tail[len..];
     }
-    (out.len() >= 2).then_some(out)
+    Ok((out.len() >= 2).then_some(out))
 }
 
 /// The number of a version folder exactly as [`commit`] names it (`v1`,
@@ -272,9 +370,35 @@ fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = open_regular_file(path)?;
+    let file = open_regular_file(path)?;
+    let size = usize::try_from(file.metadata()?.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file size does not fit the host address space",
+        )
+    })?;
+    let reserve = size.checked_add(1).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file size overflow",
+        )
+    })?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    bytes.try_reserve_exact(reserve).map_err(out_of_memory)?;
+    let limit = u64::try_from(reserve).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save read limit does not fit u64",
+        )
+    })?;
+    let mut bounded = file.take(limit);
+    bounded.read_to_end(&mut bytes)?;
+    if bytes.len() != size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game save file changed while being read",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -286,7 +410,7 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let Some(mut names) = parse_manifest(&bytes) else {
+    let Some(mut names) = parse_manifest(&bytes)? else {
         return Ok(None);
     };
     let blobs = names.split_off(2);
@@ -336,6 +460,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         } else if let Some(n) = number
             && metadata.is_dir()
         {
+            committed.try_reserve(1).map_err(out_of_memory)?;
             committed.push(n);
         }
     }
@@ -386,6 +511,8 @@ fn step() {
 enum Source<'a> {
     Data(&'a [u8]),
     Kept(PathBuf),
+    /// A legacy file that must be copied through a validated open handle.
+    Streamed(&'a Path),
 }
 
 /// Writes version `number` of the container in `dir` and commits it.
@@ -416,17 +543,26 @@ fn commit(
                     // Hard-link limits are platform-specific. Fall back to a
                     // bounded-memory copy rather than reading an entire save
                     // blob into a temporary Vec before writing it.
-                    let mut source = std::fs::File::open(from)?;
+                    let mut source = open_regular_file(from)?;
                     let mut destination = std::fs::File::create(path)?;
                     std::io::copy(&mut source, &mut destination)?;
                     destination.sync_all()?;
                 }
             }
+            Source::Streamed(from) => {
+                // Legacy migration validates the opened file handle instead
+                // of hard-linking a path that could be swapped for a reparse
+                // point after the directory scan.
+                let mut source = open_regular_file(from)?;
+                let mut destination = std::fs::File::create(path)?;
+                std::io::copy(&mut source, &mut destination)?;
+                destination.sync_all()?;
+            }
         }
         step();
     }
-    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    let encoded = manifest(name, display, blobs.iter().map(|(n, _)| *n))?;
+    write(staged.join(MANIFEST), &encoded)?;
     step();
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     step();
@@ -452,11 +588,13 @@ fn containers(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
             std::fs::remove_dir_all(&path)?;
         } else if file.contains('~') {
             if let Some(version) = current(&path)? {
+                out.try_reserve(1).map_err(out_of_memory)?;
                 out.push((version.name, path));
             }
         } else if let Some(name) = decode(&file)
             && let Some(dir) = migrate(root, &name, &path)?
         {
+            out.try_reserve(1).map_err(out_of_memory)?;
             out.push((name, dir));
         }
     }
@@ -489,15 +627,26 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
             let Some(blob) = entry.file_name().to_str().and_then(decode) else {
                 continue;
             };
-            // Retain paths here. commit() hard-links each immutable source
-            // into the new version, with a streaming copy fallback.
+            if metadata.len() > MAX_UPDATE as u64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "legacy save blob exceeds the 16 MiB XGameSave limit: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            // Retain paths here. commit() reads them through validated
+            // handles after the directory scan.
+            blobs.try_reserve(1).map_err(out_of_memory)?;
             blobs.push((blob, path));
         }
         blobs.sort_by(|a, b| a.0.cmp(&b.0));
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, path)| (n.as_str(), Source::Kept(path.clone())))
-            .collect();
+        let mut sources = Vec::new();
+        sources.try_reserve_exact(blobs.len()).map_err(out_of_memory)?;
+        for (blob, path) in &blobs {
+            sources.push((blob.as_str(), Source::Streamed(path.as_path())));
+        }
         commit(&dir, 1, name, &display, &sources)?;
     }
     std::fs::remove_dir_all(old)?;
@@ -534,8 +683,10 @@ struct Update {
     name: String,
     dir: PathBuf,
     display: Option<String>,
-    /// Blob writes (`Some`) and deletions (`None`), in order.
-    changes: Vec<(String, Option<Vec<u8>>)>,
+    /// One pending write (`Some`) or deletion (`None`) per blob name.
+    changes: HashMap<String, Option<Vec<u8>>>,
+    /// Total bytes in pending writes, excluding deletions.
+    staged_bytes: usize,
 }
 
 /// A handle we gave out.
@@ -626,28 +777,38 @@ impl Update {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
         }
-        // The blobs after the update: name → new data or the kept file.
-        let mut blobs: Vec<(&str, Source<'_>)> = current
-            .iter()
-            .flat_map(|v| {
-                let kept = v.blobs.iter().enumerate();
-                kept.map(|(i, n)| (n.as_str(), Source::Kept(v.blob(i))))
-            })
-            .collect();
+        // Retain unchanged blobs with one hash lookup per name, then add
+        // the staged writes. The previous caller-by-caller retain loop was
+        // quadratic in the number of existing and changed blobs.
+        let retained = current.as_ref().map_or(0, |version| {
+            version
+                .blobs
+                .iter()
+                .filter(|name| !self.changes.contains_key(name.as_str()))
+                .count()
+        });
+        let added = self.changes.values().filter(|data| data.is_some()).count();
+        let Some(capacity) = retained.checked_add(added) else {
+            return E_OUTOFMEMORY;
+        };
+        let mut blobs: Vec<(&str, Source<'_>)> = Vec::new();
+        if blobs.try_reserve_exact(capacity).is_err() {
+            return E_OUTOFMEMORY;
+        }
+        if let Some(version) = current.as_ref() {
+            for (index, name) in version.blobs.iter().enumerate() {
+                if !self.changes.contains_key(name.as_str()) {
+                    blobs.push((name.as_str(), Source::Kept(version.blob(index))));
+                }
+            }
+        }
         for (name, data) in &self.changes {
-            blobs.retain(|(n, _)| n != name);
             if let Some(data) = data {
-                blobs.push((name, Source::Data(data)));
+                blobs.push((name.as_str(), Source::Data(data)));
             }
         }
         blobs.sort_by(|a, b| a.0.cmp(b.0));
-        let written: usize = blobs
-            .iter()
-            .map(|(_, s)| match s {
-                Source::Data(d) => d.len(),
-                Source::Kept(_) => 0,
-            })
-            .sum();
+        let written = self.staged_bytes;
         if written > MAX_UPDATE {
             return UPDATE_TOO_BIG;
         }
@@ -659,7 +820,7 @@ impl Update {
             let mut replaced = 0u64;
             for (_, size) in sizes
                 .iter()
-                .filter(|(name, _)| self.changes.iter().any(|(changed, _)| changed == name))
+                .filter(|(name, _)| self.changes.contains_key(name.as_str()))
             {
                 let Some(total) = replaced.checked_add(*size) else {
                     return io_error(
@@ -794,8 +955,8 @@ fn read_layout(
         if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
             return Err(NO_ACCESS);
         }
-        let size_u32 = u32::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
-        let size = usize::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
+        let size_u32 = checked_blob_size(metadata.len())?;
+        let size = usize::try_from(u64::from(size_u32)).map_err(|_| UPDATE_TOO_BIG)?;
         total = total
             .checked_add(name.len())
             .and_then(|bytes| bytes.checked_add(1))
@@ -987,7 +1148,8 @@ fn report(
                     )
                 })?;
             }
-            let count = u32::try_from(version.blobs.len()).unwrap_or(u32::MAX);
+            let count = u32::try_from(version.blobs.len()).map_err(|_| UPDATE_TOO_BIG)?;
+            infos.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
             infos.push((
                 cstring(&version.name),
                 cstring(&version.display),
@@ -1035,9 +1197,7 @@ extern "system" fn initialize_async(
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {
-        fallible_text(config).and_then(|config| {
-            Provider::open(&saves, config.as_deref()).map(|provider| xasync::bytes(give(provider)))
-        })
+        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
     };
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
@@ -1072,14 +1232,10 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match get(provider) {
-        Some(provider) => match fallible_text(name) {
-            Ok(Some(name)) if valid_container(&name) => delete(&provider.root, &name),
-            Ok(Some(_)) => INVALID_CONTAINER_NAME,
-            Ok(None) => E_INVALIDARG,
-            Err(error) => error,
-        },
-        None => E_INVALIDARG,
+    let hr = match (get(provider), text(name)) {
+        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
+        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+        _ => E_INVALIDARG,
     };
     xasync::finished(block, (&raw const DELETE).cast(), hr)
 }
@@ -1097,16 +1253,8 @@ extern "system" fn container_info(
     context: *mut c_void,
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
-    let Some(p) = get(provider) else {
+    let (Some(p), Some(name), Some(callback)) = (get(provider), text(name), callback) else {
         return E_INVALIDARG;
-    };
-    let Some(callback) = callback else {
-        return E_INVALIDARG;
-    };
-    let name = match fallible_text(name) {
-        Ok(Some(name)) => name,
-        Ok(None) => return E_INVALIDARG,
-        Err(error) => return error,
     };
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
@@ -1139,13 +1287,8 @@ extern "system" fn create_container(
     name: *const c_char,
     out: *mut *mut Container,
 ) -> HRESULT {
-    let Some(p) = get(provider) else {
+    let (Some(p), Some(name)) = (get(provider), text(name)) else {
         return E_INVALIDARG;
-    };
-    let name = match fallible_text(name) {
-        Ok(Some(name)) => name,
-        Ok(None) => return E_INVALIDARG,
-        Err(error) => return error,
     };
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
@@ -1166,11 +1309,7 @@ extern "system" fn enumerate_blobs(
     let (Some(c), Some(callback)) = (get(container), callback) else {
         return E_INVALIDARG;
     };
-    let prefix = match fallible_text(prefix) {
-        Ok(Some(prefix)) => prefix,
-        Ok(None) => String::new(),
-        Err(error) => return error,
-    };
+    let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
         let version = match current_named(&c.dir, &c.name) {
@@ -1186,10 +1325,14 @@ extern "system" fn enumerate_blobs(
         }
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let size = match checked_blob_size(size) {
+            Ok(size) => size,
+            Err(error) => return error,
+        };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1288,17 +1431,14 @@ extern "system" fn create_update(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
-    let display = match fallible_text(display) {
-        Ok(display) => display,
-        Err(error) => return error,
-    };
     put(
         out,
         give(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
-            display,
-            changes: Vec::new(),
+            display: text(display),
+            changes: HashMap::new(),
+            staged_bytes: 0,
         }),
     )
 }
@@ -1314,31 +1454,16 @@ extern "system" fn write_blob(
     size: usize,
 ) -> HRESULT {
     // SAFETY: a handle we gave out; the title does not use it concurrently.
-    let Some(update) = (unsafe { update.as_mut() }) else {
+    let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
         return E_INVALIDARG;
-    };
-    let name = match fallible_text(name) {
-        Ok(Some(name)) => name,
-        Ok(None) => return E_INVALIDARG,
-        Err(error) => return error,
     };
     if name.is_empty() || (data.is_null() && size > 0) {
         return E_INVALIDARG;
     }
-    // Replacing a name supersedes its previous staged payload. Count the
-    // other pending payloads before copying so repeated writes cannot retain
-    // unbounded data until submit.
-    let staged = update
-        .changes
-        .iter()
-        .filter(|(old, _)| old != &name)
-        .try_fold(0usize, |total, (_, pending)| {
-            total.checked_add(pending.as_ref().map_or(0, Vec::len))
-        });
-    if staged
-        .and_then(|bytes| bytes.checked_add(size))
-        .is_none_or(|bytes| bytes > MAX_UPDATE)
-    {
+    // Account for a replacement before copying its bytes. The running
+    // total and keyed update map make this independent of the number of
+    // other blobs already staged.
+    if staged_after(update, &name, size).is_none_or(|bytes| bytes > MAX_UPDATE) {
         return UPDATE_TOO_BIG;
     }
     let data = match copy_blob_data(data, size) {
@@ -1363,27 +1488,37 @@ fn copy_blob_data(data: *const u8, size: usize) -> Result<Vec<u8>, HRESULT> {
 
 extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
-    let Some(update) = (unsafe { update.as_mut() }) else {
-        return E_INVALIDARG;
-    };
-    match fallible_text(name) {
-        Ok(Some(name)) if !name.is_empty() => {
+    match (unsafe { update.as_mut() }, text(name)) {
+        (Some(update), Some(name)) if !name.is_empty() => {
             set_change(update, name, None).map_or_else(|error| error, |_| S_OK)
         }
-        Ok(_) => E_INVALIDARG,
-        Err(error) => error,
+        _ => E_INVALIDARG,
     }
 }
 
-/// Keeps one pending operation per blob name. A later write or deletion
-/// replaces the earlier one and releases any superseded byte buffer.
+/// Pending write bytes after replacing (or deleting) `name`.
+fn staged_after(update: &Update, name: &str, new_bytes: usize) -> Option<usize> {
+    let previous = update
+        .changes
+        .get(name)
+        .and_then(Option::as_ref)
+        .map_or(0, Vec::len);
+    update.staged_bytes.checked_sub(previous)?.checked_add(new_bytes)
+}
+
+/// Keeps one pending operation per blob name. HashMap lookup avoids a linear
+/// scan on every title call; replacing an entry also releases its old buffer.
 fn set_change(update: &mut Update, name: String, data: Option<Vec<u8>>) -> Result<(), HRESULT> {
-    if let Some((_, previous)) = update.changes.iter_mut().find(|(old, _)| old == &name) {
-        *previous = data;
-    } else {
-        update.changes.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
-        update.changes.push((name, data));
+    let new_bytes = data.as_ref().map_or(0, Vec::len);
+    let staged = staged_after(update, &name, new_bytes).ok_or(UPDATE_TOO_BIG)?;
+    if staged > MAX_UPDATE {
+        return Err(UPDATE_TOO_BIG);
     }
+    if !update.changes.contains_key(&name) {
+        update.changes.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+    }
+    update.changes.insert(name, data);
+    update.staged_bytes = staged;
     Ok(())
 }
 
@@ -1559,14 +1694,21 @@ mod tests {
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
+        let changes: HashMap<String, Option<Vec<u8>>> = changes
+            .iter()
+            .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
+            .collect();
+        let staged_bytes = changes
+            .values()
+            .filter_map(Option::as_ref)
+            .map(Vec::len)
+            .sum();
         Update {
             name: "Slot".into(),
             dir: container_dir(root, "Slot"),
             display: Some(display.into()),
-            changes: changes
-                .iter()
-                .map(|(n, d)| (n.to_string(), d.map(|d| d.as_bytes().to_vec())))
-                .collect(),
+            changes,
+            staged_bytes,
         }
         .submit()
     }
@@ -1701,14 +1843,21 @@ mod tests {
         let blobs = ["A", "a", "CON", "nul.txt", "x/y:z*?\"<>|", long.as_str(), "end. "];
         for container in ["Save", "save", "SAVE/CON.x"] {
             let c = p.container(container);
+            let changes: HashMap<String, Option<Vec<u8>>> = blobs
+                .iter()
+                .map(|b| (b.to_string(), Some(format!("{container}:{b}").into_bytes())))
+                .collect();
+            let staged_bytes = changes
+                .values()
+                .filter_map(Option::as_ref)
+                .map(Vec::len)
+                .sum();
             let u = Update {
                 name: c.name.clone(),
                 dir: c.dir.clone(),
                 display: None,
-                changes: blobs
-                    .iter()
-                    .map(|b| (b.to_string(), Some(format!("{container}:{b}").into_bytes())))
-                    .collect(),
+                changes,
+                staged_bytes,
             };
             assert_eq!(u.submit(), S_OK, "{container}");
         }
@@ -1984,6 +2133,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn manifest_round_trips_without_collecting_blob_names() {
+        let encoded = manifest("slot", "display", ["alpha", "βeta"].into_iter()).unwrap();
+        assert_eq!(
+            parse_manifest(&encoded).unwrap(),
+            Some(vec!["slot".into(), "display".into(), "alpha".into(), "βeta".into()])
+        );
+    }
+
+    #[test]
+    fn manifest_parser_rejects_truncated_lengths_and_invalid_utf8() {
+        assert_eq!(parse_manifest(&[1, 2, 3]).unwrap(), None);
+        let mut invalid = 1u32.to_le_bytes().to_vec();
+        invalid.push(0xff);
+        assert_eq!(parse_manifest(&invalid).unwrap(), None);
+    }
+
+    #[test]
+    fn manifest_field_length_rejects_values_outside_u32() {
+        assert!(manifest_field_size(u64::from(u32::MAX)).is_ok());
+        assert!(manifest_field_size(u64::from(u32::MAX) + 1).is_err());
+    }
+
+    #[test]
+    fn oversized_legacy_blob_is_rejected_instead_of_truncating_its_size() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("Legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::File::create(legacy.join("oversized"))
+            .unwrap()
+            .set_len(MAX_UPDATE as u64 + 1)
+            .unwrap();
+
+        assert_eq!(
+            migrate(root.path(), "Legacy", &legacy).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(legacy.join("oversized").exists());
+    }
+
+    #[test]
+    fn read_layout_rejects_blobs_over_the_public_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let container = Container {
+            name: "Slot".into(),
+            dir: container_dir(root.path(), "Slot"),
+        };
+        let version = container.dir.join("v1");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(
+            version.join(MANIFEST),
+            manifest("Slot", "", std::iter::once("large")).unwrap(),
+        )
+        .unwrap();
+        std::fs::File::create(version.join("0"))
+            .unwrap()
+            .set_len(MAX_UPDATE as u64 + 1)
+            .unwrap();
+
+        assert_eq!(
+            read_layout(&container, None, 0, None).unwrap_err(),
+            UPDATE_TOO_BIG
+        );
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn manifests_and_legacy_files_must_be_regular_files() {
@@ -1996,7 +2210,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(
             outside.path().join("manifest"),
-            manifest("Slot", "outside", &[]),
+            manifest("Slot", "outside", std::iter::empty()).unwrap(),
         )
         .unwrap();
         std::fs::write(outside.path().join("display"), b"outside display").unwrap();
@@ -2102,7 +2316,7 @@ mod tests {
         std::fs::create_dir(&real_container).unwrap();
         let external_version = outside.path().join("v1");
         std::fs::create_dir(&external_version).unwrap();
-        std::fs::write(external_version.join(MANIFEST), manifest("real-container", "", &[])).unwrap();
+        std::fs::write(external_version.join(MANIFEST), manifest("real-container", "", std::iter::empty()).unwrap()).unwrap();
         if let Err(error) = symlink_dir(&external_version, real_container.join("v1")) {
             #[cfg(windows)]
             if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -2212,16 +2426,43 @@ mod tests {
             name: "Slot".into(),
             dir: container_dir(dir.path(), "Slot"),
             display: None,
-            changes: Vec::new(),
+            changes: HashMap::new(),
+            staged_bytes: 0,
         };
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"blob".as_ptr(), b"first".as_ptr(), 5), S_OK);
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"blob".as_ptr(), b"second".as_ptr(), 6), S_OK);
         assert_eq!(update.changes.len(), 1);
-        assert_eq!(update.changes[0], ("blob".into(), Some(b"second".to_vec())));
+        assert_eq!(update.changes.get("blob").and_then(Option::as_deref), Some(&b"second"[..]));
+        assert_eq!(update.staged_bytes, 6);
 
         assert_eq!(delete_blob(std::ptr::null(), &mut update, c"blob".as_ptr()), S_OK);
         assert_eq!(update.changes.len(), 1);
-        assert_eq!(update.changes[0], ("blob".into(), None));
+        assert_eq!(update.changes.get("blob").unwrap(), &None);
+        assert_eq!(update.staged_bytes, 0);
+    }
+
+    #[test]
+    fn staged_byte_total_tracks_distinct_writes_replacements_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut update = Update {
+            name: "Slot".into(),
+            dir: container_dir(dir.path(), "Slot"),
+            display: None,
+            changes: HashMap::new(),
+            staged_bytes: 0,
+        };
+
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"123".as_ptr(), 3), S_OK);
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"b".as_ptr(), b"4567".as_ptr(), 4), S_OK);
+        assert_eq!(update.staged_bytes, 7);
+
+        assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"x".as_ptr(), 1), S_OK);
+        assert_eq!(update.staged_bytes, 5);
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"b".as_ptr()), S_OK);
+        assert_eq!(update.staged_bytes, 1);
+        assert_eq!(delete_blob(std::ptr::null(), &mut update, c"a".as_ptr()), S_OK);
+        assert_eq!(update.staged_bytes, 0);
+        assert_eq!(update.changes.len(), 2);
     }
 
     #[test]
@@ -2239,7 +2480,8 @@ mod tests {
             name: "Slot".into(),
             dir: container_dir(dir.path(), "Slot"),
             display: None,
-            changes: Vec::new(),
+            changes: HashMap::new(),
+            staged_bytes: 0,
         };
         let full = vec![0u8; MAX_UPDATE];
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), full.as_ptr(), full.len()), S_OK);
@@ -2249,9 +2491,11 @@ mod tests {
         // so another name can then be staged within the same update budget.
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"a".as_ptr(), b"tiny".as_ptr(), 4), S_OK);
         assert_eq!(update.changes.len(), 1);
-        assert_eq!(update.changes[0], ("a".into(), Some(b"tiny".to_vec())));
+        assert_eq!(update.changes.get("a").and_then(Option::as_deref), Some(&b"tiny"[..]));
+        assert_eq!(update.staged_bytes, 4);
         assert_eq!(delete_blob(std::ptr::null(), &mut update, c"a".as_ptr()), S_OK);
         assert_eq!(write_blob(std::ptr::null(), &mut update, c"b".as_ptr(), b"x".as_ptr(), 1), S_OK);
         assert_eq!(update.changes.len(), 2);
+        assert_eq!(update.staged_bytes, 1);
     }
 }

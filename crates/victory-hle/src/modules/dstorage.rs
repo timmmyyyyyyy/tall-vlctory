@@ -122,7 +122,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
-    if path.is_null() {
+    if path.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
@@ -168,6 +168,9 @@ extern "system" fn create_status_array(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     tracing::info!(
         capacity,
         name = text(name),
@@ -211,6 +214,9 @@ extern "system" fn create_queue(
     iid: *const Guid,
     out: Out,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the title passes its description (null tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -245,11 +251,28 @@ extern "system" fn create_queue(
 /// `VICTORY_DSTORAGE_STAGING_MB=<n>`: at least that much (codec-d/cool_fox
 /// 641835a4, which makes it 256 MiB by default, so multi-MB RPF chunks do
 /// not starve the other cores); unset: what the title asks for.
+/// Parse the optional MiB staging floor without allowing the byte
+/// conversion to wrap and silently lower the configured limit.
+fn staging_floor_bytes(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
+}
+
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-    }) << 20;
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| {
+        let setting = std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok();
+        match staging_floor_bytes(setting.as_deref()) {
+            Some(bytes) => bytes,
+            None => {
+                if setting.is_some() {
+                    tracing::warn!(
+                        "ignoring invalid or overflowing VICTORY_DSTORAGE_STAGING_MB"
+                    );
+                }
+                0
+            }
+        }
+    });
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
@@ -683,7 +706,7 @@ fn walls_trace() -> u8 {
 
 /// A file name for the optional walls trace. Only the read path supplies one;
 /// requests that never reached a file read are labelled unknown.
-fn walls_file_name(request: &Request, source_name: Option<&str>) -> &str {
+fn walls_file_name<'a>(request: &Request, source_name: Option<&'a str>) -> &'a str {
     if request.options & MEMORY_SOURCE != 0 {
         "memory"
     } else {
@@ -1507,7 +1530,10 @@ fn execute(request: &Request, source_name: &mut Option<String>) -> Result<(), HR
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            .map_err(|e| {
+                let hr = if e.is_out_of_memory() { E_OUTOFMEMORY } else { INVALID_DATA };
+                fail(hr, &e.to_string())
+            }),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1608,7 +1634,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request, source_name: &mut Option<String>) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(
+    request: &'a Request,
+    source_name: &mut Option<String>,
+) -> Result<Cow<'a, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -1941,6 +1970,21 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+mod staging_floor_tests {
+    use super::staging_floor_bytes;
+
+    #[test]
+    fn staging_floor_mib_conversion_is_checked() {
+        assert_eq!(staging_floor_bytes(Some("256")), Some(256 << 20));
+        assert_eq!(staging_floor_bytes(Some("0")), Some(0));
+        assert_eq!(staging_floor_bytes(None), None);
+        assert_eq!(staging_floor_bytes(Some("not-a-number")), None);
+        // 2^44 MiB is one MiB beyond the largest representable byte count.
+        assert_eq!(staging_floor_bytes(Some("17592186044416")), None);
+    }
+}
+
+#[cfg(test)]
 mod staging_buffer_tests {
     use super::{staging_buffer, E_OUTOFMEMORY};
 
@@ -2129,17 +2173,52 @@ mod tests {
         assert_eq!(unsafe { &*instance }.refs.load(Ordering::Acquire), 1);
         drop(file); // the last request reference closes and frees the object
 
+        let memory_source = pattern(16);
         let memory_request = request(
             MEMORY_SOURCE,
             std::ptr::null_mut(),
             16,
-            pattern(16).as_ptr().cast(),
+            memory_source.as_ptr().cast(),
             0,
-            16,
+            memory_source.len(),
         );
         assert!(
             FileRef::for_request(&memory_request).is_none(),
             "memory-backed sources are not file COM objects"
+        );
+    }
+
+    #[test]
+    fn factories_reject_null_outputs_before_opening_or_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bin");
+        let wide: Vec<u16> = missing.as_os_str().encode_wide().chain([0]).collect();
+        assert_eq!(
+            open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                1,
+                c"test".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 16,
+            priority: 0,
+            name: c"test".as_ptr(),
+            unknown: 0,
+        };
+        assert_eq!(
+            create_queue(std::ptr::null(), &desc, std::ptr::null(), std::ptr::null_mut()),
+            E_INVALIDARG
         );
     }
 
