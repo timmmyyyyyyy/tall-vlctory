@@ -320,12 +320,12 @@ pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
             }
             if is_hex(first, 16) && is_hex(second, 32) {
                 if first == fingerprint {
-                    keys.insert(second.to_owned());
+                    insert_bad_key(&mut keys, second);
                 }
                 continue;
             }
         }
-        keys.insert(first.to_owned());
+        insert_bad_key(&mut keys, first);
     }
     keys
 }
