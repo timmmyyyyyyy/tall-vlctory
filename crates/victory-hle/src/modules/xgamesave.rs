@@ -529,11 +529,10 @@ impl Update {
                 Err(error) => return io_error(&version.dir, &error),
             };
             let mut replaced = 0u64;
-            for (name, size) in sizes
+            for (_, size) in sizes
                 .iter()
                 .filter(|(name, _)| self.changes.iter().any(|(changed, _)| changed == name))
             {
-                let _ = name;
                 let Some(total) = replaced.checked_add(*size) else {
                     return io_error(
                         &version.dir,
@@ -698,6 +697,20 @@ fn read_layout(
             .map_err(|error| io_error(&version.dir, &error))?;
         file.read_exact(&mut out[cursor..data_end])
             .map_err(|error| io_error(&version.dir, &error))?;
+        if file
+            .metadata()
+            .map_err(|error| io_error(&version.dir, &error))?
+            .len()
+            != entry.size as u64
+        {
+            return Err(io_error(
+                &version.dir,
+                &std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "game save blob changed while being read",
+                ),
+            ));
+        }
         cursor = data_end;
 
         let start = index * BLOB;
@@ -1692,8 +1705,6 @@ mod tests {
         }
     }
 
-    /// With no readable version at all, reads and updates fail and nothing
-    /// is removed.
     #[test]
     fn read_layout_checks_capacity_before_loading_blob_contents() {
         let dir = tempfile::tempdir().unwrap();
@@ -1716,6 +1727,8 @@ mod tests {
         );
     }
 
+    /// With no readable version at all, reads and updates fail and nothing
+    /// is removed.
     #[test]
     fn no_readable_version_is_refused_and_kept() {
         let dir = tempfile::tempdir().unwrap();
