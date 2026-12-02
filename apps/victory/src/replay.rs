@@ -219,6 +219,12 @@ pub(crate) struct Replay {
     debug_layer: bool,
 }
 
+/// Replay output contains data derived from the captured title.
+fn check_output_path(path: &std::path::Path) -> Result<()> {
+    victory_core::ensure_outside_repo(path)?;
+    Ok(())
+}
+
 /// `3..7` (both included) or `5`.
 fn range(text: &str) -> Option<(u32, u32)> {
     match text.split_once("..") {
@@ -234,6 +240,35 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
+    // Check every replay destination before a helper creates directories or
+    // writes images, shader dumps, extracted containers, or translated DXIL.
+    if r.dump.is_some() {
+        let capture = play::find(&r.folder)?;
+        check_output_path(&capture.join("shaders"))?;
+    }
+    if let Some(folder) = &r.images {
+        check_output_path(folder)?;
+    }
+    if let Some(into) = &r.retranslate {
+        let capture = play::find(&r.folder)?;
+        check_output_path(&capture.join("containers"))?;
+        check_output_path(into)?;
+    }
+    if r.dump.is_none() && r.images.is_none() && r.retranslate.is_none()
+        && r.listing.is_none() && r.flow.is_none() && r.slots.is_none()
+        && !r.check_written && !r.upcopies && r.pixel.is_empty()
+    {
+        let capture = play::find(&r.folder)?;
+        let default_image = capture.join("replay.png");
+        check_output_path(r.image.as_deref().unwrap_or(&default_image))?;
+        if r.compare && (r.no_barriers || r.merge_barriers || r.skip_clamps
+            || r.batch_clamps != 0 || r.skip_hash_passes || r.one_submit
+            || r.no_merge || r.wait_all || r.wait_lists || r.pace != 0.0
+            || !r.skip_shader.is_empty() || r.shaders_b.is_some())
+        {
+            check_output_path(&capture.join("replay-unchanged.png"))?;
+        }
+    }
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
             println!("{line}");
@@ -495,6 +530,18 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_output_path_rejects_the_repository() {
+        let inside = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        assert!(super::check_output_path(&inside).is_err());
+
+        let outside = std::env::temp_dir().join(format!(
+            "victory-replay-output-test-{}.png",
+            std::process::id()
+        ));
+        assert!(super::check_output_path(&outside).is_ok());
+    }
+
     #[test]
     fn ranges() {
         assert_eq!(super::range("3..7"), Some((3, 7)));
