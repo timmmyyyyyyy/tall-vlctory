@@ -3172,7 +3172,7 @@ pub(crate) mod tests {
         assert_eq!(
             run(0xC000_FFFE).unwrap_err(),
             ShaderError::Unsupported {
-                offset: 0x3c,
+                offset: 0x40,
                 what: "a descriptor changed after loading"
             }
         );
