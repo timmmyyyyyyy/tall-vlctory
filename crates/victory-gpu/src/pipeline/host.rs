@@ -48,13 +48,6 @@ pub(crate) struct GraphicsState {
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
     pub(super) depth_bounds: bool,
-    /// Whether the base stream explicitly supplied each state subobject.
-    /// The effective D3D12 defaults remain valid base state when omitted, so
-    /// derived-pipeline records may override them either way.
-    pub(super) has_blend: bool,
-    pub(super) has_sample_mask: bool,
-    pub(super) has_rasterizer: bool,
-    pub(super) has_depth: bool,
     /// Input elements, their names pointing into `names`.
     pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     pub(super) names: Vec<CString>,
@@ -107,10 +100,6 @@ impl Default for GraphicsState {
                 ..Default::default()
             },
             depth_bounds: false,
-            has_blend: false,
-            has_sample_mask: false,
-            has_rasterizer: false,
-            has_depth: false,
             inputs: Vec::new(),
             names: Vec::new(),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
@@ -200,10 +189,6 @@ impl GraphicsState {
             rasterizer: self.rasterizer,
             depth: self.depth,
             depth_bounds: self.depth_bounds,
-            has_blend: self.has_blend,
-            has_sample_mask: self.has_sample_mask,
-            has_rasterizer: self.has_rasterizer,
-            has_depth: self.has_depth,
             inputs,
             names,
             strip_cut: self.strip_cut,
@@ -281,23 +266,18 @@ impl GraphicsState {
             match kind {
                 8 => {
                     self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned();
-                    self.has_blend = true;
                 }
                 9 => {
                     self.sample_mask = data.cast::<u32>().read_unaligned();
-                    self.has_sample_mask = true;
                 }
                 10 => {
                     self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
-                    self.has_rasterizer = true;
                 }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
-                    self.has_depth = true;
                 }
                 21 => {
-                    self.has_depth = true;
                     let d = data.cast::<D3D12_DEPTH_STENCIL_DESC1>().read_unaligned();
                     self.depth_bounds = d.DepthBoundsTestEnable.as_bool();
                     self.depth = D3D12_DEPTH_STENCIL_DESC {
