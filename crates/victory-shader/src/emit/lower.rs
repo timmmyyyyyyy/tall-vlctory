@@ -14353,6 +14353,35 @@ mod tests {
         .map(|_| ())
     }
 
+    #[test]
+    fn scalar_select_on_lane_mask_scc_requires_console_wave_semantics() {
+        use crate::ir::Reg;
+
+        // s_and_b32 s2, exec_lo, vcc_lo sets SCC when any lane in the
+        // intersection is active; s_cselect consumes that wave-level SCC
+        // without directly reading the mask SGPR.
+        let words = [
+            0x8702_6A7E, // s_and_b32 s2, exec_lo, vcc_lo
+            0x8503_0001, // s_cselect_b32 s3, s1, s0
+            S_ENDPGM,
+        ];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let select = p.blocks.iter().flat_map(|b| &b.insts)
+            .find(|i| i.name() == "s_cselect_b32")
+            .expect("scalar select");
+        let scc = select.read(Reg::Scc).expect("select reads SCC");
+        assert!(
+            st.scc_some.contains_key(&scc),
+            "the preceding mask operation must be recognized as a wave-any SCC"
+        );
+        assert!(
+            super::reads_mask_as_data(&st, select),
+            "an SCC derived from a lane mask is a cross-lane data dependency"
+        );
+    }
+
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
     fn lower_with(
