@@ -6765,7 +6765,7 @@ mod tests {
 
     #[test]
     fn a_set_of_slots_holds_what_was_put_in() {
-        let set = Slots::new(200);
+        let set = Slots::new(200).unwrap();
         for slot in [199, 0, 64, 63, 130, 64] {
             set.put(slot);
         }
@@ -6778,7 +6778,7 @@ mod tests {
 
     #[test]
     fn spread_scan_visits_each_live_slot_in_its_original_part() {
-        let set = Slots::new(201);
+        let set = Slots::new(201).unwrap();
         let live: Vec<u32> = (0..201).filter(|slot| slot % 5 != 2).collect();
         for &slot in &live {
             set.put(slot);
