@@ -255,6 +255,17 @@ fn dpp_lane(d: Dpp, l: u32) -> Option<(u32, bool, bool)> {
 fn combine(op: Op, a: Sym, b: Sym) -> Sym {
     match (a, b) {
         (Sym::K(k), x) | (x, Sym::K(k)) if op.identity(k) => x,
+        (Sym::K(a), Sym::K(b)) => Sym::K(match op {
+            Op::AddU => a.wrapping_add(b),
+            Op::MinU => a.min(b),
+            Op::MaxU => a.max(b),
+            Op::MinI => (a as i32).min(b as i32) as u32,
+            Op::MaxI => (a as i32).max(b as i32) as u32,
+            Op::Or => a | b,
+            Op::And => a & b,
+            Op::Xor => a ^ b,
+            Op::AddF | Op::AddH | Op::MinF | Op::MaxF => return Sym::Unknown,
+        }),
         (
             Sym::Red {
                 op: oa,
@@ -950,6 +961,16 @@ mod tests {
             fi: false,
         };
         assert_eq!(dpp_lane(swap, 8), Some((9, false, true)));
+    }
+
+    #[test]
+    fn constant_wave_steps_are_folded_with_gfx10_integer_semantics() {
+        assert_eq!(combine(Op::AddU, Sym::K(u32::MAX), Sym::K(2)), Sym::K(1));
+        assert_eq!(combine(Op::MinU, Sym::K(9), Sym::K(4)), Sym::K(4));
+        assert_eq!(combine(Op::MaxI, Sym::K((-3i32) as u32), Sym::K(2)), Sym::K(2));
+        assert_eq!(combine(Op::And, Sym::K(0xF0), Sym::K(0x3C)), Sym::K(0x30));
+        assert_eq!(combine(Op::Xor, Sym::K(0xAA), Sym::K(0x0F)), Sym::K(0xA5));
+        assert_eq!(combine(Op::AddF, Sym::K(0), Sym::K(0)), Sym::Unknown);
     }
 
     #[test]
