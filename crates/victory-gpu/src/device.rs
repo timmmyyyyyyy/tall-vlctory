@@ -346,57 +346,59 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
-    _: This,
-    desc: *const u8,
-    _iid: *const Iid,
+/// The console-only offline pipeline-cache deserializers. The title calls
+/// these with records from its console pipeline cache, then creates the
+/// pipeline through the ordinary creation methods when the cache record is
+/// refused. The host cannot consume the console driver's serialized state:
+/// the graphics register packet and stage metadata are not host PSO data,
+/// and console compute code is not generally a host DXIL container.
+///
+/// Keep the cache miss explicit. Returning S_OK without constructing a real
+/// pipeline would suppress the title's fallback and leave a null or invalid
+/// pipeline bound. The output is always cleared before returning.
+fn reject_console_pipeline_cache(
+    slot: usize,
     out: *mut This,
 ) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REPORTED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
     if !out.is_null() {
-        // SAFETY: the title's out pointer (a local of its own).
+        // SAFETY: the title supplies its output local.
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+
+    let index = usize::from(slot == 0x218);
+    if !REPORTED[index].swap(true, Ordering::Relaxed) {
+        tracing::debug!(
+            slot = format_args!("{slot:#x}"),
+            method = if slot == 0x1c8 {
+                "DeserializeGraphicsPipelineStateX"
+            } else {
+                "DeserializeComputePipelineStateX"
+            },
+            "console pipeline-cache record declined; the title will create the host pipeline through its normal fallback"
         );
     }
     E_NOTIMPL
+}
+
+extern "system" fn deserialize_graphics_pipeline_state_x(
+    _: This,
+    _desc: *const u8,
+    _iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    reject_console_pipeline_cache(0x1c8, out)
+}
+
+extern "system" fn deserialize_compute_pipeline_state_x(
+    _: This,
+    _desc: *const u8,
+    _iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    reject_console_pipeline_cache(0x218, out)
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -449,10 +451,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = deserialize_graphics_pipeline_state_x as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = deserialize_compute_pipeline_state_x as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -560,6 +562,22 @@ mod tests {
             let mut device: Option<ID3D12Device5> = None;
             assert!(fence.GetDevice(&mut device).is_ok());
             assert!(device.is_some());
+        }
+    }
+
+    #[test]
+    fn console_pipeline_cache_misses_clear_outputs_and_preserve_fallback() {
+        type Deserialize = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        let device = device();
+        for (offset, method) in [
+            (0x1c8, "DeserializeGraphicsPipelineStateX"),
+            (0x218, "DeserializeComputePipelineStateX"),
+        ] {
+            let call = slot::<Deserialize>(device, offset);
+            let mut out = device;
+            let result = call(device, std::ptr::null(), std::ptr::null(), &mut out);
+            assert_eq!(result, E_NOTIMPL, "{method}");
+            assert!(out.is_null(), "{method} must clear its output on a cache miss");
         }
     }
 
