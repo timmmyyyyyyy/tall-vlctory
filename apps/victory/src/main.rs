@@ -280,7 +280,10 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
-        Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
+        Command::RpfScan { archive, out, find, all, labels } => {
+            victory_core::ensure_outside_repo(&out)?;
+            rpf_scan::run(&archive, &out, &find, all, labels)
+        },
         Command::Config => show_config(),
     }
 }
