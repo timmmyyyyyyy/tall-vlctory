@@ -8611,10 +8611,14 @@ impl<'a> Lower<'a> {
             let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
                 return false;
             };
+            // A table entry is still a view-heap slot. Used-resource metadata
+            // normally supplies its stride; when that record omits it, the
+            // host's per-slot table is the authoritative fallback. The index
+            // calculation is identical to the one used by createHandleFromHeap.
             self.scalar
                 .get(load)
                 .and_then(|a| self.x.native.layout.get(a.param))
-                .is_some_and(|p| p.root == RootType::ResourceHeap)
+                .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap))
         }) {
             return Ok(None);
         }
@@ -12849,16 +12853,22 @@ impl<'a> Lower<'a> {
         if let Some(x) = extra {
             off = self.s.m.bin(c, Bin::Add, off, x);
         }
-        // A buffer the program picks from the view heap by an index it
-        // computes: no used-resource entry gives its stride, the host's
-        // table by heap slot does; the access becomes a raw one at the
-        // element's byte. (Also tells the host this shader reads such
-        // buffers.)
+        // Indexed buffer views are lowered as raw byte accesses. A dynamic
+        // resource-heap view has no used-resource entry; a table view normally
+        // has a stride in that entry, but some FSPX/native records omit it.
+        // In either case the host's per-slot view metadata supplies the
+        // descriptor's actual byte stride. Never substitute a made-up
+        // constant: if metadata is absent the existing structured-stride
+        // check below still rejects the access.
         let mut index = index;
-        if let Some(stride) = self.slot_stride(src)?
+        let missing_stride = used.is_none_or(|u| {
+            u.kind != ResourceType::Cbv
+                && u.stride != 1
+                && (u.stride < 4 || !u.stride.is_multiple_of(4))
+        });
+        if !typed && missing_stride
             && let Some(element) = index
-            && !typed
-            && used.is_none()
+            && let Some(stride) = self.slot_stride(src)?
         {
             let at = self.s.m.bin(c, Bin::Mul, element, stride);
             off = self.s.m.bin(c, Bin::Add, at, off);
