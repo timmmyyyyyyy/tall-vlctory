@@ -18,11 +18,20 @@ use crate::host::host;
 /// 5 ms of a frame, timeline thin-6).
 struct Slots(Vec<std::sync::atomic::AtomicU64>);
 
+/// Allocate a zero/default-initialized array without aborting the process
+/// when a title-controlled descriptor count cannot be backed by host RAM.
+fn try_filled<T>(len: usize, make: impl FnMut() -> T) -> Option<Vec<T>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).ok()?;
+    values.resize_with(len, make);
+    Some(values)
+}
+
 impl Slots {
-    fn new(count: usize) -> Self {
-        let mut bits = Vec::new();
-        bits.resize_with(count.div_ceil(64), Default::default);
-        Slots(bits)
+    fn new(count: usize) -> Option<Self> {
+        Some(Slots(try_filled(count.div_ceil(64), || {
+            std::sync::atomic::AtomicU64::new(0)
+        })?))
     }
 
     fn put(&self, slot: u32) {
@@ -33,11 +42,25 @@ impl Slots {
 
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        use std::sync::atomic::Ordering::AcqRel;
         let bit = 1 << (slot % 64);
         self.0.get(slot as usize / 64).is_some_and(|bits| {
             bits.load(Acquire) & bit != 0 && bits.fetch_and(!bit, AcqRel) & bit != 0
         })
+    }
+
+    /// Snapshot the words before allocating the selected-slot list. `take`
+    /// later clears only bits in this snapshot, so concurrent writes to
+    /// other bits are not lost.
+    fn snapshot(&self) -> Option<Vec<u64>> {
+        let mut words = Vec::new();
+        if words.try_reserve_exact(self.0.len()).is_err() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("descriptor slots: could not allocate the atomic word snapshot; retrying on a later pass"));
+            return None;
+        }
+        words.extend(self.0.iter().map(|word| word.load(std::sync::atomic::Ordering::Acquire)));
+        Some(words)
     }
 
     fn of(n: usize, mut bits: u64, out: &mut Vec<u32>) {
@@ -48,19 +71,25 @@ impl Slots {
     }
 
     /// The set slots selected by the same mask in each 64-slot word, in order.
-    fn all(&self, mask: u64) -> Vec<u32> {
+    /// Allocation failure returns `None`; the atomic slot set is left untouched.
+    fn all(&self, mask: u64) -> Option<Vec<u32>> {
+        let words = self.snapshot()?;
+        let count = words.iter().try_fold(0usize, |count, bits| {
+            count.checked_add((bits & mask).count_ones() as usize)
+        })?;
         let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
-            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out);
+        out.try_reserve_exact(count).ok()?;
+        for (n, bits) in words.into_iter().enumerate() {
+            Self::of(n, bits & mask, &mut out);
         }
-        out
+        Some(out)
     }
 
     /// One part of a round-robin scan. The pattern repeats at every word boundary.
-    fn part<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
+    fn part<const PARTS: u32>(&self, part: u32) -> Option<Vec<u32>> {
         const { assert!(PARTS > 0 && u64::BITS % PARTS == 0) };
         if part >= PARTS {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let mask = (part..u64::BITS)
             .step_by(PARTS as usize)
@@ -68,16 +97,21 @@ impl Slots {
         self.all(mask)
     }
 
-    /// All of them, and none is left.
-    fn take(&self) -> Vec<u32> {
+    /// All currently set bits, and none of those bits is left. A failed
+    /// reservation leaves the bitset intact so the caller can retry.
+    fn take(&self) -> Option<Vec<u32>> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let words = self.snapshot()?;
+        let count = words.iter().try_fold(0usize, |count, bits| {
+            count.checked_add(bits.count_ones() as usize)
+        })?;
         let mut out = Vec::new();
-        for (n, bits) in self.0.iter().enumerate() {
-            if bits.load(Acquire) != 0 {
-                Self::of(n, bits.swap(0, AcqRel), &mut out);
-            }
+        out.try_reserve_exact(count).ok()?;
+        for (n, (word, seen)) in self.0.iter().zip(words).enumerate() {
+            let removed = word.fetch_and(!seen, AcqRel) & seen;
+            Self::of(n, removed, &mut out);
         }
-        out
+        Some(out)
     }
 }
 
@@ -91,16 +125,17 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: Box<[Mutex<()>]>,
+    locks: Vec<Mutex<()>>,
 }
 
 impl Made {
     const LOCKS: usize = 1 << 14;
 
-    fn new(count: usize) -> Self {
-        let mut keys = Vec::new();
-        keys.resize_with(count, Default::default);
-        Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect() }
+    fn new(count: usize) -> Option<Self> {
+        Some(Made {
+            keys: try_filled(count, || std::sync::atomic::AtomicU64::new(0))?,
+            locks: try_filled(Self::LOCKS, Mutex::default)?,
+        })
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones,
@@ -128,6 +163,8 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// The diagnostic GPU range registered while this host heap is live.
+    gpu_range: (u64, u64, u64, bool),
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -279,11 +316,15 @@ static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec:
 fn remember_spans(
     heaps: &mut Vec<std::sync::Weak<Mutex<Spans>>>,
     spans: &std::sync::Arc<Mutex<Spans>>,
-) {
+) -> bool {
     if heaps.len() >= 64 {
         heaps.retain(|heap| heap.strong_count() != 0);
     }
+    if heaps.try_reserve(1).is_err() {
+        return false;
+    }
     heaps.push(std::sync::Arc::downgrade(spans));
+    true
 }
 
 #[cfg(test)]
@@ -296,7 +337,7 @@ mod placed_span_registry_tests {
         let mut heaps = Vec::new();
         for _ in 0..256 {
             let spans = Arc::new(Mutex::new(Spans::default()));
-            remember_spans(&mut heaps, &spans);
+            assert!(remember_spans(&mut heaps, &spans));
         }
         assert!(heaps.len() <= 64);
         assert!(heaps.iter().all(|heap| heap.strong_count() == 0));
@@ -306,7 +347,7 @@ mod placed_span_registry_tests {
     fn live_descriptor_heap_span_registrations_survive_pruning() {
         let mut heaps = Vec::new();
         let live = Arc::new(Mutex::new(Spans::default()));
-        remember_spans(&mut heaps, &live);
+        assert!(remember_spans(&mut heaps, &live));
         for _ in 0..128 {
             let spans = Arc::new(Mutex::new(Spans::default()));
             remember_spans(&mut heaps, &spans);
@@ -1165,11 +1206,13 @@ pub(crate) struct TextureQueue {
 /// take nothing out of the queue (12 ms a frame of waiting, run city1).
 /// Empty: not known.
 #[derive(Default)]
-pub(crate) struct Queued(Box<[std::sync::atomic::AtomicU64]>);
+pub(crate) struct Queued(Vec<std::sync::atomic::AtomicU64>);
 
 impl Queued {
-    fn new(slots: u32) -> Queued {
-        Queued((0..slots.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+    fn new(slots: u32) -> Option<Queued> {
+        Some(Queued(try_filled(slots.div_ceil(64) as usize, || {
+            std::sync::atomic::AtomicU64::new(0)
+        })?))
     }
 
     fn set(&self, slot: u32, there: bool) {
@@ -1829,6 +1872,27 @@ fn mirror_cache_key(key: u64, later: bool, retryable: bool) -> u64 {
     if later || retryable { 0 } else { key }
 }
 
+#[cfg(test)]
+mod fallible_allocation_tests {
+    use super::{Made, Slots, try_filled};
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn queued_descriptor_bitmap_reservation_is_fallible() {
+        assert!(super::Queued::new(128).is_some());
+        assert!(super::Queued::new(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn count_sized_metadata_reservations_fail_without_panicking() {
+        assert_eq!(try_filled(4, || 7u8).unwrap(), [7; 4]);
+        assert!(try_filled::<u8>(usize::MAX, || 0).is_none());
+        assert!(Slots::new(usize::MAX).is_none());
+        assert!(Made::new(usize::MAX).is_none());
+        assert!(try_filled::<AtomicU64>(0, || AtomicU64::new(0)).unwrap().is_empty());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod mirror_later_tests {
     use super::{mirror_cache_key, mirror_later};
@@ -1864,6 +1928,59 @@ impl Drop for HostHeap {
         if self.page_writes_kept.load(std::sync::atomic::Ordering::Acquire) {
             PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.page_write_id);
         }
+        forget_gpu_range(&mut GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()), self.gpu_range);
+    }
+}
+
+fn forget_gpu_range(ranges: &mut Vec<(u64, u64, u64, bool)>, range: (u64, u64, u64, bool)) {
+    ranges.retain(|candidate| *candidate != range);
+}
+
+#[cfg(all(test, windows))]
+mod gpu_range_tests {
+    use super::forget_gpu_range;
+
+    #[test]
+    fn dropping_a_host_heap_removes_its_diagnostic_gpu_range() {
+        let live = (0x1000, 0x400, 32, false);
+        let other = (0x8000, 0x200, 16, true);
+        let mut ranges = vec![live, other];
+        forget_gpu_range(&mut ranges, live);
+        assert_eq!(ranges, vec![other]);
+    }
+}
+
+/// Grow a last-seen descriptor snapshot without aborting the renderer on
+/// an oversized heap or host memory pressure.
+fn reserve_snapshot(bytes: &mut Vec<u8>, len: usize) -> bool {
+    if len <= bytes.len() {
+        return true;
+    }
+    if bytes.try_reserve_exact(len - bytes.len()).is_err() {
+        return false;
+    }
+    bytes.resize(len, 0);
+    true
+}
+
+#[cfg(test)]
+mod snapshot_allocation_tests {
+    use super::reserve_snapshot;
+
+    #[test]
+    fn snapshot_growth_zeroes_new_bytes_and_preserves_existing_bytes() {
+        let mut bytes = vec![0x5a, 0xa5];
+        assert!(reserve_snapshot(&mut bytes, 4));
+        assert_eq!(bytes, [0x5a, 0xa5, 0, 0]);
+        assert!(reserve_snapshot(&mut bytes, 2));
+        assert_eq!(bytes, [0x5a, 0xa5, 0, 0]);
+    }
+
+    #[test]
+    fn impossible_snapshot_size_returns_failure_without_mutating_data() {
+        let mut bytes = vec![1, 2, 3];
+        assert!(!reserve_snapshot(&mut bytes, usize::MAX));
+        assert_eq!(bytes, [1, 2, 3]);
     }
 }
 
@@ -1921,8 +2038,12 @@ impl HostHeap {
                 }
             }
         } else if null == 0 {
-            match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+            let Some(size) = count.checked_add(extra) else {
+                tracing::warn!(count, extra, "host descriptor heap size overflows");
+                return None;
+            };
+            match make(size) {
+                Ok(heap) => (heap, count, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
                     return None;
@@ -1954,12 +2075,7 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
+        let gpu_range = (gpu, u64::from(size) * u64::from(step), u64::from(step), sampler);
         let strides = (!sampler)
             .then(|| {
                 // The strides, then the views' title addresses
@@ -1978,12 +2094,36 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize, reservation))
             })
             .flatten();
-        let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
+        let total_slots = (count as usize).checked_add(extra as usize)?;
+        // Build every count-sized CPU-side index before publishing the heap.
+        // A D3D12 heap may succeed while host metadata allocation fails; the
+        // optional host mirror must then be abandoned cleanly, not abort.
+        let twins = try_filled(if raw == 0 { 0 } else { total_slots }, || {
+            std::sync::atomic::AtomicBool::new(false)
+        })?;
+        #[cfg(feature = "diagnostics")]
+        let written = try_filled(
+            if sampler || !crate::book::on() { 0 } else { size as usize },
+            || std::sync::atomic::AtomicU32::new(0),
+        )?;
+        let made = Made::new(count as usize)?;
+        let quick = try_filled(count as usize, || std::sync::atomic::AtomicU64::new(0))?;
+        let kept = try_filled(total_slots, || Mutex::new(None))?;
+        let next_taken = try_filled(extra as usize, || false)?;
+        let buffers = Slots::new(count as usize)?;
+        let changed = Slots::new(count as usize)?;
+        let tabled = try_filled(
+            if sampler { 0 } else { count as usize },
+            || std::sync::atomic::AtomicU32::new(0),
+        )?;
+        let spanned = Slots::new(total_slots)?;
+        let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count })?);
         let page_write_id = NEXT_HEAP_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
+            gpu_range,
             cpu,
             step,
             count,
@@ -1993,39 +2133,26 @@ impl HostHeap {
             page_writes_kept: std::sync::atomic::AtomicBool::new(false),
             remap_cursor: Mutex::new(0),
             raw,
-            twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            twins,
             #[cfg(feature = "diagnostics")]
-            written: (0..if sampler || !crate::book::on() { 0 } else { size })
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
-                .collect(),
-            made: Made::new(count as usize),
-            quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            written,
+            made,
+            quick,
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            kept: kept.into(),
+            next: Mutex::new((0, next_taken)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
-            buffers: Slots::new(count as usize),
-            changed: Slots::new(count as usize),
+            buffers,
+            changed,
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
             queued,
-            tabled: (0..if sampler { 0 } else { count })
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
-                .collect(),
-            placed: {
-                let spans = std::sync::Arc::<Mutex<Spans>>::default();
-                if !sampler {
-                    remember_spans(
-                        &mut PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner()),
-                        &spans,
-                    );
-                }
-                spans
-            },
-            spanned: Slots::new((count + extra) as usize),
+            tabled,
+            placed: std::sync::Arc::<Mutex<Spans>>::default(),
+            spanned,
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2034,8 +2161,26 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+            // Never publish a heap whose shader-visible slots may be
+            // uninitialized. Dropping it also retires its diagnostic range.
+            return None;
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        {
+            let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            if ranges.try_reserve(1).is_err() {
+                tracing::warn!("host descriptor heap not registered: GPU range metadata allocation failed");
+                return None;
+            }
+            ranges.push(h.gpu_range);
+        }
+        if !sampler {
+            let mut spans = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+            if !remember_spans(&mut spans, &h.placed) {
+                tracing::warn!("host descriptor heap not registered: placed-span metadata allocation failed");
+                return None;
+            }
+        }
         Some(h)
     }
 
@@ -3017,19 +3162,19 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        self.buffers.all(u64::MAX)
+        self.buffers.all(u64::MAX).unwrap_or_default()
     }
 
     /// Of [`HostHeap::buffer_slots`], those of one of `PARTS` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
-        self.buffers.part::<PARTS>(part)
+        self.buffers.part::<PARTS>(part).unwrap_or_default()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        self.changed.take()
+        self.changed.take().unwrap_or_default()
     }
 
     /// Records what title slot `index` now holds for shaders that pick
@@ -3676,15 +3821,18 @@ impl HostHeap {
     /// or a pass uses it): the texture queue's entry for the slot would
     /// start again, and the buffer pass would look at 2,048 slots for one
     /// that changed.
-    pub(crate) fn copied_begin(&self, step: usize) -> Copied<'_> {
+    pub(crate) fn copied_begin(&self, step: usize) -> Option<Copied<'_>> {
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         if copied.is_empty() {
             // Nothing there: a slot never looked at that holds nothing is
-            // as it was.
-            copied.resize(self.count as usize * step, 0);
+            // as it was. Reserve fallibly because this can be a very large
+            // title-created descriptor heap.
+            let len = (self.count as usize).checked_mul(step)?;
+            copied.try_reserve_exact(len).ok()?;
+            copied.resize(len, 0);
         }
         let (at, len) = (copied.as_mut_ptr(), copied.len());
-        Copied { at, len, step, _held: copied }
+        Some(Copied { at, len, step, _held: copied })
     }
 
     /// Whether new records of draws' tables are left to the draws
@@ -3715,22 +3863,20 @@ impl HostHeap {
 
     /// New records the title copied into slots `slots` in `frame` wait for
     /// the draw that may read them through a table.
-    pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
-        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+    pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) -> Result<(), Vec<u32>> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.try_reserve(1).is_err() {
+            return Err(slots);
+        }
+        waiting.push_back((frame, slots));
+        Ok(())
     }
 
     /// The slots that have waited long enough at `frame`
     /// ([`HostHeap::copied_wait`]), each once.
-    pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
+    pub(crate) fn copied_before(&self, frame: u64) -> Option<Vec<u32>> {
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
-            out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
-        }
-        drop(waiting);
-        out.sort_unstable();
-        out.dedup();
-        out
+        take_copied_before(&mut waiting, frame)
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -4420,9 +4566,7 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     } else {
         crate::resource::element(format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let Some(start) = first.checked_mul(element) else {
-        return None;
-    };
+    let start = first.checked_mul(element)?;
     let end = first
         .checked_add(u64::from(count))?
         .checked_mul(element)?
@@ -4455,11 +4599,8 @@ fn buffer_srv(
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let Some((start, view_len)) =
-        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)
-    else {
-        return None;
-    };
+    let (start, view_len) =
+        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let Some(home) = view_home(shadow.clone(), start, view_len, kind) else {
         // Exact-range shadows are bounded and may be refused temporarily by
@@ -4588,11 +4729,8 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let Some((start, view_len)) =
-        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)
-    else {
-        return None;
-    };
+    let (start, view_len) =
+        checked_buffer_range(address, own.FirstElement, own.NumElements, unit)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
     let Some(home) = view_home(shadow.clone(), start, view_len, kind) else {
         // Exact-range shadows are bounded and may be refused temporarily by
@@ -5382,6 +5520,57 @@ pub(crate) fn pop_causes() -> [u64; 4] {
 fn quick_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
+}
+
+/// Remove the descriptor slots whose deferral grace has expired. Count and
+/// reserve the complete result before popping anything, so OOM leaves all
+/// pending slots queued for the next frame.
+fn take_copied_before(
+    waiting: &mut std::collections::VecDeque<(u64, Vec<u32>)>,
+    frame: u64,
+) -> Option<Vec<u32>> {
+    let count = waiting
+        .iter()
+        .take_while(|(written, _)| written.saturating_add(COPIED_GRACE) <= frame)
+        .try_fold(0usize, |count, (_, slots)| count.checked_add(slots.len()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
+    while waiting
+        .front()
+        .is_some_and(|(written, _)| written.saturating_add(COPIED_GRACE) <= frame)
+    {
+        let Some((_, slots)) = waiting.pop_front() else {
+            break;
+        };
+        out.extend(slots);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+#[cfg(test)]
+mod copied_before_tests {
+    use super::take_copied_before;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn collects_ready_slots_in_sorted_deduplicated_order() {
+        let mut waiting = VecDeque::from([
+            (10, vec![8, 2]),
+            (11, vec![5, 2]),
+            (20, vec![1]),
+        ]);
+        assert_eq!(take_copied_before(&mut waiting, 14), Some(vec![2, 5, 8]));
+        assert_eq!(waiting, VecDeque::from([(20, vec![1])]));
+    }
+
+    #[test]
+    fn keeps_unready_entries_queued() {
+        let mut waiting = VecDeque::from([(u64::MAX, vec![9])]);
+        assert_eq!(take_copied_before(&mut waiting, u64::MAX), Some(Vec::new()));
+        assert_eq!(waiting, VecDeque::from([(u64::MAX, vec![9])]));
+    }
 }
 
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
@@ -6624,7 +6813,7 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
-        let marked = |slot: u32| heap.spanned.all(u64::MAX).contains(&slot);
+        let marked = |slot: u32| heap.spanned.all(u64::MAX).unwrap_or_default().contains(&slot);
         let at = 0x7fed_0000_0000u64;
         let view = |address: u64, width: u32| {
             let mut desc = [0u32; 16];
@@ -6645,35 +6834,46 @@ mod tests {
         assert!(heap.note_buffer(2, None, false).is_empty());
         let spans = heap.placed.lock().unwrap();
         assert!(spans.by_slot.is_empty() && spans.by_start.is_empty() && spans.first.is_empty());
-        assert!(heap.spanned.all(u64::MAX).is_empty());
+        assert!(heap.spanned.all(u64::MAX).unwrap().is_empty());
     }
 
     #[test]
     fn a_set_of_slots_holds_what_was_put_in() {
-        let set = Slots::new(200);
+        let set = Slots::new(200).unwrap();
         for slot in [199, 0, 64, 63, 130, 64] {
             set.put(slot);
         }
-        assert_eq!(set.all(u64::MAX), [0, 63, 64, 130, 199]);
-        assert_eq!(set.part::<2>(0), [0, 64, 130]);
+        assert_eq!(set.all(u64::MAX).unwrap(), [0, 63, 64, 130, 199]);
+        assert_eq!(set.part::<2>(0).unwrap(), [0, 64, 130]);
         assert!(set.remove(64) && !set.remove(64) && !set.remove(5));
-        assert_eq!(set.take(), [0, 63, 130, 199]);
-        assert!(set.take().is_empty());
+        assert_eq!(set.take().unwrap(), [0, 63, 130, 199]);
+        assert!(set.take().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_slot_scan_reservation_does_not_clear_pending_bits() {
+        let set = Slots::new(64).unwrap();
+        set.put(7);
+        assert!(set.take().unwrap().contains(&7));
+        set.put(11);
+        let words = set.snapshot().unwrap();
+        assert_eq!(words[0], 1 << 11);
+        assert!(set.take().unwrap().contains(&11));
     }
 
     #[test]
     fn spread_scan_visits_each_live_slot_in_its_original_part() {
-        let set = Slots::new(201);
+        let set = Slots::new(201).unwrap();
         let live: Vec<u32> = (0..201).filter(|slot| slot % 5 != 2).collect();
         for &slot in &live {
             set.put(slot);
         }
         for part in 0..16 {
             let expected: Vec<_> = live.iter().copied().filter(|slot| slot % 16 == part).collect();
-            assert_eq!(set.part::<16>(part), expected);
+            assert_eq!(set.part::<16>(part).unwrap(), expected);
         }
-        assert!(set.part::<16>(16).is_empty());
-        assert_eq!(set.take(), live);
+        assert!(set.part::<16>(16).unwrap().is_empty());
+        assert_eq!(set.take().unwrap(), live);
     }
 
     /// A slot a draw read through a table leaves the queue; the title's

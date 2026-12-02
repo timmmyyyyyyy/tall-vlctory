@@ -304,6 +304,9 @@ struct Aside {
     /// Fence value currently registered on the auto-reset event. Retained
     /// across timeouts so the same pending notification is not registered twice.
     wait_value: Option<u64>,
+    /// ExecuteCommandLists succeeded but the following queue Signal failed.
+    /// A later signal on this queue must cover it before the list is reused.
+    signal_pending: bool,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
 // SAFETY: D3D12 objects are free-threaded, the event is waited on by one
@@ -372,6 +375,10 @@ fn wait_d3d12_fence(
         tracing::warn!(wait_result = waited.0, target, "D3D12 fence event wait failed; falling back to CPU polling");
         poll_only = true;
     }
+}
+
+fn next_mapped_fence_value(value: u64) -> Option<u64> {
+    value.checked_add(1).filter(|&next| next != u64::MAX)
 }
 
 fn wait_mapped_fence(
@@ -501,23 +508,42 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 event: CreateEventW(None, false, false, None)?,
                 value: 0,
                 wait_value: None,
+                signal_pending: false,
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
+        // If the previous ExecuteCommandLists was not followed by a signal,
+        // place a signal after it now and wait for that value before reusing
+        // the same command list or allocator.
+        if a.signal_pending {
+            let next = next_mapped_fence_value(a.value).ok_or_else(|| {
+                windows::core::Error::new(
+                    windows::core::HRESULT(0x8000_4005u32 as i32),
+                    "card-memory mapping fence exhausted",
+                )
+            })?;
+            a.queue.Signal(&a.fence, next)?;
+            a.value = next;
+            a.signal_pending = false;
+        }
         // A previous timeout leaves its notification registered. Finish that
         // submission before reusing the command list or issuing another probe.
         wait_mapped_fence(device, a, started)?;
-        let next = a.value.checked_add(1).ok_or_else(|| {
+        let next = next_mapped_fence_value(a.value).ok_or_else(|| {
             windows::core::Error::new(
                 windows::core::HRESULT(0x8000_4005u32 as i32),
                 "card-memory mapping fence exhausted",
             )
         })?;
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.queue.Signal(&a.fence, next)?;
-        // Advance only after Signal succeeds. If it fails, a later successful
-        // signal on this same queue also covers this submission.
+        if let Err(error) = a.queue.Signal(&a.fence, next) {
+            // The list has already been submitted. Keep it and its allocator
+            // alive in ASIDE, and make the next call signal after this work
+            // before attempting to execute the list again.
+            a.signal_pending = true;
+            return Err(error);
+        }
         a.value = next;
         wait_mapped_fence(device, a, started)?;
     }
@@ -13559,7 +13585,7 @@ mod refresh_range_coalescing_tests {
 
 #[cfg(test)]
 mod mapped_fence_tests {
-    use super::fence_reached;
+    use super::{fence_reached, next_mapped_fence_value};
 
     #[test]
     fn mapping_event_wake_requires_the_requested_fence_value() {
@@ -13567,5 +13593,13 @@ mod mapped_fence_tests {
         assert!(fence_reached(5, 5));
         assert!(fence_reached(6, 5));
         assert!(!fence_reached(u64::MAX, 5));
+    }
+
+    #[test]
+    fn mapping_fence_never_uses_the_device_removed_sentinel() {
+        assert_eq!(next_mapped_fence_value(0), Some(1));
+        assert_eq!(next_mapped_fence_value(u64::MAX - 2), Some(u64::MAX - 1));
+        assert_eq!(next_mapped_fence_value(u64::MAX - 1), None);
+        assert_eq!(next_mapped_fence_value(u64::MAX), None);
     }
 }
