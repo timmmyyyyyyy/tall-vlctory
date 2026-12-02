@@ -334,7 +334,11 @@ impl Memory {
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
-            self.refused.insert(page);
+            // If the refusal cache cannot grow, leave the page uncached and
+            // retry later rather than aborting the renderer on host OOM.
+            if self.refused.try_reserve(1).is_ok() {
+                self.refused.insert(page);
+            }
             self.stats.unknown += 1;
         }
         ours
@@ -674,6 +678,13 @@ impl Memory {
         }
         let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
+            // The tracking entry and sweep order must both exist before any
+            // page owner is attached to this packed structure.
+            if self.packed.try_reserve(1).is_err() || self.packed_order.try_reserve(1).is_err() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("title memory by address: could not reserve packed-structure bookkeeping; tracking deferred"));
+                return;
+            }
             self.packed.insert(address, Packed { frame: self.frame, len, header });
             self.packed_order.push(address);
             for page in page..=last {
@@ -851,6 +862,9 @@ impl Memory {
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         let mut seen = std::collections::HashSet::new();
+        if seen.try_reserve(words.len()).is_err() {
+            return;
+        }
         for &word in words {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
                 let page = word / PAGE;
