@@ -1563,12 +1563,25 @@ static READING: AtomicU64 = AtomicU64::new(0);
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
 
+/// Whether a file range can be represented without wrapping its end offset.
+fn file_range_fits(offset: u64, len: usize) -> bool {
+    u64::try_from(len)
+        .ok()
+        .and_then(|len| offset.checked_add(len))
+        .is_some()
+}
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
+    }
+    // Do not let a near-UINT64_MAX file offset wrap to the start of the file
+    // after a partial read.
+    if !file_range_fits(request.offset, out.len()) {
+        return Err(E_INVALIDARG);
     }
     // SAFETY: a file object we created; the title keeps it open.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
@@ -1783,6 +1796,20 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod file_range_tests {
+    use super::file_range_fits;
+
+    #[test]
+    fn rejects_file_ranges_whose_end_offset_wraps() {
+        assert!(file_range_fits(0, 0));
+        assert!(file_range_fits(u64::MAX, 0));
+        assert!(file_range_fits(u64::MAX - 3, 3));
+        assert!(!file_range_fits(u64::MAX - 3, 4));
+        assert!(!file_range_fits(u64::MAX, 1));
     }
 }
 
