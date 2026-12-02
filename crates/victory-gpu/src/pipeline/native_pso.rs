@@ -310,13 +310,12 @@ impl NativeIndex {
             .ok_or_else(|| "source container has neither DXIL nor ACCC data".to_owned())?;
         let programs = victory_shader::native_programs(dxil.data)
             .map_err(|e| format!("cannot inspect source container native stage: {e}"))?;
-        if let Some(expected) = expected_code_hash {
-            if !programs
+        if let Some(expected) = expected_code_hash
+            && !programs
                 .iter()
                 .any(|program| blake3::hash(&program.code).as_bytes() == &expected)
-            {
-                return Err("source container does not contain the exact native code matched by the fallback index".into());
-            }
+        {
+            return Err("source container does not contain the exact native code matched by the fallback index".into());
         }
         let mut actual_stage: Option<&'static str> = None;
         for program in &programs {
@@ -417,10 +416,10 @@ fn parse_code_map(
         if !entries.contains_key(&digest) {
             return Err(format!("native_codes.txt line {} names a digest absent from native_hashes.txt", line_index + 2));
         }
-        if let Some(previous) = map.insert(code_hash, digest) {
-            if previous != digest {
-                return Err(format!("native_codes.txt line {} conflicts with an earlier code hash", line_index + 2));
-            }
+        if let Some(previous) = map.insert(code_hash, digest)
+            && previous != digest
+        {
+            return Err(format!("native_codes.txt line {} conflicts with an earlier code hash", line_index + 2));
         }
     }
     Ok(map)
