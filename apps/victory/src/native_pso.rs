@@ -296,8 +296,8 @@ fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
         }
     }
 
-    let mut codes = HashMap::new();
-    let mut ambiguous = HashSet::new();
+    let mut codes: HashMap<[u8; 32], PipelineCodeRef> = HashMap::new();
+    let mut ambiguous: HashSet<[u8; 32]> = HashSet::new();
     let mut seen_programs = HashSet::new();
     for index in 0..layout.graphics {
         let at = PIPELINE_LIBRARY_HEADER.checked_add(index.checked_mul(PIPELINE_GRAPHICS_RECORD)?)?;
