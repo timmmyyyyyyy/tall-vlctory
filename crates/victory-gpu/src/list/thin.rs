@@ -643,7 +643,7 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
         &[bytes_of(records.as_ptr(), records.len())],
     );
 }
-extern "system" fn clear_uav_uint(
+pub(super) extern "system" fn clear_uav_uint(
     this: This,
     gpu_handle: u64,
     cpu_handle: u64,
