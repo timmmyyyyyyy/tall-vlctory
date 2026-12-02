@@ -2262,8 +2262,8 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
-        if let Some(d) = a.dynamic {
-            let d = self.i32_of(d)?;
+        for value in [a.dynamic, a.dynamic2].into_iter().flatten() {
+            let d = self.i32_of(value)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
         let h = if a.param == CODE {
@@ -3413,7 +3413,7 @@ impl<'a> Lower<'a> {
         let Source::Loaded { load, first } = src else {
             return None;
         };
-        let a = self.scalar.get(load).filter(|a| a.dynamic.is_none())?;
+        let a = self.scalar.get(load).filter(|a| a.dynamic.is_none() && a.dynamic2.is_none())?;
         Some((a.param, a.offset + 4 * u32::from(*first)))
     }
 
@@ -3477,6 +3477,7 @@ impl<'a> Lower<'a> {
                 let a = self.scalar.get(&site)?;
                 let buffer = used.dwords == 4
                     && a.dynamic.is_none()
+                    && a.dynamic2.is_none()
                     && used.table_offset_dwords == a.offset / 4
                     && matches!(used.kind, ResourceType::Srv | ResourceType::Uav)
                     && used.stride > 4
@@ -3497,7 +3498,7 @@ impl<'a> Lower<'a> {
         use super::shader::USER_VIEW_ADDRESS;
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
+        if rp.root != RootType::Table || a.dynamic.is_some() || a.dynamic2.is_some() || a.offset % 32 != 0 {
             return None;
         }
         let dword = a.offset / 4;
@@ -7428,7 +7429,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut addr = self.s.m.i32(a.offset);
-        if let Some(value) = a.dynamic {
+        for value in [a.dynamic, a.dynamic2].into_iter().flatten() {
             let mut d = self.i32_of(value)?;
             // A term held per lane reached the address through
             // `v_readfirstlane_b32`: the first lane's.
@@ -7881,10 +7882,14 @@ impl<'a> Lower<'a> {
     fn built_offset(&mut self, src: &Source) -> Result<(u32, Option<V>), Why> {
         match src {
             Source::Built { address, .. } => {
-                let mut x = match address.dynamic {
-                    Some(v) => Some(self.i32_of(v)?),
-                    None => None,
-                };
+                let mut x = None;
+                for value in [address.dynamic, address.dynamic2].into_iter().flatten() {
+                    let value = self.i32_of(value)?;
+                    x = Some(match x {
+                        Some(previous) => self.s.m.bin(self.cur, Bin::Add, previous, value),
+                        None => value,
+                    });
+                }
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
@@ -8087,7 +8092,9 @@ impl<'a> Lower<'a> {
     /// Dynamic indices and waterfall loads must remain at their use site.
     fn entry_address(&self, load: Site) -> Option<(usize, u32)> {
         let address = self.scalar.get(&load)?;
-        let fixed = address.dynamic.is_none() && !self.x.res.waterfall.loads.contains(&load);
+        let fixed = address.dynamic.is_none()
+            && address.dynamic2.is_none()
+            && !self.x.res.waterfall.loads.contains(&load);
         let root = self.x.native.layout.get(address.param)?.root;
         let heap = matches!(
             root,
@@ -11750,13 +11757,8 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
-            // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
             // One channel goes into a view the program also counts in.
             let counter = *dmask == 1 && self.is_counter(src);
-            if *dmask != 0xF && !counter {
-                return Err("an image store of some channels");
-            }
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
@@ -11793,14 +11795,18 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut vals = Vec::new();
-            for k in 0..4u8 {
-                // d16: two f16 channels per VGPR, low half first.
-                let r = if *d16 { k / 2 } else { k };
+            let mut vals = vec![self.s.m.undef(self.s.t.f32); 4];
+            for channel in 0..4u8 {
+                let Some(component) = image_store_component(*dmask, channel) else {
+                    continue;
+                };
+                // Source components are packed by enabled channel, not by
+                // destination channel; d16 packs two successive halves per VGPR.
+                let r = if *d16 { component / 2 } else { component };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
+                vals[channel as usize] = if *d16 {
                     let mut x = self.i32_of(v)?;
-                    if k % 2 == 1 {
+                    if component % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
@@ -11809,14 +11815,14 @@ impl<'a> Lower<'a> {
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
                 } else {
                     self.float_of(v)?
-                });
+                };
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
-            args.push(self.s.m.i8(0xF));
+            args.push(self.s.m.i8(*dmask));
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
@@ -13585,6 +13591,14 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// The source VGPR component for an enabled image-store destination channel.
+fn image_store_component(dmask: u8, channel: u8) -> Option<u8> {
+    if channel >= 4 || dmask & (1u8 << channel) == 0 {
+        return None;
+    }
+    Some((dmask & ((1u8 << channel) - 1)).count_ones() as u8)
+}
+
 /// The DXIL interpolation mode of a kind of barycentrics (none for the
 /// pull model).
 fn interp_mode(kind: Barycentric) -> Option<u8> {
@@ -13610,6 +13624,16 @@ mod tests {
     mod size_handles;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn image_store_components_follow_enabled_channel_order() {
+        assert_eq!(super::image_store_component(0b1010, 0), None);
+        assert_eq!(super::image_store_component(0b1010, 1), Some(0));
+        assert_eq!(super::image_store_component(0b1010, 2), None);
+        assert_eq!(super::image_store_component(0b1010, 3), Some(1));
+        assert_eq!(super::image_store_component(0b1111, 0), Some(0));
+        assert_eq!(super::image_store_component(0b1111, 3), Some(3));
+    }
 
     #[test]
     fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {
