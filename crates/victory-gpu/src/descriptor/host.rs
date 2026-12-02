@@ -3329,7 +3329,6 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
-                    FLIP_AWAY.fetch_add(1, Relaxed);
                     self.queue_texture(f.index, true, true, crate::frame::current());
                     continue;
                 }
