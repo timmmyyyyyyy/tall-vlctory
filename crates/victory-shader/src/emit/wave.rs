@@ -477,9 +477,35 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
             scalar_binary(Op::Or, a, scalar_not(b))
         }
         "s_add_u32" | "s_add_i32" => scalar_binary(Op::AddU, a, b),
+        "s_addc_u32" | "s_subb_u32" => {
+            let Some(scc) = inst.read(Reg::Scc) else { return Sym::Unknown };
+            let Sym::K(carry) = uni.get(&scc).copied().unwrap_or(Sym::Unknown) else {
+                return Sym::Unknown;
+            };
+            match (a, b) {
+                (Sym::K(x), Sym::K(y)) => Sym::K(if name == "s_addc_u32" {
+                    x.wrapping_add(y).wrapping_add(carry & 1)
+                } else {
+                    x.wrapping_sub(y).wrapping_sub(carry & 1)
+                }),
+                _ => Sym::Unknown,
+            }
+        }
         "s_addk_i32" => {
             let k = Sym::K(imm.unwrap_or(0) as i16 as i32 as u32);
             scalar_binary(Op::AddU, a, k)
+        }
+        "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+            let shift = match name {
+                "s_lshl1_add_u32" => 1,
+                "s_lshl2_add_u32" => 2,
+                "s_lshl3_add_u32" => 3,
+                _ => 4,
+            };
+            match (a, b) {
+                (Sym::K(x), Sym::K(y)) => Sym::K(x.wrapping_shl(shift) + y),
+                _ => Sym::Unknown,
+            }
         }
         "s_sub_u32" | "s_sub_i32" => match (a, b) {
             (Sym::K(x), Sym::K(y)) => Sym::K(x.wrapping_sub(y)),
@@ -501,6 +527,10 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
         "s_max_u32" => scalar_binary(Op::MaxU, a, b),
         "s_min_i32" => scalar_binary(Op::MinI, a, b),
         "s_max_i32" => scalar_binary(Op::MaxI, a, b),
+        "s_absdiff_i32" => match (a, b) {
+            (Sym::K(x), Sym::K(y)) => Sym::K((x.wrapping_sub(y) as i32).wrapping_abs() as u32),
+            _ => Sym::Unknown,
+        },
         "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => match (a, b) {
             (Sym::K(x), Sym::K(y)) => {
                 let n = y & 31;
