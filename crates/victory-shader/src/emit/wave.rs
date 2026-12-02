@@ -503,7 +503,7 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
                 _ => 4,
             };
             match (a, b) {
-                (Sym::K(x), Sym::K(y)) => Sym::K(x.wrapping_shl(shift) + y),
+                (Sym::K(x), Sym::K(y)) => Sym::K(x.wrapping_shl(shift).wrapping_add(y)),
                 _ => Sym::Unknown,
             }
         }
