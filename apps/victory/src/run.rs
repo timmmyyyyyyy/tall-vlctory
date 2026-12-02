@@ -119,6 +119,16 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
+    // Slot 0x1c8's native graphics PSOs identify their source shaders by
+    // the 16-byte HASH records embedded in each stage block. Prepare the
+    // catalog from the user's local shaders.rpf before any title code runs.
+    if execute
+        && let Some(index) = crate::native_pso::prepare(&cfg, title_dir)?
+    {
+        // SAFETY: this process has not started title code or any worker that
+        // reads the variable. An explicit user-provided index is preserved.
+        unsafe { std::env::set_var("VICTORY_NATIVE_SHADER_INDEX", index) };
+    }
     // A missing manifest leaves id 0 and no storage quota; unreadable or
     // invalidly encoded manifests are real package errors, not missing files.
     let manifest = read_optional_manifest(&title_dir.join("MicrosoftGame.config"))
