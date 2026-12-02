@@ -145,6 +145,40 @@ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Allocate every per-connection queue before publishing the connection.
+/// A later command push then cannot grow the result queue: its maximum length
+/// is the sum of each stream's advertised outstanding-command limit.
+fn new_state(streams: usize, commands_per_stream: u32) -> Result<State, HRESULT> {
+    let mut decoders = Vec::new();
+    decoders.try_reserve_exact(streams).map_err(|_| E_OUTOFMEMORY)?;
+    decoders.resize_with(streams, || None);
+
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(streams).map_err(|_| E_OUTOFMEMORY)?;
+    scratch.resize_with(streams, Vec::new);
+
+    let mut queued = Vec::new();
+    queued.try_reserve_exact(streams).map_err(|_| E_OUTOFMEMORY)?;
+    queued.resize(streams, 0);
+
+    let maximum_results = streams
+        .checked_mul(commands_per_stream as usize)
+        .ok_or(E_OUTOFMEMORY)?;
+    let mut results = VecDeque::new();
+    results
+        .try_reserve_exact(maximum_results)
+        .map_err(|_| E_OUTOFMEMORY)?;
+
+    Ok(State {
+        streams: decoders,
+        scratch,
+        queued,
+        results,
+        commands: 0,
+        dequeued: 0,
+    })
+}
+
 pub extern "system" fn XApuConnect(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
@@ -194,6 +228,18 @@ pub extern "system" fn XApuConnect(
         std::ptr::null_mut()
     };
     let streams = input.streams as usize;
+    let state = match new_state(streams, input.commands_per_stream) {
+        Ok(state) => state,
+        Err(error) => {
+            if !event.is_null() {
+                // SAFETY: the event was created by this connection attempt.
+                unsafe { CloseHandle(event) };
+            }
+            // SAFETY: allocated above with this layout.
+            unsafe { std::alloc::dealloc(memory, layout) };
+            return error;
+        }
+    };
     tracing::info!(
         streams,
         memory = input.memory,
@@ -206,14 +252,7 @@ pub extern "system" fn XApuConnect(
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
-        state: Mutex::new(State {
-            streams: (0..streams).map(|_| None).collect(),
-            scratch: (0..streams).map(|_| Vec::new()).collect(),
-            queued: vec![0; streams],
-            results: VecDeque::new(),
-            commands: 0,
-            dequeued: 0,
-        }),
+        state: Mutex::new(state),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -457,6 +496,16 @@ mod tests {
             options: 0,
             context: 0x1234,
         }
+    }
+
+    #[test]
+    fn connection_state_preallocates_all_bounded_result_slots_fallibly() {
+        let state = new_state(3, 4).unwrap();
+        assert_eq!(state.streams.len(), 3);
+        assert_eq!(state.scratch.len(), 3);
+        assert_eq!(state.queued, [0, 0, 0]);
+        assert!(state.results.capacity() >= 12);
+        assert!(new_state(usize::MAX, 1).is_err());
     }
 
     #[test]

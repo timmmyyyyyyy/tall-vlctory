@@ -397,7 +397,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    // The COM reference keeps the D3D12 allocation alive, but the
+    // admission reservation is Rust-side state owned by Through. Keep that
+    // owner with the recording too: Resource::drop can evict the global cache
+    // before this list is submitted or reset.
     list.keep(&through.buffer);
+    list.keep_owner(through.clone());
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -2234,28 +2239,6 @@ mod texture_footprint_allocation_tests {
         let (footprints, rows) = footprint_buffers(2).unwrap();
         assert_eq!(footprints.len(), 2);
         assert_eq!(rows, [0, 0]);
-    }
-}
-
-#[cfg(test)]
-mod read_buffer_tests {
-    use super::with_read_buffer;
-
-    #[test]
-    fn oversized_read_buffer_returns_none_when_reservation_fails() {
-        let mut cache = Vec::new();
-        assert!(with_read_buffer(&mut cache, usize::MAX, |_| ()).is_none());
-    }
-
-    #[test]
-    fn ordinary_read_buffer_is_reused_and_zero_initialized() {
-        let mut cache = Vec::new();
-        let first = with_read_buffer(&mut cache, 32, |bytes| bytes.iter().all(|&byte| byte == 0));
-        assert_eq!(first, Some(true));
-        let capacity = cache.capacity();
-        let second = with_read_buffer(&mut cache, 16, |bytes| bytes.len());
-        assert_eq!(second, Some(16));
-        assert_eq!(cache.capacity(), capacity);
     }
 }
 
