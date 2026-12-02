@@ -714,19 +714,78 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
+/// Cap the process-lifetime map and the file imported from previous runs.
+const SLOW_MAX_ENTRIES: usize = 16_384;
+const SLOW_MAX_KEY_BYTES: usize = 128;
+const SLOW_MAX_FILE_BYTES: u64 = 4 << 20;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+
+fn record_slow(
+    entries: &mut std::collections::HashMap<String, u64>,
+    key: &str,
+    ms: u64,
+    most: usize,
+) -> bool {
+    if key.is_empty()
+        || key.len() > SLOW_MAX_KEY_BYTES
+        || (!entries.contains_key(key) && entries.len() >= most)
+    {
+        return false;
+    }
+    let known = entries.entry(key.to_owned()).or_insert(0);
+    if ms > *known {
+        *known = ms;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod slow_history_tests {
+    use super::record_slow;
+    use std::collections::HashMap;
+
+    #[test]
+    fn slow_history_is_bounded_and_existing_entries_can_be_updated() {
+        let mut entries = HashMap::new();
+        assert!(record_slow(&mut entries, "a", 1200, 2));
+        assert!(record_slow(&mut entries, "b", 1400, 2));
+        assert!(!record_slow(&mut entries, "c", 1600, 2));
+        assert!(record_slow(&mut entries, "a", 1800, 2));
+        assert!(!record_slow(&mut entries, "a", 1700, 2));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.get("a"), Some(&1800));
+    }
+
+    #[test]
+    fn slow_history_rejects_unbounded_keys() {
+        let mut entries = HashMap::new();
+        assert!(!record_slow(&mut entries, &"x".repeat(129), 1200, 2));
+        assert!(entries.is_empty());
+    }
+}
 
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
     if slow.is_none() {
-        let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
-        *slow = Some(
-            listed
-                .lines()
-                .filter_map(|l| l.split_once(' '))
-                .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
-                .collect(),
-        );
+        let listed = DIR
+            .get()
+            .and_then(|dir| {
+                let path = dir.join(SLOW_FILE);
+                let size = std::fs::metadata(&path).ok()?.len();
+                (size <= SLOW_MAX_FILE_BYTES)
+                    .then(|| std::fs::read_to_string(path).ok())
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let mut entries = std::collections::HashMap::new();
+        for line in listed.lines().take(SLOW_MAX_ENTRIES) {
+            let Some((key, ms)) = line.split_once(' ') else { continue };
+            let Some(ms) = ms.parse().ok() else { continue };
+            record_slow(&mut entries, key, ms, SLOW_MAX_ENTRIES);
+        }
+        *slow = Some(entries);
     }
     slow
 }
@@ -743,9 +802,7 @@ pub(crate) fn note_time(key: &str, ms: u64) {
         return;
     }
     let mut slow = slow_ones();
-    let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
-    if ms > *known {
-        *known = ms;
+    if slow.as_mut().is_some_and(|entries| record_slow(entries, key, ms, SLOW_MAX_ENTRIES)) {
         // With the next save of the early list.
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
