@@ -58,6 +58,8 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// Xbox protection bit: the CPU writes but does not read this memory.
+const PAGE_WRITE_COMBINE: u32 = 0x400;
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -178,7 +180,7 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_memory_allocated(at as usize, size);
     }
     if !at.is_null() {
-        if asked & 0x400 != 0 {
+        if asked & PAGE_WRITE_COMBINE != 0 {
             victory_gpu::title_memory_write_combined(at as usize, size);
         } else if kind & MEM_COMMIT != 0 {
             victory_gpu::write_combined_freed(at as usize, size);
