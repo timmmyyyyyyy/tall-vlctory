@@ -1,6 +1,8 @@
-//! The DXIL validator in `dxil.dll` (`IDxcValidator`), for tests and the
-//! offline batch. Translated shaders do not need it: they carry the
-//! container hash we compute (`container::hash`).
+//! The DXIL validator in `dxil.dll` (`IDxcValidator`), used by tests,
+//! offline batches, and the optional runtime safety gate
+//! (`VICTORY_VALIDATE=1` in victory-gpu). The runtime gate validates the
+//! translated host DXIL before it is passed to a vendor pipeline compiler;
+//! rejected shaders are dropped with the validator's diagnostic.
 //!
 //! The DLL is found at `VICTORY_DXIL` if set, else the newest Windows SDK's
 //! `bin\<version>\x64\dxil.dll`, else wherever `LoadLibrary` finds it.
