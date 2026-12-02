@@ -1681,11 +1681,13 @@ impl<'a> Lanes<'a> {
                     Some(k) => self.mask(k).0,
                     None => Bool::FALSE,
                 };
-                let any = self.b.and(vcc, exec);
+                // Scalar VCC branches test the complete VCC mask. EXEC
+                // controls which lanes execute vector instructions; it does
+                // not mask the scalar branch condition.
                 if n.ends_with("nz") {
-                    any
+                    vcc
                 } else {
-                    self.b.not(any)
+                    self.b.not(vcc)
                 }
             }
             n => {
