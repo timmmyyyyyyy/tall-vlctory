@@ -1488,4 +1488,61 @@ mod tests {
             );
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn derived_depth_record_overrides_an_omitted_stream_subobject() {
+        // A root-signature subobject is enough to create a stream PSO whose
+        // depth state comes from GraphicsState's effective default.
+        let mut stream = [0u8; 16];
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut base = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut base),
+            S_OK
+        );
+        assert!(!base.is_null());
+
+        // Xbox slot 55 record: tag 0 (depth/stencil), then its POD payload.
+        // The payload starts four bytes after the record pointer, so the
+        // implementation must read it unaligned.
+        let mut record = vec![0u8; 0x14c];
+        let depth = windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: false.into(),
+            StencilReadMask: 0x35,
+            StencilWriteMask: 0x57,
+            ..Default::default()
+        };
+        unsafe {
+            record[4..]
+                .as_mut_ptr()
+                .cast::<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC>()
+                .write_unaligned(depth);
+        }
+
+        let mut derived = std::ptr::null();
+        assert_eq!(
+            create_derived(
+                std::ptr::null(),
+                base,
+                1,
+                record.as_ptr(),
+                &PIPELINE_IIDS[0],
+                &mut derived,
+            ),
+            S_OK
+        );
+        assert!(!derived.is_null());
+        let graphics = pipeline(derived).host.graphics.as_deref().unwrap();
+        assert!(!graphics.depth.DepthEnable.as_bool());
+        assert_eq!(graphics.depth.StencilReadMask, 0x35);
+        assert_eq!(graphics.depth.StencilWriteMask, 0x57);
+
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(derived, 0x10)(derived), 0);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(base, 0x10)(base), 0);
+    }
+
+
 }
