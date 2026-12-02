@@ -242,7 +242,7 @@ impl ImageInfo {
         let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image(), &sections)?;
         let codeview = file
             .pdb_info()?
-            .map(|cv| {
+            .map(|cv| -> Result<CodeViewInfo, PeError> {
                 Ok(CodeViewInfo {
                     pdb_path: utf8(cv.path())?,
                     guid: cv.guid(),
