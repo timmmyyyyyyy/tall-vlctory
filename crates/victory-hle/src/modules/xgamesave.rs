@@ -150,7 +150,9 @@ impl Version {
     }
 
     fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
+        // Inspect the entry itself: metadata() would follow a symlink and
+        // charge this store for an unrelated file outside the save root.
+        let size = |i| std::fs::symlink_metadata(self.blob(i)).map_or(0, |m| m.len());
         let blobs = self.blobs.iter().enumerate();
         blobs.map(|(i, n)| (n.clone(), size(i))).collect()
     }
@@ -186,12 +188,30 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
+/// Ensure a save entry is an ordinary file, not a symlink or directory.
+fn ensure_regular_file(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "game-save entry is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// Read a save file without following a symlink outside the save store.
+fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    ensure_regular_file(path)?;
+    std::fs::read(path)
+}
+
 /// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
+/// its manifest is missing, linked, or does not parse.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
-    let bytes = match std::fs::read(dir.join(MANIFEST)) {
+    let bytes = match read_regular_file(&dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => return Ok(None),
         Err(e) => return Err(e),
     };
     let Some(mut names) = parse_manifest(&bytes) else {
@@ -294,7 +314,9 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+                ensure_regular_file(from)?;
+                std::fs::hard_link(from, &path)
+                    .or_else(|_| write(path, &read_regular_file(from)?))?
             }
         }
         step();
@@ -312,11 +334,16 @@ fn commit(
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() {
+        // Do not follow directory symlinks/reparse points supplied inside the
+        // save store: current() may remove abandoned versions during recovery.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() || kind.is_symlink() {
             continue;
         }
+        let path = entry.path();
+        let file = entry.file_name().to_string_lossy().into_owned();
         if file.ends_with(".gone") {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
@@ -344,8 +371,12 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .ok()?
             .flatten()
             .filter_map(|e| {
+                let kind = e.file_type().ok()?;
+                if !kind.is_file() || kind.is_symlink() {
+                    return None;
+                }
                 let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
+                Some((blob, read_regular_file(&e.path()).ok()?))
             })
             .collect();
         blobs.sort();
@@ -364,8 +395,12 @@ fn used_bytes(root: &Path) -> u64 {
     containers(root)
         .iter()
         .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+        .fold(0u64, |total, version| {
+            version
+                .sizes()
+                .iter()
+                .fold(total, |sum, (_, size)| sum.saturating_add(*size))
+        })
 }
 
 struct Provider {
@@ -379,8 +414,29 @@ struct Update {
     name: String,
     dir: PathBuf,
     display: Option<String>,
-    /// Blob writes (`Some`) and deletions (`None`), in order.
+    /// The latest write/deletion for each blob. Replacements discard the
+    /// superseded payload immediately instead of retaining it until submit.
     changes: Vec<(String, Option<Vec<u8>>)>,
+}
+
+impl Update {
+    fn pending_bytes_without(&self, name: &str) -> usize {
+        self.changes
+            .iter()
+            .filter(|(existing, _)| existing != name)
+            .fold(0usize, |total, (_, data)| {
+                total.saturating_add(data.as_ref().map_or(0, Vec::len))
+            })
+    }
+
+    fn can_write(&self, name: &str, size: usize) -> bool {
+        size <= MAX_UPDATE.saturating_sub(self.pending_bytes_without(name))
+    }
+
+    fn replace_change(&mut self, name: String, data: Option<Vec<u8>>) {
+        self.changes.retain(|(existing, _)| existing != &name);
+        self.changes.push((name, data));
+    }
 }
 
 /// A handle we gave out.
@@ -440,7 +496,7 @@ fn remaining(root: &Path) -> u64 {
 /// new version is written before the old one goes, so nothing it replaces
 /// counts there).
 fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT> {
-    if written > QUOTA.saturating_sub(used) + replaced {
+    if written > QUOTA.saturating_sub(used).saturating_add(replaced) {
         Some(QUOTA_EXCEEDED)
     } else if written > free {
         Some(OUT_OF_LOCAL_STORAGE)
@@ -486,20 +542,19 @@ impl Update {
             }
         }
         blobs.sort_by(|a, b| a.0.cmp(b.0));
-        let written: usize = blobs
-            .iter()
-            .map(|(_, s)| match s {
-                Source::Data(d) => d.len(),
+        let written: usize = blobs.iter().fold(0usize, |total, (_, source)| {
+            total.saturating_add(match source {
+                Source::Data(data) => data.len(),
                 Source::Kept(_) => 0,
             })
-            .sum();
+        });
         if written > MAX_UPDATE {
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
             let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
-            changed.map(|(_, size)| size).sum()
+            changed.fold(0u64, |total, (_, size)| total.saturating_add(*size))
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
@@ -552,7 +607,7 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = read_regular_file(&version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
         .collect()
@@ -624,7 +679,7 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
+                let size = v.sizes().iter().fold(0u64, |total, (_, s)| total.saturating_add(*s));
                 let count = v.blobs.len() as u32;
                 (cstring(&v.name), cstring(&v.display), count, size, modified)
             })
@@ -907,7 +962,7 @@ extern "system" fn write_blob(
     if name.is_empty() || (data.is_null() && size > 0) {
         return E_INVALIDARG;
     }
-    if size > MAX_UPDATE {
+    if !update.can_write(&name, size) {
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
@@ -916,7 +971,7 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    update.replace_change(name, Some(data));
     S_OK
 }
 
@@ -924,7 +979,7 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            update.replace_change(name, None);
             S_OK
         }
         _ => E_INVALIDARG,
@@ -979,6 +1034,102 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
+
+    #[cfg(unix)]
+    fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+
+    #[cfg(unix)]
+    fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    fn symlink_or_skip(result: std::io::Result<()>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => false,
+            Err(error) => panic!("could not create symlink for test: {error}"),
+        }
+    }
+
+    #[test]
+    fn updates_coalesce_repeated_blob_writes_and_bound_pending_payloads() {
+        let mut update = Update {
+            name: "slot".into(),
+            dir: PathBuf::new(),
+            display: None,
+            changes: Vec::new(),
+        };
+        assert!(update.can_write("a", MAX_UPDATE));
+        update.replace_change("a".into(), Some(vec![1; MAX_UPDATE / 2]));
+        assert!(update.can_write("a", MAX_UPDATE));
+        update.replace_change("a".into(), Some(vec![2; MAX_UPDATE]));
+        assert_eq!(update.changes.len(), 1);
+        assert_eq!(update.changes[0].1.as_ref().unwrap().len(), MAX_UPDATE);
+
+        assert!(!update.can_write("b", 1));
+        update.replace_change("a".into(), None);
+        assert!(update.can_write("b", MAX_UPDATE));
+    }
+
+    #[test]
+    fn container_discovery_never_walks_a_symlinked_container_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let stale = outside.path().join("abandoned.new");
+        std::fs::create_dir(&stale).unwrap();
+        let marker = stale.join("marker");
+        std::fs::write(&marker, b"outside data").unwrap();
+
+        let link = container_dir(root.path(), "external");
+        if !symlink_or_skip(symlink_dir(outside.path(), &link)) {
+            return;
+        }
+
+        assert!(containers(root.path()).is_empty());
+        assert!(marker.exists(), "discovery must not clean external directories");
+    }
+
+    #[test]
+    fn manifests_and_blobs_must_not_be_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let version = container_dir(root.path(), "slot").join("v1");
+        std::fs::create_dir_all(&version).unwrap();
+
+        let external_manifest = outside.path().join("manifest");
+        std::fs::write(&external_manifest, manifest("slot", "", &["blob"])).unwrap();
+        if !symlink_or_skip(symlink_file(&external_manifest, &version.join(MANIFEST))) {
+            return;
+        }
+        assert!(load(&version).unwrap().is_none(), "manifest links are not trusted");
+
+        std::fs::remove_file(version.join(MANIFEST)).unwrap();
+        std::fs::write(version.join(MANIFEST), manifest("slot", "", &["blob"])).unwrap();
+        let external_blob = outside.path().join("blob");
+        std::fs::write(&external_blob, b"external secret").unwrap();
+        let blob_link = version.join("0");
+        if !symlink_or_skip(symlink_file(&external_blob, &blob_link)) {
+            return;
+        }
+
+        let container = Container {
+            name: "slot".into(),
+            dir: version.parent().unwrap().to_owned(),
+        };
+        assert_eq!(read(&container, None).unwrap_err(), NO_ACCESS);
+    }
     use crate::modules::xgameruntime::method;
 
     fn block() -> AsyncBlock {
