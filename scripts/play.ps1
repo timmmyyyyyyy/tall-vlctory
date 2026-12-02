@@ -20,6 +20,7 @@ $settings = @{
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'
+    VICTORY_LOG = 'warn' # Keep routine per-frame info logs out of the console; -More can override this.
     VICTORY_STAGE_POOL_MB = '64' # Retain at most one empty 64 MiB texture-upload staging block.
     VICTORY_ALLOCATOR_TRIM = '1' # Renew host command allocators at safe resets every 30 seconds.
 }
