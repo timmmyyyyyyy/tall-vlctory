@@ -917,7 +917,8 @@ pub(crate) unsafe fn texture(
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap.heap, &made, piece);
-                crate::book::block(&heap.heap, &made, piece.start, heap.heap.GetDesc().SizeInBytes);
+                let heap_size = lock(&TEXTURES).blocks[piece.block].as_ref().map_or(BLOCK, |block| block.size);
+                crate::book::block(&heap.heap, &made, piece.start, heap_size);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -1003,6 +1004,7 @@ mod tests {
         let (small, _, _) = pool.take(8 << 20, 65536, 0, &mut make).unwrap();
         let (medium, _, _) = pool.take(20 << 20, 65536, 0, &mut make).unwrap();
         let (large, _, _) = pool.take(40 << 20, 65536, 0, &mut make).unwrap();
+        drop(make);
         assert_eq!(sizes, [TEXTURE_HEAP_16, TEXTURE_HEAP_32, TEXTURE_HEAP_64]);
         assert_eq!(pool.allocated_bytes(), 112 << 20);
         assert_eq!(pool.blocks[small.block].as_ref().unwrap().size, TEXTURE_HEAP_16);
