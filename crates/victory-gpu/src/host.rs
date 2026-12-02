@@ -1362,9 +1362,9 @@ fn create() -> windows::core::Result<Host> {
         {
             // The physical/reservation target is bounded by the adapter's
             // dedicated capacity (minus 512 MiB, capped at 15.5 GiB). This is
-            // only a working-set hint: it does not raise the OS-provided
-            // per-process Budget. Admission below continues to honor that
-            // live Budget independently of the reservation request.
+            // only a working-set hint. Allocation admission for supported
+            // 16 GiB-class adapters uses the separate 95% physical-capacity
+            // ceiling; the OS's live DXGI Budget remains diagnostic telemetry.
             let mut before = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             let queried = adapter.QueryVideoMemoryInfo(
                 0,
@@ -11330,9 +11330,9 @@ impl Drop for NonLocalAdmission {
     }
 }
 
-/// Physical local-VRAM target shared by admission and the DXGI reservation.
-/// The supported 15-17 GiB adapter band is capped at 15.5 GiB and keeps
-/// 512 MiB below the reported dedicated capacity.
+/// DXGI working-set reservation target for the supported 15-17 GiB
+/// adapter band. This hint is capped at 15.5 GiB and is separate from the
+/// 95%-of-physical-capacity allocation-admission ceiling.
 fn local_vram_physical_ceiling(dedicated_vram: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
     const DRIVER_RESERVE: u64 = 512 << 20;
