@@ -460,6 +460,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         } else if let Some(n) = number
             && metadata.is_dir()
         {
+            committed.try_reserve(1).map_err(out_of_memory)?;
             committed.push(n);
         }
     }
@@ -511,7 +512,7 @@ enum Source<'a> {
     Data(&'a [u8]),
     Kept(PathBuf),
     /// A legacy file that must be copied through a validated open handle.
-    Streamed(PathBuf),
+    Streamed(&'a Path),
 }
 
 /// Writes version `number` of the container in `dir` and commits it.
@@ -587,11 +588,13 @@ fn containers(root: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
             std::fs::remove_dir_all(&path)?;
         } else if file.contains('~') {
             if let Some(version) = current(&path)? {
+                out.try_reserve(1).map_err(out_of_memory)?;
                 out.push((version.name, path));
             }
         } else if let Some(name) = decode(&file)
             && let Some(dir) = migrate(root, &name, &path)?
         {
+            out.try_reserve(1).map_err(out_of_memory)?;
             out.push((name, dir));
         }
     }
@@ -633,15 +636,17 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
                     ),
                 ));
             }
-            // Retain paths here. commit() hard-links each immutable source
-            // into the new version, with a streaming copy fallback.
+            // Retain paths here. commit() reads them through validated
+            // handles after the directory scan.
+            blobs.try_reserve(1).map_err(out_of_memory)?;
             blobs.push((blob, path));
         }
         blobs.sort_by(|a, b| a.0.cmp(&b.0));
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, path)| (n.as_str(), Source::Streamed(path.clone())))
-            .collect();
+        let mut sources = Vec::new();
+        sources.try_reserve_exact(blobs.len()).map_err(out_of_memory)?;
+        for (blob, path) in &blobs {
+            sources.push((blob.as_str(), Source::Streamed(path.as_path())));
+        }
         commit(&dir, 1, name, &display, &sources)?;
     }
     std::fs::remove_dir_all(old)?;
@@ -775,16 +780,28 @@ impl Update {
         // Retain unchanged blobs with one hash lookup per name, then add
         // the staged writes. The previous caller-by-caller retain loop was
         // quadratic in the number of existing and changed blobs.
-        let mut blobs: Vec<(&str, Source<'_>)> = current
-            .iter()
-            .flat_map(|v| {
-                v.blobs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, name)| !self.changes.contains_key(name.as_str()))
-                    .map(|(i, name)| (name.as_str(), Source::Kept(v.blob(i))))
-            })
-            .collect();
+        let retained = current.as_ref().map_or(0, |version| {
+            version
+                .blobs
+                .iter()
+                .filter(|name| !self.changes.contains_key(name.as_str()))
+                .count()
+        });
+        let added = self.changes.values().filter(|data| data.is_some()).count();
+        let Some(capacity) = retained.checked_add(added) else {
+            return E_OUTOFMEMORY;
+        };
+        let mut blobs: Vec<(&str, Source<'_>)> = Vec::new();
+        if blobs.try_reserve_exact(capacity).is_err() {
+            return E_OUTOFMEMORY;
+        }
+        if let Some(version) = current.as_ref() {
+            for (index, name) in version.blobs.iter().enumerate() {
+                if !self.changes.contains_key(name.as_str()) {
+                    blobs.push((name.as_str(), Source::Kept(version.blob(index))));
+                }
+            }
+        }
         for (name, data) in &self.changes {
             if let Some(data) = data {
                 blobs.push((name.as_str(), Source::Data(data)));
@@ -1131,7 +1148,8 @@ fn report(
                     )
                 })?;
             }
-            let count = u32::try_from(version.blobs.len()).unwrap_or(u32::MAX);
+            let count = u32::try_from(version.blobs.len()).map_err(|_| UPDATE_TOO_BIG)?;
+            infos.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
             infos.push((
                 cstring(&version.name),
                 cstring(&version.display),
