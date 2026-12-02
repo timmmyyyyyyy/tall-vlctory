@@ -970,7 +970,7 @@ mod tests {
         assert_eq!(combine(Op::MaxI, Sym::K((-3i32) as u32), Sym::K(2)), Sym::K(2));
         assert_eq!(combine(Op::And, Sym::K(0xF0), Sym::K(0x3C)), Sym::K(0x30));
         assert_eq!(combine(Op::Xor, Sym::K(0xAA), Sym::K(0x0F)), Sym::K(0xA5));
-        assert_eq!(combine(Op::AddF, Sym::K(0), Sym::K(0)), Sym::Unknown);
+        assert_eq!(combine(Op::AddF, Sym::K(0x3F80_0000), Sym::K(0x4000_0000)), Sym::Unknown);
     }
 
     #[test]
