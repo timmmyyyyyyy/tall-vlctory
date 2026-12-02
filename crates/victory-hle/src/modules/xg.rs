@@ -826,8 +826,6 @@ mod tests {
         let c = create(&d);
         let copy: Into = slot(c, 8);
         let invalid = 1usize as *mut u8;
-        // The pitch is zero although this mip has four depth slices. Before
-        // validating it, copy_args claimed only one slice of linear memory.
         assert_eq!(copy(c, invalid, 0, 0, invalid.cast_const(), 1024, 0), E_INVALIDARG);
         assert_eq!(release(c), 0);
     }

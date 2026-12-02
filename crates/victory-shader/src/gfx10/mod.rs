@@ -80,7 +80,11 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let mut found = BTreeMap::new();
-    let mut pending = vec![0usize];
+    let mut pending = Vec::new();
+    pending
+        .try_reserve(1)
+        .map_err(|_| ShaderError::Allocation("GFX10 control-flow worklist"))?;
+    pending.push(0usize);
     while let Some(mut offset) = pending.pop() {
         while !found.contains_key(&offset) {
             let inst = instruction(code, offset)?;
@@ -94,13 +98,19 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
                 Flow::Stop => break,
                 Flow::Jump(target) => offset = target,
                 Flow::Branch(target) => {
+                    pending
+                        .try_reserve(1)
+                        .map_err(|_| ShaderError::Allocation("GFX10 control-flow worklist"))?;
                     pending.push(target);
                     offset = next;
                 }
             }
         }
     }
-    let list: Vec<Instruction> = found.into_values().collect();
+    let mut list = Vec::new();
+    list.try_reserve_exact(found.len())
+        .map_err(|_| ShaderError::Allocation("GFX10 decoded instruction list"))?;
+    list.extend(found.into_values());
     if let Some(w) = list
         .windows(2)
         .find(|w| w[0].offset + 4 * w[0].words.len() > w[1].offset)

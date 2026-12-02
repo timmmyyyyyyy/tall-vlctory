@@ -323,6 +323,15 @@ mod tests {
     }
 
     #[test]
+    fn decodes_xml_quote_and_apostrophe_entities() {
+        let text = "<Game><StoreId>before&quot;middle&apos;after</StoreId></Game>";
+        assert_eq!(
+            Title::from_manifest(text).store_id,
+            format!("before{}middle'after", char::from(34))
+        );
+    }
+
+    #[test]
     fn reads_title_id_store_id_and_storage_quota() {
         let text = "\u{feff}<?xml version=\"1.0\"?>\n<Game configVersion=\"1\">\
                     <!-- <TitleId>00000000</TitleId> -->\
