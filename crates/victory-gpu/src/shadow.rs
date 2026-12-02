@@ -5083,6 +5083,39 @@ impl Shadow {
         to - from
     }
 
+fn note_differing(
+    entries: &mut std::collections::HashMap<usize, u32>,
+    address: usize,
+    most: usize,
+) -> Option<u32> {
+    if let Some(times) = entries.get_mut(&address) {
+        *times = times.saturating_add(1);
+        return Some(*times);
+    }
+    if entries.len() >= most || entries.try_reserve(1).is_err() {
+        return None;
+    }
+    entries.insert(address, 1);
+    Some(1)
+}
+
+#[cfg(test)]
+mod refresh_check_registry_tests {
+    use super::note_differing;
+    use std::collections::HashMap;
+
+    #[test]
+    fn diagnostic_difference_history_has_a_hard_entry_limit() {
+        let mut entries = HashMap::new();
+        assert_eq!(note_differing(&mut entries, 10, 2), Some(1));
+        assert_eq!(note_differing(&mut entries, 10, 2), Some(2));
+        assert_eq!(note_differing(&mut entries, 20, 2), Some(1));
+        assert_eq!(note_differing(&mut entries, 30, 2), None);
+        assert_eq!(note_differing(&mut entries, 10, 2), Some(3));
+        assert_eq!(entries.len(), 2);
+    }
+}
+
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
     /// refresh of `[from, to)` that trusted the write watch or the guards,
     /// the first 256 bytes of every 64 KiB block of it are read from title
@@ -5098,7 +5131,10 @@ impl Shadow {
             return;
         }
         const SAMPLE: usize = 256;
-        // Blocks found differing: how many refreshes in a row.
+        const DIFFERING_MOST: usize = 1 << 16;
+        // Blocks found differing: how many refreshes in a row. Cap this
+        // optional diagnostic history so one long-lived stale region cannot
+        // grow a process-lifetime HashMap without bound.
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
         static SAID: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
@@ -5114,10 +5150,8 @@ impl Shadow {
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
                     map.remove(&at);
-                } else {
-                    let times = map.entry(at).or_insert(0);
-                    *times += 1;
-                    if *times == 3 {
+                } else if let Some(times) = note_differing(&mut *map, at, DIFFERING_MOST) {
+                    if times == 3 {
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                         if said <= 64 || said.is_power_of_two() {
                             tracing::warn!(
