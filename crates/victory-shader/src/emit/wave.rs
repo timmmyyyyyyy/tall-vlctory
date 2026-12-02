@@ -478,15 +478,72 @@ fn scalar_result(inst: &Inst, part: u8, uni: &HashMap<Value, Sym>) -> Sym {
             Sym::K(k) => Sym::K(k.trailing_zeros()),
             _ => Sym::Unknown,
         },
+        "s_bcnt1_i32_b64" => {
+            let Some(source) = src.first() else { return Sym::Unknown };
+            let low = scalar_operand(inst, source, 0, true, uni);
+            let high = scalar_operand(inst, source, 1, true, uni);
+            match (low, high) {
+                (Sym::K(l), Sym::K(h)) => Sym::K(l.count_ones() + h.count_ones()),
+                _ => Sym::Unknown,
+            }
+        }
         "s_ff1_i32_b64" => {
-            let low = scalar_operand(inst, src.first().unwrap_or(&Operand::Scalar { code: NULL, dwords: 1 }), 0, true, uni);
-            let high = scalar_operand(inst, src.first().unwrap_or(&Operand::Scalar { code: NULL, dwords: 1 }), 1, true, uni);
+            let Some(source) = src.first() else { return Sym::Unknown };
+            let low = scalar_operand(inst, source, 0, true, uni);
+            let high = scalar_operand(inst, source, 1, true, uni);
             match (low, high) {
                 (Sym::K(0), Sym::K(0)) => Sym::K(u32::MAX),
                 (Sym::K(0), Sym::K(h)) => Sym::K(32 + h.trailing_zeros()),
                 (Sym::K(l), _) if l != 0 => Sym::K(l.trailing_zeros()),
                 _ => Sym::Unknown,
             }
+        }
+        "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
+            let Some(value) = src.first() else { return Sym::Unknown };
+            let Some(shift) = src.get(1) else { return Sym::Unknown };
+            let lo = scalar_operand(inst, value, 0, true, uni);
+            let hi = scalar_operand(inst, value, 1, true, uni);
+            let count = scalar_operand(inst, shift, 0, false, uni);
+            match (lo, hi, count) {
+                (Sym::K(lo), Sym::K(hi), Sym::K(count)) => {
+                    let value = u64::from(lo) | (u64::from(hi) << 32);
+                    let n = count & 63;
+                    let result = match name {
+                        "s_lshl_b64" => value.wrapping_shl(n),
+                        "s_lshr_b64" => value.wrapping_shr(n),
+                        _ => ((value as i64) >> n) as u64,
+                    };
+                    Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
+                }
+                (lo, hi, Sym::K(0)) if name != "s_lshl_b64" => {
+                    if part == 0 { lo } else { hi }
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        "s_brev_b64" => {
+            let Some(source) = src.first() else { return Sym::Unknown };
+            match (
+                scalar_operand(inst, source, 0, true, uni),
+                scalar_operand(inst, source, 1, true, uni),
+            ) {
+                (Sym::K(lo), Sym::K(hi)) => {
+                    let value = u64::from(lo) | (u64::from(hi) << 32);
+                    let reversed = value.reverse_bits();
+                    Sym::K(if part == 0 { reversed as u32 } else { (reversed >> 32) as u32 })
+                }
+                _ => Sym::Unknown,
+            }
+        }
+        "s_bfm_b64" => match (a, b) {
+            (Sym::K(width), Sym::K(offset)) => {
+                let width = (width & 63).min(64);
+                let offset = offset & 63;
+                let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+                let result = mask.wrapping_shl(offset);
+                Sym::K(if part == 0 { result as u32 } else { (result >> 32) as u32 })
+            }
+            _ => Sym::Unknown,
         }
         _ => Sym::Unknown,
     }
@@ -614,7 +671,7 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
     if name.starts_with("s_cmp_") || name.starts_with("s_cmpk_") {
         return scalar_compare(inst, uni);
     }
-    if name == "s_bcnt1_i32_b32" {
+    if name == "s_bcnt1_i32_b32" || name == "s_bcnt1_i32_b64" {
         return match scalar_result(inst, 0, uni) {
             Sym::K(n) => Sym::K(u32::from(n != 0)),
             _ => Sym::Unknown,
