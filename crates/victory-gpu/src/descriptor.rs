@@ -292,7 +292,7 @@ pub(crate) fn with_view_descriptor_handle<T>(
     f: impl FnOnce(&Heap, u32) -> T,
 ) -> Option<T> {
     let heaps = VIEW_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let &(start, end, at) = heaps
+    let &(_, _, at) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
     // SAFETY: Heap::drop removes the range under VIEW_HEAPS's write lock.
