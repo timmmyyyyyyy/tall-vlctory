@@ -883,6 +883,8 @@ struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
+    /// Exactly one completion or cancellation may claim this call.
+    claimed: AtomicBool,
     done: Mutex<bool>,
     finished: Condvar,
     /// Keeps provider-owned state alive while accepted workers still own this call.
@@ -1012,6 +1014,7 @@ fn begin_with_keepalive(
         provider,
         context: context as usize,
         identity: identity as usize,
+        claimed: AtomicBool::new(false),
         done: Mutex::new(false),
         finished: Condvar::new(),
         _keepalive: keepalive,
@@ -1096,9 +1099,22 @@ extern "system" fn complete(context: *mut c_void, _canceled: bool) {
 }
 
 fn complete_call(call: &Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    if result == E_PENDING {
+    if result == E_PENDING || call.claimed.swap(true, Ordering::AcqRel) {
         return;
     }
+    complete_claimed_call(call, block, result, required_size);
+}
+
+/// Publishes the terminal state after either normal completion or cancellation
+/// has won the one-shot claim. The claim is separate from `done`: cancellation
+/// can hold it while calling provider code without letting a worker completion
+/// race through and publish a competing result.
+fn complete_claimed_call(
+    call: &Arc<Call>,
+    block: *mut AsyncBlock,
+    result: HRESULT,
+    required_size: usize,
+) {
     let mut done = lock(&call.done);
     if *done {
         return;
@@ -1165,11 +1181,14 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// provider completed it first. A completed call is left alone.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
-        if *lock(&call.done) {
+        // Claim cancellation before invoking title code. The provider may
+        // race a worker that calls XAsyncComplete, or complete re-entrantly
+        // from OP_CANCEL; in either case this is the one terminal operation.
+        if call.claimed.swap(true, Ordering::AcqRel) {
             return;
         }
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
-        complete_call(&call, block, E_ABORT, 0);
+        complete_claimed_call(&call, block, E_ABORT, 0);
     }
 }
 
@@ -1629,6 +1648,7 @@ mod pool_spawn_tests {
             provider,
             context: 0,
             identity: 0,
+            claimed: AtomicBool::new(false),
             done: Mutex::new(false),
             finished: Condvar::new(),
             _keepalive: None,
@@ -2229,6 +2249,71 @@ mod tests {
         assert_eq!((value, used), (0x1234, 8));
         assert!(call(&raw mut block).is_none(), "the call ends with its result");
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn cancellation_claim_wins_over_a_concurrent_provider_completion() {
+        struct Gate {
+            cancel_entered: AtomicBool,
+            allow_cancel_return: AtomicBool,
+            cancels: AtomicU32,
+            cleanups: AtomicU32,
+        }
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the test owns this boxed Arc until OP_CLEANUP.
+            let data = unsafe { &*data };
+            match op {
+                OP_CANCEL => {
+                    // SAFETY: the context is a boxed Arc retained by the test.
+                    let gate = unsafe { &*data.context.cast::<Arc<Gate>>() };
+                    gate.cancels.fetch_add(1, Ordering::SeqCst);
+                    gate.cancel_entered.store(true, Ordering::Release);
+                    while !gate.allow_cancel_return.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+                OP_CLEANUP => {
+                    // SAFETY: cleanup owns the one boxed Arc passed at begin.
+                    let gate = unsafe { Box::from_raw(data.context.cast::<Arc<Gate>>()) };
+                    gate.cleanups.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            S_OK
+        }
+
+        let gate = Arc::new(Gate {
+            cancel_entered: AtomicBool::new(false),
+            allow_cancel_return: AtomicBool::new(false),
+            cancels: AtomicU32::new(0),
+            cleanups: AtomicU32::new(0),
+        });
+        let context = Box::into_raw(Box::new(gate.clone())).cast();
+        let mut block = fresh();
+        assert_eq!(
+            XAsyncBegin(&mut block, context, std::ptr::null(), std::ptr::null(), Some(provider)),
+            S_OK
+        );
+
+        let block_address = &mut block as *mut AsyncBlock as usize;
+        let canceling = std::thread::spawn(move || XAsyncCancel(block_address as *mut AsyncBlock));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !gate.cancel_entered.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "provider cancel did not start");
+            std::thread::yield_now();
+        }
+
+        // A work thread finishes while OP_CANCEL is still running. Cancellation
+        // already owns the terminal claim, so this success must not win.
+        XAsyncComplete(&mut block, S_OK, 1);
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        gate.allow_cancel_return.store(true, Ordering::Release);
+        canceling.join().unwrap();
+
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        assert_eq!(gate.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.cleanups.load(Ordering::SeqCst), 1);
+        assert!(call(&mut block).is_none());
     }
 
     #[test]
