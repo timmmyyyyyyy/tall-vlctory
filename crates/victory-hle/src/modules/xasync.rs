@@ -172,7 +172,7 @@ impl Port {
 
     fn submit(&self, task: OwnedTask) {
         match self.mode {
-            Mode::Immediate => task.task.run(false),
+            Mode::Immediate => task.run(),
             Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
                 lock(&self.tasks).push_back(task);
@@ -557,7 +557,6 @@ pub fn XTaskQueueTerminate(
     // manually dispatchable, while thread-pool/serialized/immediate modes
     // retain their normal execution semantics.
     for (port, tasks) in queue.ports.iter().zip(pending) {
-        port.ready.notify_all();
         for task in tasks {
             port.submit(task.cancel());
         }
