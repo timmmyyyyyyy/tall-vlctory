@@ -1663,6 +1663,32 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
 #[cfg(windows)]
 static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec::new());
 
+/// The optional texture-store lookup is only a cache optimization. A large
+/// title texture must fall back to the ordinary upload path if its snapshot
+/// cannot be allocated, rather than aborting the process on OOM.
+#[cfg(windows)]
+fn texture_read_buffer(len: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    Some(bytes)
+}
+
+#[cfg(all(test, windows))]
+mod texture_read_buffer_tests {
+    use super::texture_read_buffer;
+
+    #[test]
+    fn texture_read_buffer_is_zero_initialized() {
+        assert_eq!(texture_read_buffer(32).unwrap(), [0; 32]);
+        assert!(texture_read_buffer(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn impossible_texture_snapshot_size_falls_back_without_aborting() {
+        assert!(texture_read_buffer(usize::MAX).is_none());
+    }
+}
 /// The larger levels of placed texture `r`, first viewed from level
 /// `first`, if the store has them (`crate::texstore`): the level the title's
 /// memory is read from, and the levels below it as the host lays them out.
@@ -1677,11 +1703,14 @@ fn stored_levels(r: &Resource, first: u32) -> Option<(u32, std::sync::Arc<Vec<u8
         return None;
     }
     let level = read_from(layout, first);
-    let len = crate::texstore::key_levels(layout, mip_count(&r.desc))
-        .into_iter()
-        .find(|&(k, _)| k == level)?
-        .1 as usize;
-    let mut smaller = vec![0u8; len];
+    let len = usize::try_from(
+        crate::texstore::key_levels(layout, mip_count(&r.desc))
+            .into_iter()
+            .find(|&(k, _)| k == level)?
+            .1,
+    )
+    .ok()?;
+    let mut smaller = texture_read_buffer(len)?;
     if crate::host::read_there(r.data().cast_const(), &mut smaller) != len {
         return None;
     }
