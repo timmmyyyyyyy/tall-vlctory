@@ -19,7 +19,7 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -792,14 +792,64 @@ fn read_layout(
     Ok((out, count))
 }
 
-/// The names a title passes (`count` strings, or all blobs if null).
-fn names(names: *const *const c_char, count: u32) -> Option<Vec<String>> {
-    if names.is_null() {
-        return None;
+/// A title string copied with fallible allocation. Invalid UTF-8 is
+/// replaced just as the shared runtime string helper does.
+fn fallible_text(s: *const c_char) -> Result<Option<String>, HRESULT> {
+    if s.is_null() {
+        return Ok(None);
     }
+    // SAFETY: the title passes a NUL-terminated string or null.
+    let mut remaining = unsafe { CStr::from_ptr(s) }.to_bytes();
+    let mut out = String::new();
+    out.try_reserve_exact(remaining.len())
+        .map_err(|_| E_OUTOFMEMORY)?;
+    while !remaining.is_empty() {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                out.try_reserve(valid.len()).map_err(|_| E_OUTOFMEMORY)?;
+                out.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid_len = error.valid_up_to();
+                let valid = std::str::from_utf8(&remaining[..valid_len])
+                    .expect("UTF-8 validator returned a valid prefix");
+                out.try_reserve(valid.len()).map_err(|_| E_OUTOFMEMORY)?;
+                out.push_str(valid);
+                out.try_reserve('\u{FFFD}'.len_utf8())
+                    .map_err(|_| E_OUTOFMEMORY)?;
+                out.push('\u{FFFD}');
+                let invalid_len = error
+                    .error_len()
+                    .unwrap_or(remaining.len() - valid_len);
+                remaining = &remaining[valid_len + invalid_len..];
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn reserve_names(count: usize) -> Result<Vec<String>, HRESULT> {
+    let mut names = Vec::new();
+    names.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+    Ok(names)
+}
+
+/// The names a title passes (`count` strings, or all blobs if null).
+fn names(
+    names: *const *const c_char,
+    count: u32,
+) -> Result<Option<Vec<String>>, HRESULT> {
+    if names.is_null() {
+        return Ok(None);
+    }
+    let mut out = reserve_names(count as usize)?;
     // SAFETY: the title passes `count` strings.
     let names = unsafe { std::slice::from_raw_parts(names, count as usize) };
-    Some(names.iter().map(|&n| text(n).unwrap_or_default()).collect())
+    for &name in names {
+        out.push(fallible_text(name)?.unwrap_or_default());
+    }
+    Ok(Some(out))
 }
 
 type This = *const Object;
@@ -1066,7 +1116,11 @@ extern "system" fn read_blobs(
     if out.is_null() {
         return BUFFER_TOO_SMALL;
     }
-    let (bytes, blobs) = match read_layout(c, names(blob_names, wanted), out as usize, Some(size)) {
+    let names = match names(blob_names, wanted) {
+        Ok(names) => names,
+        Err(error) => return error,
+    };
+    let (bytes, blobs) = match read_layout(c, names, out as usize, Some(size)) {
         Ok(layout) => layout,
         Err(error) => return error,
     };
@@ -1085,7 +1139,8 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read_layout(c, names(blob_names, count), 0, None).map(|(layout, _)| layout),
+        Some(c) => names(blob_names, count)
+            .and_then(|names| read_layout(c, names, 0, None).map(|(layout, _)| layout)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -1270,6 +1325,26 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn fallible_text_preserves_lossy_utf8_and_null_strings() {
+        assert_eq!(fallible_text(std::ptr::null()).unwrap(), None);
+        let valid = CString::new("slot-ä").unwrap();
+        assert_eq!(
+            fallible_text(valid.as_ptr()).unwrap().as_deref(),
+            Some("slot-ä")
+        );
+        let invalid = [b'a' as c_char, 0xffu8 as c_char, 0];
+        assert_eq!(
+            fallible_text(invalid.as_ptr()).unwrap().as_deref(),
+            Some("a\u{FFFD}")
+        );
+    }
+
+    #[test]
+    fn names_reservation_rejects_capacity_overflow() {
+        assert!(reserve_names(usize::MAX).is_err());
+    }
 
     fn block() -> AsyncBlock {
         AsyncBlock {
