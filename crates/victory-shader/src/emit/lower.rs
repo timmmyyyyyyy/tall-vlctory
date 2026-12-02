@@ -4222,7 +4222,7 @@ impl<'a> Lower<'a> {
             let one = self.s.m.int_const(i64t, 1);
             let raw_mask = self.s.m.bin(c, Bin::Shl, one, safe_width);
             let raw_mask = self.s.m.bin(c, Bin::Sub, raw_mask, one);
-            let mask = self.s.m.select(c, full, self.s.m.int_const(i64t, u64::MAX), raw_mask);
+            let mask = self.s.m.select(c, full, self.s.m.int_const(i64t, -1), raw_mask);
             let offset64 = self.s.m.cast(c, Cast::ZExt, offset, i64t);
             let shifted = self.s.m.bin(c, Bin::LShr, data, offset64);
             let field = self.s.m.bin(c, Bin::And, shifted, mask);
@@ -4276,7 +4276,7 @@ impl<'a> Lower<'a> {
             } else {
                 let not_mask = if wide {
                     let i64t = self.s.m.int(64);
-                    self.s.m.bin(c, Bin::Xor, mask, self.s.m.int_const(i64t, u64::MAX))
+                    self.s.m.bin(c, Bin::Xor, mask, self.s.m.int_const(i64t, -1))
                 } else {
                     self.s.m.bin(c, Bin::Xor, mask, self.s.m.i32(u32::MAX))
                 };
