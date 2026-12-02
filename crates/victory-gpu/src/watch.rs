@@ -3961,6 +3961,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if end > at {
         forget_writes(at, end - at);
         forget_landed_range(at, end);
+        crate::shadow::forget_loose_range(at as u64, (end - at) as u64);
     }
     if len != 0 {
         forget_views(at / BLOCK, end.div_ceil(BLOCK));
@@ -4034,6 +4035,9 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
+    // Outside-buffer GPU shadows are keyed by virtual address too. A
+    // remap/unmap must invalidate them before that address can name new bytes.
+    crate::shadow::forget_loose_range(at as u64, len as u64);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
