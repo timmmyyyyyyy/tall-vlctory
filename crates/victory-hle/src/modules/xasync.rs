@@ -707,14 +707,15 @@ pub fn XTaskQueueTerminate(
     }
 
     let Some(callback) = callback else {
-        // No termination callback will be published later, so the ports can
-        // now report completion once their cancellation queues are drained.
-        queue.dispatch_ended.store(true, Ordering::Release);
-        for port in &queue.ports {
-            port.ready.notify_all();
-        }
+        // Dispatch loops must not exit while callbacks already running on
+        // other threads still hold queue activity. With wait=false, end them
+        // from the final activity lease instead of ending them immediately.
         if wait {
             queue.activity.wait();
+            end_dispatch(&queue);
+        } else {
+            let finish = queue.clone();
+            queue.activity.when_idle(Box::new(move || end_dispatch(&finish)));
         }
         return S_OK;
     };
@@ -747,10 +748,7 @@ pub fn XTaskQueueTerminate(
         queue.notify_monitors(COMPLETION as u32);
         // Manual dispatch must stay alive until the termination callback
         // itself is visible on the completion port.
-        queue.dispatch_ended.store(true, Ordering::Release);
-        for port in &queue.ports {
-            port.ready.notify_all();
-        }
+        end_dispatch(&queue);
     };
 
     if wait {
@@ -763,6 +761,15 @@ pub fn XTaskQueueTerminate(
         }));
     }
     S_OK
+}
+
+/// Lets manual dispatch loops exit only after the queue's accepted work
+/// has drained and no later termination callback needs to be published.
+fn end_dispatch(queue: &Queue) {
+    queue.dispatch_ended.store(true, Ordering::Release);
+    for port in &queue.ports {
+        port.ready.notify_all();
+    }
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -2281,6 +2288,69 @@ mod tests {
         assert!(!XTaskQueueDispatch(a, WORK, INFINITE));
         XTaskQueueCloseHandle(a);
         XTaskQueueCloseHandle(b);
+    }
+
+    #[test]
+    fn no_callback_termination_keeps_dispatchers_alive_until_running_work_finishes() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        extern "system" fn block_until_released(_: *mut c_void, _: bool) {
+            STARTED.store(true, Ordering::Release);
+            while !RELEASE.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        }
+
+        STARTED.store(false, Ordering::SeqCst);
+        RELEASE.store(false, Ordering::SeqCst);
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                q,
+                WORK,
+                0,
+                std::ptr::null_mut(),
+                Some(block_until_released),
+            ),
+            S_OK
+        );
+
+        let raw = q as usize;
+        let (work_done, work_finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(XTaskQueueDispatch(raw as *const Queue, WORK, INFINITE));
+            let _ = work_done.send(());
+        });
+        let start = Instant::now();
+        while !STARTED.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5), "work callback did not start");
+            std::thread::yield_now();
+        }
+
+        let (dispatch_done, dispatch_finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while XTaskQueueDispatch(raw as *const Queue, WORK, INFINITE) {}
+            let _ = dispatch_done.send(());
+        });
+
+        assert_eq!(
+            XTaskQueueTerminate(q, false, std::ptr::null_mut(), None),
+            S_OK
+        );
+        assert!(
+            dispatch_finished.recv_timeout(Duration::from_millis(100)).is_err(),
+            "dispatch exited while an accepted callback was still running"
+        );
+
+        RELEASE.store(true, Ordering::Release);
+        work_finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("running callback did not finish");
+        dispatch_finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dispatcher did not exit after the last callback returned");
+        XTaskQueueCloseHandle(q);
     }
 
     #[test]
