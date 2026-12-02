@@ -1406,18 +1406,34 @@ fn map_alias_checked(to: usize, from: usize, len: usize) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+
+    // Resolve and retain every source slice before unmapping the destination.
+    // This makes a missing source a non-destructive failure and also keeps
+    // overlapping source/destination ranges stable while they are remapped.
+    let mut slices = Vec::new();
+    if from != 0 {
+        for k in (0..len).step_by(PAGE) {
+            let Some(at) = from.checked_add(k) else {
+                return false;
+            };
+            let Some(slice) = physical.slice_at(at) else {
+                return false;
+            };
+            slices.push(slice);
+        }
+    }
+
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
-        let at = from + k;
-        let Some(slice) = physical.slice_at(at) else {
+    for (i, slice) in slices.into_iter().enumerate() {
+        let Some(offset) = i.checked_mul(PAGE) else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        let Some(destination) = to.checked_add(offset) else {
+            return false;
+        };
+        if !map(&mut physical, destination, PAGE, slice) {
             return false;
         }
     }
@@ -2525,7 +2541,12 @@ mod tests {
         assert_eq!(unsafe { b.cast::<u8>().read() }, 7);
         assert!(map_alias(b as u64, 0, PAGE as u64));
         assert_eq!(query(b).host.State, MEM_RESERVE);
+        assert!(map_alias(b as u64, at(a, 2) as u64, PAGE as u64));
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
+        // A missing source must not destroy the destination's prior mapping.
+        assert_eq!(query(b).host.State, MEM_COMMIT);
+        // SAFETY: the prior destination mapping remains readable.
+        assert_eq!(unsafe { b.cast::<u8>().read() }, 7);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
     }
