@@ -169,14 +169,17 @@ extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
     }
 }
 
+fn prompt_space_result(bytes: u64, info: SpaceInfo) -> HRESULT {
+    if bytes <= info.available_free { S_OK } else { E_ABORT }
+}
+
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: granted when the quota has room, else declined.
+/// There is nobody to ask: grant only space that is writable now.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
     let hr = match space() {
-        Ok(info) if bytes <= info.total_free => S_OK,
-        Ok(_) => E_ABORT,
+        Ok(info) => prompt_space_result(bytes, info),
         Err(hr) => hr,
     };
     xasync::finished(block, (&raw const PROMPT).cast(), hr)
@@ -243,6 +246,18 @@ mod tests {
 
         let link_size = std::fs::symlink_metadata(&link).unwrap().len();
         assert_eq!(used_bytes(storage.path()).unwrap(), link_size);
+    }
+
+    #[test]
+    fn prompt_grants_only_space_that_is_writable_now() {
+        let info = SpaceInfo {
+            available_free: 4,
+            total_free: 12,
+            used: 0,
+            total: 12,
+        };
+        assert_eq!(prompt_space_result(4, info), S_OK);
+        assert_eq!(prompt_space_result(5, info), E_ABORT);
     }
 
     #[test]
