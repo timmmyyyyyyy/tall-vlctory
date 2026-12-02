@@ -508,7 +508,14 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        let Some(number) = current
+            .as_ref()
+            .map_or(Some(1), |v| v.highest.checked_add(1))
+        else {
+            // Version numbers are taken from directory entries, including
+            // unreadable ones. Never wrap the sequence back to v0.
+            return OUT_OF_LOCAL_STORAGE;
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -1005,6 +1012,26 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
         }
+    }
+
+    #[test]
+    fn exhausted_version_numbers_fail_without_wrapping_or_mutating_the_save() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = container_dir(root.path(), "Slot");
+        let last = dir.join(format!("v{}", u64::MAX));
+        std::fs::create_dir_all(&last).unwrap();
+        std::fs::write(last.join(MANIFEST), manifest("Slot", "last", &[])).unwrap();
+
+        let update = Update {
+            name: "Slot".into(),
+            dir: dir.clone(),
+            display: Some("next".into()),
+            changes: vec![("new".into(), Some(b"data".to_vec()))],
+        };
+        assert_eq!(update.submit(), OUT_OF_LOCAL_STORAGE);
+        assert!(last.join(MANIFEST).is_file());
+        assert!(!dir.join("v0").exists());
+        assert!(!dir.join("v1").exists());
     }
 
     /// The per-user quota and the host disk fail with their own errors.
