@@ -269,7 +269,11 @@ impl NativeIndex {
         self.codes.get(&hash).copied()
     }
 
-    fn source(&self, digest: &[u8; 16]) -> Result<(String, Vec<u8>), String> {
+    fn source(
+        &self,
+        digest: &[u8; 16],
+        expected_code_hash: Option<[u8; 32]>,
+    ) -> Result<(String, Vec<u8>), String> {
         let reference = self.entries.get(digest).ok_or_else(|| {
             format!("no source DXBC container for HASH {}", hex_digest(digest))
         })?;
@@ -306,6 +310,14 @@ impl NativeIndex {
             .ok_or_else(|| "source container has neither DXIL nor ACCC data".to_owned())?;
         let programs = victory_shader::native_programs(dxil.data)
             .map_err(|e| format!("cannot inspect source container native stage: {e}"))?;
+        if let Some(expected) = expected_code_hash {
+            if !programs
+                .iter()
+                .any(|program| blake3::hash(&program.code).as_bytes() == &expected)
+            {
+                return Err("source container does not contain the exact native code matched by the fallback index".into());
+            }
+        }
         let mut actual_stage: Option<&'static str> = None;
         for program in &programs {
             let stage = match program.stage {
@@ -631,6 +643,7 @@ pub(crate) extern "system" fn deserialize_graphics_x(
         // DXIL metadata and I/O signatures; raw Xbox machine code is never
         // handed to the host D3D12 compiler.
         let mut resolved_by_code = false;
+        let mut resolved_code_hash = None;
         let digest = if let Some(digest) = found {
             digest
         } else if code_state == PairState::Present {
@@ -644,6 +657,7 @@ pub(crate) extern "system" fn deserialize_graphics_x(
             match index.digest_for_code(&code) {
                 Some(digest) => {
                     resolved_by_code = true;
+                    resolved_code_hash = Some(*blake3::hash(&code).as_bytes());
                     digest
                 }
                 None => {
@@ -673,7 +687,7 @@ pub(crate) extern "system" fn deserialize_graphics_x(
             tracing::warn!(block = block_index, stage = host_stage, "slot 0x1c8 repeats a graphics stage");
             return E_INVALIDARG;
         }
-        let (verified_stage, bytes) = match index.source(&digest) {
+        let (verified_stage, bytes) = match index.source(&digest, resolved_code_hash) {
             Ok(source) => source,
             Err(error) => {
                 tracing::warn!(block = block_index, error, "slot 0x1c8 source shader could not be resolved");
