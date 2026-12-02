@@ -11224,10 +11224,9 @@ fn host_ram_allocation_fits(
     requested <= physical_headroom && requested <= commit_headroom
 }
 
-// TEMPORARY DIAGNOSTIC: allow up to 15 GiB of discrete L0 staging to
-// distinguish a too-small admission cap from unnecessary allocations/leaks.
-// Remove after the readback/OOM investigation.
-const DISCRETE_L0_STAGING_LIMIT: u64 = 15 * 1024 * 1024 * 1024;
+// Discrete L0 is system-memory staging, not extra VRAM. Keep its aggregate
+// working set bounded independently of the much larger non-local DXGI budget.
+const DISCRETE_L0_STAGING_LIMIT: u64 = 2560 * 1024 * 1024;
 
 fn host_visible_memory_limit(budget: u64, total_physical: u64, uma: bool) -> Option<u128> {
     if budget == 0 || total_physical == 0 {
@@ -13312,7 +13311,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         const MIB: u64 = 1 << 20;
         // Even on a 64 GiB host, discrete L0 staging is capped independently of
         // the much larger DXGI non-local budget.
-        let cap = 15 * GIB;
+        let cap = 2_560 * MIB;
         assert!(super::host_visible_memory_fits(16 * GIB, 1_536 * MIB, 1_024 * MIB, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, 1_536 * MIB, 1_024 * MIB + 1, 64 * GIB, false));
         assert!(super::host_visible_memory_fits(16 * GIB, 0, cap, 64 * GIB, false));
@@ -13323,6 +13322,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(!super::host_visible_memory_fits(0, 0, 1, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(16 * GIB, u64::MAX, 1, 64 * GIB, false));
         assert!(!super::host_visible_memory_fits(64 * GIB, 0, 1, 0, false));
+    }
+
+    #[test]
+    fn discrete_l0_staging_cap_is_independent_of_large_dxgi_non_local_budget() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(
+            super::host_visible_memory_limit(32 * GIB, 64 * GIB, false),
+            Some(u128::from(2_560 * MIB)),
+        );
+        // A smaller DXGI budget remains the tighter ceiling.
+        assert_eq!(
+            super::host_visible_memory_limit(512 * MIB, 64 * GIB, false),
+            Some(u128::from(512 * MIB) * 90 / 100),
+        );
     }
 
     #[test]
