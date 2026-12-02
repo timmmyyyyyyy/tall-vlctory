@@ -104,6 +104,10 @@ struct CatalogEntry {
 struct CarveStats {
     candidates: usize,
     rejected: usize,
+    inflate_rejected: usize,
+    non_dxbc: usize,
+    container_parse_rejected: usize,
+    invalid_hash: usize,
     containers: usize,
     native_programs: usize,
     pipeline_programs: usize,
@@ -618,10 +622,12 @@ where
         stats.candidates += 1;
         let Some(container) = inflate_raw(&bytes[compressed..end], unpacked) else {
             stats.rejected += 1;
+            stats.inflate_rejected += 1;
             continue;
         };
         if container.get(..4) != Some(b"DXBC") {
             stats.rejected += 1;
+            stats.non_dxbc += 1;
             continue;
         }
         cursor = end;
@@ -643,6 +649,7 @@ fn add_container(
         Ok(container) => container,
         Err(_) => {
             stats.rejected += 1;
+            stats.container_parse_rejected += 1;
             return Ok(());
         }
     };
@@ -651,6 +658,7 @@ fn add_container(
     };
     if hash_part.data.len() < 20 {
         stats.rejected += 1;
+        stats.invalid_hash += 1;
         return Ok(());
     }
     let mut digest = [0u8; 16];
@@ -822,10 +830,14 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
             archive = %archive.display(),
             candidates = stats.candidates,
             rejected = stats.rejected,
+            inflate_rejected = stats.inflate_rejected,
+            non_dxbc = stats.non_dxbc,
             "scanned shaders.rpf"
         );
         total.candidates += stats.candidates;
         total.rejected += stats.rejected;
+        total.inflate_rejected += stats.inflate_rejected;
+        total.non_dxbc += stats.non_dxbc;
 
         if let Some(library) = find_pipeline_library(mapped.bytes()) {
             if let Some(index) = parse_pipeline_library(&library) {
@@ -869,7 +881,11 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
         tracing::warn!(
             candidates = total.candidates,
             rejected = total.rejected,
-            "shaders.rpf contained no usable native DXBC shader containers; slot 0x1c8 still needs an external catalog"
+            inflate_rejected = total.inflate_rejected,
+            non_dxbc = total.non_dxbc,
+            container_parse_rejected = total.container_parse_rejected,
+            invalid_hash = total.invalid_hash,
+            "shaders.rpf yielded no indexed DXBC source containers; raw FSPX graphics code still requires a matching source-container index in this runtime path"
         );
         return Ok(None);
     }
