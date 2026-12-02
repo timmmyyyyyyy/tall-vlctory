@@ -769,7 +769,7 @@ pub fn XTaskQueueTerminate(
             task: Task::new(Box::into_raw(termination).cast(), terminated),
             canceled: false,
             activity: None,
-            keepalive: Some(queue.clone()),
+            _keepalive: Some(queue.clone()),
         });
         // The termination callback is not subject to cancellation. It is
         // published only after accepted work has ended.
@@ -1724,7 +1724,7 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(queue.activity.clone()),
-            keepalive: Some(queue.clone()),
+            _keepalive: Some(queue.clone()),
         };
         let mut tasks = VecDeque::new();
         let fallback = enqueue_reserved(&mut tasks, task, |tasks| tasks.try_reserve(usize::MAX))
@@ -1787,7 +1787,7 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(activity.clone()),
-            keepalive: None,
+            _keepalive: None,
         };
 
         let fallback = pool
@@ -1816,7 +1816,7 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(activity.clone()),
-            keepalive: None,
+            _keepalive: None,
         };
 
         let fallback = pool
@@ -1841,7 +1841,7 @@ mod pool_spawn_tests {
             task: Task::new(std::ptr::null_mut(), noop),
             canceled: false,
             activity: Some(activity.clone()),
-            keepalive: None,
+            _keepalive: None,
         };
         drop(task);
         assert_eq!(*lock(&activity.state).count, 0);
@@ -1917,7 +1917,7 @@ mod tests {
             task: Task::new(std::ptr::from_ref(outcome).cast_mut().cast(), record_immediate_cancellation),
             canceled: false,
             activity: Some(queue.activity.clone()),
-            keepalive: Some(queue.clone()),
+            _keepalive: Some(queue.clone()),
         }
     }
 
