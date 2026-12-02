@@ -460,11 +460,12 @@ fn fixed_graphics_state(state: &FixedState) -> Result<Box<GraphicsState>, &'stat
         BackFace: keep,
     };
 
-    graphics.depth_format = DXGI_FORMAT(crate::resource::pc_format(u32::from(state.dsv_format)) as i32);
+    // Mandy's measured state-B layout stores DXGI_FORMAT values directly.
+    // Do not reinterpret these as texture-view format IDs.
+    graphics.depth_format = DXGI_FORMAT(i32::from(state.dsv_format));
     graphics.targets.NumRenderTargets = u32::from(state.rt_count);
     for (slot, format) in graphics.targets.RTFormats.iter_mut().zip(state.rtv_formats) {
-        let pc = crate::resource::pc_format(u32::from(format));
-        *slot = DXGI_FORMAT(crate::resource::target_format(pc) as i32);
+        *slot = DXGI_FORMAT(i32::from(format));
     }
     graphics.topology = if state.topology_type == 0 {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
@@ -482,11 +483,10 @@ fn fixed_graphics_state(state: &FixedState) -> Result<Box<GraphicsState>, &'stat
         let name = CString::new(element.name.as_bytes()).map_err(|_| "input semantic contains NUL")?;
         graphics.names.push(name);
         let semantic_name = graphics.names.last().expect("just pushed").as_ptr().cast();
-        let format = crate::resource::pc_format(element.format);
         graphics.inputs.push(D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(semantic_name),
             SemanticIndex: element.semantic_index,
-            Format: DXGI_FORMAT(format as i32),
+            Format: DXGI_FORMAT(element.format as i32),
             InputSlot: element.input_slot,
             AlignedByteOffset: element.aligned_byte_offset,
             InputSlotClass: D3D12_INPUT_CLASSIFICATION(element.classification as i32),
