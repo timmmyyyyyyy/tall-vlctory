@@ -18,11 +18,20 @@ use crate::host::host;
 /// 5 ms of a frame, timeline thin-6).
 struct Slots(Vec<std::sync::atomic::AtomicU64>);
 
+/// Allocate a zero/default-initialized array without aborting the process
+/// when a title-controlled descriptor count cannot be backed by host RAM.
+fn try_filled<T>(len: usize, make: impl FnMut() -> T) -> Option<Vec<T>> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).ok()?;
+    values.resize_with(len, make);
+    Some(values)
+}
+
 impl Slots {
-    fn new(count: usize) -> Self {
-        let mut bits = Vec::new();
-        bits.resize_with(count.div_ceil(64), Default::default);
-        Slots(bits)
+    fn new(count: usize) -> Option<Self> {
+        Some(Slots(try_filled(count.div_ceil(64), || {
+            std::sync::atomic::AtomicU64::new(0)
+        })?))
     }
 
     fn put(&self, slot: u32) {
@@ -91,16 +100,17 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: Box<[Mutex<()>]>,
+    locks: Vec<Mutex<()>>,
 }
 
 impl Made {
     const LOCKS: usize = 1 << 14;
 
-    fn new(count: usize) -> Self {
-        let mut keys = Vec::new();
-        keys.resize_with(count, Default::default);
-        Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect() }
+    fn new(count: usize) -> Option<Self> {
+        Some(Made {
+            keys: try_filled(count, || std::sync::atomic::AtomicU64::new(0))?,
+            locks: try_filled(Self::LOCKS, Mutex::default)?,
+        })
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones,
@@ -1831,6 +1841,21 @@ fn mirror_cache_key(key: u64, later: bool, retryable: bool) -> u64 {
     if later || retryable { 0 } else { key }
 }
 
+#[cfg(test)]
+mod fallible_allocation_tests {
+    use super::{Made, Slots, try_filled};
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn count_sized_metadata_reservations_fail_without_panicking() {
+        assert_eq!(try_filled(4, || 7u8).unwrap(), [7; 4]);
+        assert!(try_filled::<u8>(usize::MAX, || 0).is_none());
+        assert!(Slots::new(usize::MAX).is_none());
+        assert!(Made::new(usize::MAX).is_none());
+        assert!(try_filled::<AtomicU64>(0, || AtomicU64::new(0)).unwrap().is_empty());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod mirror_later_tests {
     use super::{mirror_cache_key, mirror_later};
@@ -1942,8 +1967,11 @@ impl HostHeap {
                 }
             }
         } else if null == 0 {
-            match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+            let size = count.checked_add(extra).inspect_none(|_| {
+                tracing::warn!(count, extra, "host descriptor heap size overflows");
+            })?;
+            match make(size) {
+                Ok(heap) => (heap, count, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
                     return None;
@@ -1994,6 +2022,29 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize, reservation))
             })
             .flatten();
+        let total_slots = (count as usize).checked_add(extra as usize)?;
+        // Build every count-sized CPU-side index before publishing the heap.
+        // A D3D12 heap may succeed while host metadata allocation fails; the
+        // optional host mirror must then be abandoned cleanly, not abort.
+        let twins = try_filled(if raw == 0 { 0 } else { total_slots }, || {
+            std::sync::atomic::AtomicBool::new(false)
+        })?;
+        #[cfg(feature = "diagnostics")]
+        let written = try_filled(
+            if sampler || !crate::book::on() { 0 } else { size as usize },
+            || std::sync::atomic::AtomicU32::new(0),
+        )?;
+        let made = Made::new(count as usize)?;
+        let quick = try_filled(count as usize, || std::sync::atomic::AtomicU64::new(0))?;
+        let kept = try_filled(total_slots, || Mutex::new(None))?;
+        let next_taken = try_filled(extra as usize, || false)?;
+        let buffers = Slots::new(count as usize)?;
+        let changed = Slots::new(count as usize)?;
+        let tabled = try_filled(
+            if sampler { 0 } else { count as usize },
+            || std::sync::atomic::AtomicU32::new(0),
+        )?;
+        let spanned = Slots::new(total_slots)?;
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let page_write_id = NEXT_HEAP_LEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let h = HostHeap {
@@ -2010,28 +2061,24 @@ impl HostHeap {
             page_writes_kept: std::sync::atomic::AtomicBool::new(false),
             remap_cursor: Mutex::new(0),
             raw,
-            twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            twins,
             #[cfg(feature = "diagnostics")]
-            written: (0..if sampler || !crate::book::on() { 0 } else { size })
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
-                .collect(),
-            made: Made::new(count as usize),
-            quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            written,
+            made,
+            quick,
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            kept,
+            next: Mutex::new((0, next_taken)),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
-            buffers: Slots::new(count as usize),
-            changed: Slots::new(count as usize),
+            buffers,
+            changed,
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
             queued,
-            tabled: (0..if sampler { 0 } else { count })
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
-                .collect(),
+            tabled,
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -2042,7 +2089,7 @@ impl HostHeap {
                 }
                 spans
             },
-            spanned: Slots::new((count + extra) as usize),
+            spanned,
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
