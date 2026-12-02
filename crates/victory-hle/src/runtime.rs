@@ -162,7 +162,7 @@ fn decode_entities(text: &str) -> String {
     [
         ("&lt;", "<"),
         ("&gt;", ">"),
-        ("&quot;", "\\""),
+        ("&quot;", "\""),
         ("&apos;", "'"),
         ("&amp;", "&"),
     ]
@@ -309,12 +309,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decodes_all_predefined_xml_entities() {
+        assert_eq!(decode_entities("&lt;&gt;&quot;&apos;&amp;"), "<>\"'&");
+    }
+
+    #[test]
     fn a_quoted_angle_bracket_does_not_end_its_tag() {
         let text = "<Game><ShellVisuals DefaultDisplayName=\"A > B\" Description='x>y'/>\
                     <TitleId>639AA8DD</TitleId>\
                     <PersistentLocalStorage><SizeMB>64</SizeMB></PersistentLocalStorage></Game>";
         let t = Title::from_manifest(text);
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 64 << 20));
+    }
+
+    #[test]
+    fn decodes_xml_quote_and_apostrophe_entities() {
+        let text = "<Game><StoreId>before&quot;middle&apos;after</StoreId></Game>";
+        assert_eq!(
+            Title::from_manifest(text).store_id,
+            format!("before{}middle'after", char::from(34))
+        );
     }
 
     #[test]

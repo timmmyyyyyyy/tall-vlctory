@@ -283,8 +283,25 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
             return Patched::Failed("Windows would not make it writable");
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
-        VirtualProtect(at as *const _, code.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len());
+    }
+
+    // Report failures from both post-write operations. Returning Done after
+    // either failure would claim the patch is fully installed even though
+    // the page may remain writable or the instruction cache may be stale.
+    let mut restored = 0;
+    // SAFETY: restore the protection captured before making the site writable.
+    let protection_restored = unsafe {
+        VirtualProtect(at as *const _, code.len(), old, &mut restored) != 0
+    };
+    // SAFETY: the mapped image range was checked above and has just been patched.
+    let cache_flushed = unsafe {
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, code.len()) != 0
+    };
+    if !protection_restored {
+        return Patched::Failed("Windows would not restore image protection");
+    }
+    if !cache_flushed {
+        return Patched::Failed("Windows would not flush the patched instruction cache");
     }
     Patched::Done
 }
