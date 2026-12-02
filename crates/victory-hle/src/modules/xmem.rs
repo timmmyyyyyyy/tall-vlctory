@@ -860,10 +860,26 @@ pub extern "system" fn XMemMapPhysicalPages(
         tracing::warn!(address = format_args!("{base:#x}"), n, "XMemMapPhysicalPages range overflows or is not 64 KiB aligned");
         return std::ptr::null_mut();
     };
+    if !pages.is_null() && checked_raw_array_bytes::<usize>(n).is_none() {
+        tracing::warn!(n, "XMemMapPhysicalPages page-number array exceeds Rust slice limits");
+        return std::ptr::null_mut();
+    }
     // Read before any lock is taken: a fault in title memory may wait for
-    // the mapping call that holds them.
-    // SAFETY: the title passes n page numbers, or null.
-    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // the mapping call that holds them. Reserve explicitly so allocation
+    // failure is reported instead of aborting the process.
+    let pages = if !pages.is_null() {
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(n).is_err() {
+            tracing::warn!(n, "XMemMapPhysicalPages could not copy its page-number array");
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the title passes n page numbers; the checked byte length
+        // fits Rust's slice requirements. The title owns the source memory.
+        copy.extend_from_slice(unsafe { std::slice::from_raw_parts(pages, n) });
+        Some(copy)
+    } else {
+        None
+    };
     if port_on()
         && let Some(pages) = &pages
     {
