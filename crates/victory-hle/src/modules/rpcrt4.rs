@@ -100,16 +100,7 @@ extern "system" fn UuidFromStringW(text: *const u16, uuid: *mut Guid) -> i32 {
     if text.is_null() || uuid.is_null() {
         return INVALID_STRING_UUID;
     }
-    let mut units = Vec::new();
-    // SAFETY: a NUL-terminated wide string from the caller.
-    unsafe {
-        let mut at = text;
-        while *at != 0 {
-            units.push(*at);
-            at = at.add(1);
-        }
-    }
-    match parse(units.into_iter().map(|u| u as u32)) {
+    match parse(wide_chars(text)) {
         // SAFETY: the caller passes a GUID to fill.
         Some(g) => unsafe {
             uuid.write(g);
@@ -209,6 +200,21 @@ fn format(g: &Guid) -> [u8; 36] {
         }
     }
     text
+}
+
+/// Iterate a title-provided NUL-terminated UTF-16 string without copying it
+/// into a temporary Vec before parsing its fixed-size GUID payload.
+fn wide_chars(mut text: *const u16) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        // SAFETY: callers provide a readable NUL-terminated UTF-16 string.
+        let unit = unsafe { text.read() };
+        if unit == 0 {
+            return None;
+        }
+        // SAFETY: the current code unit is non-NUL within that string.
+        text = unsafe { text.add(1) };
+        Some(u32::from(unit))
+    })
 }
 
 /// A GUID from its text, with or without braces and the dashes in place.
