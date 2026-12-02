@@ -34,6 +34,67 @@ fn index_file_size_allowed(size: u64) -> bool {
     size <= MAX_INDEX_BYTES as u64
 }
 
+/// Read a shader container with a hard allocation limit. The file may be
+/// replaced or extended after metadata is queried, so enforce the ceiling
+/// while reading and reserve each chunk fallibly rather than relying on an
+/// unbounded `std::fs::read`.
+fn read_bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let metadata = file.metadata()
+        .map_err(|error| format!("cannot stat {}: {error}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > maximum {
+        return Err(format!("{} is not a regular file or exceeds {maximum} bytes", path.display()));
+    }
+
+    let initial = usize::try_from(metadata.len())
+        .map_err(|_| format!("{} is too large for this process", path.display()))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(initial)
+        .map_err(|_| format!("unable to allocate {} bytes for {}", initial, path.display()))?;
+
+    let mut reader = std::io::Read::take(file, maximum.saturating_add(1));
+    let mut chunk = [0u8; 64 << 10];
+    loop {
+        let read = std::io::Read::read(&mut reader, &mut chunk)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        let Some(next) = bytes.len().checked_add(read) else {
+            return Err(format!("{} size overflowed while reading", path.display()));
+        };
+        if next as u64 > maximum {
+            return Err(format!("{} grew beyond its {maximum}-byte safety limit while being read", path.display()));
+        }
+        if bytes.try_reserve(read).is_err() {
+            return Err(format!("unable to grow the source buffer for {}", path.display()));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod bounded_source_file_tests {
+    use super::read_bounded_file;
+
+    #[test]
+    fn bounded_reader_accepts_the_limit_and_rejects_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.dxbc");
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        assert_eq!(read_bounded_file(&path, 16).unwrap(), b"0123456789abcdef");
+        assert!(read_bounded_file(&path, 15).is_err());
+    }
+
+    #[test]
+    fn bounded_reader_rejects_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_bounded_file(dir.path(), 1024).is_err());
+    }
+}
+
 /// Read one native index sidecar with a hard byte limit, including if the file
 /// grows between its metadata query and the actual read.
 fn read_index_file(path: &Path) -> std::io::Result<String> {
@@ -319,11 +380,7 @@ impl NativeIndex {
         if !path.starts_with(&self.workspace) || path.extension().is_none_or(|e| e != "dxbc") {
             return Err("source container path escapes the shader workspace or is not .dxbc".into());
         }
-        let metadata = std::fs::metadata(&path).map_err(|e| format!("cannot stat source container: {e}"))?;
-        if !metadata.is_file() || metadata.len() > MAX_CONTAINER_BYTES {
-            return Err("source container is not a regular file or exceeds 64 MiB".into());
-        }
-        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read source container: {e}"))?;
+        let bytes = read_bounded_file(&path, MAX_CONTAINER_BYTES)?;
         let container = victory_shader::Container::parse(&bytes)
             .map_err(|e| format!("source container is not valid DXBC: {e}"))?;
         let hash = container
