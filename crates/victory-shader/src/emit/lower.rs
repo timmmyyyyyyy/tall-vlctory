@@ -14589,7 +14589,7 @@ mod tests {
             [0xD8F8_0004, 0x0100_0000, S_ENDPGM],
             [0xD8F4_0004, 0x0100_0000, S_ENDPGM],
         ] {
-            assert!(lower_wave(&words, vec![], vec![], false).is_ok());
+            assert!(lower_wave(&words, vec![], vec![], true).is_ok());
         }
     }
 
