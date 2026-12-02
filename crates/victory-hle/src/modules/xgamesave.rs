@@ -154,10 +154,34 @@ impl Version {
             .iter()
             .enumerate()
             .map(|(i, name)| {
-                std::fs::metadata(self.blob(i))
-                    .map(|metadata| (name.clone(), metadata.len()))
+                let path = self.blob(i);
+                let metadata = std::fs::symlink_metadata(&path)?;
+                if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("save blob is not a regular file: {}", path.display()),
+                    ));
+                }
+                Ok((name.clone(), metadata.len()))
             })
             .collect()
+    }
+}
+
+/// Blob files are data owned by this save container. Never follow a link or
+/// another reparse point outside the version directory when reading or
+/// accounting for their size.
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
     }
 }
 
@@ -660,7 +684,7 @@ fn read_layout(
         let path = version.blob(index);
         let metadata = std::fs::symlink_metadata(&path)
             .map_err(|error| io_error(&version.dir, &error))?;
-        if !metadata.file_type().is_file() {
+        if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
             return Err(NO_ACCESS);
         }
         let size_u32 = u32::try_from(metadata.len()).map_err(|_| UPDATE_TOO_BIG)?;
@@ -1210,6 +1234,46 @@ mod tests {
         std::fs::remove_file(slot.join("v1").join("0")).unwrap();
         assert!(used_bytes(root).is_err());
         assert_eq!(update(root, "two", &[("b", Some("other"))]), NO_ACCESS);
+        assert!(!slot.join("v2").exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn save_quota_and_reads_reject_linked_blob_files() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("data"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+        let blob = slot.join("v1").join("0");
+        std::fs::remove_file(&blob).unwrap();
+        let outside = root.join("outside.bin");
+        std::fs::write(&outside, [0u8; 4096]).unwrap();
+        if let Err(error) = symlink_file(&outside, &blob) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked save blob fixture: {error}");
+        }
+
+        let version = current_named(&slot, "Slot").unwrap().unwrap();
+        assert!(version.sizes().is_err(), "quota accounting must not follow the link");
+        let container = Provider { root: root.into() }.container("Slot");
+        assert_eq!(
+            read_layout(&container, None, 0, None).err(),
+            Some(NO_ACCESS),
+            "save reads must reject reparse points"
+        );
+        assert_eq!(
+            update(root, "two", &[("b", Some("other"))]),
+            NO_ACCESS,
+            "updates must fail closed when old blob accounting is incomplete"
+        );
         assert!(!slot.join("v2").exists());
     }
 
