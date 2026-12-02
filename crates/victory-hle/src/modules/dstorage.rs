@@ -687,6 +687,13 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     }
     let file = if request.options & MEMORY_SOURCE != 0 {
         "memory"
+    } else if request.source.is_null()
+        || request.options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
+    {
+        // execute() rejects these requests before interpreting source as a
+        // File object. The trace must preserve that error path, not deref an
+        // absent or unsupported source just to report it.
+        "?"
     } else {
         // The title keeps this DirectStorage file object alive until its
         // requests complete; read_into uses the same object for the file.
