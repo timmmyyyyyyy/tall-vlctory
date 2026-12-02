@@ -2793,6 +2793,35 @@ pub(crate) fn reclaim_unreferenced_records() {
 
 }
 
+/// Next cursor for the bounded idle-texture sweep. Reaching the end of
+/// the map must wrap even when a later sweep sees no keys at all.
+fn next_texture_sweep_from(looked: usize, limit: usize, last: Option<usize>) -> usize {
+    if looked == limit {
+        last.map_or(0, |at| at.saturating_add(1))
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod texture_sweep_cursor_tests {
+    use super::next_texture_sweep_from;
+
+    #[test]
+    fn bounded_texture_sweep_wraps_after_a_short_final_batch() {
+        const PART: usize = 8192;
+        assert_eq!(next_texture_sweep_from(0, PART, None), 0);
+        assert_eq!(next_texture_sweep_from(PART - 1, PART, Some(0x2000)), 0);
+        assert_eq!(next_texture_sweep_from(PART, PART, Some(0x8000)), 0x8001);
+    }
+
+    #[test]
+    fn an_empty_tail_batch_resets_the_sweep_to_the_first_resource() {
+        const PART: usize = 8192;
+        assert_eq!(next_texture_sweep_from(0, PART, None), 0);
+    }
+}
+
 /// Optional idle-texture eviction. The submission sweep calls
 /// `reclaim_unreferenced_records` separately before honoring its global opt-out.
 #[cfg(windows)]
@@ -2857,6 +2886,7 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut last_seen = None;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
@@ -2864,7 +2894,7 @@ pub(crate) fn let_go_idle() {
         }
         looked += 1;
         if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            last_seen = Some(at);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -2902,6 +2932,9 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+    }
+    if part == PART {
+        FROM.store(next_texture_sweep_from(looked, PART, last_seen), Relaxed);
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
