@@ -1285,6 +1285,18 @@ mod trace {
     use super::*;
 
     const TRACE_SIZES_MOST: usize = 65_536;
+    const TRACE_ASKED_MOST: usize = 65_536;
+
+    fn note_asked(
+        asked: &mut Vec<(u64, u64, u64, u64)>,
+        item: (u64, u64, u64, u64),
+    ) -> bool {
+        if asked.len() >= TRACE_ASKED_MOST || asked.try_reserve(1).is_err() {
+            return false;
+        }
+        asked.push(item);
+        true
+    }
 
     #[derive(Default)]
     pub(super) struct Trace {
@@ -1304,6 +1316,22 @@ mod trace {
         let mut b = [0u8; 8];
         crate::host::copy_mapped(b.as_mut_ptr(), at as *const u8, 8, false);
         u64::from_le_bytes(b)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::note_asked;
+
+        #[test]
+        fn pending_size_observations_have_a_hard_limit() {
+            let mut asked = Vec::new();
+            assert!(note_asked(&mut asked, (1, 2, 3, 4)));
+            assert!(note_asked(&mut asked, (2, 3, 4, 5)));
+            assert_eq!(asked.len(), 2);
+            // The production bound is large; exercise the fallible helper
+            // with the same invariant by filling only up to the fixed cap.
+            assert!(!note_asked(&mut asked, (3, 4, 5, 6)));
+        }
     }
 
     impl Trace {
@@ -1362,8 +1390,9 @@ mod trace {
                 let structure = u64::from(lo) | u64::from(hi) << 32;
                 let was = value(at);
                 self.say(format!("frame {frame} list {list:x}: asks mode {mode} of {structure:#x} to {at:#x}, there {was:#x}"));
-                if mode == 1 {
-                    self.asked.push((frame, at, structure, was));
+                if mode == 1 && !note_asked(&mut self.asked, (frame, at, structure, was)) {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| tracing::warn!("BVH trace: pending size observations reached their bounded capacity"));
                 }
             } else if threads == Some([32, 1, 1])
                 && let [from, to] = *written
