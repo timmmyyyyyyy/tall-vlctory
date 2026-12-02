@@ -138,8 +138,8 @@ impl ThunkBlock {
         Ok(at as usize)
     }
 
-    /// Makes the block read+execute. The block is intentionally leaked:
-    /// title code may hold these addresses for the life of the process.
+    /// Makes the block read+execute while retaining ownership until
+    /// `publish` confirms that its addresses were written to the IAT.
     pub(crate) fn seal(&mut self) -> Result<()> {
         let mut old = 0;
         // SAFETY: `base..base+len` is the allocation made in `new`.
@@ -213,6 +213,31 @@ mod tests {
 
         let block = ThunkBlock::new(1).unwrap();
         let address = block.base;
+        drop(block);
+
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: VirtualQuery writes the structure for this address.
+        let queried = unsafe {
+            VirtualQuery(
+                address.cast(),
+                info.as_mut_ptr(),
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(queried, 0);
+        // SAFETY: VirtualQuery succeeded and initialized the structure.
+        assert_eq!(unsafe { info.assume_init() }.State, MEM_FREE);
+    }
+
+    #[test]
+    fn a_sealed_but_unpublished_import_block_is_released_on_drop() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+
+        let mut block = ThunkBlock::new(1).unwrap();
+        let address = block.base;
+        block.seal().unwrap();
         drop(block);
 
         let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
