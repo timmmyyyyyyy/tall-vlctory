@@ -434,10 +434,6 @@ impl<B: Clone> Pool<B> {
         block
     }
 
-    fn add(&mut self, memory: B, made: u64) -> usize {
-        self.add_sized(memory, made, BLOCK)
-    }
-
     fn add_sized(&mut self, memory: B, made: u64, size: u64) -> usize {
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => i,
@@ -1099,7 +1095,7 @@ mod tests {
         let (resting, _, _) = pool.take(BLOCK / 2, 1, 0, |_| Some(2)).unwrap();
         pool.give(resting, 0);
         for i in 0..12 {
-            pool.add(i, 0);
+            pool.add_sized(i, 0, BLOCK);
         }
         pool.reclaim(0, SPARE_KEPT, true);
         assert_eq!(pool.blocks(), STAGING_KEPT + 1);
