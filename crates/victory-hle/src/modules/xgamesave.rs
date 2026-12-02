@@ -2160,7 +2160,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(
             outside.path().join("manifest"),
-            manifest("Slot", "outside", &[]),
+            manifest("Slot", "outside", std::iter::empty()).unwrap(),
         )
         .unwrap();
         std::fs::write(outside.path().join("display"), b"outside display").unwrap();
@@ -2266,7 +2266,7 @@ mod tests {
         std::fs::create_dir(&real_container).unwrap();
         let external_version = outside.path().join("v1");
         std::fs::create_dir(&external_version).unwrap();
-        std::fs::write(external_version.join(MANIFEST), manifest("real-container", "", &[])).unwrap();
+        std::fs::write(external_version.join(MANIFEST), manifest("real-container", "", std::iter::empty()).unwrap()).unwrap();
         if let Err(error) = symlink_dir(&external_version, real_container.join("v1")) {
             #[cfg(windows)]
             if error.kind() == std::io::ErrorKind::PermissionDenied {
