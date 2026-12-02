@@ -1984,6 +1984,7 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    let mut ok = true;
     for op in &mut ops {
         let there = physical
             .views
@@ -2027,7 +2028,6 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         }
     }
     let done = pool::all(ops);
-    let mut ok = true;
     for (op, done) in done {
         if op.blocked {
             ok = false;
@@ -2361,7 +2361,7 @@ fn unmap_hits(
         .range(..=base)
         .next_back()
         .filter(|(at, (size, _))| {
-            (**at).checked_add(**size).is_some_and(|view_end| view_end > base)
+            (**at).checked_add(*size).is_some_and(|view_end| view_end > base)
         })
         .map(|(at, _)| *at);
     let additional = views.range(base + 1..end).count();
