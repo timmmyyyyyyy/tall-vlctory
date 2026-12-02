@@ -2024,6 +2024,59 @@ extern "system" fn draw(_: This) {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
+/// Keep the one-time indirect-drop log's signature history bounded.
+/// Signatures are process pointers; retaining every distinct value forever
+/// makes an otherwise diagnostic-only path grow with address reuse.
+const INDIRECT_SIGNATURE_HISTORY_MOST: usize = 4096;
+
+fn remember_indirect_signature(
+    seen: &mut std::collections::VecDeque<usize>,
+    signature: usize,
+    most: usize,
+) -> bool {
+    if seen.contains(&signature) {
+        return false;
+    }
+    if most == 0 {
+        return true;
+    }
+    if seen.len() >= most {
+        seen.pop_front();
+    }
+    seen.push_back(signature);
+    true
+}
+
+#[cfg(test)]
+mod indirect_signature_history_tests {
+    use super::remember_indirect_signature;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn indirect_drop_signature_history_has_a_hard_bound() {
+        let mut seen = VecDeque::new();
+        for signature in 0..4096 {
+            assert!(remember_indirect_signature(&mut seen, signature, 4096));
+        }
+        assert_eq!(seen.len(), 4096);
+        assert!(!remember_indirect_signature(&mut seen, 4095, 4096));
+        assert!(remember_indirect_signature(&mut seen, 4096, 4096));
+        assert_eq!(seen.len(), 4096);
+        assert_eq!(seen.front(), Some(&1));
+        assert_eq!(seen.back(), Some(&4096));
+        // An evicted signature may be logged again, but history stays capped.
+        assert!(remember_indirect_signature(&mut seen, 0, 4096));
+        assert_eq!(seen.len(), 4096);
+    }
+
+    #[test]
+    fn zero_capacity_does_not_retain_signatures() {
+        let mut seen = VecDeque::new();
+        assert!(remember_indirect_signature(&mut seen, 7, 0));
+        assert!(seen.is_empty());
+    }
+}
+
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -2062,10 +2115,10 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: std::sync::Mutex<std::collections::VecDeque<usize>> =
+        std::sync::Mutex::new(std::collections::VecDeque::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    if remember_indirect_signature(&mut seen, signature as usize, INDIRECT_SIGNATURE_HISTORY_MOST) {
         tracing::info!(
             stride,
             ?args,
