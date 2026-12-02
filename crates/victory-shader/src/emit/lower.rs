@@ -14812,9 +14812,9 @@ mod tests {
         };
         let lowered = lower_with(&words, layout(), used()).unwrap();
         assert!(
-            lowered.root_srvs.contains(&super::shader::SLOT_STRIDES),
+            lowered.root_srvs.contains(&crate::emit::SLOT_STRIDES),
             "an omitted table-buffer stride must read the host's per-slot stride metadata"
-        );;
+        );
     }
 
     /// Tables of 2D textures at s0 and samplers at s1.
