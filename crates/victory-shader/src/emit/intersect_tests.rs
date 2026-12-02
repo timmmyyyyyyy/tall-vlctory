@@ -642,6 +642,17 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn a_box_node_across_two_pages_of_title_memory_matches_the_reference_on_the_card() {
+    // The first node is a 128-byte box node whose second half begins on the
+    // next 64 KiB page. This exercises the fallback directory lookup while
+    // ordinary nodes use the first half's copy.
+    let base = 0x12_3456_f7c0u64;
+    assert_eq!((base + u64::from(NODES)) & 0xffff, 0x1_0000 - 64);
+    let _memory = Memory::at(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+}
+
+#[test]
 fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     for wide in [true, false] {
         let native = native(&program(wide, WHOLE));
