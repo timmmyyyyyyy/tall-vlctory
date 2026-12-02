@@ -132,16 +132,15 @@ fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
             // before deciding whether it is safe to descend into it.
             let metadata =
                 std::fs::symlink_metadata(&path).map_err(|error| (path.clone(), error))?;
-            let bytes = if metadata.is_dir() && !is_reparse_point(&metadata) {
+            if metadata.is_dir() && !is_reparse_point(&metadata) {
                 pending
                     .try_reserve(1)
                     .map_err(|error| (directory.clone(), io::Error::other(error)))?;
+                used = add_used_bytes(used, 0, &path)?;
                 pending.push(path);
-                0
             } else {
-                metadata.len()
-            };
-            used = add_used_bytes(used, bytes, &directory)?;
+                used = add_used_bytes(used, metadata.len(), &path)?;
+            }
         }
     }
     Ok(used)
