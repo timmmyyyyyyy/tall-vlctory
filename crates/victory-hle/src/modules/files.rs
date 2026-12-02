@@ -886,20 +886,20 @@ mod tests {
         );
         // A verbatim title path must not duplicate a root that is already
         // verbatim, and a verbatim path over a UNC mount must use UNC syntax.
-        let extended_root = Path::new(r"\\?\\C:\\virtual-root");
+        let extended_root = Path::new(r"\\?\C:\virtual-root");
         let extended_letter = mount(extended_root).unwrap();
-        let extended = format!(r"\\?\\{extended_letter}:\\a\\b");
+        let extended = format!(r"\\?\{extended_letter}:\a\b");
         assert_eq!(
             tr(extended),
-            Some(r"\\?\\C:\\virtual-root\\a\\b".to_owned())
+            Some(r"\\?\C:\virtual-root\a\b".to_owned())
         );
 
-        let unc_root = Path::new(r"\\server\\share\\virtual-root");
+        let unc_root = Path::new(r"\\server\share\virtual-root");
         let unc_letter = mount(unc_root).unwrap();
-        let unc = format!(r"\\?\\{unc_letter}:\\a\\b");
+        let unc = format!(r"\\?\{unc_letter}:\a\b");
         assert_eq!(
             tr(unc),
-            Some(r"\\?\\UNC\\server\\share\\virtual-root\\a\\b".to_owned())
+            Some(r"\\?\UNC\server\share\virtual-root\a\b".to_owned())
         );
 
         let lower = letter.to_ascii_lowercase();
