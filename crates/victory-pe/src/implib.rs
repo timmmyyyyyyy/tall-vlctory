@@ -7,6 +7,7 @@
 use object::read::archive::ArchiveFile;
 use object::read::coff::{ImportFile, ImportName, ImportType};
 
+use crate::image::utf8;
 use crate::{ImportSymbol, PeError};
 
 /// One `dll!export` pair described by an import library.
@@ -41,22 +42,31 @@ impl ImportLibrary {
             let member = member?;
             let bytes = member.data(data)?;
             match ImportFile::parse(bytes) {
-                Ok(import) => lib.imports.push(LibImport {
-                    dll: String::from_utf8_lossy(import.dll()).into_owned(),
-                    export: match import.import() {
+                Ok(import) => {
+                    let dll = utf8(import.dll())?;
+                    let export = match import.import() {
                         ImportName::Name(name) => ImportSymbol::Name {
                             hint: 0,
-                            name: String::from_utf8_lossy(name).into_owned(),
+                            name: utf8(name)?,
                         },
-                        ImportName::Ordinal(o) => ImportSymbol::Ordinal(o),
-                    },
-                    kind: match import.import_type() {
+                        ImportName::Ordinal(ordinal) => ImportSymbol::Ordinal(ordinal),
+                    };
+                    let kind = match import.import_type() {
                         ImportType::Code => LibImportKind::Code,
                         ImportType::Data => LibImportKind::Data,
                         ImportType::Const => LibImportKind::Const,
-                    },
-                }),
-                Err(_) => lib.other_members += 1,
+                    };
+                    lib.imports
+                        .try_reserve(1)
+                        .map_err(|_| PeError::OutOfMemory)?;
+                    lib.imports.push(LibImport { dll, export, kind });
+                }
+                Err(_) => {
+                    lib.other_members = lib
+                        .other_members
+                        .checked_add(1)
+                        .ok_or(PeError::OutOfMemory)?;
+                }
             }
         }
         lib.imports.sort();

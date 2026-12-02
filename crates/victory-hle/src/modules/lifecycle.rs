@@ -354,56 +354,131 @@ fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) 
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
 
+/// Runs the spawn closure only after an inheritable process handle has
+/// been created, and closes the parent's duplicate after the spawn attempt.
+fn spawn_with_previous_handle<T>(
+    duplicate: impl FnOnce() -> std::io::Result<usize>,
+    spawn: impl FnOnce(usize) -> std::io::Result<T>,
+    close: impl FnOnce(usize),
+) -> std::io::Result<T> {
+    let handle = duplicate()?;
+    let result = spawn(handle);
+    close(handle);
+    result
+}
+
 /// Starts `victory` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    let mut me: HANDLE = std::ptr::null_mut();
-    // SAFETY: an inheritable duplicate of our own process handle.
-    let duplicated = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            &mut me,
-            0,
-            1,
-            DUPLICATE_SAME_ACCESS,
-        )
-    } != 0;
-    let spawned = std::env::current_exe().and_then(|exe| {
-        let mut command = std::process::Command::new(exe);
-        command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
-        command.spawn()
-    });
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    };
+    let spawned = spawn_with_previous_handle(
+        || {
+            let mut me: HANDLE = std::ptr::null_mut();
+            // SAFETY: an inheritable duplicate of our own process handle.
+            let duplicated = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    GetCurrentProcess(),
+                    GetCurrentProcess(),
+                    &mut me,
+                    0,
+                    1,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if duplicated == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(me as usize)
+            }
+        },
+        |me| {
+            std::env::current_exe().and_then(|exe| {
+                let mut command = std::process::Command::new(exe);
+                command.args(&args);
+                command.env(RELAUNCHED_FROM, me.to_string());
+                command.spawn()
+            })
+        },
+        |me| {
+            // SAFETY: this is the parent's copy; the spawned child has its
+            // own inherited handle-table entry.
+            unsafe { CloseHandle(me as HANDLE) };
+        },
+    );
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
         Err(e) => tracing::warn!(%e, "relaunch failed; the title just ends"),
     }
 }
 
+/// Converts the Win32 wait result without treating timeout or API failure
+/// as proof that the old process exited.
+fn wait_status(result: u32, wait_error: Option<std::io::Error>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    match result {
+        0 => Ok(()), // WAIT_OBJECT_0
+        258 => Err(Error::new(
+            ErrorKind::TimedOut,
+            "previous VIctory process is still running after 30 seconds",
+        )),
+        u32::MAX => Err(wait_error.unwrap_or_else(|| {
+            Error::other("waiting for previous VIctory process failed")
+        })),
+        other => Err(Error::other(format!(
+            "waiting for previous VIctory process returned unexpected status {other:#x}"
+        ))),
+    }
+}
+
 /// In a relaunched `victory`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
-pub fn wait_for_previous() {
+/// replaces to be gone, so the two never share the title's files. Failure to
+/// observe process exit is fatal: continuing could overlap title storage I/O.
+pub fn wait_for_previous() -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
-    let Some(handle) = std::env::var(RELAUNCHED_FROM)
-        .ok()
-        .and_then(|h| h.parse::<usize>().ok())
-    else {
-        return;
+
+    let Some(value) = std::env::var_os(RELAUNCHED_FROM) else {
+        return Ok(());
     };
+    let value = value.to_str().ok_or_else(|| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "inherited previous-process handle is not valid Unicode",
+        )
+    })?;
+    let raw = value.parse::<usize>().map_err(|error| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            format!("invalid inherited previous-process handle: {error}"),
+        )
+    })?;
+    if raw == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "inherited previous-process handle is null",
+        ));
+    }
+
     // SAFETY: removing our own variable before any other thread reads it.
     unsafe { std::env::remove_var(RELAUNCHED_FROM) };
-    let handle = handle as HANDLE;
+    let handle = raw as HANDLE;
     // SAFETY: the inherited process handle the previous process gave us.
-    unsafe {
-        WaitForSingleObject(handle, 30_000);
-        CloseHandle(handle);
+    let result = unsafe { WaitForSingleObject(handle, 30_000) };
+    // Capture the wait error before CloseHandle can change the thread's last
+    // error. The handle must be closed on success, timeout, and failure.
+    let wait_error = (result == u32::MAX).then(Error::last_os_error);
+    // SAFETY: this is the inherited handle consumed by this startup.
+    let closed = unsafe { CloseHandle(handle) };
+    wait_status(result, wait_error)?;
+    if closed == 0 {
+        return Err(Error::last_os_error());
     }
+    Ok(())
 }
 
 fn end() {
@@ -479,6 +554,63 @@ mod tests {
 
     extern "system" fn recording_routine(flag: u8, context: *mut c_void) {
         CALLS.lock().unwrap().push((context as usize, flag));
+    }
+
+    #[test]
+    fn relaunch_is_not_spawned_without_an_inheritable_process_handle() {
+        use std::io::{Error, ErrorKind};
+
+        let mut spawned = false;
+        let mut closed = false;
+        let result = spawn_with_previous_handle(
+            || Err(Error::new(ErrorKind::PermissionDenied, "DuplicateHandle failed")),
+            |_| {
+                spawned = true;
+                Ok(())
+            },
+            |_| closed = true,
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(!spawned, "a child without a wait handle could overlap the title");
+        assert!(!closed, "there is no handle to close after duplication failed");
+    }
+
+    #[test]
+    fn relaunch_closes_the_parent_handle_after_a_spawn_attempt() {
+        use std::io::{Error, ErrorKind};
+
+        let mut closed = None;
+        let result = spawn_with_previous_handle(
+            || Ok(42),
+            |handle| {
+                assert_eq!(handle, 42);
+                Err::<(), _>(Error::new(ErrorKind::Other, "spawn failed"))
+            },
+            |handle| closed = Some(handle),
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Other);
+        assert_eq!(closed, Some(42));
+    }
+
+    #[test]
+    fn previous_process_wait_status_requires_confirmed_exit() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(wait_status(0, None).is_ok());
+        assert_eq!(
+            wait_status(258, None).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        let failure = wait_status(
+            u32::MAX,
+            Some(Error::new(ErrorKind::PermissionDenied, "invalid handle")),
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            wait_status(7, None).unwrap_err().kind(),
+            ErrorKind::Other
+        );
     }
 
     #[test]

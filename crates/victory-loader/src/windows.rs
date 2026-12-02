@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -164,6 +164,44 @@ fn unload_unattached(loaded: &mut Vec<(String, LoadedImage)>) {
     }
 }
 
+/// Attaches title DLLs in dependency order. If one fails, detach every DLL
+/// whose attach was attempted, including the failing DLL, in reverse order.
+/// This mirrors the cleanup performed for a late LoadLibrary failure.
+fn attach_dependencies<T>(
+    dependencies: &[(String, T)],
+    mut attach: impl FnMut(&T) -> Result<()>,
+    mut detach: impl FnMut(&T),
+) -> Result<()> {
+    for (i, (name, dependency)) in dependencies.iter().enumerate() {
+        if let Err(error) = attach(dependency) {
+            for (_, attempted) in dependencies[..=i].iter().rev() {
+                detach(attempted);
+            }
+            return Err(error).with_context(|| format!("attaching {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a title-owned DLL without allowing an import name or a
+/// reparse point inside the package to escape `title_dir`. Import names
+/// are data from the PE image, not trusted filesystem paths.
+fn title_dll_path(title_dir: &Path, name: &str) -> Option<PathBuf> {
+    let relative = Path::new(name);
+    if name.is_empty()
+        || name.contains(':')
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+
+    let root = title_dir.canonicalize().ok()?;
+    let path = title_dir.join(relative).canonicalize().ok()?;
+    (path.is_file() && path.starts_with(root)).then_some(path)
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -172,10 +210,13 @@ fn map_dll(
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
     let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
+    let Some(path) = title_dll_path(dirs.0, &name) else {
+        tracing::warn!(dll = %name, "title DLL path is outside the package or is not a regular file");
+        return Ok(());
+    };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
@@ -283,10 +324,10 @@ impl LoadedImage {
             }
         }
 
-        // Keep both the generated page and its ImportSite records owned
-        // until all IAT writes succeed. A failed VirtualProtect midway
-        // through write_slots must not leak a page that the caller will
-        // abandon with the not-yet-attached image.
+        // Keep the generated page and its ImportSite records owned until
+        // every IAT slot has been written. A failed protection change midway
+        // through write_slots must not leak allocations for an image that the
+        // caller is about to abandon.
         let mut pending_thunks: Option<(ThunkBlock, Vec<Box<ImportSite>>)> = None;
         if !unresolved.is_empty() {
             let mut block = ThunkBlock::new(unresolved.len())?;
@@ -298,25 +339,25 @@ impl LoadedImage {
                     policy,
                     calls: AtomicU64::new(0),
                 });
-                slots.push((slot, block.emit(&site)?));
+                slots.push((slot, block.emit_pending(&site)?));
                 report.missing.push(MissingImport {
                     dll: site.dll.clone(),
                     symbol: site.symbol.clone(),
                 });
                 sites.push(site);
             }
-            block.seal()?;
+            block.seal_pending()?;
             pending_thunks = Some((block, sites));
         }
 
         self.write_slots(&slots)?;
         if let Some((mut block, sites)) = pending_thunks {
-            // The image is still not attached or running here, so the
-            // pointers become callable only after this function returns.
-            block.publish();
+            // The title image is not runnable until its binding sequence
+            // returns. Make callback metadata immortal before the thunk page.
             for site in sites {
                 let _ = Box::leak(site);
             }
+            block.publish();
         }
         tracing::info!(
             hle = report.hle,
@@ -450,10 +491,14 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
-                for (name, dll) in &dlls {
-                    // SAFETY: forwarded from the caller of `spawn_main`.
-                    unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
-                }
+                // SAFETY: forwarded from the caller of `spawn_main`.
+                // A failed attach rolls back the attempted prefix in reverse
+                // dependency order, just like the late-DLL loader.
+                attach_dependencies(
+                    &dlls,
+                    |dll| unsafe { dll.attach() },
+                    |dll| unsafe { dll.detach() },
+                )?;
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
@@ -476,5 +521,106 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod title_dll_path_tests {
+    use super::title_dll_path;
+
+    #[test]
+    fn imported_dll_paths_cannot_escape_the_title_package() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let nested = root.path().join("subdir");
+        std::fs::create_dir(&nested).unwrap();
+        let inside = nested.join("inside.dll");
+        let external = outside.path().join("outside.dll");
+        std::fs::write(&inside, b"inside").unwrap();
+        std::fs::write(&external, b"outside").unwrap();
+
+        assert_eq!(title_dll_path(root.path(), "subdir/inside.dll"), Some(inside.canonicalize().unwrap()));
+        assert!(title_dll_path(root.path(), "../outside.dll").is_none());
+        assert!(title_dll_path(root.path(), external.to_str().unwrap()).is_none());
+        assert!(title_dll_path(root.path(), "C:outside.dll").is_none());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn imported_dll_path_cannot_escape_through_a_package_reparse_point() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("outside.dll"), b"outside").unwrap();
+        let link = root.path().join("linked");
+        if let Err(error) = symlink_dir(outside.path(), &link) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create linked package directory: {error}");
+        }
+
+        assert!(title_dll_path(root.path(), "linked/outside.dll").is_none());
+    }
+}
+
+#[cfg(test)]
+mod dependency_attach_tests {
+    use super::attach_dependencies;
+    use std::cell::RefCell;
+
+    #[test]
+    fn failed_attach_detaches_attempted_dependencies_in_reverse_order() {
+        let dependencies = [
+            ("first.dll".to_string(), 1usize),
+            ("second.dll".to_string(), 2usize),
+            ("third.dll".to_string(), 3usize),
+        ];
+        let events = RefCell::new(Vec::new());
+
+        let error = attach_dependencies(
+            &dependencies,
+            |id| {
+                events.borrow_mut().push(format!("attach-{id}"));
+                if *id == 2 {
+                    anyhow::bail!("simulated DllMain failure");
+                }
+                Ok(())
+            },
+            |id| events.borrow_mut().push(format!("detach-{id}")),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("attaching second.dll"));
+        assert_eq!(
+            *events.borrow(),
+            ["attach-1", "attach-2", "detach-2", "detach-1"]
+        );
+    }
+
+    #[test]
+    fn successful_attach_does_not_detach_dependencies() {
+        let dependencies = [
+            ("first.dll".to_string(), 1usize),
+            ("second.dll".to_string(), 2usize),
+        ];
+        let events = RefCell::new(Vec::new());
+
+        attach_dependencies(
+            &dependencies,
+            |id| {
+                events.borrow_mut().push(format!("attach-{id}"));
+                Ok(())
+            },
+            |id| events.borrow_mut().push(format!("detach-{id}")),
+        )
+        .unwrap();
+
+        assert_eq!(*events.borrow(), ["attach-1", "attach-2"]);
     }
 }
