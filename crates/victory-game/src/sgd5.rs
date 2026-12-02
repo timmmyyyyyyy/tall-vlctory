@@ -188,7 +188,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn decompression_growth_is_zeroed_and_fails_fallibly() {
         let mut output = Vec::new();
         assert_eq!(grow_zeroed(&mut output, 4), Some(()));
@@ -197,6 +196,7 @@ mod tests {
         assert_eq!(grow_zeroed(&mut output, usize::MAX), None);
     }
 
+    #[test]
     fn corrupt_stream_does_not_unpack() {
         let mut file = record_bytes("CS_x", 0x3c, &[1; 64]);
         file[27] = 0xFF; // first packed byte: reserved block type
