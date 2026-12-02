@@ -140,6 +140,18 @@ impl Back {
     }
 }
 
+/// D3D12 subresource count: 3D depth belongs to each mip footprint,
+/// whereas 1D/2D depth-or-array-size counts independent array slices.
+fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    let mips = u32::from(desc.MipLevels.max(1));
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(desc.DepthOrArraySize.max(1))
+    };
+    mips.checked_mul(slices)
+}
+
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
@@ -150,17 +162,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
     let mips = u32::from(desc.MipLevels.max(1));
-    // D3D12 counts a 3D texture's depth as texel depth, not array slices.
-    // GetCopyableFootprints exposes the whole volume in each mip footprint;
-    // asking for mips * depth addresses nonexistent subresources and can
-    // produce invalid copy locations. 1D/2D arrays still have one subresource
-    // per mip per array slice.
-    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        1
-    } else {
-        u32::from(desc.DepthOrArraySize.max(1))
-    };
-    let subresources = mips.checked_mul(slices)?;
+    // A volume's depth is included in each mip footprint, not subresources.
+    let subresources = subresource_count(&desc)?;
     let n = usize::try_from(subresources).ok()?;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
     let mut rows = vec![0u32; n];
@@ -262,6 +265,28 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_depth_is_not_counted_as_array_subresources() {
+        let volume = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            DepthOrArraySize: 64,
+            MipLevels: 7,
+            ..Default::default()
+        };
+        assert_eq!(subresource_count(&volume), Some(7));
+    }
+
+    #[test]
+    fn array_slices_each_have_all_mip_subresources() {
+        let array = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            DepthOrArraySize: 6,
+            MipLevels: 9,
+            ..Default::default()
+        };
+        assert_eq!(subresource_count(&array), Some(54));
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
