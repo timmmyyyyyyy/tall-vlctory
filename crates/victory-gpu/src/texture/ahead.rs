@@ -216,16 +216,50 @@ pub(crate) fn send(job: &Arc<Job>) {
 
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
+/// Waits for an earlier copy-queue upload to leave the in-flight set.
+/// A timeout is not permission to write the same texture from the direct
+/// queue: the caller must defer this list's upload and let the ahead job finish.
+fn wait_until_removed<T>(
+    mut entries: std::sync::MutexGuard<'_, Vec<T>>,
+    mut pending: impl FnMut(&T) -> bool,
+    landed: &Condvar,
+    timeout: std::time::Duration,
+) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if !entries.iter().any(&mut pending) {
+            return true;
+        }
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (next, timed) = landed
+            .wait_timeout(entries, remaining.min(std::time::Duration::from_millis(50)))
+            .unwrap_or_else(|error| error.into_inner());
+        entries = next;
+        if timed.timed_out() && entries.iter().any(&mut pending) {
+            return false;
+        }
+    }
+}
+
+/// A list is about to upload this texture: an earlier copy-queue write must
+/// finish first. False means it is still in flight after the bounded wait;
+/// the caller must not record a concurrent direct-queue write to the resource.
+pub(crate) fn listed(copy: &HostTexture) -> bool {
     if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
-        return;
+        return true;
     }
     STATS[5].fetch_add(1, Relaxed);
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-    }
+    wait_until_removed(
+        ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()),
+        |(serial, _)| *serial == copy.serial,
+        &LANDED,
+        std::time::Duration::from_secs(1),
+    )
 }
 
 /// The copy queue and its threads, made on first use.
@@ -302,6 +336,40 @@ mod byte_admission_tests {
     use std::sync::Arc;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn a_timed_out_ahead_upload_is_not_reported_as_landed() {
+        let entries = Mutex::new(vec![7u64]);
+        let landed = Condvar::new();
+        let result = wait_until_removed(
+            entries.lock().unwrap(),
+            |serial| *serial == 7,
+            &landed,
+            std::time::Duration::from_millis(1),
+        );
+        assert!(!result);
+    }
+
+    #[test]
+    fn an_ahead_upload_is_landed_only_after_removal_is_published() {
+        let entries = Arc::new(Mutex::new(vec![7u64]));
+        let landed = Arc::new(Condvar::new());
+        let worker_entries = entries.clone();
+        let worker_landed = landed.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            worker_entries.lock().unwrap().clear();
+            worker_landed.notify_all();
+        });
+        let result = wait_until_removed(
+            entries.lock().unwrap(),
+            |serial| *serial == 7,
+            &landed,
+            std::time::Duration::from_secs(1),
+        );
+        worker.join().unwrap();
+        assert!(result);
+    }
 
     #[test]
     fn concurrent_texture_claims_cannot_exceed_the_in_flight_budget() {
