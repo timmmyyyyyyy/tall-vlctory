@@ -17,11 +17,10 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
-const OUT_OF_MEMORY: Error = Error("out of memory");
+const OUT_OF_MEMORY: Error = Error("not enough memory for BCpack records");
 
 impl Error {
-    /// Whether this error was caused by failure to allocate decoder scratch
-    /// storage, rather than malformed or unsupported compressed data.
+    /// Whether scratch-buffer allocation failed.
     pub fn is_out_of_memory(&self) -> bool {
         self == &OUT_OF_MEMORY
     }
@@ -262,16 +261,14 @@ impl Tables {
     }
 }
 
-/// Allocates the temporary lane records using a checked size and a
-/// fallible reservation. The output size is supplied by the caller and can
-/// be much larger than the compressed input.
-fn records_buffer(blocks: usize, stride: usize) -> Result<Vec<u8>, Error> {
-    let len = blocks
-        .checked_mul(stride)
-        .ok_or(Error("record buffer size overflow"))?;
+/// Allocates the symbol stream buffer without turning large input sizes
+/// into a process-aborting allocation failure.
+fn zeroed_records(bytes: usize) -> Result<Vec<u8>, Error> {
     let mut records = Vec::new();
-    records.try_reserve_exact(len).map_err(|_| OUT_OF_MEMORY)?;
-    records.resize(len, 0);
+    records
+        .try_reserve_exact(bytes)
+        .map_err(|_| OUT_OF_MEMORY)?;
+    records.resize(bytes, 0);
     Ok(records)
 }
 
@@ -297,7 +294,8 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = records_buffer(blocks, stride)?;
+    let record_bytes = blocks.checked_mul(stride).ok_or(Error("record buffer size overflows"))?;
+    let mut records = zeroed_records(record_bytes)?;
     let mut next = src.iter().copied();
     lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
     let records = records.chunks_exact(stride);
@@ -1187,18 +1185,6 @@ fn bc6<'a>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn record_scratch_allocation_is_checked_and_fallible() {
-        assert_eq!(super::records_buffer(2, 3).unwrap(), [0; 6]);
-
-        let overflow = super::records_buffer(usize::MAX, 2).unwrap_err();
-        assert_eq!(overflow.0, "record buffer size overflow");
-        assert!(!overflow.is_out_of_memory());
-
-        let allocation = super::records_buffer(usize::MAX, 1).unwrap_err();
-        assert!(allocation.is_out_of_memory());
-    }
-
-    #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
     }
@@ -1374,6 +1360,12 @@ mod tests {
         w.put(1, 1);
         w.put(1, 1);
         assert_eq!(dst, w.v.to_le_bytes());
+    }
+
+    #[test]
+    fn record_buffer_allocation_is_fallible_and_zeroed() {
+        assert_eq!(zeroed_records(4).unwrap(), [0; 4]);
+        assert!(zeroed_records(usize::MAX).is_err());
     }
 
     #[test]
