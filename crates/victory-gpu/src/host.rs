@@ -768,7 +768,7 @@ static VIDEO_MEMORY_BUDGET_CHANGED: AtomicBool = AtomicBool::new(false);
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills). A DXGI budget notification can
 /// make the next pass run immediately rather than waiting for the timer.
-/// `VICTORY_SWEEP=0` keeps everything, as before.
+/// `VICTORY_SWEEP=0` keeps optional idle caches; orphaned resource records are still retired.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
