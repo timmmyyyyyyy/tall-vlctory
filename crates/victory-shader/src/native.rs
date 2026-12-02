@@ -1156,7 +1156,7 @@ mod tests {
 
     #[test]
     fn rejects_fspx_size_mismatches_and_entries_overlapping_the_index() {
-        let mut part = fspx_with_metadata(&vec![0; FSPX_RECORDS]);
+        let mut part = fspx_with_metadata(&[0; FSPX_RECORDS]);
         let declared = (part.len() - 1) as u32;
         part[12..16].copy_from_slice(&declared.to_le_bytes());
         assert!(matches!(
@@ -1164,7 +1164,7 @@ mod tests {
             Err(ShaderError::Malformed("FSPX size disagrees with part"))
         ));
 
-        let mut part = fspx_with_metadata(&vec![0; FSPX_RECORDS]);
+        let mut part = fspx_with_metadata(&[0; FSPX_RECORDS]);
         let packet_entry = FSPX_HEADER;
         part[packet_entry + 4..packet_entry + 8]
             .copy_from_slice(&(FSPX_HEADER as u32).to_le_bytes());
