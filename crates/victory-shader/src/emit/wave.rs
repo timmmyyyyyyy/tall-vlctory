@@ -1073,11 +1073,6 @@ fn scalar_scc(inst: &Inst, uni: &HashMap<Value, Sym>) -> Sym {
                 _ => Sym::Unknown,
             }
         }
-        "s_absdiff_i32" | "s_abs_i32" => nonzero(scalar_result(inst, 0, uni)),
-        "s_bcnt0_i32_b32" | "s_bcnt1_i32_b32"
-        | "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" => {
-            nonzero(scalar_result(inst, 0, uni))
-        }
         "s_bitcmp0_b32" | "s_bitcmp1_b32" | "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
             let Fields::Sop { src, .. } = &inst.fields else {
                 return Sym::Unknown;
