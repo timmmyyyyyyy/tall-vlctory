@@ -109,8 +109,13 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
             );
         }
     }
-    // SAFETY: see `index_at`; `.data` is writable.
-    unsafe { index_at.write(0) };
+    // Only change the image's TLS index when at least one load was
+    // redirected to a thunk that already incorporates this index. With no
+    // matching call sites, the original index must remain intact.
+    if patched != 0 {
+        // SAFETY: see `index_at`; `.data` is writable.
+        unsafe { index_at.write(0) };
+    }
     // If no call site matched, the remaining guard releases the unused page.
     tracing::info!(index, patched, "static TLS redirected");
     Ok(patched)
