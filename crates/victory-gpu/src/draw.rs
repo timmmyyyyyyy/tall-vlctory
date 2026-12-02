@@ -4216,6 +4216,11 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        // Mandy's stub contract: do not clamp arguments or record compute
+        // and mesh indirect work for a diagnostic no-op pipeline.
+        if p.stub && matches!(kind, DISPATCH | MESH) {
+            return true;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -4224,7 +4229,8 @@ impl State {
         // shortcut: in a pipeline without that stage, a rectangle with no
         // per-vertex inputs is drawn as its first triangle (three vertices,
         // half of it), and one with vertex buffers is not drawn.
-        let made_rects = !p.rects
+        let made_rects = !p.stub
+            && !p.rects
             && kind == DRAW
             && self.topology == RECTANGLES
             && !p.inputs.iter().any(|e| !e.per_instance);
