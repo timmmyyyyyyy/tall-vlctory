@@ -246,12 +246,20 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
+    /// The first range that can fit `len` bytes at a multiple of `align`.
+    /// Keep this non-mutating so callers can compare blocks before choosing one.
+    fn fitting(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.0.iter().find_map(|(&start, &size)| {
+            let at = start.checked_next_multiple_of(align)?;
+            let end = at.checked_add(len)?;
+            let range_end = start.checked_add(size)?;
+            (end <= range_end).then_some((start, size, at))
+        })
+    }
+
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
-            let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+        let (start, size, at) = self.fitting(len, align)?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -380,14 +388,17 @@ impl<B: Clone> Pool<B> {
             }
         }
         if found.is_none() && ripe.ahead > 0 {
-            // The oldest block of the requested size class.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| {
-                    let block = b.as_ref()?;
-                    (block.size == block_size).then_some((block.made, i))
-                }).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            // The oldest block of this size class that can fit the piece.
+            // Find it in place rather than allocating and sorting a candidate
+            // vector on every miss while the runway is still unripe.
+            let oldest = self.blocks.iter().enumerate().filter_map(|(i, b)| {
+                let block = b.as_ref()?;
+                (block.size == block_size && block.free.fitting(len, align).is_some())
+                    .then_some((block.made, i))
+            }).min();
+            found = oldest.and_then(|(_, i)| {
+                self.blocks[i].as_mut()?.free.take(len, align).map(|start| (i, start))
+            });
         }
         let (i, start) = match found {
             Some(found) => found,
@@ -1186,6 +1197,22 @@ mod tests {
         assert!(pool.take(BLOCK / 2, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, |_| None).is_none());
+    }
+
+    #[test]
+    fn unripe_search_skips_oldest_block_when_it_cannot_fit() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.add_sized(10, 1, BLOCK);
+        pool.add_sized(20, 2, BLOCK);
+        pool.blocks[0].as_mut().unwrap().free = Ranges(BTreeMap::from([(0, 1)]));
+
+        let ripe = Ripe { started: 3, finished: 0, ahead: 1 };
+        let (piece, memory, _) = pool
+            .take_ripe_with(64, 1, 0, ripe, false, |_| None)
+            .unwrap();
+
+        assert_eq!(piece.block, 1);
+        assert_eq!(memory, 20);
     }
 
     #[test]
