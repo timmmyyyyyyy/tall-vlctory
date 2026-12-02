@@ -861,7 +861,7 @@ impl State {
         if self.mask & kind == 0 {
             return;
         }
-        if self.messages.len() >= self.capacity {
+        if self.messages.len() >= self.capacity || self.messages.try_reserve(1).is_err() {
             self.dropped = self.dropped.saturating_add(1);
             tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
             return;
