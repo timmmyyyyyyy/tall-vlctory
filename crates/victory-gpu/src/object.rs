@@ -240,7 +240,8 @@ extern "system" fn set_private_data(
         return E_INVALIDARG;
     };
     if data.is_null() {
-        return if put_private_data(&mut private_data(), this as usize, id, None).is_ok() {
+        let mut map = private_data();
+        return if put_private_data(&mut map, this as usize, id, None).is_ok() {
             S_OK
         } else {
             E_OUTOFMEMORY
@@ -255,7 +256,8 @@ extern "system" fn set_private_data(
         Ok(value) => value,
         Err(_) => return E_OUTOFMEMORY,
     };
-    if put_private_data(&mut private_data(), this as usize, id, Some(value)).is_err() {
+    let mut map = private_data();
+    if put_private_data(&mut map, this as usize, id, Some(value)).is_err() {
         return E_OUTOFMEMORY;
     }
     S_OK
@@ -443,15 +445,15 @@ mod tests {
         put_private_data(&mut map, second, id, Some(b"second".to_vec())).unwrap();
         put_private_data(&mut map, first, id, Some(b"replacement".to_vec())).unwrap();
 
-        assert_eq!(map[&first][&id], b"replacement");
-        assert_eq!(map[&first][&other_id], b"other");
-        assert_eq!(map[&second][&id], b"second");
+        assert_eq!(map[&first][&id].as_slice(), b"replacement");
+        assert_eq!(map[&first][&other_id].as_slice(), b"other");
+        assert_eq!(map[&second][&id].as_slice(), b"second");
 
         put_private_data(&mut map, first, id, None).unwrap();
-        assert_eq!(map[&first][&other_id], b"other");
+        assert_eq!(map[&first][&other_id].as_slice(), b"other");
         put_private_data(&mut map, first, other_id, None).unwrap();
         assert!(!map.contains_key(&first));
-        assert_eq!(map[&second][&id], b"second");
+        assert_eq!(map[&second][&id].as_slice(), b"second");
     }
 
     #[test]
