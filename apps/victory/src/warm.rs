@@ -62,19 +62,22 @@ fn select_pipelines(
     again: bool,
     used: bool,
     limit: Option<usize>,
-) -> Vec<usize> {
+) -> Result<Vec<usize>> {
+    let selected = |n: usize| {
+        let key = keys[n].as_str();
+        (again || !done.contains(key))
+            && (again || !bad.contains(key))
+            && (!used || early.contains(key))
+    };
+    let count = (0..keys.len()).filter(|&n| selected(n)).count();
+    let mut all = Vec::new();
+    all.try_reserve_exact(count)
+        .context("allocating the selected pipeline list")?;
     // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            (again || !done.contains(key))
-                && (again || !bad.contains(key))
-                && (!used || early.contains(key))
-        })
-        .collect();
+    all.extend((0..keys.len()).filter(|&n| selected(n)));
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
-    all
+    Ok(all)
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -106,7 +109,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let early_file = dir.join("early-pipelines.txt");
     let early = read_state_file(&early_file)?;
     let early: HashSet<&str> = early.lines().collect();
-    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
+    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit)?;
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
@@ -473,13 +476,13 @@ mod tests {
         assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad]));
 
         // Early non-done/non-bad first (k_fresh = 4), then stale-fingerprint k_bad_old (2).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None), vec![4, 2]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None).unwrap(), vec![4, 2]);
         // --again retries done and bad pipelines (early indices 1, 4 first, then 0, 2, 3).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None), vec![1, 4, 0, 2, 3]);
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None), vec![1, 4]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None).unwrap(), vec![1, 4, 0, 2, 3]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None).unwrap(), vec![1, 4]);
         // Simulating VICTORY_WARM_BAD=0 clears bad while still honoring done.
         assert_eq!(
-            select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None),
+            select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None).unwrap(),
             vec![1, 4, 2, 3]
         );
     }
