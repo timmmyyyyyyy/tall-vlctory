@@ -508,7 +508,12 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        // A stray or unreadable version entry can already occupy u64::MAX.
+        // Do not let the next version wrap to v0 (ignored by version_number)
+        // or panic in debug builds; refuse the update when numbering is exhausted.
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            return NO_ACCESS;
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -1488,5 +1493,21 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn an_exhausted_version_number_does_not_wrap_updates_to_v0() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(update(root, "one", &[("a", Some("old a"))]), S_OK);
+        let slot = container_dir(root, "Slot");
+
+        // current() deliberately counts even unreadable entries when it
+        // chooses the next monotonic version number.
+        std::fs::write(slot.join(format!("v{}", u64::MAX)), b"stray").unwrap();
+
+        assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
+        assert_eq!(state(root), Some(("one".into(), vec![("a".into(), "old a".into())])));
+        assert!(!slot.join("v0").exists(), "v0 is not a valid committed version");
     }
 }
