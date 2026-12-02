@@ -184,8 +184,8 @@ impl NativeProgram {
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
-    pub fn patched_code(&self) -> Vec<u8> {
-        let mut code = self.code.clone();
+    pub fn patched_code(&self) -> Result<Vec<u8>, ShaderError> {
+        let mut code = copy_native_bytes(&self.code)?;
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -194,7 +194,7 @@ impl NativeProgram {
                 }
             }
         }
-        code
+        Ok(code)
     }
 }
 
