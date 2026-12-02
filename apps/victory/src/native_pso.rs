@@ -234,7 +234,7 @@ fn find_shader_archives(root: &Path) -> Result<Vec<PathBuf>> {
 fn inflate_raw(input: &[u8], expected: usize) -> Option<Vec<u8>> {
     use zlib_rs::{Inflate, InflateFlush, Status};
 
-    if expected < 32 || expected >= MAX_CONTAINER_BYTES {
+    if !(32..MAX_CONTAINER_BYTES).contains(&expected) {
         return None;
     }
     let mut output = Vec::new();
