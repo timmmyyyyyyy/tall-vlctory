@@ -393,12 +393,19 @@ fn write_blob_part(folder: &Path, blob: u128, bytes: &[u8]) -> Option<PathBuf> {
 /// Publish keys only after their content-addressed blob is available.
 /// This keeps concurrent lookups from observing an index entry whose file
 /// is still being written by the background worker.
+fn blob_file_has_size(path: &Path, expected_bytes: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.len() == expected_bytes
+    })
+}
+
 fn publish_entries_if_blob_exists(
     index: &Mutex<HashMap<Key, Entry>>,
     blob_path: &Path,
+    expected_bytes: u64,
     entries: &[(Key, Entry)],
 ) -> bool {
-    if !blob_path.is_file() {
+    if !blob_file_has_size(blob_path, expected_bytes) {
         return false;
     }
     let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,7 +491,14 @@ fn store() -> Option<&'static Store> {
                             continue;
                         };
                         let path = to.join(format!("{blob:032x}.lv"));
-                        if !path.is_file() {
+                        // A stale or truncated file at a content-addressed
+                        // path must not permanently poison this cache key:
+                        // find() rejects a wrong-sized file, so replace it
+                        // before publishing an index row that points to it.
+                        if !blob_file_has_size(&path, bytes.len() as u64) {
+                            if path.exists() && std::fs::remove_file(&path).is_err() {
+                                continue;
+                            }
                             let Some(part) = write_blob_part(&to, blob, &bytes) else {
                                 continue;
                             };
@@ -494,21 +508,23 @@ fn store() -> Option<&'static Store> {
                                 }
                                 // Another process using this store may have
                                 // published the same content-addressed blob.
-                                Err(_) if path.is_file() => {
-                                    let _ = std::fs::remove_file(&part);
-                                }
                                 Err(_) => {
                                     let _ = std::fs::remove_file(&part);
-                                    continue;
+                                    if !blob_file_has_size(&path, bytes.len() as u64) {
+                                        continue;
+                                    }
                                 }
                             }
                         }
                         // Do not make a cache key visible to find() until its
-                        // blob is on disk. Otherwise a concurrent lookup can
-                        // observe the key, miss the not-yet-published file (or
-                        // an over-budget in-memory copy), and lose the only
-                        // opportunity to prefill this texture.
-                        if !publish_entries_if_blob_exists(&store.index, &path, &keys) {
+                        // blob is on disk and its length matches this entry's
+                        // detiled prefix.
+                        if !publish_entries_if_blob_exists(
+                            &store.index,
+                            &path,
+                            bytes.len() as u64,
+                            &keys,
+                        ) {
                             continue;
                         }
                         let text: String = keys.iter().map(|(k, e)| line_of(k, e) + "\n").collect();
@@ -771,6 +787,16 @@ mod tests {
     }
 
     #[test]
+    fn blob_file_size_check_rejects_truncated_and_oversized_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("texture.lv");
+        std::fs::write(&path, b"12345678").unwrap();
+        assert!(blob_file_has_size(&path, 8));
+        assert!(!blob_file_has_size(&path, 7));
+        assert!(!blob_file_has_size(&path, 9));
+    }
+
+    #[test]
     fn blob_part_files_are_unique_for_concurrent_writers() {
         let folder = tempfile::tempdir().unwrap();
         let first = write_blob_part(folder.path(), 0x1234, b"same content").unwrap();
@@ -809,11 +835,12 @@ mod tests {
         };
         let entries = [(key, entry)];
 
-        assert!(!publish_entries_if_blob_exists(&index, &blob_path, &entries));
+        assert!(!publish_entries_if_blob_exists(&index, &blob_path, 13, &entries));
         assert!(index.lock().unwrap().is_empty());
 
         std::fs::write(&blob_path, b"complete blob").unwrap();
-        assert!(publish_entries_if_blob_exists(&index, &blob_path, &entries));
+        assert!(!publish_entries_if_blob_exists(&index, &blob_path, 12, &entries));
+        assert!(publish_entries_if_blob_exists(&index, &blob_path, 13, &entries));
         assert_eq!(index.lock().unwrap().get(&key).map(|entry| entry.blob), Some(entry.blob));
     }
 
