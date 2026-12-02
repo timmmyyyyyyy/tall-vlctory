@@ -10904,6 +10904,74 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
+            "v_mad_u32_u16" | "v_mad_i32_i16" => {
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                if v.abs != 0 || v.neg != 0 || v.omod != 0 {
+                    return Err("modifiers on v_mad_*_16");
+                }
+                let signed = name == "v_mad_i32_i16";
+                let half = |l: &mut Self, index: usize, high: bool| -> Result<V, Why> {
+                    let mut x = s(l, index)?;
+                    if high {
+                        x = l.s.m.bin(c, Bin::LShr, x, k(l, 16));
+                    }
+                    x = l.s.m.bin(c, Bin::And, x, k(l, 0xFFFF));
+                    if signed {
+                        let shift = k(l, 16);
+                        x = l.s.m.bin(c, Bin::Shl, x, shift);
+                        x = l.s.m.bin(c, Bin::AShr, x, shift);
+                    }
+                    Ok(x)
+                };
+                let a = half(self, 0, v.opsel & 1 != 0)?;
+                let b = half(self, 1, v.opsel & 2 != 0)?;
+                let mut add = s(self, 2)?;
+                if v.opsel & 4 != 0 {
+                    add = self.s.m.bin(c, Bin::LShr, add, k(self, 16));
+                    add = self.s.m.bin(c, Bin::And, add, k(self, 0xFFFF));
+                }
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                let result = if v.clamp {
+                    // The product of two 16-bit operands fits in 32 bits, but
+                    // adding the third dword can overflow. Keep the sum wide
+                    // until the console's signed/unsigned saturation is done.
+                    let i64t = self.s.m.int(64);
+                    let extend = if signed { Cast::SExt } else { Cast::ZExt };
+                    let product = self.s.m.cast(c, extend, product, i64t);
+                    let add = self.s.m.cast(c, extend, add, i64t);
+                    let sum = self.s.m.bin(c, Bin::Add, product, add);
+                    let (min, max, below, above) = if signed {
+                        (
+                            self.s.m.int_const(i64t, i64::from(i32::MIN) as u64),
+                            self.s.m.int_const(i64t, i64::from(i32::MAX) as u64),
+                            pred::SLT,
+                            pred::SGT,
+                        )
+                    } else {
+                        (
+                            self.s.m.int_const(i64t, 0),
+                            self.s.m.int_const(i64t, u64::from(u32::MAX)),
+                            pred::IULT,
+                            pred::IUGT,
+                        )
+                    };
+                    let low = self.s.m.cmp(c, below, sum, min);
+                    let sum = self.s.m.select(c, low, min, sum);
+                    let high = self.s.m.cmp(c, above, sum, max);
+                    let sum = self.s.m.select(c, high, max, sum);
+                    self.s.flags |= flags::INT64;
+                    self.s.m.cast(c, Cast::Trunc, sum, self.s.t.i32)
+                } else {
+                    self.s.m.bin(c, Bin::Add, product, add)
+                };
+                if v.opsel & 8 != 0 {
+                    self.s.m.bin(c, Bin::Shl, result, k(self, 16))
+                } else {
+                    result
+                }
+            }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let (sh, op) = (

@@ -2244,3 +2244,70 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         }
     }
 }
+
+
+/// GFX10 VOP3 16x16-to-32 multiply-adds: half selection, source-2 selection,
+/// destination shift, signedness and saturation.
+#[test]
+fn v_mad_16x16_to_32_honors_op_sel_and_clamp() {
+    let unsigned = build_valu_cs(&vop3(0x373, 0, vgpr(1), vgpr(2), vgpr(3)));
+    run_cases(
+        &unsigned,
+        &[
+            [0x0000_FFFF, 0x0000_FFFF, 1, 0],
+            [0x0005_0003, 0x0007_0002, 1, 0],
+        ],
+        |backend, i, _, got| {
+            let want = [0xFFFE_0002, 7][i];
+            assert_eq!(got, want, "{backend}: v_mad_u32_u16 case {i}");
+        },
+    );
+
+    let signed = build_valu_cs(&vop3(0x375, 0, vgpr(1), vgpr(2), vgpr(3)));
+    run_cases(
+        &signed,
+        &[
+            [0x0000_8000, 2, 5, 0],
+            [0x0005_0003, 0x0007_0002, 1, 0],
+        ],
+        |backend, i, _, got| {
+            let want = [0xFFFF_0005, 7][i];
+            assert_eq!(got, want, "{backend}: v_mad_i32_i16 case {i}");
+        },
+    );
+
+    // op_sel[0] takes src0's high half; op_sel[2] takes src2's high half
+    // as an unsigned 16-bit addend; op_sel[3] shifts the result left 16.
+    let mut selected = vop3(0x373, 0, vgpr(1), vgpr(2), vgpr(3));
+    selected[0] |= (1 << 11) | (1 << 13) | (1 << 14);
+    let selected = build_valu_cs(&selected);
+    run_cases(
+        &selected,
+        &[[0x0005_0003, 2, 0x8001_0000, 0]],
+        |backend, _, _, got| {
+            assert_eq!(got, 0x800B_0000, "{backend}: v_mad_u32_u16 op_sel");
+        },
+    );
+
+    let unsigned_clamp = build_valu_cs(&vop3_mod(0x373, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, true));
+    run_cases(
+        &unsigned_clamp,
+        &[[0x0000_FFFF, 0x0000_FFFF, u32::MAX, 0]],
+        |backend, _, _, got| {
+            assert_eq!(got, u32::MAX, "{backend}: unsigned v_mad clamp");
+        },
+    );
+
+    let signed_clamp = build_valu_cs(&vop3_mod(0x375, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, true));
+    run_cases(
+        &signed_clamp,
+        &[
+            [0x0000_8000, 0x0000_8000, 0x7FFF_FFFF, 0],
+            [0x0000_8000, 0x0000_7FFF, 0x8000_0000, 0],
+        ],
+        |backend, i, _, got| {
+            let want = [0x7FFF_FFFF, 0x8000_0000][i];
+            assert_eq!(got, want, "{backend}: signed v_mad clamp case {i}");
+        },
+    );
+}
