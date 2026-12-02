@@ -107,6 +107,8 @@ struct CarveStats {
     inflate_rejected: usize,
     non_dxbc: usize,
     container_parse_rejected: usize,
+    native_program_parse_rejected: usize,
+    native_program_parse_examples: Vec<String>,
     invalid_hash: usize,
     missing_hash: usize,
     missing_shader_part: usize,
@@ -686,7 +688,16 @@ fn add_container(
         stats.missing_shader_part += 1;
         return Ok(());
     };
-    let programs = native_programs(part.data).unwrap_or_default();
+    let programs = match native_programs(part.data) {
+        Ok(programs) => programs,
+        Err(error) => {
+            stats.native_program_parse_rejected += 1;
+            if stats.native_program_parse_examples.len() < 3 {
+                stats.native_program_parse_examples.push(error.to_string());
+            }
+            return Ok(());
+        }
+    };
     let program_stages: HashSet<_> = programs.iter().map(|program| stage_name(program.stage)).collect();
     let stage = dxil_stage
         .or_else(|| (program_stages.len() == 1).then(|| *program_stages.iter().next().expect("one stage")))
@@ -900,6 +911,8 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
             non_dxbc = total.non_dxbc,
             container_parse_rejected = total.container_parse_rejected,
             parse_examples = ?total.container_parse_examples,
+            native_program_parse_rejected = total.native_program_parse_rejected,
+            native_program_parse_examples = ?total.native_program_parse_examples,
             invalid_hash = total.invalid_hash,
             missing_hash = total.missing_hash,
             missing_shader_part = total.missing_shader_part,
@@ -920,6 +933,7 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
         missing_hash = total.missing_hash,
         missing_shader_part = total.missing_shader_part,
         unsupported_stage = total.unsupported_stage,
+        native_program_parse_rejected = total.native_program_parse_rejected,
         hash_conflicts = total.hash_conflicts,
         ambiguous_hashes = ambiguous_hashes.len(),
         ambiguous_code_hashes = ambiguous_codes.len(),
