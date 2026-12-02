@@ -70,9 +70,9 @@ impl Pending {
             return;
         }
         if !reserve(&mut self.indices) {
-            // We can reconstruct the whole host heap from the title's live
-            // slots when it is first needed. Drop the partial queue so a
-            // failed reservation never turns descriptor writes into aborts.
+            // Discard the partial queue. An owned, zeroed heap can be
+            // reconstructed later; a placed heap must fail closed instead
+            // of interpreting uninitialized title memory as descriptors.
             self.indices = Vec::new();
             self.overflowed = true;
             return;
@@ -1978,7 +1978,7 @@ mod pending_replay_tests {
     }
 
     #[test]
-    fn failed_queue_growth_falls_back_to_a_full_heap_replay() {
+    fn failed_queue_growth_does_not_replay_uninitialized_placed_slots() {
         let mut pending = Pending::default();
         pending.queue(3);
         pending.queue_with(4, |_| false);
