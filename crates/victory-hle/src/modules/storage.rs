@@ -194,10 +194,16 @@ extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: granted when the quota has room, else declined.
+/// A prompt can be granted only for bytes the title can write now, after
+/// both the storage quota and the host volume's free space are accounted for.
+fn has_writable_space(info: SpaceInfo, bytes: u64) -> bool {
+    bytes <= info.available_free
+}
+
+/// There is nobody to ask: grant only when the requested bytes are writable now.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
     let hr = match space() {
-        Ok(info) if bytes <= info.total_free => S_OK,
+        Ok(info) if has_writable_space(info, bytes) => S_OK,
         Ok(_) => E_ABORT,
         Err(hr) => hr,
     };
@@ -231,6 +237,19 @@ mod tests {
         let (reported_path, error) = add_used_bytes(u64::MAX, 1, path).unwrap_err();
         assert_eq!(reported_path, path);
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn prompt_requires_host_disk_space_as_well_as_quota_space() {
+        let info = SpaceInfo {
+            available_free: 128,
+            total_free: 1024,
+            used: 0,
+            total: 1024,
+        };
+        assert!(has_writable_space(info, 128));
+        assert!(!has_writable_space(info, 129));
+        assert!(!has_writable_space(info, 1024));
     }
 
     #[test]
