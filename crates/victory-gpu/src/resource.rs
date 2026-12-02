@@ -4003,6 +4003,16 @@ fn prune_unmapped_placed_textures() -> usize {
     let retired: Vec<This> = {
         let mut placed = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = Vec::new();
+        // Reclamation runs under memory pressure too. Reserve all possible
+        // entries up front so pushing a stale object cannot trigger an
+        // infallible Vec growth and abort the process.
+        if retired.try_reserve(placed.len()).is_err() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!("placed-texture reclamation deferred: could not reserve its retirement list");
+            });
+            return 0;
+        }
         placed.retain(|(address, _), entry| {
             if placed_texture_is_stale(entry, *address) {
                 retired.push(entry.resource as This);
