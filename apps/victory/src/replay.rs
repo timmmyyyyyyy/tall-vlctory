@@ -219,6 +219,12 @@ pub(crate) struct Replay {
     debug_layer: bool,
 }
 
+/// Scales a pixel coordinate without overflowing intermediate u32 math.
+fn scale_coordinate(value: u32, actual: u32, requested: u32) -> Result<u32> {
+    let scaled = u64::from(value) * u64::from(actual) / u64::from(requested.max(1));
+    u32::try_from(scaled).context("scaled pixel coordinate exceeds the 32-bit range")
+}
+
 /// Replay output contains data derived from the captured title.
 fn check_output_path(path: &std::path::Path) -> Result<()> {
     victory_core::ensure_outside_repo(path)?;
@@ -385,8 +391,8 @@ pub(crate) fn run(r: Replay) -> Result<()> {
                 None => {
                     let (mut x, mut y) = pair(text, ',').with_context(bad)?;
                     if let (Some((w, h)), Some((pw, ph))) = (of, player.picture_size()) {
-                        x = x * pw / w.max(1);
-                        y = y * ph / h.max(1);
+                        x = scale_coordinate(x, pw, w)?;
+                        y = scale_coordinate(y, ph, h)?;
                     }
                     pixels.points.push((x, y));
                 }
@@ -533,6 +539,13 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pixel_coordinate_scaling_uses_wide_intermediates() {
+        assert_eq!(super::scale_coordinate(100, 1920, 1280).unwrap(), 150);
+        assert_eq!(super::scale_coordinate(100, 1080, 0).unwrap(), 108_000);
+        assert!(super::scale_coordinate(u32::MAX, u32::MAX, 1).is_err());
+    }
+
     #[test]
     fn replay_output_path_rejects_the_repository() {
         let inside = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
