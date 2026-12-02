@@ -6494,6 +6494,29 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// Make an outside-buffer lookup only if no buffer registration changed
+/// between the buffer-table miss and the loose-window lookup. Otherwise its
+/// address may have become a title buffer while the old loose snapshot was
+/// being fetched; discard it rather than hand out bytes from the old lifetime.
+fn loose_if_buffer_table_unchanged(
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    changed: u64,
+) -> Option<Arc<Shadow>> {
+    let shadow = loose(address, end, unsized_ask, any)?;
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if BUFFERS_CHANGED.load(Ordering::SeqCst) == changed {
+        Some(shadow)
+    } else {
+        // The buffer update's invalidation can have run before this lookup
+        // inserted its loose entry. Remove that late entry too.
+        forget_loose_range(address, end.saturating_sub(address));
+        None
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool, allow_loose: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -6513,8 +6536,13 @@ fn lookup(address: u64, len: u64, any: bool, allow_loose: bool) -> Option<Arc<Sh
             }
             Some(_) => {}
             None => {
+                let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
                 drop(map);
-                return if allow_loose { loose(address, end, len <= 1, any) } else { None };
+                return if allow_loose {
+                    loose_if_buffer_table_unchanged(address, end, len <= 1, any, changed)
+                } else {
+                    None
+                };
             }
         }
     }
@@ -6526,8 +6554,13 @@ fn lookup(address: u64, len: u64, any: bool, allow_loose: bool) -> Option<Arc<Sh
         .find(|(_, e)| e.end >= end)
         .map(|(k, _)| *k);
     let Some(key) = key else {
+        let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
         drop(map);
-        return if allow_loose { loose(address, end, len <= 1, any) } else { None };
+        return if allow_loose {
+            loose_if_buffer_table_unchanged(address, end, len <= 1, any, changed)
+        } else {
+            None
+        };
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -6804,7 +6837,7 @@ fn loose_range_overlaps(key: (u64, u64), start: u64, end: u64) -> bool {
 /// keeps the search bound wide enough for every currently live entry.
 /// Objects are retired after unlocking: lists and descriptor slots may still
 /// own an Arc and must keep it until their submissions finish.
-fn forget_loose_range(start: u64, len: u64) {
+pub(crate) fn forget_loose_range(start: u64, len: u64) {
     let end = start.saturating_add(len);
     if start >= end {
         return;
