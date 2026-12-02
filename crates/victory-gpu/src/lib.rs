@@ -118,7 +118,7 @@ pub use host::on_failure;
 /// Whether the host device supports the DXR 1.1 backend.
 #[cfg(windows)]
 pub fn native_dxr_11_supported() -> bool {
-    host::host().is_some_and(host::Host::native_dxr_11)
+    host::host().is_some_and(host::Host::supports_native_dxr_11)
 }
 
 /// Numeric D3D12 ray-tracing tier reported by the host (zero if unavailable).
