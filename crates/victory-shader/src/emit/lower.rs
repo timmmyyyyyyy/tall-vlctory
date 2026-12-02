@@ -3541,7 +3541,7 @@ impl<'a> Lower<'a> {
         };
         let picked = match rp.root {
             RootType::ResourceHeap => true,
-            RootType::Table => a.dynamic.is_some(),
+            RootType::Table => a.dynamic.is_some() || a.dynamic2.is_some(),
             _ => false,
         };
         if !picked || a.offset % 32 != 0 {
