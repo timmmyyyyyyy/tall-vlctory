@@ -67,7 +67,7 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// not supported by std::fs::rename; accept that race only when the winner
 /// installed the exact bytes we intended to publish.
 fn publish_staged(staging: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    publish_staged_with(staging, path, bytes, std::fs::rename)
+    publish_staged_with(staging, path, bytes, |from, to| std::fs::rename(from, to))
 }
 
 fn publish_staged_with(

@@ -165,8 +165,12 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     // A volume's depth is included in each mip footprint, not subresources.
     let subresources = subresource_count(&desc)?;
     let n = usize::try_from(subresources).ok()?;
-    let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
-    let mut rows = vec![0u32; n];
+    let mut footprints = Vec::new();
+    footprints.try_reserve_exact(n).ok()?;
+    footprints.resize(n, D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default());
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(n).ok()?;
+    rows.resize(n, 0u32);
     let mut total = 0u64;
     // SAFETY: out arrays of `n` entries.
     unsafe {
@@ -210,6 +214,15 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
+/// Allocate a zeroed CPU buffer for an optional texture readback without
+/// aborting the process if host memory is under pressure.
+fn zeroed_bytes(len: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    Some(bytes)
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -225,7 +238,13 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
+    let Some(mut tiled) = zeroed_bytes(size) else {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(bytes = size, "skipping texture readback because its CPU staging allocation failed");
+        }
+        return;
+    };
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
@@ -265,6 +284,12 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_readback_staging_allocation_is_fallible() {
+        assert_eq!(zeroed_bytes(4).unwrap(), [0; 4]);
+        assert!(zeroed_bytes(usize::MAX).is_none());
+    }
 
     #[test]
     fn volume_depth_is_not_counted_as_array_subresources() {
