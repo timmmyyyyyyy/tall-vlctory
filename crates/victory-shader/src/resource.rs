@@ -1299,7 +1299,7 @@ impl<'a> Tracer<'a> {
     /// ran the branch are left (the title's
     /// `CS_Alpha_Schedule`: the registers' values from before the branch,
     /// which the join also sees, are what a wave with no such lane holds).
-    /// None at loop headers and without the lanes' paths.
+    /// None when multiple predecessor edges remain possible or lane paths are unavailable.
     fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
         let preds = &self.p.blocks[block].preds;
         if preds.len() == 1 {
@@ -2011,7 +2011,11 @@ impl<'a> Tracer<'a> {
                 .collect();
             let source = self.per_lane(&edge, joins, known);
             joins.pop();
-            return source.map(Some);
+            return match source {
+                Ok(source) if self.anywhere(&source) => Ok(Some(source)),
+                Ok(_) => Err("a descriptor on the only reaching loop edge cannot be named"),
+                Err(e) => Err(e),
+            };
         }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
