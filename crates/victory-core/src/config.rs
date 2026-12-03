@@ -1,4 +1,4 @@
-//! Where the user's files live.
+//! Where the user's files and generated artifacts live.
 //!
 //! Resolution order for each value: environment variable, then the config
 //! file (`VICTORY_CONFIG`, else `./victory.toml`), then the default.
@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::policy::ensure_outside_repo;
+use crate::policy::ensure_output_path;
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -19,10 +19,9 @@ pub struct Config {
     pub fidelityfx_dir: Option<PathBuf>,
     /// Persistent pre-decoded audio, normally target/paths/audio.
     pub audio_dir: PathBuf,
-    /// Root for all derived data. Always outside the repository.
+    /// Root for generated caches, normally `target/paths` in the workspace.
     pub cache_dir: PathBuf,
-    /// What titles write and must keep (persistent local storage). Never
-    /// inside the cache, which may be deleted at any time.
+    /// Persistent title data, normally `target/paths/data`.
     pub data_dir: PathBuf,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
@@ -62,10 +61,10 @@ fn resolve_from(base: &Path, path: PathBuf) -> PathBuf {
     if path.is_absolute() { path } else { base.join(path) }
 }
 
-fn default_audio_dir() -> PathBuf {
+fn default_paths_dir() -> PathBuf {
     std::env::current_dir()
-        .map(|cwd| cwd.join("target/paths/audio"))
-        .unwrap_or_else(|_| PathBuf::from("target/paths/audio"))
+        .map(|cwd| cwd.join("target/paths"))
+        .unwrap_or_else(|_| PathBuf::from("target/paths"))
 }
 
 impl Config {
@@ -106,13 +105,16 @@ impl Config {
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
         let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let audio_dir = env_path("VICTORY_AUDIO_DIR").or(file.audio_dir).unwrap_or_else(default_audio_dir);
+        let paths_dir = default_paths_dir();
+        let audio_dir = env_path("VICTORY_AUDIO_DIR")
+            .or(file.audio_dir)
+            .unwrap_or_else(|| paths_dir.join("audio"));
         let cache_dir = env_path("VICTORY_CACHE_DIR")
             .or(file.cache_dir)
-            .map_or_else(|| default_dir("cache"), Ok)?;
+            .unwrap_or_else(|| paths_dir.clone());
         let data_dir = env_path("VICTORY_DATA_DIR")
             .or(file.data_dir)
-            .map_or_else(|| default_dir("data"), Ok)?;
+            .unwrap_or_else(|| paths_dir.join("data"));
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
@@ -133,8 +135,10 @@ impl Config {
 
     /// Returns the executable-relative audio cache, creating it if needed.
     pub fn audio_cache_dir(&self) -> Result<PathBuf> {
+        ensure_output_path(&self.audio_dir)?;
         std::fs::create_dir_all(&self.audio_dir)
             .with_context(|| format!("creating audio cache {}", self.audio_dir.display()))?;
+        ensure_output_path(&self.audio_dir)?;
         Ok(self.audio_dir.clone())
     }
 
@@ -170,12 +174,12 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     // Resolve the configured root once: it is the authority the caller chose,
     // so a symlink used as the root itself is allowed. Descendants are walked
     // one component at a time and must remain ordinary directories inside it.
-    ensure_outside_repo(root)?;
+    ensure_output_path(root)?;
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let canonical_root = root
         .canonicalize()
         .with_context(|| format!("resolving {}", root.display()))?;
-    ensure_outside_repo(&canonical_root)?;
+    ensure_output_path(&canonical_root)?;
 
     let mut current = canonical_root.clone();
     for component in sub.components() {
@@ -183,7 +187,7 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
             anyhow::bail!("subdirectory must contain only normal path components");
         };
         current.push(name);
-        ensure_outside_repo(&current)?;
+        ensure_output_path(&current)?;
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) => {
                 if is_link_or_reparse_point(&metadata) {
@@ -235,7 +239,7 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
                 canonical_root.display()
             );
         }
-        ensure_outside_repo(&current)?;
+        ensure_output_path(&current)?;
     }
     Ok(current)
 }
@@ -258,29 +262,6 @@ fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
     }
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` on Windows; elsewhere use the
-/// appropriate XDG base directory (or its conventional HOME fallback).
-fn default_dir(name: &str) -> Result<PathBuf> {
-    default_dir_from(name, |key| std::env::var_os(key))
-}
-
-fn default_dir_from(
-    name: &str,
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Result<PathBuf> {
-    let (xdg, home) = match name {
-        "cache" => ("XDG_CACHE_HOME", ".cache"),
-        "data" => ("XDG_DATA_HOME", ".local/share"),
-        _ => ("XDG_DATA_HOME", ".local/share"),
-    };
-    let nonempty = |key: &str| env(key).filter(|value| !value.is_empty());
-    let base = nonempty("LOCALAPPDATA")
-        .or_else(|| nonempty(xdg))
-        .map(PathBuf::from)
-        .or_else(|| env("HOME").filter(|value| !value.is_empty()).map(|h| PathBuf::from(h).join(home)))
-        .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok(base.join("victory").join(name))
-}
 
 #[cfg(test)]
 mod tests {
@@ -288,27 +269,12 @@ mod tests {
     use std::ffi::OsString;
 
     #[test]
-    fn cache_and_persistent_data_use_separate_xdg_directories() {
-        let env = |key: &str| match key {
-            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/cache")),
-            "XDG_DATA_HOME" => Some(OsString::from("/tmp/data")),
-            _ => None,
-        };
-        assert_eq!(default_dir_from("cache", env).unwrap(), PathBuf::from("/tmp/cache/victory/cache"));
-        let env = |key: &str| match key {
-            "XDG_CACHE_HOME" => Some(OsString::from("/tmp/cache")),
-            "XDG_DATA_HOME" => Some(OsString::from("/tmp/data")),
-            _ => None,
-        };
-        assert_eq!(default_dir_from("data", env).unwrap(), PathBuf::from("/tmp/data/victory/data"));
-    }
-
-    #[test]
-    fn home_fallback_uses_xdg_conventions() {
-        let env = |key: &str| (key == "HOME").then(|| OsString::from("/home/user"));
-        assert_eq!(default_dir_from("cache", env).unwrap(), PathBuf::from("/home/user/.cache/victory/cache"));
-        let env = |key: &str| (key == "HOME").then(|| OsString::from("/home/user"));
-        assert_eq!(default_dir_from("data", env).unwrap(), PathBuf::from("/home/user/.local/share/victory/data"));
+    fn default_generated_paths_are_under_workspace_target_paths() {
+        let cfg = Config::resolve(FilePaths::default(), None, |_| None).unwrap();
+        let root = std::env::current_dir().unwrap().join("target/paths");
+        assert_eq!(cfg.cache_dir, root);
+        assert_eq!(cfg.audio_dir, root.join("audio"));
+        assert_eq!(cfg.data_dir, root.join("data"));
     }
 
     #[test]

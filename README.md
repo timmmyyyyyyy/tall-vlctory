@@ -11,7 +11,7 @@ The primary performance target is a stable **30 FPS**, with and without ray trac
 The baseline system target is **16 GB of system RAM and 8 GB of VRAM**. Support for lower-end systems is also a goal, but will involve significant compromises—potentially including reduced render distance, resolution, and other quality settings. These lower-spec configurations are experimental targets rather than guaranteed performance levels. 
 
 
-**This repository contains no game files, code or assets.** You need your own
+**No game files, code or assets are committed to this repository.** You need your own
 copy of the game. This project is not affiliated with or endorsed by the
 game's developer.
 
@@ -24,10 +24,12 @@ tools, and your own dump of the title.
 ```powershell
 git clone https://github.com/timmmyyyyyyy/tall-vlctory
 cd tall-vlctory
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
+copy victory.example.toml victory.toml      # set [paths].game_dir to your own game dump
 cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path of your copy's executable>
 ```
+
+Generated data is kept in the workspace's ignored `target/paths/` directory by default: translated shaders under `shaders/`, pipelines under `pipelines/`, audio under `audio/`, and persistent title data under `data/`. The game dump itself remains outside the repository. These locations are shared by debug, diag and release builds.
 
 The launcher requests light device removal diagnostics (DRED) by default with
 `-Build diag`. DRED requires `--features diagnostics`. For a release binary

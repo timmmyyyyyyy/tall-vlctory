@@ -301,7 +301,7 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::RpfScan { archive, out, find, all, labels } => {
-            victory_core::ensure_outside_repo(&out)?;
+            victory_core::ensure_output_path(&out)?;
             rpf_scan::run(&archive, &out, &find, all, labels)
         },
         Command::AudioCache { paths } => audio_cache::run(paths),
@@ -333,19 +333,24 @@ fn show_config() -> Result<()> {
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
     check_policy(
-        cfg.game_dir
-            .iter()
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
+        cfg.game_dir.as_ref(),
+        [&cfg.audio_dir, &cfg.cache_dir, &cfg.data_dir],
     )
 }
 
-/// Each path that breaks the repository rule, on stderr; an error (so a
-/// non-zero exit) when there is one, as the commands that use them stop.
-fn check_policy<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+/// Game inputs stay outside the source tree; generated outputs may use its
+/// ignored target directory.
+fn check_policy(game_dir: Option<&PathBuf>, outputs: [&PathBuf; 3]) -> Result<()> {
     let mut violations = 0;
-    for p in paths {
-        if let Err(e) = victory_core::ensure_outside_repo(p) {
-            eprintln!("POLICY VIOLATION: {e}");
+    if let Some(path) = game_dir
+        && let Err(error) = victory_core::ensure_outside_repo(path)
+    {
+        eprintln!("POLICY VIOLATION: {error}");
+        violations += 1;
+    }
+    for path in outputs {
+        if let Err(error) = victory_core::ensure_output_path(path) {
+            eprintln!("POLICY VIOLATION: {error}");
             violations += 1;
         }
     }

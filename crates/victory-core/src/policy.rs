@@ -1,10 +1,9 @@
-//! Rule #1, enforced at runtime: game-derived data never lands in the repo.
+//! Runtime path policy for game inputs and generated outputs.
 //!
-//! Everything VIctory produces from the user's files (converted assets,
-//! prepared images, shader caches, crash dumps) is as much "from the game"
-//! as the files themselves. Every tool that writes such output must call
-//! [`ensure_outside_repo`] on the destination first. The static half of the
-//! rule is `cargo xtask policy`, which checks what git tracks.
+//! Game inputs stay outside the source tree. Generated artifacts may live
+//! under the repository's ignored `target/` directory (normally
+//! `target/paths/`); all other repository paths remain protected. The static
+//! half of the policy is `cargo xtask policy`, which checks what Git tracks.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -20,8 +19,8 @@ fn compiled_workspace_root() -> PathBuf {
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error(
-        "refusing to use {path} for game-derived data: it is inside the VIctory source tree \
-         ({root}). Keep game files, caches and outputs outside the repository \
+        "refusing to use {path}: it is inside the VIctory source tree ({root}). Keep game inputs \
+         outside the repository; put generated outputs under its ignored target/ directory \
          (see docs/asset-policy.md)"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
@@ -53,6 +52,27 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
 
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
+            return Err(PolicyError::InsideRepo {
+                path: path.to_path_buf(),
+                root: ancestor.to_path_buf(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks a destination for generated data.
+///
+/// Destinations outside VIctory repositories are allowed. Inside a VIctory
+/// repository, generated data is allowed only beneath its ignored `target/`
+/// directory; source files and other repository paths remain protected.
+pub fn ensure_output_path(path: &Path) -> Result<(), PolicyError> {
+    let resolved = resolve(path)?;
+    for ancestor in resolved.ancestors() {
+        if ancestor.join(ROOT_MARKER).is_file() {
+            if resolved.starts_with(&ancestor.join("target")) {
+                return Ok(());
+            }
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),
@@ -150,10 +170,33 @@ mod tests {
     }
 
     #[test]
+    fn allows_generated_outputs_under_this_repos_ignored_target() {
+        let path = compiled_workspace_root().join("target/paths/shaders/new-entry");
+        ensure_output_path(&path).unwrap();
+    }
+
+    #[test]
+    fn rejects_generated_outputs_in_repository_source_tree() {
+        let path = compiled_workspace_root().join("cache/shaders");
+        assert!(matches!(
+            ensure_output_path(&path),
+            Err(PolicyError::InsideRepo { .. })
+        ));
+    }
+
+    #[test]
     fn rejects_other_clones_via_marker() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(ROOT_MARKER), "").unwrap();
         assert!(ensure_outside_repo(&tmp.path().join("cache")).is_err());
+    }
+
+    #[test]
+    fn allows_generated_outputs_under_another_clones_ignored_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(ROOT_MARKER), "").unwrap();
+        ensure_output_path(&tmp.path().join("target/paths/shaders")).unwrap();
+        assert!(ensure_output_path(&tmp.path().join("cache/shaders")).is_err());
     }
 
     #[test]

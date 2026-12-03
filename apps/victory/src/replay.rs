@@ -227,7 +227,7 @@ fn scale_coordinate(value: u32, actual: u32, requested: u32) -> Result<u32> {
 
 /// Replay output contains data derived from the captured title.
 fn check_output_path(path: &std::path::Path) -> Result<()> {
-    victory_core::ensure_outside_repo(path)?;
+    victory_core::ensure_output_path(path)?;
     Ok(())
 }
 

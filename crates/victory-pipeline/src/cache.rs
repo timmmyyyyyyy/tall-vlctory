@@ -26,21 +26,22 @@ impl CacheKey {
     }
 }
 
-/// Content-addressed store under the user's cache directory.
+/// Content-addressed store under the configured generated-data directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
 }
 
 impl Cache {
-    /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
+    /// Opens (creating) a cache at `root`. In a VIctory repository, the root
+    /// must be under the ignored `target/` build-output directory.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        victory_core::ensure_outside_repo(&root)?;
+        victory_core::ensure_output_path(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         // Recheck after creation in case an existing path component was a
         // link into a repository or the path changed during setup.
-        victory_core::ensure_outside_repo(&root)?;
+        victory_core::ensure_output_path(&root)?;
         Ok(Cache { root })
     }
 
@@ -56,7 +57,7 @@ impl Cache {
         // The cache root may be safe while a shard below it is a nested
         // repository (or a link into one). Check the actual output before
         // either accepting a hit or creating/writing its parent.
-        victory_core::ensure_outside_repo(&path)?;
+        victory_core::ensure_output_path(&path)?;
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             return Ok(path);
@@ -66,7 +67,7 @@ impl Cache {
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
-        victory_core::ensure_outside_repo(dir)?;
+        victory_core::ensure_output_path(dir)?;
         // Write-then-rename so readers never see partial output.
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);

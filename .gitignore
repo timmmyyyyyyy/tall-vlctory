@@ -7,14 +7,16 @@
 # See docs/asset-policy.md.
 # ---------------------------------------------------------------------------
 
-# Build output
+# Workspace-local generated artifacts and Cargo build output. VIctory keeps
+# translated shaders, pipelines, audio and title data under target/paths/.
+# This entire tree is ignored and must never be force-added or committed.
 /target/
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml
 
-# Places people tend to drop data into. Keep data outside the repo instead.
+# Places people tend to drop source game data into. Keep the game dump outside the repo.
 /game/
 /games/
 /assets/

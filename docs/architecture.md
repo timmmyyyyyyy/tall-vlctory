@@ -25,6 +25,13 @@ Shaders are translated when the title creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files is only a warm-up.
 
+Generated artifacts default to the workspace-local `target/paths/` tree. The
+shader translation cache is `target/paths/shaders/`, host pipeline state is
+`target/paths/pipelines/`, pre-decoded audio is `target/paths/audio/`, and
+persistent title data is `target/paths/data/`. These directories are beneath
+Cargo's ignored `target/` build-output directory, so the caches persist across
+build profiles without becoming Git content.
+
 ## Crates
 
 | Crate | Role |

@@ -175,6 +175,9 @@ fn walk_files(root: &Path) -> Result<Vec<String>> {
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
+    if path.split('/').any(|component| component == "target") {
+        problems.push("Cargo/build output under target/ must never be committed".to_owned());
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     let allowed = ALLOWED_NAMES.contains(&name)
@@ -411,6 +414,12 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn rejects_target_build_output_even_when_it_is_small_text() {
+        let problems = check("target/paths/shaders/catalog.txt", b"0123456789abcdef\\n");
+        assert!(problems.iter().any(|p| p.contains("target/")));
     }
 
     #[test]

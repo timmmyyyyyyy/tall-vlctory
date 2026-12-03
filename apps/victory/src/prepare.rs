@@ -23,14 +23,16 @@ pub(crate) fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
 
     let audio_cache = cfg.audio_cache_dir()?;
     let shader_cache = cfg.cache_subdir("shaders")?;
-    victory_core::ensure_outside_repo(&cfg.data_dir)?;
+    victory_core::ensure_output_path(&cfg.data_dir)?;
     std::fs::create_dir_all(&cfg.data_dir)?;
+    victory_core::ensure_output_path(&cfg.data_dir)?;
 
     if roots.is_empty() {
         println!("No game directory configured; skipping game-asset scans.");
         println!("audio cache: {}", audio_cache.display());
         println!("shader cache: {}", shader_cache.display());
     } else {
+        println!("shader cache: {}", shader_cache.display());
         println!("== 1/4: translating shaders into the persistent shader cache ==");
         crate::translate::precompile(roots.clone(), jobs, None)?;
 

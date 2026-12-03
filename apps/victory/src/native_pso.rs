@@ -817,7 +817,7 @@ fn write_catalogs(
 
 /// Prepare the source catalog automatically. An explicit VICTORY_NATIVE_SHADER_INDEX
 /// always wins; otherwise all local shaders.rpf archives are carved into the
-/// configured cache, never into the repository.
+/// configured cache, under `target/paths` by default.
 pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>> {
     if std::env::var_os("VICTORY_NATIVE_SHADER_INDEX").is_some() {
         return Ok(None);

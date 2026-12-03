@@ -1,10 +1,12 @@
 # Asset policy (rule #1)
 
-**Nothing from the game is ever stored in this repository.** Everything is
-built on the user's machine from files the user supplies. The same applies
-to other titles used for testing, and to any other proprietary material.
+**Game files and game-derived artifacts must never be committed to this repository.**
+The workspace-local generated caches live under the ignored `target/paths/`
+directory by default. Everything is built on the user's machine from files
+the user supplies. The same applies to other titles used for testing and any
+other proprietary material.
 
-## Not allowed
+## Not allowed to be committed or tracked
 
 In any form (files, string literals, fixtures, snapshots, docs):
 
@@ -37,21 +39,31 @@ Nothing else of this kind is accepted.
 
 ## Where data lives
 
-Outside the repository, configured in `victory.toml`: `game_dir` (the
-user's dump), `test_titles`, and `cache_dir` for everything derived
-(default `%LOCALAPPDATA%\victory\cache`).
+The game dump configured by `game_dir` remains outside the repository.
+Generated data defaults to the ignored workspace directory `target/paths/`:
+translated shaders in `shaders/`, host pipelines in `pipelines/`, decoded
+audio in `audio/`, other caches in `cache_dir`, and persistent title data
+in `data/`. These locations can be overridden in `victory.toml` or with the
+corresponding `VICTORY_*_DIR` environment variables. Repository-local
+generated output is accepted only below `target/`; other repository paths
+remain protected.
 
 ## Enforcement
 
-1. `.gitignore` keeps common data types out of `git status`.
+1. `.gitignore` ignores `/target/`, where all workspace-local generated data
+   lives.
 2. `cargo xtask policy` (run by the pre-commit hook; install with
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
-   type, be under 640 KiB, contain no binary data or known binary
-   signatures, and hold no long hex/base64 runs or large decimal byte arrays.
-   The one exception is content-pinned to its reviewed Git blob ID; a path
-   entry alone never bypasses scanning.
-3. At runtime, everything that writes derived data calls
-   `victory_core::ensure_outside_repo`.
+   type, be under 640 KiB, contain no binary data or known binary signatures,
+   and hold no long hex/base64 runs or large decimal byte arrays. Any file
+   beneath a `target/` directory is rejected if force-added, even when it is
+   small text. The one binary exception is content-pinned to its reviewed Git
+   blob ID; a path entry alone never bypasses scanning.
+3. At runtime, generated output paths use
+   `victory_core::ensure_output_path`: outside repositories they are allowed;
+   inside a VIctory workspace they must resolve beneath its `target/` directory.
+   Game input paths continue to use the stricter
+   `victory_core::ensure_outside_repo` check.
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
 

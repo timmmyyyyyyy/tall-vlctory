@@ -156,7 +156,7 @@ struct Checks {
 
 /// Every game-derived output must stay outside every VIctory source tree.
 fn check_output_path(path: &Path) -> Result<()> {
-    victory_core::ensure_outside_repo(path)?;
+    victory_core::ensure_output_path(path)?;
     Ok(())
 }
 

@@ -23,7 +23,7 @@ const SLOW_MS: f64 = 1000.0;
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+    cfg.cache_subdir("pipelines")
 }
 
 /// Missing state files represent a fresh cache. Any other read/decoding error

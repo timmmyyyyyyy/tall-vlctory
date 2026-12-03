@@ -1,6 +1,6 @@
 # Copy to `victory.toml` (git-ignored) and point it at YOUR files.
-# User-provided game/upscaler paths must be outside the repository.
-# The generated audio cache is intentionally under ignored target/paths/audio.
+# Keep the game dump outside the repository. Generated files default to the
+# ignored target/paths tree so debug, release and diag builds share them.
 # Environment variables (shown below) take precedence over this file.
 # VICTORY_CONFIG selects a different config file.
 
@@ -15,10 +15,10 @@ audio_dir = 'target/paths/audio'
 # PC FSR 4.1.2 upscaler for -Fsr4K.   env: VICTORY_FIDELITYFX_DIR
 # fidelityfx_dir = 'D:\\victory-data\\fidelityfx-4.1.2'
 
-# Derived data. Default: %LOCALAPPDATA%\\victory\\cache.   env: VICTORY_CACHE_DIR
-# cache_dir = 'D:\\victory-data\\cache'
+# Root for translated shaders, native PSO catalogs, pipelines and other caches.
+# Default: target/paths.   env: VICTORY_CACHE_DIR
+cache_dir = 'target/paths'
 
-# What titles save (persistent local storage), kept apart from the cache.
-# Default: %LOCALAPPDATA%\\victory\\data.   env: VICTORY_DATA_DIR
-# data_dir = 'D:\\victory-data\\data'
+# Persistent title saves. Default: target/paths/data.   env: VICTORY_DATA_DIR
+data_dir = 'target/paths/data'
 
