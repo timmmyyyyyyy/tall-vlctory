@@ -321,6 +321,12 @@ extern "system" fn build(this:usize,list:usize,count:u32,descs:*const BatchedDes
 }
 
 extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
+    #[cfg(windows)]
+    if dest != 0 {
+        // The title's copy path is still executed by XboxBvhBuilder. Invalidate
+        // any native mirror before the destination's contents can diverge.
+        victory_gpu::resource::note_native_acceleration_structure(dest);
+    }
     tally(|c, _| c.copies[(mode as usize).min(2)] += 1);
     let original = ORIGINAL[1].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
@@ -329,6 +335,17 @@ extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: 
 }
 
 extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const BuildDesc, sizes: *const u64) -> i32 {
+    #[cfg(windows)]
+    if !descs.is_null() && count <= 1 << 20 {
+        // Rehydration changes the console-side representation without
+        // producing a native DXR resource. Invalidate every affected mirror.
+        let descriptions = unsafe { std::slice::from_raw_parts(descs, count as usize) };
+        for description in descriptions {
+            if description.dest != 0 {
+                victory_gpu::resource::note_native_acceleration_structure(description.dest);
+            }
+        }
+    }
     tally(|c, _| {
         c.rehydrate_calls += 1;
         c.rehydrated += u64::from(count);
