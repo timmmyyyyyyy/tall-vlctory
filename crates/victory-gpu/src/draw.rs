@@ -1686,7 +1686,7 @@ impl State {
                 _ => {}
             }
         }
-        for u in &t.host.user_data {
+        for u in &stage.host.user_data {
             if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
@@ -1954,7 +1954,7 @@ impl State {
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
-            let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+            let memory = if stage.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
@@ -2062,7 +2062,7 @@ impl State {
                     };
                     // The shader adds the bytes a raw view begins early by.
                     let biased = srv
-                        && t.host.user_data.iter().any(|u| {
+                        && stage.host.user_data.iter().any(|u| {
                             u.slot == slot
                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
                         });
@@ -2464,7 +2464,7 @@ impl State {
             return;
         }
         let bake = bake_ms > 0
-            && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+            && p.swrt.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`. Use the same
         // serialized frame transition as the texture byte budget: old list
@@ -3277,7 +3277,7 @@ impl State {
         // how many of the last one run, where it asks (its `bind` set that to
         // all of them).
         let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
-            .then(|| p.stages.first().and_then(|s| s.translated().threads))
+            .then(|| p.swrt.stages.first().and_then(|s| s.translated().threads))
             .flatten();
         let threads = [x, y, z];
         let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
@@ -3294,14 +3294,14 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+        if let Some(role) = p.swrt.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
-        if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
+        if p.swrt.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
         }
     }
@@ -3310,7 +3310,7 @@ impl State {
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
         use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, Views};
-        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+        let Some(t) = p.swrt.stages.first().map(|s| s.translated()) else {
             return false;
         };
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
@@ -3401,7 +3401,7 @@ impl State {
     /// The light probe after a draw or dispatch (`crate::lightprobe`).
     fn light_probe(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
         use crate::lightprobe::{AVERAGE, BEFORE, LUX_IN, LUX_OUT, Role};
-        let Some(stage) = p.stages.iter().find(|s| s.shader.probe.is_some()) else {
+        let Some(stage) = p.swrt.stages.iter().find(|s| s.shader.probe.is_some()) else {
             return;
         };
         let t = stage.translated();
@@ -3474,7 +3474,7 @@ impl State {
         let views = (self.heaps[0] != 0)
             .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
             .flatten();
-        for stage in &p.stages {
+        for stage in &p.swrt.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
@@ -3528,7 +3528,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return String::new();
         };
-        let Some(stage) = p.stages.iter().find(|s| wanted.iter().any(|w| s.shader.hash.starts_with(w.as_str())))
+        let Some(stage) = p.swrt.stages.iter().find(|s| wanted.iter().any(|w| s.shader.hash.starts_with(w.as_str())))
         else {
             return String::new();
         };
@@ -3705,7 +3705,7 @@ impl State {
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
+                        list.ran_indirect(p.swrt.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
                     }
                     // (The host takes 65,535 groups in a dimension: more is
                     // undefined there.)
@@ -3786,7 +3786,7 @@ impl State {
         }
         if compute {
             for (i, c) in CULL.iter().enumerate() {
-                if p.stages.iter().any(|s| s.shader.hash.as_str() == c.0) {
+                if p.swrt.stages.iter().any(|s| s.shader.hash.as_str() == c.0) {
                     census.2[i] += 1;
                 }
             }
@@ -4152,7 +4152,7 @@ impl State {
             return vec!["no host pipeline".into()];
         };
         let mut out = Vec::new();
-        for stage in &p.stages {
+        for stage in &p.swrt.stages {
             let t = stage.translated();
             for u in &t.used {
                 let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
@@ -4336,11 +4336,11 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+        if p.is_none_or(|p| p.swrt.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
         if let Some(p) = p
-            && p.stages.iter().any(|s| s.shader.probe.is_some())
+            && p.swrt.stages.iter().any(|s| s.shader.probe.is_some())
         {
             self.light_probe(list, p, false);
         }
@@ -4514,7 +4514,7 @@ impl State {
             && kind != DISPATCH
             && max == 1
             && count.is_none()
-            && !p.stages.iter().any(|stage| stage.translated().stores);
+            && !p.swrt.stages.iter().any(|stage| stage.translated().stores);
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
         if !windowed || list.first_use(WINDOW_USE) {
@@ -4600,7 +4600,7 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(feature = "diagnostics")]
-        list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        list.ran_indirect(p.swrt.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
@@ -4630,7 +4630,7 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             // The title executes CS_UpdateHistory through ExecuteIndirect.
-            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            if let Some(role) = p.swrt.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on()
                 && self.ambient(list, p, role)
             {
@@ -4664,7 +4664,7 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
-    let stage = p.stages.first().filter(|_| p.compute)?;
+    let stage = p.swrt.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
     let word = stage.translated().host.user_data.iter().find(|u| u.root == RootType::Other(kind))?;
     Some((param, word.index))
