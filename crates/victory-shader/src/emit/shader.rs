@@ -570,7 +570,7 @@ impl Shader {
             self.op(
                 block,
                 "createHandle",
-                Attr::ReadNone,
+                Attr::ReadOnly,
                 self.t.handle,
                 super::bitcode::dxil_op::CREATE_HANDLE,
                 &[class, range_id, index, nonuniform],
@@ -612,7 +612,7 @@ impl Shader {
         let handle = self.op(
             block,
             "createHandle",
-            Attr::ReadNone,
+            Attr::ReadOnly,
             self.t.handle,
             super::bitcode::dxil_op::CREATE_HANDLE,
             &[class, range_id, index, nonuniform],
@@ -639,7 +639,7 @@ impl Shader {
             self.op(
                 block,
                 "createHandle",
-                Attr::ReadNone,
+                Attr::ReadOnly,
                 self.t.handle,
                 super::bitcode::dxil_op::CREATE_HANDLE,
                 &[class, range_id, index, nonuniform],
