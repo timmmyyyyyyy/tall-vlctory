@@ -729,7 +729,7 @@ mod tests {
         let missing_shaders = make(root.path(), &[], |_, _| {});
         assert_eq!(missing_shaders.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 
-        std::fs::write(root.path().join(SHADERS), []).unwrap();
+        std::fs::write(root.path().join(SHADERS), b"").unwrap();
         let missing_pipelines = make(root.path(), &[], |_, _| {});
         assert_eq!(missing_pipelines.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
@@ -738,7 +738,7 @@ mod tests {
     fn warm_worker_rejects_a_requested_pipeline_index_that_is_absent() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join(SHADERS), []).unwrap();
-        std::fs::write(root.path().join(PIPELINES), []).unwrap();
+        std::fs::write(root.path().join(PIPELINES), b"").unwrap();
         let error = make(root.path(), &[0], |_, _| {}).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
