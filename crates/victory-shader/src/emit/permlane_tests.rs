@@ -104,6 +104,7 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         static_samplers: Vec::new(),
         root_cbvs: result.root_cbvs,
         root_srvs: result.root_srvs,
+        root_rtases: Vec::new(),
         root_uavs: result.root_uavs,
         root_indexed_views: res.root_indexed_views,
     };
