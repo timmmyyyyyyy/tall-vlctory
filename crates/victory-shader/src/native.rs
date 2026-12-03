@@ -1385,7 +1385,7 @@ mod tests {
         metadata[end..end + 4].copy_from_slice(&0x43u32.to_le_bytes());
 
         let mut part = fspx_with_metadata(&metadata);
-        let packet_at = FSPX_HEADER + 3 * 16;
+        let packet_at = FSPX_HEADER;
         let packet_offset =
             u32::from_le_bytes(part[packet_at + 4..packet_at + 8].try_into().unwrap()) as usize;
         // COMPUTE_PGM_RSRC2.USER_SGPR = 12.
