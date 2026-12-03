@@ -12828,7 +12828,7 @@ impl<'a> Lower<'a> {
             // DXIL typed UAV stores require defined values for every component,
             // even when the console dmask selects fewer channels. Zero-fill the
             // channels that the source instruction does not write.
-            let zero = self.s.m.f32(0.0);
+            let zero = self.s.m.f32(0);
             let mut vals = vec![zero; 4];
             for channel in 0..4u8 {
                 let Some(component) = image_store_component(dmask, channel) else {
