@@ -619,6 +619,94 @@ impl HostPipeline {
         .is_ok()
             && options.AnisoFilterWithPointMipSupported.as_bool();
 
+        // Compute and ordinary vertex/pixel graphics pipelines share the
+        // complete variant builder. Mesh and rectangle-GS pipelines stay on
+        // the legacy SWRT-only path below because their special PSO fallback
+        // behavior is not interchangeable between variants.
+        let ordinary_graphics = compute.is_none()
+            && mesh.is_none()
+            && g.is_some_and(|state| state.topology.0 != RECTANGLES);
+        if compute.is_some() || ordinary_graphics {
+            let depth_bounds = if let Some(state) = g {
+                if state.depth_bounds && host.depth_bounds() {
+                    true
+                } else {
+                    if state.depth_bounds {
+                        static SEEN: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                            tracing::warn!(
+                                "a pipeline enables the depth bounds test, which the host GPU does not support: its draws pass at every depth"
+                            );
+                        }
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            let swrt = match build_variant_pipeline(
+                &host.device,
+                &stages,
+                shaders,
+                compute.is_some(),
+                g,
+                depth_bounds,
+                aniso_point_mip_supported,
+                false,
+            ) {
+                Ok(variant) => variant,
+                Err(error) => {
+                    *driver_oom |= error.code().0 == 0x8007_000Eu32 as i32;
+                    tracing::warn!(error = %error, ?shaders, "host SWRT variant refused");
+                    #[cfg(feature = "diagnostics")]
+                    note_failure(format!("SWRT root signature or PSO creation failed: {error}"));
+                    host.log_messages();
+                    return None;
+                }
+            };
+            let has_hwrt = stages.iter().any(|(shader, _)| {
+                shader
+                    .translated()
+                    .is_some_and(|translated| translated.variants.hwrt.is_some())
+            });
+            let hwrt = if has_hwrt {
+                match build_variant_pipeline(
+                    &host.device,
+                    &stages,
+                    shaders,
+                    compute.is_some(),
+                    g,
+                    depth_bounds,
+                    aniso_point_mip_supported,
+                    true,
+                ) {
+                    Ok(variant) => Some(variant),
+                    Err(error) => {
+                        *driver_oom |= error.code().0 == 0x8007_000Eu32 as i32;
+                        tracing::warn!(error = %error, ?shaders, "host HWRT variant refused; retaining SWRT");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let name = format!("{shaders:?}");
+            tracing::info!(?shaders, hwrt = hwrt.is_some(), "host pipeline variants");
+            return Some(HostPipeline {
+                compute: compute.is_some(),
+                mesh: false,
+                stub: false,
+                swrt,
+                hwrt,
+                name,
+                slots: g.map_or(0, GraphicsState::slots),
+                inputs: g.map_or_else(Vec::new, GraphicsState::elements),
+                rects: false,
+                state: g.map_or_else(String::new, GraphicsState::describe),
+            });
+        }
+
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         // The ranges table parameters point at, alive until the root
