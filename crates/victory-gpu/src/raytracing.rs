@@ -56,6 +56,9 @@ impl NativeAsRegistry {
 
     /// Install or replace the native resource for a console acceleration structure.
     ///
+    /// Returns the previous mapping when replacing one; `None` is normal
+    /// when this is the first mapping for the destination.
+    ///
     /// # Safety
     /// resource must be a live D3D12 acceleration-structure resource in the
     /// D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE state.
@@ -635,18 +638,18 @@ pub fn try_build_tlas(
     // Keep the referenced owners live through the end of this recording; the
     // vector makes the ownership intent explicit in addition to HostList's Arc set.
     let _retained_blas_owners = blas_owners;
+    // `insert` returns the replaced entry, not a success flag:
+    // a first-time installation correctly returns `None`.
     unsafe {
-        NATIVE_AS
-            .insert(
-                destination,
-                result.resource.clone(),
-                Some(scratch.resource.clone()),
-                Some(result),
-                Some(scratch),
-                cpu,
-                gpu,
-            )
-            .ok_or(TriangleBlasFallback::AllocationFailed)?;
+        let _replaced = NATIVE_AS.insert(
+            destination,
+            result.resource.clone(),
+            Some(scratch.resource.clone()),
+            Some(result),
+            Some(scratch),
+            cpu,
+            gpu,
+        );
     }
     Ok(())
 }
@@ -693,7 +696,8 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  let desc=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC{DestAccelerationStructureData:result.gpuva,Inputs:inputs,SourceAccelerationStructureData:0,ScratchAccelerationStructureData:scratch.gpuva};
  unsafe{list.BuildRaytracingAccelerationStructure(&desc,None);let barrier=D3D12_RESOURCE_BARRIER{Type:D3D12_RESOURCE_BARRIER_TYPE_UAV,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,Anonymous:D3D12_RESOURCE_BARRIER_0{UAV:ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER{pResource:ManuallyDrop::new(Some(result.resource.clone()))})}};list.ResourceBarrier(&[barrier]);}
  let (cpu,gpu)=create_native_as_srv(&result.resource).ok_or(TriangleBlasFallback::AllocationFailed)?;
- unsafe{NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),cpu,gpu).ok_or(TriangleBlasFallback::AllocationFailed)?;}
+ // The registry returns the previous value; None is success on first install.
+ unsafe{let _replaced=NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),cpu,gpu);}
  Ok(())
 }
 

@@ -423,12 +423,26 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    // Keep the existing shader-cache path; the dual-variant wrapper
-    // carries its cached SWRT result until native emission is cache-backed.
+    // Preserve the cached software shader exactly, and separately prepare
+    // an optional native RayQuery variant when this adapter can execute DXR 1.1.
     let host = crate::shader_cache::host_shader(container)?;
+    let hwrt = if crate::host::host().is_some_and(|host| host.supports_native_dxr_11()) {
+        match victory_shader::emit::translate_hwrt_variant(container) {
+            Ok(variant) => variant,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "native RayQuery translation unavailable; retaining cached software shader"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let variants = victory_shader::emit::HostShaderVariants {
         swrt: host.clone(),
-        hwrt: None,
+        hwrt,
     };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {

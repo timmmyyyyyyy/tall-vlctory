@@ -450,6 +450,50 @@ pub fn translate_variants(container: &[u8]) -> Result<HostShaderVariants, Shader
     emit_variants(&c, &native, &p, &st, &io, &res)
 }
 
+/// Translate only the optional native RayQuery form of a cached shader.
+///
+/// The host's software form remains the exact result of the persistent shader
+/// cache; this path is attempted only on DXR 1.1 devices and only for programs
+/// containing one of the title's BVH intersection instructions.
+pub fn translate_hwrt_variant(container: &[u8]) -> Result<Option<HostShader>, ShaderError> {
+    let c = Container::parse(container)?;
+    let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?.into_iter().find(|p|
+        matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+    ).ok_or(ShaderError::Unsupported {
+        offset: 0,
+        what: "a container without a vertex, pixel, compute or mesh program",
+    })?;
+
+    let Ok(code) = crate::gfx10::decode(&native.code) else {
+        return Ok(None);
+    };
+    if !code.iter().any(|instruction| {
+        instruction.name().is_some_and(|name| matches!(
+            name,
+            "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+        ))
+    }) {
+        return Ok(None);
+    }
+
+    let p = crate::spill::build(&native)?;
+    let structured = structure::structure(&p);
+    let res = resource::track(&p, &native.layout, native.stage, structured.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let st = structured?;
+    let index = ray_query_lift::SsaDefUseIndex::build(&p);
+    let Some(region) = ray_query_lift::analyze_native_ray_queries(
+        &p, &st, &index, &native, &res,
+    ) else {
+        return Ok(None);
+    };
+
+    emit_program_region(&c, &native, &p, &st, &io, &res, Some(&region))
+        .map(|(shader, _)| Some(shader))
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
