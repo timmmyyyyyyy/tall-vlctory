@@ -1025,21 +1025,23 @@ pub(super) mod tests {
     fn closest_hit_ieee_division_program() -> Program {
         let mut p = closest_hit_program(false);
         let mut division = Vec::new();
-        for (n, numerator, scaled_d, scaled_n, reciprocal, residual_recip, refined_recip, approximate, residual, quotient, final_residual, corrected, result) in [
-            (0u8, Value(100), Value(114), Value(115), Value(116), Value(117), Value(118), Value(119), Value(120), Value(121), Value(122), Value(123), Value(124)),
-            (1u8, Value(102), Value(126), Value(127), Value(128), Value(129), Value(130), Value(131), Value(132), Value(133), Value(134), Value(135), Value(136)),
-            (2u8, Value(103), Value(138), Value(139), Value(140), Value(141), Value(142), Value(143), Value(144), Value(145), Value(146), Value(147), Value(148)),
+        for (n, numerator, scaled_d, scaled_n, scale_flag, reciprocal, residual_recip, refined_recip, approximate, residual, quotient, final_residual, corrected, result) in [
+            (0u8, Value(100), Value(114), Value(115), Value(150), Value(116), Value(117), Value(118), Value(119), Value(120), Value(121), Value(122), Value(123), Value(124)),
+            (1u8, Value(102), Value(126), Value(127), Value(151), Value(128), Value(129), Value(130), Value(131), Value(132), Value(133), Value(134), Value(135), Value(136)),
+            (2u8, Value(103), Value(138), Value(139), Value(152), Value(140), Value(141), Value(142), Value(143), Value(144), Value(145), Value(146), Value(147), Value(148)),
         ] {
             division.push(valu_inst(
                 Encoding::Vop3, 0x16d,
                 &[(Reg::V(31), Value(101)), (Reg::V(31), Value(101)), (Reg::V(30 + n), numerator)],
                 (Reg::V(70 + n), scaled_d),
             ));
-            division.push(valu_inst(
+            let mut numerator_scale = valu_inst(
                 Encoding::Vop3, 0x16d,
                 &[(Reg::V(30 + n), numerator), (Reg::V(31), Value(101)), (Reg::V(30 + n), numerator)],
                 (Reg::V(73 + n), scaled_n),
-            ));
+            );
+            numerator_scale.writes.push((Reg::S(106), scale_flag));
+            division.push(numerator_scale);
             division.push(valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(70 + n), scaled_d)], (Reg::V(76 + n), reciprocal)));
             division.push(valu_inst(
                 Encoding::Vop3, 0x14b,
@@ -1073,7 +1075,7 @@ pub(super) mod tests {
             ));
             division.push(valu_inst(
                 Encoding::Vop3, 0x16f,
-                &[(Reg::V(94 + n), final_residual), (Reg::V(82 + n), refined_recip), (Reg::V(91 + n), quotient)],
+                &[(Reg::V(94 + n), final_residual), (Reg::V(82 + n), refined_recip), (Reg::V(91 + n), quotient), (Reg::S(106), scale_flag)],
                 (Reg::V(97 + n), corrected),
             ));
             division.push(valu_inst(
