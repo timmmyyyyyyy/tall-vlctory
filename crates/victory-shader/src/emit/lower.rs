@@ -12850,7 +12850,10 @@ impl<'a> Lower<'a> {
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
-            args.push(self.s.m.i8(dmask));
+            // DXIL typed UAV stores require all four components even when the
+            // console image instruction has a narrower dmask. Unselected
+            // channels remain undef in `vals` above.
+            args.push(self.s.m.i8(0xF));
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
