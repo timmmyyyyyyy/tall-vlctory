@@ -339,7 +339,7 @@ fn cached_by(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -417,7 +417,7 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, v);
         }
     }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
+    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_rtases, &s.root_uavs] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
@@ -491,6 +491,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     }
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
+    let root_rtases = r.list()?;
     let root_uavs = r.list()?;
     let n = r.word()? as usize;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
@@ -512,6 +513,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         static_samplers,
         root_cbvs,
         root_srvs,
+        root_rtases,
         root_uavs,
         root_indexed_views,
         },
@@ -542,6 +544,7 @@ mod tests {
             ])],
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
+            root_rtases: vec![4],
             root_uavs: vec![1],
             root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
