@@ -565,7 +565,10 @@ mod tests {
         // proof even if the single BVH instruction and CFG remain canonical.
         p.blocks[2].insts.push(Inst {
             machine: Instruction::new(0, Encoding::Ds, 0, vec![]),
-            fields: Fields::default(),
+            fields: Fields::Ds {
+                dst: None, addr: None, data: vec![],
+                offset0: 0, offset1: 0, gds: false,
+            },
             reads: vec![],
             writes: vec![],
         });
