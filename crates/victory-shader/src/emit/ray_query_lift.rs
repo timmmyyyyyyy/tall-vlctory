@@ -457,10 +457,16 @@ fn constant_u32(value: Value, p: &Program, idx: &SsaDefUseIndex) -> Option<u32> 
 }
 
 fn division_result(
+    p: &Program,
     instructions: &[&crate::ir::Inst],
     numerator: Value,
     denominator: Value,
-) -> Option<Value> {
+ ) -> Option<Value> {
+    fn location(p: &Program, target: &crate::ir::Inst) -> Option<(usize, usize)> {
+        p.blocks.iter().enumerate().find_map(|(block, body)| {
+            body.insts.iter().position(|inst| std::ptr::eq(inst, target)).map(|index| (block, index))
+        })
+    }
     let scales: Vec<_> = instructions.iter().filter_map(|inst| {
         if inst.name() != "v_div_scale_f32" || inst.reads.len() < 3 {
             return None;
@@ -470,18 +476,19 @@ fn division_result(
             .find_map(|(reg, value)| matches!(reg, Reg::V(_)).then_some(*value))?;
         let carry = inst.write(Reg::S(VCC));
         let carry_hi = inst.write(Reg::S(VCC + 1));
+        let location = location(p, inst)?;
         (inst.reads[1].1 == denominator && inst.reads[2].1 == numerator)
-            .then_some((scale_input, output, carry, carry_hi))
+            .then_some((scale_input, output, carry, carry_hi, location))
     }).collect();
     let scaled_denominator: Vec<_> = scales.iter()
-        .filter(|(input, _, _, _)| *input == denominator)
-        .map(|(_, output, _, _)| *output).collect();
+        .filter(|(input, _, _, _, _)| *input == denominator)
+        .map(|(_, output, _, _, _)| *output).collect();
     let scaled_numerator: Vec<_> = scales.iter()
-        .filter(|(input, _, carry, _)| *input == numerator && carry.is_some())
-        .filter_map(|(_, output, carry, carry_hi)| Some((*output, (*carry)?, *carry_hi))).collect();
+        .filter(|(input, _, carry, _, _)| *input == numerator && carry.is_some())
+        .filter_map(|(_, output, carry, carry_hi, location)| Some((*output, (*carry)?, *carry_hi, *location))).collect();
     if scaled_denominator.len() != 1 || scaled_numerator.len() != 1 { return None; }
     let scaled_denominator = scaled_denominator[0];
-    let (scaled_numerator, scale_flag, scale_flag_hi) = scaled_numerator[0];
+    let (scaled_numerator, scale_flag, scale_flag_hi, scale_location) = scaled_numerator[0];
 
     let reciprocals: Vec<_> = instructions.iter().filter_map(|inst| {
         (inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1
@@ -539,11 +546,25 @@ fn division_result(
 
         for inst in instructions {
             if inst.name() != "v_div_fmas_f32" || inst.writes.is_empty() || inst.reads.len() < 3
-                || inst.reads[1].1 != refined_reciprocal
-                || inst.read(Reg::S(VCC)) != Some(scale_flag)
-                || inst.read(Reg::S(VCC + 1)) != scale_flag_hi {
+                || inst.reads[1].1 != refined_reciprocal {
                 continue;
             }
+            let Some(fmas_location) = location(p, inst) else { continue };
+            if fmas_location.0 != scale_location.0 || fmas_location.1 <= scale_location.1 {
+                continue;
+            }
+            let explicit_vcc = inst.read(Reg::S(VCC));
+            let explicit_vcc_hi = inst.read(Reg::S(VCC + 1));
+            let vcc_matches = if let Some(flag) = explicit_vcc {
+                flag == scale_flag && explicit_vcc_hi == scale_flag_hi
+            } else {
+                explicit_vcc_hi.is_none()
+                    && p.blocks[scale_location.0].insts[scale_location.1 + 1..fmas_location.1]
+                        .iter()
+                        .all(|between| between.write(Reg::S(VCC)).is_none()
+                            && between.write(Reg::S(VCC + 1)).is_none())
+            };
+            if !vcc_matches { continue; }
             // DIV_FMAS performs the final fused correction:
             // FMA(residual, refined reciprocal, refined quotient), with the
             // residual depending on both scaled inputs and that quotient.
