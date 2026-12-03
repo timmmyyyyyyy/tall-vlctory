@@ -499,7 +499,7 @@ pub(crate) struct VariantPipeline {
 /// Root bindings and PSO bytecode must always come from the same record.
 fn build_variant_pipeline(
     device: &ID3D12Device,
-    stages: &[(Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
     shaders: &[Arc<Shader>],
     compute: bool,
     graphics: Option<&GraphicsState>,
