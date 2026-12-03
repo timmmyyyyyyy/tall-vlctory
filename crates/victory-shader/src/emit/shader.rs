@@ -597,19 +597,36 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        let f = self.m.bool(false);
         let block = self.entry;
-        let h = self.op(
-            block,
-            "createHandleFromBinding",
-            Attr::ReadNone,
-            self.t.handle,
-            217,
-            &[bind, r, f],
-        );
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        let h = if self.raytracing {
+            // DXIL 1.5 has CreateHandle but not the 1.6
+            // CreateHandleFromBinding/AnnotateHandle pair.
+            let class = self.m.i8(1); // UAV
+            let range_id = self.m.i32(self.root_uavs.len() as u32);
+            let index = self.m.i32(0);
+            let nonuniform = self.m.bool(false);
+            self.op(
+                block,
+                "createHandle",
+                Attr::ReadNone,
+                self.t.handle,
+                super::bitcode::dxil_op::CREATE_HANDLE,
+                &[class, range_id, index, nonuniform],
+            )
+        } else {
+            let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
+            let bind = self.m.aggregate(self.t.bind, &bind);
+            let nonuniform = self.m.bool(false);
+            let handle = self.op(
+                block,
+                "createHandleFromBinding",
+                Attr::ReadNone,
+                self.t.handle,
+                217,
+                &[bind, r, nonuniform],
+            );
+            self.annotate(block, handle, 11 | 0x1000, 0)
+        };
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
         h
