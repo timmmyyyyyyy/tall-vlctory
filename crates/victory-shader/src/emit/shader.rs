@@ -569,6 +569,27 @@ impl Shader {
     }
 
     /// The handle of a root RaytracingAccelerationStructure descriptor at t<slot>.
+    /// DXIL 1.5 predates CreateHandleFromBinding/AnnotateHandle (DXIL 1.6),
+    /// so use the original CreateHandle opcode and the RTAS range's metadata ID.
+    pub(crate) fn raytracing_acceleration_structure_handle(&mut self, block: usize, slot: u8) -> V {
+        if let Some(&(_, handle)) = self.root_rtases.iter().find(|r| r.0 == slot) {
+            return handle;
+        }
+        let class = self.m.i8(0); // SRV
+        let range_id = self.m.i32((self.root_srvs.len() + self.root_rtases.len()) as u32);
+        let index = self.m.i32(0); // zero-based within this one-descriptor range
+        let nonuniform = self.m.bool(false);
+        let handle = self.op(
+            block,
+            "createHandle",
+            Attr::ReadNone,
+            self.t.handle,
+            super::bitcode::dxil_op::CREATE_HANDLE,
+            &[class, range_id, index, nonuniform],
+        );
+        self.root_rtases.push((slot, handle));
+        handle
+    }
     /// Unlike a raw root SRV, an RTAS is a descriptor-table resource.
     pub(crate) fn raytracing_acceleration_structure_handle(&mut self, block: usize, slot: u8) -> V {
         if let Some(&(_, handle)) = self.root_rtases.iter().find(|r| r.0 == slot) {
