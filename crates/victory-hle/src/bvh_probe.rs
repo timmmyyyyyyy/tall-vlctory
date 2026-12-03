@@ -107,6 +107,7 @@ const _: () = assert!(size_of::<BatchedDesc2>() == 80);
 const _: () = assert!(size_of::<GeometryDesc>() == 56);
 
 const TOP: u32 = 0;
+const BOTTOM: u32 = 1;
 const ALLOW_UPDATE: u32 = 0x1;
 const ALLOW_COMPACTION: u32 = 0x2;
 const FAST_TRACE: u32 = 0x4;
@@ -309,7 +310,7 @@ extern "system" fn build(this:usize,list:usize,count:u32,descs:*const BatchedDes
   let g=unsafe{geometries(&d.desc.inputs)};
   seen.extend(g.iter().filter(|g|g.kind==TRIANGLES).map(|g|(g.vertex_format,g.index_format)));
   each.push((d.desc,g,d.postbuild_count));
-  #[cfg(windows)] let native=if d.postbuild_count!=0{false}else if d.desc.inputs.kind==TOP{victory_gpu::raytracing::try_build_tlas(list,d.desc.dest,d.desc.inputs.flags,d.desc.inputs.layout,d.desc.inputs.descs,d.desc.inputs.count).is_ok()}else{victory_gpu::raytracing::try_build_triangle_blas(list,d.desc.dest,d.desc.inputs.flags,d.desc.inputs.layout,d.desc.inputs.descs,d.desc.inputs.count).is_ok()};
+  #[cfg(windows)] let native=if d.postbuild_count!=0{false}else if d.desc.inputs.kind==TOP{victory_gpu::raytracing::try_build_tlas(list,d.desc.dest,d.desc.inputs.flags,d.desc.inputs.layout,d.desc.inputs.descs,d.desc.inputs.count).is_ok()}else if d.desc.inputs.kind==BOTTOM{victory_gpu::raytracing::try_build_triangle_blas(list,d.desc.dest,d.desc.inputs.flags,d.desc.inputs.layout,d.desc.inputs.descs,d.desc.inputs.count).is_ok()}else{false};
   #[cfg(not(windows))] let native=false;
   if !native{fallback.push(*d)}
  }
