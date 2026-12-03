@@ -9,7 +9,7 @@ use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value};
 use crate::native::{NativeProgram, ResourceType, RootType};
 use crate::resource::Resources;
-use crate::structure::{LaneExit, Structured};
+use crate::structure::{Atom, LaneExit, Structured};
 
 /// A block number in the one-to-one native SSA program.
 pub type BlockId = usize;
@@ -333,7 +333,7 @@ pub fn extract_ray_query_inputs(
     }
     if values.iter().any(|&v| !loop_invariant(v, &blocks, idx)) { return None; }
     let slot = resolve_bvh_root_param(descriptor, idx, p, native, resources)?;
-    Some((RayQueryInputs { descriptor, origin, t_min, direction, t_max, instance_mask, ray_flags }, slot))
+    Some((RayQueryInputs { descriptor, origin, t_min: policy.t_min, direction, t_max, instance_mask: policy.instance_mask, ray_flags: policy.ray_flags }, slot))
 }
 
 /// Traces a descriptor's SSA value to a root table parameter and proves
@@ -758,7 +758,7 @@ pub fn analyze_native_ray_queries(
     if !loop_is_pure_register_math(p, &candidates[0]) { return None; }
     let math = match_bvh_triangle_math(p, idx, &candidates[0])?;
     let candidate = &candidates[0];
-    let hit = match_hit_selection_phis(p, idx, candidate, math)?;
+    let hit = match_hit_selection_phis(p, st, idx, candidate, math)?;
     let (inputs, root_param_slot) = extract_ray_query_inputs(
         p, idx, native, resources, candidate, RayQueryPolicy { t_min: hit.t_min, instance_mask: hit.instance_mask, ray_flags: hit.ray_flags },
     )?;
@@ -775,7 +775,7 @@ pub(super) mod tests {
     use super::*;
     use crate::gfx10::{Encoding, Instruction, Valu};
     use crate::ir::{Block, Exit, Inst, Phi};
-    use crate::native::{ComputeIo, RootParam, StageIo, UsedResource};
+    use crate::native::{ComputeIo, HwStage, RootParam, StageIo, UsedResource};
 
     pub(crate) fn native() -> NativeProgram {
         NativeProgram {
