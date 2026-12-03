@@ -590,28 +590,6 @@ impl Shader {
         self.root_rtases.push((slot, handle));
         handle
     }
-    /// Unlike a raw root SRV, an RTAS is a descriptor-table resource.
-    pub(crate) fn raytracing_acceleration_structure_handle(&mut self, block: usize, slot: u8) -> V {
-        if let Some(&(_, handle)) = self.root_rtases.iter().find(|r| r.0 == slot) {
-            return handle;
-        }
-        let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        let nonuniform = self.m.bool(false);
-        let handle = self.op(
-            block,
-            "createHandleFromBinding",
-            Attr::ReadNone,
-            self.t.handle,
-            217,
-            &[bind, r, nonuniform],
-        );
-        let handle = self.annotate(block, handle, 16, 0);
-        self.root_rtases.push((slot, handle));
-        handle
-    }
-
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
