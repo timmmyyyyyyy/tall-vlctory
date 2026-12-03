@@ -805,6 +805,17 @@ mod ray_query_hardware_smoke {
             1,
         )
         .expect("native triangle BLAS build should be accepted");
+        // A console PERFORM_UPDATE is handled as a fresh build from the current
+        // geometry descriptions; this avoids depending on source-AS aliasing.
+        try_build_triangle_blas(
+            title_list.address(),
+            blas_console,
+            0x21,
+            0,
+            std::ptr::from_ref(&geometry) as u64,
+            1,
+        )
+        .expect("native BLAS refit should rebuild from current geometry");
 
         // D3D12 instance descriptor: identity 3x4 transform, mask 0xff,
         // zero instance contribution/flags, and the console BLAS address.
@@ -835,6 +846,15 @@ mod ray_query_hardware_smoke {
             1,
         )
         .expect("native TLAS build should resolve and retain its BLAS");
+        try_build_tlas(
+            title_list.address(),
+            tlas_console,
+            0x21,
+            0,
+            instance.as_ptr() as u64,
+            1,
+        )
+        .expect("native TLAS refit should rebuild from current instances");
 
         title_list.host().close();
         host.execute(&[title_list.host()]);
