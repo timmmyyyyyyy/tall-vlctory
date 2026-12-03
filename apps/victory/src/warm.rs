@@ -134,9 +134,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines recorded, {} previously attempted, {} quarantined ({} orphaned), {} marked early-use ({} orphaned); {} to attempt, {jobs} processes; fingerprint {fingerprint}",
+        "{} pipelines recorded, {} previously attempted ({} orphaned), {} quarantined ({} orphaned), {} marked early-use ({} orphaned); {} to attempt, {jobs} processes; fingerprint {fingerprint}",
         keys.len(),
         completed_known,
+        completed_orphaned,
         bad_known,
         bad_orphaned,
         early_known,
