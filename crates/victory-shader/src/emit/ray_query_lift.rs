@@ -876,7 +876,7 @@ pub(super) mod tests {
     pub(crate) fn native() -> NativeProgram {
         NativeProgram {
             stage: HwStage::Cs, wave64: false, vgprs: 32,
-            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 4, sgprs: 1, base_register: 10, user_data: 4, slot: 3 }],
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 4, sgprs: 1, base_register: 10, user_data: 10, slot: 3 }],
             used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 4, lower_bound: 0, stride: 1, dwords: 4, user_data: 4, slot: 3 }],
             io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }), code: vec![],
         }
