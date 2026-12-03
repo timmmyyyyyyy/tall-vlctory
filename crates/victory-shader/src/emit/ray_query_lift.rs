@@ -698,7 +698,8 @@ fn match_first_hit_selection(
     // proves the native committed-status substitution preserves the caller's
     // miss/hit contract instead of guessing from a best-distance value.
     let exit = p.blocks.get(candidate.exit)?;
-    if exit.phis.len() != 1 || exit.insts.iter().flat_map(|inst| &inst.reads).any(|(_, value)| {
+    if exit.phis.len() != 1 || exit.preds.len() < 2
+        || exit.insts.iter().flat_map(|inst| &inst.reads).any(|(_, value)| {
         idx.definitions.get(value).and_then(|definition| definition.block)
             .is_some_and(|block| candidate.blocks.contains(&block))
     }) {
