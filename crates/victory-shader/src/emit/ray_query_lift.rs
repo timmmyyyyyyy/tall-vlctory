@@ -1018,10 +1018,10 @@ pub(super) mod tests {
     fn closest_hit_ieee_division_program() -> Program {
         let mut p = closest_hit_program(false);
         let mut division = Vec::new();
-        for (n, numerator, scaled_d, scaled_n, reciprocal, approximate, reciprocal_refined, quotient_refined, remainder, corrected, result) in [
-            (0u8, Value(100), Value(114), Value(115), Value(116), Value(117), Value(118), Value(119), Value(120), Value(121), Value(122)),
-            (1u8, Value(102), Value(124), Value(125), Value(126), Value(127), Value(128), Value(129), Value(130), Value(131), Value(132)),
-            (2u8, Value(103), Value(134), Value(135), Value(136), Value(137), Value(138), Value(139), Value(140), Value(141), Value(142)),
+        for (n, numerator, scaled_d, scaled_n, reciprocal, residual_recip, refined_recip, approximate, residual, quotient, final_residual, corrected, result) in [
+            (0u8, Value(100), Value(114), Value(115), Value(116), Value(117), Value(118), Value(119), Value(120), Value(121), Value(122), Value(123), Value(124)),
+            (1u8, Value(102), Value(126), Value(127), Value(128), Value(129), Value(130), Value(131), Value(132), Value(133), Value(134), Value(135), Value(136)),
+            (2u8, Value(103), Value(138), Value(139), Value(140), Value(141), Value(142), Value(143), Value(144), Value(145), Value(146), Value(147), Value(148)),
         ] {
             division.push(valu_inst(
                 Encoding::Vop3, 0x16d,
@@ -1035,56 +1035,66 @@ pub(super) mod tests {
             ));
             division.push(valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(70 + n), scaled_d)], (Reg::V(76 + n), reciprocal)));
             division.push(valu_inst(
+                Encoding::Vop3, 0x14b,
+                &[(Reg::V(70 + n), scaled_d), (Reg::V(76 + n), reciprocal), (Reg::V(40), Value(130))],
+                (Reg::V(79 + n), residual_recip),
+            ));
+            division.push(valu_inst(
+                Encoding::Vop2, 0x02b,
+                &[(Reg::V(79 + n), residual_recip), (Reg::V(76 + n), reciprocal), (Reg::V(76 + n), reciprocal)],
+                (Reg::V(82 + n), refined_recip),
+            ));
+            division.push(valu_inst(
                 Encoding::Vop2, 0x008,
-                &[(Reg::V(76 + n), reciprocal), (Reg::V(73 + n), scaled_n)],
-                (Reg::V(79 + n), approximate),
+                &[(Reg::V(73 + n), scaled_n), (Reg::V(82 + n), refined_recip)],
+                (Reg::V(85 + n), approximate),
             ));
             division.push(valu_inst(
                 Encoding::Vop3, 0x14b,
-                &[(Reg::V(73 + n), scaled_n), (Reg::V(76 + n), reciprocal), (Reg::V(40), Value(130))],
-                (Reg::V(82 + n), reciprocal_refined),
+                &[(Reg::V(70 + n), scaled_d), (Reg::V(85 + n), approximate), (Reg::V(73 + n), scaled_n)],
+                (Reg::V(88 + n), residual),
+            ));
+            division.push(valu_inst(
+                Encoding::Vop2, 0x02b,
+                &[(Reg::V(88 + n), residual), (Reg::V(82 + n), refined_recip), (Reg::V(85 + n), approximate)],
+                (Reg::V(91 + n), quotient),
             ));
             division.push(valu_inst(
                 Encoding::Vop3, 0x14b,
-                &[(Reg::V(79 + n), approximate), (Reg::V(70 + n), scaled_d), (Reg::V(40), Value(130))],
-                (Reg::V(85 + n), quotient_refined),
-            ));
-            division.push(valu_inst(
-                Encoding::Vop3, 0x14b,
-                &[(Reg::V(73 + n), scaled_n), (Reg::V(85 + n), quotient_refined), (Reg::V(70 + n), scaled_d)],
-                (Reg::V(88 + n), remainder),
+                &[(Reg::V(70 + n), scaled_d), (Reg::V(91 + n), quotient), (Reg::V(73 + n), scaled_n)],
+                (Reg::V(94 + n), final_residual),
             ));
             division.push(valu_inst(
                 Encoding::Vop3, 0x16f,
-                &[(Reg::V(88 + n), remainder), (Reg::V(82 + n), reciprocal_refined), (Reg::V(85 + n), quotient_refined)],
-                (Reg::V(91 + n), corrected),
+                &[(Reg::V(94 + n), final_residual), (Reg::V(82 + n), refined_recip), (Reg::V(91 + n), quotient)],
+                (Reg::V(97 + n), corrected),
             ));
             division.push(valu_inst(
                 Encoding::Vop3, 0x15f,
-                &[(Reg::V(91 + n), corrected), (Reg::V(31), Value(101)), (Reg::V(30 + n), numerator)],
-                (Reg::V(94 + n), result),
+                &[(Reg::V(97 + n), corrected), (Reg::V(31), Value(101)), (Reg::V(30 + n), numerator)],
+                (Reg::V(100 + n), result),
             ));
         }
-        p.vgprs = 100;
+        p.vgprs = 104;
         p.blocks[2].insts.splice(0..4, division);
-        p.blocks[2].insts[27] = valu_inst(
+        p.blocks[2].insts[33] = valu_inst(
             Encoding::Vopc, 0x001,
-            &[(Reg::V(94), Value(122)), (Reg::V(40), Value(200))],
+            &[(Reg::V(100), Value(124)), (Reg::V(40), Value(200))],
             (Reg::S(106), Value(1200)),
         );
-        p.blocks[2].insts[28] = valu_inst(
+        p.blocks[2].insts[34] = valu_inst(
             Encoding::Vop2, 0x001,
-            &[(Reg::V(40), Value(200)), (Reg::V(94), Value(122)), (Reg::S(106), Value(1200))],
+            &[(Reg::V(40), Value(200)), (Reg::V(100), Value(124)), (Reg::S(106), Value(1200))],
             (Reg::V(65), Value(206)),
         );
-        p.blocks[2].insts[29] = valu_inst(
+        p.blocks[2].insts[35] = valu_inst(
             Encoding::Vop2, 0x001,
-            &[(Reg::V(41), Value(201)), (Reg::V(95), Value(132)), (Reg::S(106), Value(1200))],
+            &[(Reg::V(41), Value(201)), (Reg::V(101), Value(136)), (Reg::S(106), Value(1200))],
             (Reg::V(66), Value(207)),
         );
-        p.blocks[2].insts[30] = valu_inst(
+        p.blocks[2].insts[36] = valu_inst(
             Encoding::Vop2, 0x001,
-            &[(Reg::V(42), Value(202)), (Reg::V(96), Value(142)), (Reg::S(106), Value(1200))],
+            &[(Reg::V(42), Value(202)), (Reg::V(102), Value(148)), (Reg::S(106), Value(1200))],
             (Reg::V(67), Value(208)),
         );
         p
