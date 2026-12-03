@@ -1309,7 +1309,7 @@ fn stream_pipeline<S>(
     stream: &mut S,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows_core::interface::Interface;
+    use windows_core::Interface;
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
@@ -1334,7 +1334,7 @@ fn graphics_depth_bounds_pipeline(
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
+    use windows_core::Interface;
     #[repr(C)]
     struct Stream {
         root: Sub<*mut std::ffi::c_void>,
