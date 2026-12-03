@@ -485,20 +485,29 @@ fn division_result(
         (inst.reads[1].1 == denominator && inst.reads[2].1 == numerator)
             .then_some((scale_input, output, carry, carry_hi, location))
     }).collect();
-    let scaled_denominator: Vec<_> = scales.iter()
-        .filter(|(input, _, _, _, _)| *input == denominator)
-        .map(|(_, output, _, _, _)| *output).collect();
     let scaled_numerator: Vec<_> = scales.iter()
         .filter(|(input, _, carry, _, _)| *input == numerator && carry.is_some())
         .filter_map(|(_, output, carry, carry_hi, location)| Some((*output, (*carry)?, *carry_hi, *location))).collect();
-    if scaled_denominator.len() != 1 || scaled_numerator.len() != 1 { return None; }
-    let scaled_denominator = scaled_denominator[0];
+    if scaled_numerator.len() != 1 { return None; }
     let (scaled_numerator, scale_flag, scale_flag_hi, scale_location) = scaled_numerator[0];
 
+    // A triangle test shares the original denominator across three independent
+    // DIV_SCALE sequences. Pair this numerator scale with the nearest preceding
+    // denominator scale in the same block rather than requiring a single scale
+    // operation for the entire loop.
+    let scaled_denominator = scales.iter()
+        .filter(|(input, _, _, _, location)| *input == denominator
+            && location.0 == scale_location.0 && location.1 < scale_location.1)
+        .max_by_key(|(_, _, _, _, location)| location.1)
+        .map(|(_, output, _, _, _)| *output)?;
+
     let reciprocals: Vec<_> = instructions.iter().filter_map(|inst| {
-        (inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1
-            && inst.reads[0].1 == scaled_denominator)
-            .then_some(inst.writes[0].1)
+        if inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1
+            && inst.reads[0].1 == scaled_denominator {
+            Some(inst.writes[0].1)
+        } else {
+            None
+        }
     }).collect();
     if reciprocals.len() != 1 { return None; }
     let mut producers = HashMap::<Value, (&str, Vec<Value>)>::new();
