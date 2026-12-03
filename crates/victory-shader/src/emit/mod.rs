@@ -466,9 +466,10 @@ pub fn translate_hwrt_variant(container: &[u8]) -> Result<Option<HostShader>, Sh
         what: "a container without a vertex, pixel, compute or mesh program",
     })?;
 
-    let Ok(code) = crate::gfx10::decode(&native.code) else {
-        return Ok(None);
-    };
+    let code = crate::gfx10::decode(&native.code).map_err(|_| ShaderError::Unsupported {
+        offset: 0,
+        what: "cannot inspect native instructions for BVH ray queries",
+    })?;
     if !code.iter().any(|instruction| {
         instruction.name().is_some_and(|name| matches!(
             name,
@@ -487,7 +488,10 @@ pub fn translate_hwrt_variant(container: &[u8]) -> Result<Option<HostShader>, Sh
     let Some(region) = ray_query_lift::analyze_native_ray_queries(
         &p, &st, &index, &native, &res,
     ) else {
-        return Ok(None);
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "BVH ray-query region is not proven safe to lift",
+        });
     };
 
     emit_program_region(&c, &native, &p, &st, &io, &res, Some(&region))

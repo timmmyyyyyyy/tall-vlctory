@@ -324,6 +324,9 @@ pub(crate) struct Translated {
     /// Both emitted forms; the host field remains the SWRT compatibility view.
     pub(crate) variants: victory_shader::emit::HostShaderVariants,
     pub(crate) host: victory_shader::emit::HostShader,
+    /// A RayQuery-bearing program could not be safely translated to HWRT.
+    /// Such a stage must prevent a mixed HWRT/SWRT pipeline from being made.
+    pub(crate) hwrt_blocked: bool,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -426,20 +429,21 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     // Preserve the cached software shader exactly, and separately prepare
     // an optional native RayQuery variant when this adapter can execute DXR 1.1.
     let host = crate::shader_cache::host_shader(container)?;
-    let hwrt = if crate::host::host().is_some_and(|host| host.supports_native_dxr_11()) {
-        match victory_shader::emit::translate_hwrt_variant(container) {
-            Ok(variant) => variant,
-            Err(error) => {
-                tracing::debug!(
-                    %error,
-                    "native RayQuery translation unavailable; retaining cached software shader"
-                );
-                None
+    let (hwrt, hwrt_blocked) =
+        if crate::host::host().is_some_and(|host| host.supports_native_dxr_11()) {
+            match victory_shader::emit::translate_hwrt_variant(container) {
+                Ok(variant) => (variant, false),
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        "native RayQuery translation unavailable; retaining cached software shader"
+                    );
+                    (None, true)
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            (None, false)
+        };
     let variants = victory_shader::emit::HostShaderVariants {
         swrt: host.clone(),
         hwrt,
@@ -464,6 +468,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     Ok(Translated {
         variants,
         host,
+        hwrt_blocked,
         threads,
         used,
         tables,

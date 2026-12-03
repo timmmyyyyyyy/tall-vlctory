@@ -739,6 +739,12 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// A native variant is valid only when at least one stage produced an
+/// HWRT shader and no stage had a RayQuery that failed the proof or emitter.
+fn can_build_hwrt_variant(has_hwrt: bool, blocked: bool) -> bool {
+    has_hwrt && !blocked
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     #[cfg(feature = "diagnostics")]
@@ -880,7 +886,12 @@ impl HostPipeline {
                     .translated()
                     .is_some_and(|translated| translated.variants.hwrt.is_some())
             });
-            let hwrt = if has_hwrt {
+            let blocked_hwrt = stages.iter().any(|(shader, _)| {
+                shader
+                    .translated()
+                    .is_some_and(|translated| translated.hwrt_blocked)
+            });
+            let hwrt = if can_build_hwrt_variant(has_hwrt, blocked_hwrt) {
                 match build_variant_pipeline(
                     &host.device,
                     &stages,
@@ -1761,6 +1772,13 @@ fn root_signature_flags(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn one_unliftable_ray_query_stage_blocks_a_mixed_hwrt_pipeline() {
+        assert!(super::can_build_hwrt_variant(true, false));
+        assert!(!super::can_build_hwrt_variant(true, true));
+        assert!(!super::can_build_hwrt_variant(false, false));
+    }
     use std::sync::atomic::Ordering;
 
     use super::*;
@@ -1793,6 +1811,7 @@ mod tests {
                 hwrt,
             },
             host: swrt,
+            hwrt_blocked: false,
             threads: None,
             used: Vec::new(),
             tables: crate::draw::TablePlan::new(&[], &[]),
