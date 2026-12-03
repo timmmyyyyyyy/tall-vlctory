@@ -502,31 +502,55 @@ fn division_result(
             producers.insert(inst.writes[0].1, (inst.name(), inst.reads.iter().map(|x| x.1).collect()));
         }
     }
-    fn reaches_approx(
+    fn depends_on(
         value: Value,
-        approximate: Value,
+        target: Value,
         producers: &HashMap<Value, (&str, Vec<Value>)>,
         visiting: &mut HashSet<Value>,
         saw_fma: &mut bool,
     ) -> bool {
-        if value == approximate { return true; }
+        if value == target { return true; }
         if !visiting.insert(value) { return false; }
         let Some((name, reads)) = producers.get(&value) else { return false; };
         if *name != "v_fma_f32" && *name != "v_mul_f32" { return false; }
         if *name == "v_fma_f32" { *saw_fma = true; }
-        reads.iter().any(|&read| reaches_approx(read, approximate, producers, visiting, saw_fma))
+        reads.iter().any(|&read| depends_on(read, target, producers, visiting, saw_fma))
     }
 
-    let results: Vec<_> = instructions.iter().filter_map(|inst| {
-        if inst.name() != "v_div_fmas_f32" || inst.writes.is_empty() || inst.reads.len() < 3
-            || inst.reads[1].1 != scaled_denominator || inst.reads[2].1 != scaled_numerator {
+    let corrected: Vec<_> = instructions.iter().filter_map(|inst| {
+        if inst.name() != "v_div_fmas_f32" || inst.writes.is_empty() || inst.reads.len() < 3 {
             return None;
         }
-        let mut saw_fma = false;
-        reaches_approx(inst.reads[0].1, approximate[0], &producers, &mut HashSet::new(), &mut saw_fma)
-            .then_some((inst.writes[0].1, saw_fma))
-    }).filter_map(|(value, saw_fma)| saw_fma.then_some(value)).collect();
-    if results.len() == 1 { Some(results[0]) } else { None }
+        // V_DIV_FMAS computes FMA(remainder, refined_reciprocal, refined_quotient).
+        let (remainder, refined_reciprocal, refined_quotient) =
+            (inst.reads[0].1, inst.reads[1].1, inst.reads[2].1);
+        let mut reciprocal_fma = false;
+        let mut quotient_fma = false;
+        let mut remainder_num_fma = false;
+        let mut remainder_den_fma = false;
+        let mut remainder_quotient_fma = false;
+        let valid = depends_on(refined_reciprocal, reciprocals[0], &producers, &mut HashSet::new(), &mut reciprocal_fma)
+            && depends_on(refined_quotient, approximate[0], &producers, &mut HashSet::new(), &mut quotient_fma)
+            && depends_on(remainder, scaled_numerator, &producers, &mut HashSet::new(), &mut remainder_num_fma)
+            && depends_on(remainder, scaled_denominator, &producers, &mut HashSet::new(), &mut remainder_den_fma)
+            && depends_on(remainder, refined_quotient, &producers, &mut HashSet::new(), &mut remainder_quotient_fma)
+            && reciprocal_fma && quotient_fma && remainder_num_fma && remainder_den_fma && remainder_quotient_fma;
+        valid.then_some(inst.writes[0].1)
+    }).collect();
+    if corrected.len() != 1 { return None; }
+
+    // GCN's IEEE macro commonly follows DIV_FMAS with DIV_FIXUP for IEEE
+    // exceptional values. Accept that final correction only when it consumes
+    // the exact DIV_FMAS result and the original numerator/denominator.
+    let fixups: Vec<_> = instructions.iter().filter_map(|inst| {
+        (inst.name() == "v_div_fixup_f32" && inst.writes.len() == 1 && inst.reads.len() >= 3
+            && inst.reads[0].1 == corrected[0]
+            && inst.reads[1].1 == denominator
+            && inst.reads[2].1 == numerator)
+            .then_some(inst.writes[0].1)
+    }).collect();
+    if fixups.len() > 1 { return None; }
+    Some(fixups.first().copied().unwrap_or(corrected[0]))
 }
 
 fn match_bvh_triangle_math(p: &Program, _idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop) -> Option<BvhTriangleMath> {
