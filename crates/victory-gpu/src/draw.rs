@@ -1981,7 +1981,7 @@ impl State {
                         &mut more
                     }
                 };
-                for u in &t.host.user_data {
+                for u in &stage.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
@@ -3477,7 +3477,7 @@ impl State {
         for stage in &p.swrt.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
-            for u in &t.host.user_data {
+            for u in &stage.host.user_data {
                 let v = match u.root {
                     RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, None),
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
