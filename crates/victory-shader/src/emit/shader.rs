@@ -1328,7 +1328,6 @@ mod ray_query_emitter_tests {
         // both must use DXIL 1.5's legacy CreateHandle opcode.
         let _srv = shader.root_srv_handle(1);
         let acceleration_structure = shader.raytracing_acceleration_structure_handle(block, 0);
-        let _raw_srv = shader.root_srv_handle(1);
         let f0 = shader.m.f32(0.0f32.to_bits());
         let f1 = shader.m.f32(1.0f32.to_bits());
         let i0 = shader.m.i32(0);
