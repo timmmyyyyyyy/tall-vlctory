@@ -2064,11 +2064,13 @@ impl State {
             for &(slot, param) in &stage.root_rtases {
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::View(address)) => Some(address),
-                    _ => {
-                        once!(slot, "a shader reads a RaytracingAccelerationStructure root SRV the title did not set");
-                        None
-                    }
+                    Some(&Root::Table(table)) => crate::descriptor::view(table)
+                        .and_then(|view| crate::descriptor::host::view_address(&view)),
+                    _ => None,
                 };
+                if address.is_none() {
+                    once!(slot, "a shader reads a RaytracingAccelerationStructure root SRV the title did not set or its descriptor has no AS address");
+                }
                 let heap = match self.heaps[0] {
                     0 => None,
                     handle => Some(crate::descriptor::heap(handle as This)),
