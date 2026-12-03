@@ -50,7 +50,17 @@ impl NativeAsRegistry {
     /// Record a destination observed at the Xbox builder boundary.
     pub fn note_destination(&self, console_gpuva: u64) {
         if console_gpuva != 0 {
-            self.pending.write().unwrap_or_else(|e| e.into_inner()).insert(console_gpuva);
+            // A console build, refit, copy, or rehydrate changes the contents
+            // associated with this GPUVA. Never leave an older native BLAS/TLAS
+            // reachable while the replacement is pending or falls back to SWRT.
+            self.entries
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&console_gpuva);
+            self.pending
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(console_gpuva);
         }
     }
 
