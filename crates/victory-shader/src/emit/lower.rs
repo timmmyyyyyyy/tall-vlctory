@@ -13,6 +13,7 @@ use super::wave;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
+use super::ray_query_lift::{CommittedHitField, NativeRayQueryRegion, RayQueryOperand};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -121,9 +122,17 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_counted_ray_query(parts, counted, None)
+}
+
+pub(super) fn lower_ray_query(parts: &Parts, region: &NativeRayQueryRegion) -> Result<Lowered, ShaderError> {
+    lower_counted_ray_query(parts, counted_in_threads(parts), Some(region))
+}
+
+fn lower_counted_ray_query(parts: &Parts, counted: bool, ray_query: Option<&NativeRayQueryRegion>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, ray_query).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -289,6 +298,7 @@ struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    ray_query: Option<&'a NativeRayQueryRegion>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -1856,7 +1866,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, ray_query: Option<&'a NativeRayQueryRegion>) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -2097,6 +2107,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
+            ray_query,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
