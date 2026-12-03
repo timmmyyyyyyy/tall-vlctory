@@ -321,6 +321,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// Both emitted forms; the host field remains the SWRT compatibility view.
+    pub(crate) variants: victory_shader::emit::HostShaderVariants,
     pub(crate) host: victory_shader::emit::HostShader,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
@@ -421,7 +423,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let variants = victory_shader::emit::translate_variants(container).map_err(|e| e.to_string())?;
+    let host = variants.swrt.clone();
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -440,6 +443,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
+        variants,
         host,
         threads,
         used,
