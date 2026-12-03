@@ -209,44 +209,52 @@ pub fn find_natural_bvh_loops(
     }
 
     let mut successors = vec![Vec::new(); count];
-    let mut predecessors = vec![Vec::new(); count];
-    for block in 0..count {
-        let Some(next) = cfg_successors(p, block) else {
-            return vec![];
-        };
-        if structured_successors(st, block).as_ref() != Some(&next) {
-            return vec![];
-        }
-        for &to in &next {
-            predecessors[to].push(block);
-        }
-        successors[block] = next;
+    for (block, next) in successors.iter_mut().enumerate() {
+        *next = p.blocks[block].exit.successors();
+        next.sort_unstable();
+        next.dedup();
     }
 
-    // Reachability starts at the one native-program entry block. Disconnected
-    // blocks are not part of any executable candidate and must not poison an
-    // otherwise valid loop.
+    // Reachability starts at the one native-program entry block. Validate
+    // successor indices only when their source is reachable, so dead
+    // disassembly tails do not invalidate an otherwise sound candidate.
     let mut reachable = HashSet::new();
     let mut queue = VecDeque::from([0usize]);
     while let Some(block) = queue.pop_front() {
-        if reachable.insert(block) {
-            queue.extend(successors[block].iter().copied());
+        if !reachable.insert(block) {
+            continue;
+        }
+        for &next in &successors[block] {
+            if next >= count {
+                return vec![];
+            }
+            queue.push_back(next);
         }
     }
 
-    for block in 0..count {
-        if !reachable.contains(&block) {
-            continue;
+    let mut predecessors = vec![Vec::new(); count];
+    for &block in &reachable {
+        if structured_successors(st, block).as_ref() != Some(&successors[block]) {
+            return vec![];
         }
+        for &next in &successors[block] {
+            if reachable.contains(&next) {
+                predecessors[next].push(block);
+            }
+        }
+    }
+    for &block in &reachable {
         let mut declared = p.blocks[block]
             .preds
             .iter()
             .copied()
             .filter(|pred| reachable.contains(pred))
             .collect::<Vec<_>>();
+        if p.blocks[block].preds.iter().any(|&pred| pred >= count) {
+            return vec![];
+        }
         declared.sort_unstable();
         declared.dedup();
-        predecessors[block].retain(|pred| reachable.contains(pred));
         predecessors[block].sort_unstable();
         predecessors[block].dedup();
         if declared != predecessors[block] {
@@ -406,9 +414,9 @@ pub fn find_natural_bvh_loops(
 /// Proves that an SSA value is defined outside the loop and that its
 /// definition dominates the loop header. PHIs are inspected recursively so
 /// an apparently external PHI cannot hide a loop-carried input.
-fn dominates_loop_header(
+fn outside_loop_provenance(
     value: Value,
-    candidate: &NaturalBvhLoop,
+    loop_blocks: &HashSet<BlockId>,
     p: &Program,
     idx: &SsaDefUseIndex,
     visiting: &mut HashSet<Value>,
@@ -419,31 +427,45 @@ fn dominates_loop_header(
     let Some(definition) = idx.definition(value) else {
         return false;
     };
-    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
     let valid = match definition.block {
         None => matches!(definition.source, SsaDefSource::Input),
-        Some(block) => {
-            !loop_blocks.contains(&block)
-                && candidate.dominators.binary_search(&block).is_ok()
-                && match definition.source {
-                    SsaDefSource::Phi { index } => {
-                        let Some(phi) = p.blocks.get(block).and_then(|b| b.phis.get(index)) else {
-                            return false;
-                        };
-                        !phi.args.is_empty()
-                            && phi.args.iter().all(|&arg| {
-                                dominates_loop_header(arg, candidate, p, idx, visiting)
-                            })
-                    }
-                    SsaDefSource::Input => false,
-                    SsaDefSource::Inst { index } => {
-                        p.blocks.get(block).and_then(|b| b.insts.get(index)).is_some()
-                    }
-                }
-        }
+        Some(block) if loop_blocks.contains(&block) => false,
+        Some(block) => match definition.source {
+            SsaDefSource::Input => false,
+            SsaDefSource::Phi { index } => {
+                let Some(phi) = p.blocks.get(block).and_then(|b| b.phis.get(index)) else {
+                    return false;
+                };
+                !phi.args.is_empty()
+                    && phi.args.iter().all(|&arg| {
+                        outside_loop_provenance(arg, loop_blocks, p, idx, visiting)
+                    })
+            }
+            SsaDefSource::Inst { index } => {
+                p.blocks.get(block).and_then(|b| b.insts.get(index)).is_some()
+            }
+        },
     };
     visiting.remove(&value);
     valid
+}
+
+fn dominates_loop_header(
+    value: Value,
+    candidate: &NaturalBvhLoop,
+    p: &Program,
+    idx: &SsaDefUseIndex,
+) -> bool {
+    let Some(definition) = idx.definition(value) else {
+        return false;
+    };
+    let Some(block) = definition.block else {
+        return matches!(definition.source, SsaDefSource::Input);
+    };
+    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
+    !loop_blocks.contains(&block)
+        && candidate.dominators.binary_search(&block).is_ok()
+        && outside_loop_provenance(value, &loop_blocks, p, idx, &mut HashSet::new())
 }
 
 /// Extracts origin/direction/extent from Fields::Image. The caller supplies
@@ -513,7 +535,7 @@ pub fn extract_ray_query_inputs(
         ray_flags,
     ];
     if inputs.iter().any(|&value| {
-        !dominates_loop_header(value, candidate, p, idx, &mut HashSet::new())
+        !dominates_loop_header(value, candidate, p, idx)
     }) {
         return None;
     }
