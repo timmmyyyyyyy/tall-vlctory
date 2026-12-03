@@ -1061,12 +1061,12 @@ pub(super) mod tests {
         );
         p.blocks[2].insts[29] = valu_inst(
             Encoding::Vop2, 0x001,
-            &[(Reg::V(41), Value(201)), (Reg::V(85), Value(132)), (Reg::S(106), Value(1200))],
+            &[(Reg::V(41), Value(201)), (Reg::V(95), Value(132)), (Reg::S(106), Value(1200))],
             (Reg::V(66), Value(207)),
         );
         p.blocks[2].insts[30] = valu_inst(
             Encoding::Vop2, 0x001,
-            &[(Reg::V(42), Value(202)), (Reg::V(97), Value(142)), (Reg::S(106), Value(1200))],
+            &[(Reg::V(42), Value(202)), (Reg::V(96), Value(142)), (Reg::S(106), Value(1200))],
             (Reg::V(67), Value(208)),
         );
         p
