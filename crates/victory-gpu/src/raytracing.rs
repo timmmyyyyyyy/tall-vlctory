@@ -359,9 +359,9 @@ impl NativeAsSrvHeap {
         Some(Self {
             cpu_start: unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr,
             gpu_start: unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr,
-            increment: host.device.GetDescriptorHandleIncrementSize(
+            increment: unsafe { host.device.GetDescriptorHandleIncrementSize(
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            ),
+            ) },
             heap,
             capacity: CAPACITY,
             next: std::sync::atomic::AtomicU32::new(0),
