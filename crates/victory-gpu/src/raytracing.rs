@@ -802,8 +802,8 @@ mod ray_query_hardware_tests {
                 0.0, 1.0, 0.0, 0.0,
                 0.0, 0.0, 1.0, 0.0,
             ],
-            InstanceIDAndMask: 0xff00_0000,
-            InstanceContributionToHitGroupIndexAndFlags: 0,
+            _bitfield1: 0xff00_0000, // InstanceID = 0, InstanceMask = 0xff.
+            _bitfield2: 0, // InstanceContributionToHitGroupIndex = 0, Flags = 0.
             AccelerationStructure: BLAS_ADDRESS,
         };
         try_build_tlas(
