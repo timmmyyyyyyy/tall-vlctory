@@ -570,7 +570,7 @@ impl Shader {
 
     /// The handle of a root RaytracingAccelerationStructure descriptor at t<slot>.
     /// Unlike a raw root SRV, an RTAS is a descriptor-table resource.
-    pub(crate) fn raytracing_acceleration_structure_handle(&mut self, slot: u8) -> V {
+    pub(crate) fn raytracing_acceleration_structure_handle(&mut self, block: usize, slot: u8) -> V {
         if let Some(&(_, handle)) = self.root_rtases.iter().find(|r| r.0 == slot) {
             return handle;
         }
@@ -578,7 +578,6 @@ impl Shader {
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let nonuniform = self.m.bool(false);
-        let block = self.entry;
         let handle = self.op(
             block,
             "createHandleFromBinding",
@@ -1253,7 +1252,7 @@ mod ray_query_emitter_tests {
         shader.threads = Some([1, 1, 1]);
         let block = shader.entry;
         let query = shader.allocate_ray_query(block, 0);
-        let acceleration_structure = shader.raytracing_acceleration_structure_handle(0);
+        let acceleration_structure = shader.raytracing_acceleration_structure_handle(block, 0);
         let f0 = shader.m.f32(0.0f32.to_bits());
         let f1 = shader.m.f32(1.0f32.to_bits());
         let i0 = shader.m.i32(0);
@@ -1287,10 +1286,19 @@ mod ray_query_emitter_tests {
             "dx.op.rayQuery_StateScalar.i32",
             "dx.op.rayQuery_StateScalar.f32",
             "dx.op.rayQuery_StateVector.f32",
+            "dx.op.createHandleFromBinding",
+            "dx.op.annotateHandle",
         ] {
             assert!(names.contains(&expected), "missing DXIL declaration {expected}");
         }
         assert!(shader.raytracing);
-        assert!(!shader.finish().is_empty());
+        let mut dxil = shader.finish();
+        assert!(!dxil.is_empty());
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            validator.validate(&mut dxil).unwrap();
+        }
     }
 }
