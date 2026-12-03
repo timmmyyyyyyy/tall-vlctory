@@ -8,7 +8,7 @@
 # Your own dump of the title.     env: VICTORY_GAME_DIR
 # game_dir = 'D:\\victory-data\\game'
 
-# Shared decoded audio cache. Relative to the executable directory;
+# Shared decoded audio cache. Relative to the repository root;
 # debug, release and diag executables share target/paths/audio.
 audio_dir = 'target/paths/audio'
 
