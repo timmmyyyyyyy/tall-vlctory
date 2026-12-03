@@ -1122,11 +1122,11 @@ pub(super) mod tests {
         p.blocks[3].insts.push(valu_inst(
             Encoding::Vopc, 0x001,
             &[(Reg::V(50), Value(301)), (Reg::V(1), Value(21))],
-            (Reg::S(110), Value(304)),
+            (Reg::S(106), Value(304)),
         ));
         p.blocks[3].insts.push(valu_inst(
             Encoding::Vop2, 0x001,
-            &[(Reg::V(0), Value(130)), (Reg::V(0), Value(130)), (Reg::S(110), Value(304))],
+            &[(Reg::V(0), Value(130)), (Reg::V(0), Value(130)), (Reg::S(106), Value(304))],
             (Reg::V(75), Value(305)),
         ));
         let st = crate::structure::structure(&p).unwrap();
