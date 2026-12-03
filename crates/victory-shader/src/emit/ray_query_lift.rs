@@ -618,34 +618,25 @@ fn match_first_hit_selection(
         let exits_on_true = taken == candidate.exit && candidate.blocks.contains(&not_taken);
         let exits_on_false = not_taken == candidate.exit && candidate.blocks.contains(&taken);
         if !exits_on_true && !exits_on_false { continue; }
-        let support = st.bools.support(when);
-        for atom in support {
-            let Atom::Lane(condition) = atom else { continue };
-            let proves_exit = if exits_on_true {
-                branch_implies_lane_value(&st.bools, when, condition, true)
-            } else {
-                branch_implies_lane_value(&st.bools, when, condition, false)
-            };
-            if proves_exit && hit_branch.replace((block, condition)).is_some() { return None; }
-        }
-    }
-    let (hit_block, condition) = hit_branch?;
-
-    let mut proves_first_hit = false;
-    for &block in &candidate.blocks {
-        for inst in &p.blocks[block].insts {
-            if inst.writes.len() != 1 || inst.writes[0].1 != condition { continue; }
-            if inst.name() == "v_cmp_lt_f32" && inst.reads.len() >= 2
-                && inst.reads[0].1 == math.t && inst.reads[1].1 == t_max {
-                proves_first_hit = true;
-            }
-            if inst.name() == "v_cmp_ge_f32" && inst.reads.len() >= 2
-                && inst.reads[0].1 == math.t && inst.reads[1].1 == t_min {
-                proves_first_hit = true;
+        for &compare_block in &candidate.blocks {
+            for cmp in &p.blocks[compare_block].insts {
+                if cmp.writes.len() != 1 || cmp.reads.len() < 2 { continue; }
+                let condition = cmp.writes[0].1;
+                let valid_compare = (cmp.name() == "v_cmp_lt_f32"
+                    && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_max)
+                    || (cmp.name() == "v_cmp_ge_f32"
+                        && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_min);
+                if !valid_compare { continue; }
+                let exits_when = if exits_on_true {
+                    branch_implies_lane_value(&st.bools, when, condition, true)
+                } else {
+                    branch_implies_lane_value(&st.bools, when, condition, false)
+                };
+                if exits_when && hit_branch.replace((block, condition)).is_some() { return None; }
             }
         }
     }
-    if !proves_first_hit { return None; }
+    let (hit_block, _condition) = hit_branch?;
 
     // The exit PHI must be an explicit boolean live-out: one on the early
     // valid-hit edge and zero on every other edge leaving the loop. This
