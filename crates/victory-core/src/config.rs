@@ -63,20 +63,20 @@ fn resolve_from(base: &Path, path: PathBuf) -> PathBuf {
 }
 
 fn default_audio_dir() -> PathBuf {
-    std::env::current_exe().ok()
-        .and_then(|exe| exe.parent().map(|parent| parent.join("../paths/audio")))
-        .unwrap_or_else(|| PathBuf::from("../paths/audio"))
+    std::env::current_dir()
+        .map(|cwd| cwd.join("target/paths/audio"))
+        .unwrap_or_else(|_| PathBuf::from("target/paths/audio"))
 }
 
 impl Config {
     /// Loads configuration from the environment and the config file.
     pub fn load() -> Result<Self> {
-        let exe_dir = std::env::current_exe()
-            .context("locating the victory executable")?
-            .parent().context("victory executable has no parent directory")?.to_path_buf();
+        // The user launches VIctory from the repository root. Relative
+        // configured paths are therefore rooted at the process working
+        // directory, not at target/<profile> beside the executable.
+        let base = std::env::current_dir().context("locating the working directory")?;
         let explicit = explicit_config_path(|k| std::env::var_os(k));
-        // The config file is discovered as before (cwd or VICTORY_CONFIG);
-        // only the relative values inside it are anchored to the executable.
+        // The config file and its relative path values are resolved from cwd.
         let path = explicit.clone().unwrap_or_else(|| PathBuf::from("victory.toml"));
         let file = if path.is_file() {
             let text = std::fs::read_to_string(&path)
@@ -96,7 +96,7 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        parsed.paths.resolve_relative(&exe_dir);
+        parsed.paths.resolve_relative(&base);
         Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
     }
 
@@ -351,7 +351,7 @@ mod tests {
         let text = include_str!("../../../victory.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_none());
-        assert_eq!(parsed.paths.audio_dir.as_deref(), Some(Path::new("../paths/audio")));
+        assert_eq!(parsed.paths.audio_dir.as_deref(), Some(Path::new("target/paths/audio")));
     }
 
     #[test]
