@@ -476,7 +476,7 @@ mod tests {
         put_u32(&mut header, 8, 1);
         put_u32(&mut header, 12, header_len as u32);
         put_u32(&mut header, 16, (1 << 29) | 1);
-        let record = ((0x76u64) << 56) | ((32u64) << 28) | 0x20;
+        let record = ((0x76u64) << 56) | ((32u64) << 28) | 0x10;
         header[20..28].copy_from_slice(&record.to_le_bytes());
         assert!(parse_adat_header(&header).is_none());
     }
