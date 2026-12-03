@@ -2068,9 +2068,16 @@ impl State {
                         .and_then(|view| crate::descriptor::host::view_address(&view)),
                     _ => None,
                 };
-                if address.is_none() {
-                    once!(slot, "a shader reads a RaytracingAccelerationStructure root SRV the title did not set or its descriptor has no AS address");
-                }
+                let Some(address) = address else {
+                    once!(slot, "a RaytracingAccelerationStructure root SRV is unset or its descriptor has no AS address; refusing to bind a null AS");
+                    return false;
+                };
+                let Some(native_as) = crate::raytracing::NATIVE_AS.get(address) else {
+                    once!(slot, "a RaytracingAccelerationStructure has no current native DXR mapping; refusing to bind a null or stale AS");
+                    // Until a dual HWRT/SWRT pipeline variant is available, fail
+                    // closed rather than dispatching RayQuery against a null AS.
+                    return false;
+                };
                 let heap = match self.heaps[0] {
                     0 => None,
                     handle => Some(crate::descriptor::heap(handle as This)),
@@ -2084,15 +2091,9 @@ impl State {
                     return false;
                 };
                 self.dynamic.push((owner.clone(), index, 1));
-                let native_as = address.and_then(|address| crate::raytracing::NATIVE_AS.get(address));
-                let location = native_as.as_ref().map_or(0, |as_| as_.host_gpuva);
-                if let Some(as_) = native_as {
-                    list.keep_owner(as_.clone());
-                    list.keep(&as_.resource);
-                } else if address.is_some() {
-                    once!(slot, "the title's RaytracingAccelerationStructure has no native DXR mapping; binding a null AS SRV");
-                }
-                owner.rtas_at(index, location);
+                list.keep_owner(native_as.clone());
+                list.keep(&native_as.resource);
+                owner.rtas_at(index, native_as.host_gpuva);
                 let handle = owner.gpu_handle(index);
                 // SAFETY: an open list and a descriptor table in its bound view heap.
                 unsafe {
