@@ -637,9 +637,9 @@ fn match_bvh_triangle_math(p: &Program, _idx: &SsaDefUseIndex, candidate: &Natur
     // IEEE division: validate the complete scale -> reciprocal -> multiply ->
     // FMA refinement -> DIV_FMAS chain separately for t, u and v.
     Some(BvhTriangleMath {
-        t: division_result(&instructions, *t_num, *t_denom)?,
-        u: division_result(&instructions, *u_num, *t_denom)?,
-        v: division_result(&instructions, *v_num, *t_denom)?,
+        t: division_result(p, &instructions, *t_num, *t_denom)?,
+        u: division_result(p, &instructions, *u_num, *t_denom)?,
+        v: division_result(p, &instructions, *v_num, *t_denom)?,
     })
 }
 
