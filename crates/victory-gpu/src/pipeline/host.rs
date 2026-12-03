@@ -495,14 +495,220 @@ pub(crate) struct VariantPipeline {
     pub(crate) stages: Vec<Stage>,
 }
 
-/// Builds the independently bindable portion after its shader-specific
-/// root layout and PSO have been created.
+/// Build a complete variant from its paired per-stage HostShader records.
+/// Root bindings and PSO bytecode must always come from the same record.
 fn build_variant_pipeline(
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
-    stages: Vec<Stage>,
-) -> VariantPipeline {
-    VariantPipeline { root, pso, stages }
+    device: &ID3D12Device,
+    stages: &[(Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+    shaders: &[Arc<Shader>],
+    compute: bool,
+    graphics: Option<&GraphicsState>,
+    depth_bounds: bool,
+    aniso_point_mip_supported: bool,
+    hwrt: bool,
+) -> windows::core::Result<VariantPipeline> {
+    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    let mut samplers = Vec::new();
+    let mut bound = Vec::with_capacity(stages.len());
+
+    for (shader, visibility) in stages {
+        let translated = shader.translated().expect("translated stages checked before variant build");
+        let selected = if hwrt {
+            translated.variants.hwrt.as_ref().unwrap_or(&translated.variants.swrt)
+        } else {
+            &translated.variants.swrt
+        };
+        let mut stage = Stage {
+            shader: shader.clone(),
+            host: selected.clone(),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_rtases: Vec::new(),
+            root_uavs: Vec::new(),
+        };
+        let t = &stage.host;
+        let dwords = t.user_data_dwords();
+        if dwords > 0 {
+            stage.user_data = Some((params.len() as u32, dwords));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: dwords,
+                    },
+                },
+                ShaderVisibility: *visibility,
+            });
+        }
+        for (slots, kind, out) in [
+            (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage.root_cbvs),
+            (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage.root_srvs),
+            (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut stage.root_uavs),
+        ] {
+            for &slot in slots {
+                let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                let ours = if uav {
+                    slot == victory_shader::emit::SLOT_FAULTS
+                } else {
+                    slot == victory_shader::emit::SLOT_STRIDES
+                        || slot == victory_shader::emit::SLOT_MEMORY
+                };
+                if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
+                    && !ours
+                    && bounded_root_srvs()
+                {
+                    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: if uav { D3D12_DESCRIPTOR_RANGE_TYPE_UAV } else { D3D12_DESCRIPTOR_RANGE_TYPE_SRV },
+                        NumDescriptors: 1,
+                        BaseShaderRegister: u32::from(slot),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    }));
+                    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+                    out.push((slot, params.len() as u32));
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: range,
+                            },
+                        },
+                        ShaderVisibility: *visibility,
+                    });
+                    continue;
+                }
+                out.push((slot, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(slot),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: *visibility,
+                });
+            }
+        }
+        for &slot in &t.root_rtases {
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: u32::from(slot),
+                RegisterSpace: ROOT_CBV_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+            stage.root_rtases.push((slot, params.len() as u32));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: range,
+                    },
+                },
+                ShaderVisibility: *visibility,
+            });
+        }
+        for (n, sampler) in t.static_samplers.iter().enumerate() {
+            samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(sampler.filter_for_host(aniso_point_mip_supported) as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(sampler.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(sampler.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(sampler.address[2] as i32),
+                MipLODBias: sampler.mip_lod_bias,
+                MaxAnisotropy: sampler.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(sampler.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(sampler.border as i32),
+                MinLOD: sampler.min_lod,
+                MaxLOD: sampler.max_lod,
+                ShaderRegister: n as u32,
+                RegisterSpace: SAMPLER_SPACE,
+                ShaderVisibility: *visibility,
+            });
+        }
+        bound.push(stage);
+    }
+
+    let has_rtases = bound.iter().any(|stage| !stage.root_rtases.is_empty());
+    let (root, root_blob) = root_signature_with_indexing(device, &params, &samplers, compute, !has_rtases)?;
+    let bytecode = |index: usize| -> D3D12_SHADER_BYTECODE {
+        let Some(stage) = bound.get(index) else { return D3D12_SHADER_BYTECODE::default() };
+        D3D12_SHADER_BYTECODE {
+            pShaderBytecode: stage.host.dxil.as_ptr().cast(),
+            BytecodeLength: stage.host.dxil.len(),
+        }
+    };
+    let pso = if compute {
+        let cs = bytecode(0);
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: cs,
+            ..Default::default()
+        };
+        let name = super::library::name("compute", &root_blob, &[&code_bytes(&cs)], "");
+        super::library::pipeline(
+            &name,
+            |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+            || unsafe { device.CreateComputePipelineState(&desc) },
+        )?
+    } else {
+        let g = graphics.expect("graphics variant requires graphics state");
+        let vs = bytecode(0);
+        let ps = bytecode(1);
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            VS: vs,
+            PS: ps,
+            BlendState: host_blend(&g.blend, &g.targets),
+            SampleMask: g.sample_mask,
+            RasterizerState: g.rasterizer,
+            DepthStencilState: g.depth,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: g.inputs.as_ptr(),
+                NumElements: g.inputs.len() as u32,
+            },
+            IBStripCutValue: g.strip_cut,
+            PrimitiveTopologyType: match g.topology.0 {
+                RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                _ => g.topology,
+            },
+            NumRenderTargets: g.targets.NumRenderTargets,
+            RTVFormats: g.targets.RTFormats,
+            DSVFormat: g.depth_format,
+            SampleDesc: g.samples,
+            ..Default::default()
+        };
+        let name = super::library::name(
+            "graphics",
+            &root_blob,
+            &[&code_bytes(&vs), &code_bytes(&ps)],
+            &g.describe(),
+        );
+        if depth_bounds {
+            graphics_depth_bounds_pipeline(device, &root, &desc, g.depth1(), &name)?
+        } else {
+            super::library::pipeline(
+                &name,
+                |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
+                || unsafe { device.CreateGraphicsPipelineState(&desc) },
+            )?
+        }
+    };
+    let label = format!("{shaders:?}");
+    crate::host::name(&pso, || label);
+    Ok(VariantPipeline { root, pso, stages: bound })
 }
 
 pub(crate) struct HostPipeline {
@@ -916,7 +1122,7 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 stub: false,
-                swrt: build_variant_pipeline(root, pso, bound),
+                swrt: VariantPipeline { root, pso, stages: bound },
                 hwrt: None,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1511,7 +1717,7 @@ fn stub_pipeline(
         compute,
         mesh,
         stub: true,
-        swrt: build_variant_pipeline(root, pso, Vec::new()),
+        swrt: VariantPipeline { root, pso, stages: Vec::new() },
         hwrt: None,
         slots: 0,
         inputs: Vec::new(),
