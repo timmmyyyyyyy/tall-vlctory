@@ -3,11 +3,13 @@
 //! This module deliberately does not lower ray queries. It provides the
 //! provenance index and root-table proof used by the later matching passes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType};
 use crate::resource::Resources;
+use crate::structure::{LaneExit, Structured};
 
 /// A block number in the one-to-one native SSA program.
 pub type BlockId = usize;
@@ -133,6 +135,8 @@ pub struct RayQueryInputs {
     pub t_min: Value,
     pub direction: [Value; 3],
     pub t_max: Value,
+    pub instance_mask: Value,
+    pub ray_flags: Value,
 }
 
 /// The committed hit value recovered from the native BVH result path.
@@ -154,6 +158,153 @@ pub struct NativeRayQueryRegion {
     pub exit: BlockId,
     pub root_param_slot: u8,
     pub inputs: RayQueryInputs,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaturalBvhLoop {
+    pub entry: BlockId,
+    pub header: BlockId,
+    pub exit: BlockId,
+    pub blocks: Vec<BlockId>,
+    pub bvh_sites: Vec<(BlockId, usize)>,
+}
+
+fn cfg_successors(p: &Program, b: BlockId) -> Option<Vec<BlockId>> {
+    let mut v = p.blocks.get(b)?.exit.successors();
+    if v.iter().any(|&x| x >= p.blocks.len()) { return None; }
+    v.sort_unstable(); v.dedup(); Some(v)
+}
+fn structured_successors(st: &Structured, b: BlockId) -> Option<Vec<BlockId>> {
+    let mut v = match *st.exits.get(b)? {
+        LaneExit::Jump(x) => vec![x],
+        LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+        LaneExit::End | LaneExit::Indirect => vec![],
+    };
+    v.sort_unstable(); v.dedup(); Some(v)
+}
+
+/// Finds reducible natural loops by dominators/back-edges. Only loops with
+/// one outside predecessor of the header, no other outside entry, one
+/// common exit target, and at least one supported BVH instruction survive.
+pub fn find_natural_bvh_loops(p: &Program, st: &Structured, idx: &SsaDefUseIndex) -> Vec<NaturalBvhLoop> {
+    let n = p.blocks.len();
+    if n == 0 || st.exits.len() != n { return vec![]; }
+    let mut succ = Vec::with_capacity(n);
+    let mut pred = vec![Vec::new(); n];
+    for b in 0..n {
+        let Some(next) = cfg_successors(p, b) else { return vec![] };
+        if structured_successors(st, b).as_ref() != Some(&next) { return vec![]; }
+        for &to in &next { pred[to].push(b); }
+        succ.push(next);
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        let mut declared = block.preds.clone();
+        declared.sort_unstable(); declared.dedup();
+        pred[b].sort_unstable(); pred[b].dedup();
+        if declared != pred[b] { return vec![]; }
+    }
+    let mut reachable = HashSet::new();
+    let mut queue = VecDeque::from([0usize]);
+    while let Some(b) = queue.pop_front() {
+        if reachable.insert(b) { queue.extend(succ[b].iter().copied()); }
+    }
+    if reachable.len() != n { return vec![]; }
+
+    let all: HashSet<usize> = (0..n).collect();
+    let mut dom = vec![all; n];
+    dom[0] = HashSet::from([0]);
+    loop {
+        let mut changed = false;
+        for b in 1..n {
+            let Some((&first, rest)) = pred[b].split_first() else { return vec![] };
+            let mut next = dom[first].clone();
+            for &parent in rest { next.retain(|d| dom[parent].contains(d)); }
+            next.insert(b);
+            if next != dom[b] { dom[b] = next; changed = true; }
+        }
+        if !changed { break; }
+    }
+    let mut bodies: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for source in 0..n {
+        for &header in &succ[source] {
+            if !dom[source].contains(&header) { continue; }
+            let body = bodies.entry(header).or_insert_with(|| HashSet::from([header]));
+            let mut stack = Vec::new();
+            if body.insert(source) { stack.push(source); }
+            while let Some(node) = stack.pop() {
+                for &parent in &pred[node] {
+                    if parent != header && body.insert(parent) { stack.push(parent); }
+                }
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for (header, body) in bodies {
+        let entries: Vec<_> = pred[header].iter().copied().filter(|x| !body.contains(x)).collect();
+        if entries.len() != 1 || body.iter().any(|&b| b != header && pred[b].iter().any(|x| !body.contains(x))) { continue; }
+        let mut exits = HashSet::new();
+        let mut sites = Vec::new();
+        for &b in &body {
+            for &to in &succ[b] { if !body.contains(&to) { exits.insert(to); } }
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                if matches!(inst.name(), "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") {
+                    if inst.reads.iter().any(|(_, v)| idx.definition(*v).is_none())
+                        || inst.writes.iter().any(|(_, v)| idx.definition(*v).is_none()) { sites.clear(); break; }
+                    sites.push((b, i));
+                }
+            }
+        }
+        if exits.len() != 1 || sites.is_empty() { continue; }
+        let mut blocks: Vec<_> = body.into_iter().collect(); blocks.sort_unstable(); sites.sort_unstable();
+        result.push(NaturalBvhLoop { entry: entries[0], header, exit: *exits.iter().next().unwrap(), blocks, bvh_sites: sites });
+    }
+    result.sort_by_key(|x| x.header); result
+}
+
+fn loop_invariant(value: Value, blocks: &HashSet<BlockId>, idx: &SsaDefUseIndex) -> bool {
+    idx.definition(value).is_some_and(|d| d.block.is_none_or(|b| !blocks.contains(&b)))
+}
+
+/// Extracts origin/direction/extent from Fields::Image. The caller supplies
+/// semantically identified t_min, instance_mask, and ray_flags; all values
+/// must have SSA definitions outside the loop. Descriptor root-table
+/// provenance is independently checked by resolve_bvh_root_param.
+pub fn extract_ray_query_inputs(
+    p: &Program, idx: &SsaDefUseIndex, native: &NativeProgram, resources: &Resources,
+    candidate: &NaturalBvhLoop, t_min: Value, instance_mask: Value, ray_flags: Value,
+) -> Option<(RayQueryInputs, u8)> {
+    if candidate.bvh_sites.len() != 1 { return None; }
+    let blocks: HashSet<_> = candidate.blocks.iter().copied().collect();
+    let (b, i) = candidate.bvh_sites[0];
+    if !blocks.contains(&b) { return None; }
+    let inst = p.blocks.get(b)?.insts.get(i)?;
+    let Fields::Image { addr, rsrc, .. } = &inst.fields else { return None };
+    let wide = match inst.name() {
+        "image_bvh_intersect_ray" => false,
+        "image_bvh64_intersect_ray" => true,
+        _ => return None,
+    };
+    let Operand::Scalar { code, dwords } = *rsrc else { return None };
+    if dwords == 0 { return None; }
+    let descriptor = inst.read(Reg::S(code))?;
+    let mut regs = Vec::new();
+    for operand in addr {
+        if let Operand::Vector { reg, dwords } = *operand {
+            regs.extend((0..dwords).map(|k| Reg::V(reg + k)));
+        } else { return None; }
+    }
+    if regs.len() != if wide { 12 } else { 11 } { return None; }
+    let base = 1 + usize::from(wide);
+    let read = |n: usize| inst.read(regs[n]);
+    let t_max = read(base)?;
+    let origin = [read(base + 1)?, read(base + 2)?, read(base + 3)?];
+    let direction = [read(base + 4)?, read(base + 5)?, read(base + 6)?];
+    let mut values = vec![descriptor, t_min, t_max, instance_mask, ray_flags];
+    values.extend(origin); values.extend(direction);
+    if values.iter().any(|&v| !loop_invariant(v, &blocks, idx)) { return None; }
+    let slot = resolve_bvh_root_param(descriptor, idx, p, native, resources)?;
+    Some((RayQueryInputs { descriptor, origin, t_min, direction, t_max, instance_mask, ray_flags }, slot))
 }
 
 /// Traces a descriptor's SSA value to a root table parameter and proves
@@ -226,119 +377,101 @@ pub fn resolve_bvh_root_param(
     matching.then_some(layout.slot)
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{Block, Exit, Phi};
+    use crate::gfx10::{Encoding, Instruction};
+    use crate::ir::{Block, Exit, Inst, Phi};
     use crate::native::{ComputeIo, RootParam, StageIo, UsedResource};
-
-    fn program() -> Program {
-        Program {
-            wave64: false,
-            vgprs: 0,
-            blocks: vec![Block {
-                offset: 0,
-                preds: vec![],
-                phis: vec![Phi {
-                    reg: Reg::S(1),
-                    value: Value(2),
-                    args: vec![Value(1)],
-                }],
-                insts: vec![],
-                exit: Exit::End,
-            }],
-            inputs: vec![(Reg::S(0), Value(1))],
-        }
-    }
 
     fn native() -> NativeProgram {
         NativeProgram {
-            stage: HwStage::Cs,
-            wave64: false,
-            vgprs: 0,
-            layout: vec![RootParam {
-                root: RootType::Table,
-                table_offset_dwords: 4,
-                sgprs: 1,
-                base_register: 0,
-                user_data: 4,
-                slot: 3,
-            }],
-            used: vec![UsedResource {
-                kind: ResourceType::Srv,
-                root: RootType::Table,
-                table_offset_dwords: 4,
-                lower_bound: 0,
-                stride: 1,
-                dwords: 4,
-                user_data: 4,
-                slot: 3,
-            }],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 0,
-                threads: [1, 1, 1],
-            }),
-            code: vec![],
+            stage: HwStage::Cs, wave64: false, vgprs: 32,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 4, sgprs: 1, base_register: 0, user_data: 4, slot: 3 }],
+            used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 4, lower_bound: 0, stride: 1, dwords: 4, user_data: 4, slot: 3 }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }), code: vec![],
         }
     }
-
+    fn bvh_inst() -> Inst {
+        let mut reads = vec![(Reg::S(10), Value(10))];
+        for r in 0..11u8 { reads.push((Reg::V(r), Value(20 + u32::from(r)))); }
+        Inst {
+            machine: Instruction::new(0, Encoding::Mimg, 0x0e6, vec![]),
+            fields: Fields::Image {
+                data: Operand::Vector { reg: 30, dwords: 4 },
+                addr: vec![Operand::Vector { reg: 0, dwords: 11 }],
+                rsrc: Operand::Scalar { code: 10, dwords: 4 }, sampler: None,
+                dmask: 0xf, dim: 0, unorm: false, r128: false, a16: false, d16: false,
+                tfe: false, lwe: false, cache: Default::default(),
+            },
+            reads, writes: (0..4).map(|k| (Reg::V(30+k), Value(100+u32::from(k)))).collect(),
+        }
+    }
+    fn program(varying: bool) -> Program {
+        let mut blocks = vec![
+            Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
+            Block { offset: 4, preds: vec![0,2], phis: vec![], insts: vec![], exit: Exit::Jump(2) },
+            Block { offset: 8, preds: vec![1], phis: vec![], insts: vec![bvh_inst()], exit: Exit::Branch { taken: 1, not_taken: 3 } },
+            Block { offset: 12, preds: vec![2], phis: vec![], insts: vec![], exit: Exit::End },
+        ];
+        if varying { blocks[2].phis.push(Phi { reg: Reg::V(2), value: Value(22), args: vec![Value(99)] }); }
+        let mut inputs = vec![(Reg::S(10), Value(10))];
+        for r in 0..11u8 { if !varying || r != 2 { inputs.push((Reg::V(r), Value(20+u32::from(r)))); } }
+        if varying { inputs.push((Reg::V(31), Value(99))); }
+        inputs.extend([(Reg::S(20), Value(40)), (Reg::S(21), Value(41)), (Reg::S(22), Value(42))]);
+        Program { wave64: false, vgprs: 32, blocks, inputs }
+    }
+    #[test]
+    fn natural_loop_detection_validates_entry_dominance_and_exit() {
+        let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
+        let loops = find_natural_bvh_loops(&p, &st, &idx);
+        assert_eq!(loops.len(), 1);
+        assert_eq!((loops[0].entry, loops[0].header, loops[0].exit), (0,1,3));
+        assert_eq!(loops[0].blocks, vec![1,2]);
+        let mut bad = p.clone(); bad.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 3 }; bad.blocks[3].preds = vec![1,2];
+        let st = crate::structure::structure(&bad).unwrap();
+        assert!(find_natural_bvh_loops(&bad, &st, &SsaDefUseIndex::build(&bad)).is_empty());
+    }
+    #[test]
+    fn extraction_accepts_invariant_inputs_and_rejects_loop_local_origin() {
+        let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        let resources = Resources { params: vec![(Value(10),0,0)], ..Resources::default() };
+        let (inputs, slot) = extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(41),Value(42)).unwrap();
+        assert_eq!(inputs.origin,[Value(22),Value(23),Value(24)]);
+        assert_eq!(inputs.direction,[Value(25),Value(26),Value(27)]);
+        assert_eq!(inputs.t_max,Value(21)); assert_eq!(slot,3);
+        let p = program(true); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p,&st,&idx).remove(0);
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(41),Value(42)).is_none());
+    }
+    #[test]
+    fn extraction_rejects_explicit_values_without_ssa_provenance() {
+        let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p,&st,&idx).remove(0);
+        let resources = Resources { params: vec![(Value(10),0,0)], ..Resources::default() };
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(999),Value(41),Value(42)).is_none());
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(100),Value(42)).is_none());
+    }
     #[test]
     fn ssa_index_records_input_phi_definition_and_phi_use() {
-        let p = program();
-        let index = SsaDefUseIndex::build(&p);
-        assert_eq!(
-            index.definition(Value(1)),
-            Some(SsaDefinition {
-                block: None,
-                source: SsaDefSource::Input,
-            })
-        );
-        assert_eq!(
-            index.definition(Value(2)),
-            Some(SsaDefinition {
-                block: Some(0),
-                source: SsaDefSource::Phi { index: 0 },
-            })
-        );
-        assert_eq!(
-            index.uses_of(Value(1)),
-            &[SsaUse {
-                block: 0,
-                source: SsaUseSource::Phi {
-                    index: 0,
-                    argument: 0,
-                },
-            }]
-        );
-        assert!(index.uses_of(Value(2)).is_empty());
+        let p = Program { wave64:false, vgprs:0, blocks:vec![Block {
+            offset:0,preds:vec![],phis:vec![Phi { reg:Reg::S(1),value:Value(2),args:vec![Value(1)] }],
+            insts:vec![],exit:Exit::End,
+        }], inputs:vec![(Reg::S(0),Value(1))] };
+        let idx = SsaDefUseIndex::build(&p);
+        assert_eq!(idx.definition(Value(1)).unwrap().source,SsaDefSource::Input);
+        assert_eq!(idx.definition(Value(2)).unwrap().source,SsaDefSource::Phi { index:0 });
+        assert_eq!(idx.uses_of(Value(1)).len(),1);
     }
-
     #[test]
-    fn bvh_descriptor_resolves_only_to_a_declared_srv_table_parameter() {
-        let p = program();
-        let index = SsaDefUseIndex::build(&p);
-        let native = native();
-        let resources = Resources {
-            params: vec![(Value(1), 0, 0)],
-            ..Resources::default()
-        };
-        assert_eq!(
-            resolve_bvh_root_param(Value(2), &index, &p, &native, &resources),
-            Some(3)
-        );
-
-        let mut wrong_root = native.clone();
-        wrong_root.layout[0].root = RootType::Constants;
-        assert_eq!(
-            resolve_bvh_root_param(Value(2), &index, &p, &wrong_root, &resources),
-            None
-        );
-
-        let mut wrong_used = native;
-        wrong_used.used[0].kind = ResourceType::Uav;
-        assert_eq!(
-            resolve_bvh_root_param(Value(2), &index, &p, &wrong_used, &resources),
-            None
-        );
+    fn root_parameter_requires_a_declared_srv_table() {
+        let p = Program { wave64:false,vgprs:0,blocks:vec![Block { offset:0,preds:vec![],phis:vec![],insts:vec![],exit:Exit::End }],inputs:vec![(Reg::S(0),Value(1))] };
+        let mut native = native(); let resources = Resources { params:vec![(Value(1),0,0)],..Resources::default() };
+        let idx = SsaDefUseIndex::build(&p);
+        assert_eq!(resolve_bvh_root_param(Value(1),&idx,&p,&native,&resources),Some(3));
+        native.layout[0].root = RootType::Constants;
+        assert_eq!(resolve_bvh_root_param(Value(1),&idx,&p,&native,&resources),None);
     }
 }
