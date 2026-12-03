@@ -44,7 +44,7 @@ pub(crate) struct Host {
     /// Device5 is required for native DXR acceleration-structure builds.
     pub(crate) dxr_device: Option<ID3D12Device5>,
     /// Numeric D3D12_RAYTRACING_TIER value reported by OPTIONS5 (0 if unavailable).
-    pub(crate) raytracing_tier: u32,
+    pub(crate) raytracing_tier: i32,
     /// Cached gate for native acceleration-structure builds and RayQuery.
     pub(crate) native_dxr_11: bool,
     queue: ID3D12CommandQueue,
@@ -1698,7 +1698,7 @@ impl Host {
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
     pub(crate) fn pci_ids(&self) -> (u32, u32) {
-        self.adapter.as_ref().and_then(|a| a.GetDesc1().ok())
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or((0, 0), |d| (d.VendorId, d.DeviceId))
     }
 }
