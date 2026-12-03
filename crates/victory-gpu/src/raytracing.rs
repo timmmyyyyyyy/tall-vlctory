@@ -197,7 +197,7 @@ pub fn allocate_dxr_buffer(
             host.device
                 .CreateCommittedResource(
                     &heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    crate::host::not_resident(),
                     &desc,
                     state,
                     None,
