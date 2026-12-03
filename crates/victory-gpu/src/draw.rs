@@ -113,7 +113,6 @@ impl TableGroup {
 }
 
 /// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
 /// Check every RTAS required by a candidate HWRT variant before binding
 /// its root signature or PSO. The callback keeps this predicate unit-testable.
 fn rtases_ready_with(
@@ -142,6 +141,7 @@ fn hwrt_rtases_ready(
     })
 }
 
+#[derive(Debug, Clone, Default)]
 enum Root {
     #[default]
     None,
