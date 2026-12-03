@@ -619,8 +619,11 @@ fn match_bvh_triangle_math(p: &Program, _idx: &SsaDefUseIndex, candidate: &Natur
     // Fast-math division: one reciprocal of the BVH denominator and explicit
     // numerator multiplies for all three quotient components.
     let reciprocals: Vec<_> = instructions.iter().filter_map(|inst| {
-        (inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1)
-            .then_some((inst.writes[0].1, inst.reads[0].1))
+        if inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1 {
+            Some((inst.writes[0].1, inst.reads[0].1))
+        } else {
+            None
+        }
     }).collect();
     if reciprocals.len() == 1 && reciprocals[0].1 == *t_denom {
         let reciprocal = reciprocals[0].0;
@@ -664,7 +667,8 @@ fn match_first_hit_selection(
     candidate: &NaturalBvhLoop,
     math: BvhTriangleMath,
 ) -> Option<HitSelection> {
-    let bvh = &p.blocks[candidate.bvh_sites[0].0].insts[candidate.bvh_sites[0].1];
+    let (bvh_block, bvh_inst) = *candidate.bvh_sites.first()?;
+    let bvh = p.blocks.get(bvh_block)?.insts.get(bvh_inst)?;
     let Fields::Image { addr, .. } = &bvh.fields else { return None };
     let Operand::Vector { reg, dwords } = *addr.first()? else { return None };
     if dwords < 2 { return None; }
@@ -877,7 +881,7 @@ pub(super) mod tests {
         NativeProgram {
             stage: HwStage::Cs, wave64: false, vgprs: 32,
             layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 4, sgprs: 1, base_register: 10, user_data: 10, slot: 3 }],
-            used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 4, lower_bound: 0, stride: 1, dwords: 4, user_data: 4, slot: 3 }],
+            used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 4, lower_bound: 0, stride: 1, dwords: 4, user_data: 10, slot: 3 }],
             io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }), code: vec![],
         }
     }
