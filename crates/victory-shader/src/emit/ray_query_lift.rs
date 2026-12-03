@@ -782,7 +782,7 @@ fn match_hit_selection_phis(
         for &block in &candidate.blocks {
             for inst in &p.blocks[block].insts {
                 if inst.name() != "v_cndmask_b32" || inst.reads.len() < 3
-                    || inst.reads[0].1 != initial || inst.reads[2].1 != condition
+                    || inst.reads[0].1 != phi.value || inst.reads[2].1 != condition
                     || inst.writes.first().is_none_or(|w| w.1 != latch_value) { continue; }
                 let field = if inst.reads[1].1 == math.u { Some(CommittedHitField::BaryU) }
                     else if inst.reads[1].1 == math.v { Some(CommittedHitField::BaryV) }
