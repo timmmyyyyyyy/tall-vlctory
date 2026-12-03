@@ -473,10 +473,17 @@ pub(crate) struct Stage {
 }
 
 impl Stage {
+    /// Non-host translation metadata (resource tables, write behaviour,
+    /// thread-group dimensions) shared by both variants.
     pub(crate) fn translated(&self) -> &Translated {
         self.shader
             .translated()
             .expect("host pipelines are made from translated shaders")
+    }
+
+    /// Host binding metadata and bytecode selected together for this variant.
+    pub(crate) fn host_shader(&self) -> &victory_shader::emit::HostShader {
+        &self.host
     }
 }
 
