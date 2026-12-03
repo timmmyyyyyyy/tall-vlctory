@@ -1595,7 +1595,7 @@ mod console_subobject_tests {
         let mut pipeline = std::ptr::null();
         assert_eq!(
             create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut pipeline),
-            super::super::E_INVALIDARG
+            super::E_INVALIDARG
         );
         assert!(pipeline.is_null());
     }
@@ -1610,7 +1610,7 @@ mod console_subobject_tests {
         let mut pipeline = std::ptr::null();
         assert_eq!(
             create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut pipeline),
-            super::super::E_INVALIDARG
+            super::E_INVALIDARG
         );
         assert!(pipeline.is_null());
     }
