@@ -5830,7 +5830,7 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        if v.clamp || v.omod != 0 {
+        if (v.clamp && !matches!(inst.name(), "v_mad_u32_u16" | "v_mad_i32_i16")) || v.omod != 0 {
             return Err("integer output modifiers");
         }
         match v.dst {
