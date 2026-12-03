@@ -404,12 +404,13 @@ unsafe impl Sync for NativeAsSrvHeap {}
 #[derive(Default)]
 struct NativeAsSrvSlots {
     next: u32,
-    free: Vec<u32>,
+    free: HashSet<u32>,
 }
 
 impl NativeAsSrvSlots {
     fn take(&mut self, capacity: u32) -> Option<u32> {
-        if let Some(slot) = self.free.pop() {
+        if let Some(slot) = self.free.iter().next().copied() {
+            self.free.remove(&slot);
             return Some(slot);
         }
         if self.next >= capacity {
@@ -422,7 +423,7 @@ impl NativeAsSrvSlots {
 
     fn give_back(&mut self, slot: u32, capacity: u32) {
         if slot < self.next && slot < capacity {
-            self.free.push(slot);
+            self.free.insert(slot);
         }
     }
 }
