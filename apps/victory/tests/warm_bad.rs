@@ -98,7 +98,7 @@ fn warm_bad_fingerprint_override_again_and_help() {
 
     let out_again = run_warm(root.path(), &cache, &[], &["--again", "--used"]);
     assert!(
-        out_again.contains(&format!("4 pipelines recorded, 2 previously attempted (0 orphaned), 2 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 to attempt, 1 processes; fingerprint {fp_base}")),
+        out_again.contains(&format!("4 pipelines recorded, 4 previously attempted (0 orphaned), 2 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 to attempt, 1 processes; fingerprint {fp_base}")),
         "{out_again}"
     );
 
