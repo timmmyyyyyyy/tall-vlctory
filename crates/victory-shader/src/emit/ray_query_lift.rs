@@ -484,18 +484,6 @@ fn division_result(
             .then_some(inst.writes[0].1)
     }).collect();
     if reciprocals.len() != 1 { return None; }
-    let approximate: Vec<_> = instructions.iter().filter_map(|inst| {
-        if inst.name() != "v_mul_f32" || inst.writes.len() != 1 || inst.reads.len() != 2 {
-            return None;
-        }
-        let a = inst.reads[0].1;
-        let b = inst.reads[1].1;
-        ((a == reciprocals[0] && b == scaled_numerator)
-            || (b == reciprocals[0] && a == scaled_numerator))
-            .then_some(inst.writes[0].1)
-    }).collect();
-    if approximate.len() != 1 { return None; }
-
     let mut producers = HashMap::<Value, (&str, Vec<Value>)>::new();
     for inst in instructions {
         if inst.writes.len() == 1 {
@@ -512,31 +500,61 @@ fn division_result(
         if value == target { return true; }
         if !visiting.insert(value) { return false; }
         let Some((name, reads)) = producers.get(&value) else { return false; };
-        if *name != "v_fma_f32" && *name != "v_mul_f32" { return false; }
-        if *name == "v_fma_f32" { *saw_fma = true; }
+        if *name != "v_fma_f32" && *name != "v_fmac_f32" && *name != "v_mul_f32" { return false; }
+        if *name == "v_fma_f32" || *name == "v_fmac_f32" { *saw_fma = true; }
         reads.iter().any(|&read| depends_on(read, target, producers, visiting, saw_fma))
     }
 
-    let corrected: Vec<_> = instructions.iter().filter_map(|inst| {
-        if inst.name() != "v_div_fmas_f32" || inst.writes.is_empty() || inst.reads.len() < 3 {
+    // The refined reciprocal is the FMA-chain value actually consumed by
+    // the numerator multiply (not the raw RCP result). This mirrors the
+    // GFX10 Newton-Raphson macro: RCP -> FMA/FMAC reciprocal refinement ->
+    // multiply scaled numerator -> quotient/residual refinements.
+    let reciprocal_candidates: Vec<_> = instructions.iter().filter_map(|inst| {
+        if !matches!(inst.name(), "v_fma_f32" | "v_fmac_f32") || inst.writes.len() != 1 {
             return None;
         }
-        // V_DIV_FMAS computes FMA(remainder, refined_reciprocal, refined_quotient).
-        let (remainder, refined_reciprocal, refined_quotient) =
-            (inst.reads[0].1, inst.reads[1].1, inst.reads[2].1);
-        let mut reciprocal_fma = false;
-        let mut quotient_fma = false;
-        let mut remainder_num_fma = false;
-        let mut remainder_den_fma = false;
-        let mut remainder_quotient_fma = false;
-        let valid = depends_on(refined_reciprocal, reciprocals[0], &producers, &mut HashSet::new(), &mut reciprocal_fma)
-            && depends_on(refined_quotient, approximate[0], &producers, &mut HashSet::new(), &mut quotient_fma)
-            && depends_on(remainder, scaled_numerator, &producers, &mut HashSet::new(), &mut remainder_num_fma)
-            && depends_on(remainder, scaled_denominator, &producers, &mut HashSet::new(), &mut remainder_den_fma)
-            && depends_on(remainder, refined_quotient, &producers, &mut HashSet::new(), &mut remainder_quotient_fma)
-            && reciprocal_fma && quotient_fma && remainder_num_fma && remainder_den_fma && remainder_quotient_fma;
-        valid.then_some(inst.writes[0].1)
+        let mut saw_fma = false;
+        (depends_on(inst.writes[0].1, reciprocals[0], &producers, &mut HashSet::new(), &mut saw_fma)
+            && saw_fma)
+            .then_some(inst.writes[0].1)
     }).collect();
+    let mut corrected = Vec::new();
+    for refined_reciprocal in reciprocal_candidates {
+        let approximate: Vec<_> = instructions.iter().filter_map(|inst| {
+            if inst.name() != "v_mul_f32" || inst.writes.len() != 1 || inst.reads.len() != 2 {
+                return None;
+            }
+            let a = inst.reads[0].1;
+            let b = inst.reads[1].1;
+            ((a == refined_reciprocal && b == scaled_numerator)
+                || (b == refined_reciprocal && a == scaled_numerator))
+                .then_some(inst.writes[0].1)
+        }).collect();
+        if approximate.len() != 1 { continue; }
+
+        for inst in instructions {
+            if inst.name() != "v_div_fmas_f32" || inst.writes.is_empty() || inst.reads.len() < 3
+                || inst.reads[1].1 != refined_reciprocal {
+                continue;
+            }
+            // DIV_FMAS performs the final fused correction:
+            // FMA(residual, refined reciprocal, refined quotient), with the
+            // residual depending on both scaled inputs and that quotient.
+            let (remainder, quotient) = (inst.reads[0].1, inst.reads[2].1);
+            let mut quotient_fma = false;
+            let mut remainder_num_fma = false;
+            let mut remainder_den_fma = false;
+            let mut remainder_quotient_fma = false;
+            let valid = depends_on(quotient, approximate[0], &producers, &mut HashSet::new(), &mut quotient_fma)
+                && depends_on(remainder, scaled_numerator, &producers, &mut HashSet::new(), &mut remainder_num_fma)
+                && depends_on(remainder, scaled_denominator, &producers, &mut HashSet::new(), &mut remainder_den_fma)
+                && depends_on(remainder, quotient, &producers, &mut HashSet::new(), &mut remainder_quotient_fma)
+                && quotient_fma && remainder_num_fma && remainder_den_fma && remainder_quotient_fma;
+            if valid { corrected.push(inst.writes[0].1); }
+        }
+    }
+    corrected.sort_unstable_by_key(|value| value.0);
+    corrected.dedup();
     if corrected.len() != 1 { return None; }
 
     // GCN's IEEE macro commonly follows DIV_FMAS with DIV_FIXUP for IEEE
