@@ -341,6 +341,15 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Both independently emitted forms of a shader. The software
+/// traversal form is always retained; native RayQuery is optional and is
+/// only populated after the traversal matcher and lowering prove equivalence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostShaderVariants {
+    pub swrt: HostShader,
+    pub hwrt: Option<HostShader>,
+}
+
 pub struct HostShader {
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
@@ -419,6 +428,15 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     }
+}
+
+/// Translates a container into both host variants. Native RayQuery is
+/// absent unless the full native traversal can be proven equivalent.
+pub fn translate_variants(container: &[u8]) -> Result<HostShaderVariants, ShaderError> {
+    Ok(HostShaderVariants {
+        swrt: translate(container)?,
+        hwrt: None,
+    })
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -734,6 +752,23 @@ fn widen(
 }
 
 /// The translated program, and the wave size it requires of the host.
+/// Emits both supported host variants. Until the native traversal matcher
+/// can prove the complete hit-selection semantics, this deliberately returns
+/// only the software traversal shader (fail closed).
+pub fn emit_variants(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShaderVariants, ShaderError> {
+    Ok(HostShaderVariants {
+        swrt: emit(c, native, p, st, io, res)?,
+        hwrt: None,
+    })
+}
+
 fn emit_program(
     c: &Container,
     native: &NativeProgram,
