@@ -1082,10 +1082,10 @@ mod tests {
         assert!(!variants.swrt.dxil.is_empty(), "software traversal variant was lost");
         let hwrt = variants.hwrt.expect("canonical closest-hit region should lift");
         assert_eq!(hwrt.root_rtases, vec![3]);
-        assert!(hwrt.dxil.windows(b"allocateRayQuery".len()).any(|w| w == b"allocateRayQuery"));
-        assert!(hwrt.dxil.windows(b"rayQuery_TraceRayInline".len()).any(|w| w == b"rayQuery_TraceRayInline"));
-        assert!(hwrt.dxil.windows(b"rayQuery_Proceed".len()).any(|w| w == b"rayQuery_Proceed"));
-        assert!(hwrt.dxil.windows(b"rayQuery_StateScalar.f32".len()).any(|w| w == b"rayQuery_StateScalar.f32"));
+        assert!(hwrt.dxil.windows(b"allocateRayQuery".len()).any(|w| w == &b"allocateRayQuery"[..]));
+        assert!(hwrt.dxil.windows(b"rayQuery_TraceRayInline".len()).any(|w| w == &b"rayQuery_TraceRayInline"[..]));
+        assert!(hwrt.dxil.windows(b"rayQuery_Proceed".len()).any(|w| w == &b"rayQuery_Proceed"[..]));
+        assert!(hwrt.dxil.windows(b"rayQuery_StateScalar.f32".len()).any(|w| w == &b"rayQuery_StateScalar.f32"[..]));
     }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
