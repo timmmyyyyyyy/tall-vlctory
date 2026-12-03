@@ -173,8 +173,6 @@ pub struct NativeRayQueryRegion {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-
 /// Values and definitions reached by walking backwards from values observed
 /// at the loop exit. PHI arguments are followed on every incoming edge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1039,7 +1037,7 @@ mod tests {
         native.layout[0].root = RootType::Constants;
         assert_eq!(resolve_bvh_root_param(Value(1),&idx,&p,&native,&resources),None);
     }
-}
+
     #[test]
     fn backward_slice_follows_bvh_operands_and_exit_phi_liveouts() {
         let mut p = program(false);
@@ -1080,3 +1078,4 @@ mod tests {
         assert!(loop_exit_liveins(&malformed, &idx, &candidate).is_none());
     }
 
+}
