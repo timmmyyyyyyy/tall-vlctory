@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, HostShaderVariants, StaticSampler, UserData};
@@ -236,6 +236,11 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 
 /// The translation of a console shader container, from the cache when
 /// there is one. Validation mode deliberately bypasses cached translations.
+/// Compatibility accessor for callers that only consume the SWRT path.
+pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    Ok(host_shader_variants(container)?.swrt)
+}
+
 pub(crate) fn host_shader_variants(container: &[u8]) -> Result<HostShaderVariants, String> {
     if validate_enabled() {
         return translate(container);
@@ -289,9 +294,9 @@ fn cached_by(
     build: &[u8; 32],
     source: &str,
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl Fn(&[u8]) -> Result<HostShaderVariants, String> + Send + Sync,
     refresh: bool,
-) -> Result<HostShader, String> {
+) -> Result<HostShaderVariants, String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -645,7 +650,7 @@ mod tests {
         }
         assert_eq!(cached(&cache, &build, container, translate, false), Ok(variants()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
-        assert_eq!(cached(&cache, &build, container, translate, false), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate, false), Ok(variants()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // Failures are not stored.
