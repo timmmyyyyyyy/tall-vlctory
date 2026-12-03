@@ -1033,8 +1033,19 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
-        // SAFETY: inside the stream the title passes.
+    while at < desc.size {
+        // A stream's subobject header is an 8-byte type/padding pair. Do not
+        // silently accept a truncated tail: the caller's next read would
+        // otherwise be outside the supplied stream.
+        if desc.size - at < 8 {
+            tracing::warn!(
+                at,
+                remaining = desc.size - at,
+                "truncated pipeline stream subobject header"
+            );
+            return E_INVALIDARG;
+        }
+        // SAFETY: the complete 8-byte header lies inside the stream.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
             tracing::warn!(
@@ -1044,17 +1055,28 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        let Some(end) = at.checked_add(size).filter(|&end| end <= desc.size) else {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                stream_size = desc.size,
+                "truncated or overflowing pipeline stream subobject"
+            );
+            return E_INVALIDARG;
+        };
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
+            // SAFETY: the complete shader subobject, including its bytecode,
+            // was checked to lie inside the supplied stream above.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
+        // SAFETY: the complete subobject was checked to lie inside the stream.
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
-        at += size;
+        at = end;
     }
     hand_out(
         shaders,
