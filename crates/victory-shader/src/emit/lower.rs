@@ -2844,6 +2844,84 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
+    /// Replace a proven software BVH traversal with DXIL 1.5 inline RayQuery.
+    fn emit_native_ray_query(&mut self, region: &NativeRayQueryRegion) -> Result<usize, Stop> {
+        let block = self.cur;
+        let ray_flags = match region.inputs.ray_flags {
+            RayQueryOperand::ConstU32(flags) => flags,
+            RayQueryOperand::Value(_) => return Err(unsupported(0, "dynamic RayQuery allocation flags")),
+        };
+        let as_handle = self.s.raytracing_acceleration_structure_handle(block, region.root_param_slot);
+        let query = self.s.allocate_ray_query(block, ray_flags);
+        let i32_value = |this: &mut Self, value: Value| -> Result<V, Stop> {
+            match this.get(value).map_err(|w| unsupported(0, w))? {
+                Val::I32(v) => Ok(v),
+                Val::Bit(v) => Ok(v),
+                Val::Missing(w) => Err(unsupported(0, w)),
+            }
+        };
+        let f32_value = |this: &mut Self, value: Value| -> Result<V, Stop> {
+            let bits = i32_value(this, value)?;
+            Ok(this.s.m.cast(this.cur, Cast::Bitcast, bits, this.s.t.f32))
+        };
+        let operand_i32 = |this: &mut Self, operand: RayQueryOperand| -> Result<V, Stop> {
+            match operand {
+                RayQueryOperand::Value(v) => i32_value(this, v),
+                RayQueryOperand::ConstU32(c) => Ok(this.s.m.i32(c)),
+            }
+        };
+        let operand_f32 = |this: &mut Self, operand: RayQueryOperand| -> Result<V, Stop> {
+            match operand {
+                RayQueryOperand::Value(v) => f32_value(this, v),
+                RayQueryOperand::ConstU32(c) => Ok(this.s.m.f32(c)),
+            }
+        };
+        let origin = [
+            f32_value(self, region.inputs.origin[0])?,
+            f32_value(self, region.inputs.origin[1])?,
+            f32_value(self, region.inputs.origin[2])?,
+        ];
+        let direction = [
+            f32_value(self, region.inputs.direction[0])?,
+            f32_value(self, region.inputs.direction[1])?,
+            f32_value(self, region.inputs.direction[2])?,
+        ];
+        let t_min = operand_f32(self, region.inputs.t_min)?;
+        let t_max = f32_value(self, region.inputs.t_max)?;
+        let mask = operand_i32(self, region.inputs.instance_mask)?;
+        let flags = operand_i32(self, region.inputs.ray_flags)?;
+        self.s.trace_ray_inline(block, query, as_handle, flags, mask, origin, t_min, direction, t_max);
+
+        // Proceed is the loop condition: each successful call advances one
+        // candidate; the false edge leaves the query with its closest commit.
+        let proceed_block = self.s.m.new_block();
+        let complete_block = self.s.m.new_block();
+        self.s.m.terminate(block, Term::Br(proceed_block));
+        let has_candidate = self.s.proceed_ray_query(proceed_block, query);
+        self.s.m.terminate(proceed_block, Term::CondBr(has_candidate, proceed_block, complete_block));
+
+        for &(value, field) in &region.committed_fields {
+            let result = match field {
+                CommittedHitField::Status => self.s.committed_status(complete_block, query),
+                CommittedHitField::RayT => {
+                    let f = self.s.committed_ray_t(complete_block, query);
+                    self.s.m.cast(complete_block, Cast::Bitcast, f, self.s.t.i32)
+                }
+                CommittedHitField::InstanceIndex => self.s.committed_instance_index(complete_block, query),
+                CommittedHitField::GeometryIndex => self.s.committed_geometry_index(complete_block, query),
+                CommittedHitField::PrimitiveIndex => self.s.committed_primitive_index(complete_block, query),
+                CommittedHitField::BaryU | CommittedHitField::BaryV => {
+                    let component = if field == CommittedHitField::BaryU { 0 } else { 1 };
+                    let f = self.s.committed_triangle_barycentrics(complete_block, query, component);
+                    self.s.m.cast(complete_block, Cast::Bitcast, f, self.s.t.i32)
+                }
+                CommittedHitField::MissSentinel(value) => self.s.m.i32(value),
+            };
+            self.vals.insert(value, Val::I32(result));
+        }
+        Ok(complete_block)
+    }
+
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         if counted {
@@ -2888,6 +2966,11 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
+        if let Some(region) = self.ray_query {
+            for &b in &region.blocks {
+                if b < self.block.len() { self.block[b] = None; }
+            }
+        }
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
             let header = p.blocks[b]
@@ -2908,6 +2991,9 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
+            if self.block[b].is_none() {
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -2918,6 +3004,9 @@ impl<'a> Lower<'a> {
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                if self.vals.contains_key(&phi.value) {
+                    continue;
+                }
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
                     _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
@@ -2952,6 +3041,13 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
+            }
+            if self.ray_query.is_some_and(|region| region.entry == b) {
+                let region = self.ray_query.expect("checked above");
+                let continuation = self.emit_native_ray_query(region)?;
+                self.tail[b] = Some(continuation);
+                self.block[region.exit] = Some(continuation);
+                continue;
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
