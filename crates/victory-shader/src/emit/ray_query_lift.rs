@@ -677,7 +677,7 @@ fn match_first_hit_selection(
     for &block in &candidate.blocks {
         let LaneExit::Branch { taken, not_taken, .. } = *st.exits.get(block)? else { continue };
         if taken != candidate.exit || !candidate.blocks.contains(&not_taken) { continue; }
-        let branch = p.blocks[block].insts.last()?;
+        let Some(branch) = p.blocks[block].insts.last() else { continue };
         // Only accept the direct VCCNZ terminator. Its taken edge is the
         // early-hit edge; inverted and compound scalar branches stay SWRT.
         if branch.name() != "s_cbranch_vccnz" { continue; }
