@@ -541,7 +541,7 @@ fn division_result(
             if inst.name() != "v_div_fmas_f32" || inst.writes.is_empty() || inst.reads.len() < 3
                 || inst.reads[1].1 != refined_reciprocal
                 || inst.read(Reg::S(VCC)) != Some(scale_flag)
-                || scale_flag_hi.is_some_and(|flag| inst.read(Reg::S(VCC + 1)) != Some(flag)) {
+                || inst.read(Reg::S(VCC + 1)) != scale_flag_hi {
                 continue;
             }
             // DIV_FMAS performs the final fused correction:
