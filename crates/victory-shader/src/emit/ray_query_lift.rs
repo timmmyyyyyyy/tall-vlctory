@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{Block, Program, Reg, Value};
+use crate::ir::{Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType};
 use crate::resource::Resources;
 
