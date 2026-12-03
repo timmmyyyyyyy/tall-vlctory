@@ -497,15 +497,21 @@ pub(crate) struct VariantPipeline {
 
 /// Build a complete variant from its paired per-stage HostShader records.
 /// Root bindings and PSO bytecode must always come from the same record.
-fn build_variant_pipeline(
-    device: &ID3D12Device,
-    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
-    shaders: &[Arc<Shader>],
+struct VariantPipelineConfig<'a> {
+    shaders: &'a [Arc<Shader>],
     compute: bool,
-    graphics: Option<&GraphicsState>,
+    graphics: Option<&'a GraphicsState>,
     depth_bounds: bool,
     aniso_point_mip_supported: bool,
     hwrt: bool,
+}
+
+/// Build a complete variant from its paired per-stage HostShader records.
+/// Root bindings and PSO bytecode must always come from the same record.
+fn build_variant_pipeline(
+    device: &ID3D12Device,
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+    config: VariantPipelineConfig<'_>,
 ) -> windows::core::Result<VariantPipeline> {
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
@@ -514,7 +520,7 @@ fn build_variant_pipeline(
 
     for (shader, visibility) in stages {
         let translated = shader.translated().expect("translated stages checked before variant build");
-        let selected = if hwrt {
+        let selected = if config.hwrt {
             translated.variants.hwrt.as_ref().unwrap_or(&translated.variants.swrt)
         } else {
             &translated.variants.swrt
@@ -623,7 +629,7 @@ fn build_variant_pipeline(
         }
         for (n, sampler) in t.static_samplers.iter().enumerate() {
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                Filter: D3D12_FILTER(sampler.filter_for_host(aniso_point_mip_supported) as i32),
+                Filter: D3D12_FILTER(sampler.filter_for_host(config.aniso_point_mip_supported) as i32),
                 AddressU: D3D12_TEXTURE_ADDRESS_MODE(sampler.address[0] as i32),
                 AddressV: D3D12_TEXTURE_ADDRESS_MODE(sampler.address[1] as i32),
                 AddressW: D3D12_TEXTURE_ADDRESS_MODE(sampler.address[2] as i32),
@@ -642,7 +648,7 @@ fn build_variant_pipeline(
     }
 
     let has_rtases = bound.iter().any(|stage| !stage.root_rtases.is_empty());
-    let (root, root_blob) = root_signature_with_indexing(device, &params, &samplers, compute, !has_rtases)?;
+    let (root, root_blob) = root_signature_with_indexing(device, &params, &samplers, config.compute, !has_rtases)?;
     let bytecode = |index: usize| -> D3D12_SHADER_BYTECODE {
         let Some(stage) = bound.get(index) else { return D3D12_SHADER_BYTECODE::default() };
         D3D12_SHADER_BYTECODE {
@@ -650,7 +656,7 @@ fn build_variant_pipeline(
             BytecodeLength: stage.host.dxil.len(),
         }
     };
-    let pso = if compute {
+    let pso = if config.compute {
         let cs = bytecode(0);
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -664,7 +670,7 @@ fn build_variant_pipeline(
             || unsafe { device.CreateComputePipelineState(&desc) },
         )?
     } else {
-        let g = graphics.expect("graphics variant requires graphics state");
+        let g = config.graphics.expect("graphics variant requires graphics state");
         let vs = bytecode(0);
         let ps = bytecode(1);
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -696,7 +702,7 @@ fn build_variant_pipeline(
             &[&code_bytes(&vs), &code_bytes(&ps)],
             &g.describe(),
         );
-        if depth_bounds {
+        if config.depth_bounds {
             graphics_depth_bounds_pipeline(device, &root, &desc, g.depth1(), &name)?
         } else {
             super::library::pipeline(
@@ -706,7 +712,7 @@ fn build_variant_pipeline(
             )?
         }
     };
-    let label = format!("{shaders:?}");
+    let label = format!("{:?}", config.shaders);
     crate::host::name(&pso, || label);
     Ok(VariantPipeline { root, pso, stages: bound })
 }
@@ -854,12 +860,14 @@ impl HostPipeline {
             let swrt = match build_variant_pipeline(
                 &host.device,
                 &stages,
-                shaders,
-                compute.is_some(),
-                g,
-                depth_bounds,
-                aniso_point_mip_supported,
-                false,
+                VariantPipelineConfig {
+                    shaders,
+                    compute: compute.is_some(),
+                    graphics: g,
+                    depth_bounds,
+                    aniso_point_mip_supported,
+                    hwrt: false,
+                },
             ) {
                 Ok(variant) => variant,
                 Err(error) => {
@@ -880,12 +888,14 @@ impl HostPipeline {
                 match build_variant_pipeline(
                     &host.device,
                     &stages,
-                    shaders,
-                    compute.is_some(),
-                    g,
-                    depth_bounds,
-                    aniso_point_mip_supported,
-                    true,
+                    VariantPipelineConfig {
+                        shaders,
+                        compute: compute.is_some(),
+                        graphics: g,
+                        depth_bounds,
+                        aniso_point_mip_supported,
+                        hwrt: true,
+                    },
                 ) {
                     Ok(variant) => Some(variant),
                     Err(error) => {
@@ -1758,6 +1768,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+    use windows::core::Interface;
 
     fn synthetic_compute_shader(
         swrt_dxil: Vec<u8>,
@@ -1793,7 +1804,7 @@ mod tests {
             stores_by_address: false,
             picks: std::sync::atomic::AtomicU8::new(0),
         };
-        let mut shader = Shader {
+        let shader = Shader {
             stage: "compute",
             hash: "layer3-test".to_owned(),
             content_hash: [0; 32],
