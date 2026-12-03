@@ -114,6 +114,34 @@ impl TableGroup {
 
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
+/// Check every RTAS required by a candidate HWRT variant before binding
+/// its root signature or PSO. The callback keeps this predicate unit-testable.
+fn rtases_ready_with(
+    stages: &[crate::pipeline::host::Stage],
+    roots: &[Root],
+    mut ready: impl FnMut(u64) -> bool,
+) -> bool {
+    stages.iter().flat_map(|stage| stage.root_rtases.iter()).all(|(slot, _)| {
+        let address = match roots.get(usize::from(*slot)) {
+            Some(Root::View(address)) => Some(*address),
+            Some(Root::Table(table)) => crate::descriptor::view(*table)
+                .and_then(|view| crate::descriptor::host::view_address(&view)),
+            _ => None,
+        };
+        address.is_some_and(&mut ready)
+    })
+}
+
+fn hwrt_rtases_ready(
+    stages: &[crate::pipeline::host::Stage],
+    roots: &[Root],
+) -> bool {
+    rtases_ready_with(stages, roots, |address| {
+        !crate::raytracing::NATIVE_AS.is_pending(address)
+            && crate::raytracing::NATIVE_AS.get(address).is_some()
+    })
+}
+
 enum Root {
     #[default]
     None,
@@ -1823,26 +1851,32 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // Select the complete HWRT variant only after every acceleration
+        // structure it names is ready. This happens before any root signature,
+        // PSO, or stage root parameter is bound; otherwise use the SWRT path.
+        let active_variant = p.hwrt.as_ref()
+            .filter(|hwrt| hwrt_rtases_ready(&hwrt.stages, self.roots_ref(compute)))
+            .unwrap_or(&p.swrt);
         let l = &list.list;
         if p.stub {
             // No-op stages consume no title descriptors, buffers or roots.
-            let root = p.root.as_raw() as usize;
+            let root = active_variant.root.as_raw() as usize;
             if self.host_roots[usize::from(compute)] != root {
                 // SAFETY: an open list and a live empty root signature.
                 unsafe {
                     if compute {
-                        l.SetComputeRootSignature(&p.root);
+                        l.SetComputeRootSignature(&active_variant.root);
                     } else {
-                        l.SetGraphicsRootSignature(&p.root);
+                        l.SetGraphicsRootSignature(&active_variant.root);
                     }
                 }
                 self.host_roots[usize::from(compute)] = root;
             }
-            if self.host_pipeline != p.pso.as_raw() as usize {
+            if self.host_pipeline != active_variant.pso.as_raw() as usize {
                 // SAFETY: an open list and a live no-op pipeline.
-                unsafe { l.SetPipelineState(&p.pso) };
-                self.host_pipeline = p.pso.as_raw() as usize;
-                list.bind_pipeline(&p.name, &p.pso, &p.root);
+                unsafe { l.SetPipelineState(&active_variant.pso) };
+                self.host_pipeline = active_variant.pso.as_raw() as usize;
+                list.bind_pipeline(&p.name, &active_variant.pso, &active_variant.root);
             }
             let tested = if !compute && self.depth_state == DEPTH_READ { self.depth } else { 0 };
             TESTED_DEPTH.set((tested, false));
@@ -1857,7 +1891,7 @@ impl State {
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
-            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty() || !s.root_rtases.is_empty())
+            && active_variant.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty() || !s.root_rtases.is_empty())
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
@@ -1878,28 +1912,28 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
-        let root = p.root.as_raw() as usize;
+        let root = active_variant.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.SetComputeRootSignature(&active_variant.root);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(&active_variant.root);
                 }
             }
             self.host_roots[usize::from(compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != active_variant.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(&active_variant.pso) };
+            self.host_pipeline = active_variant.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, &active_variant.pso, &active_variant.root);
         }
-        for stage in &p.stages {
+        for stage in &active_variant.stages {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
@@ -5199,3 +5233,39 @@ mod full_card_admission_tests {
         assert!(allow_upload_without_room(true, true, false));
     }
 }
+
+#[cfg(test)]
+mod hwrt_variant_selection_tests {
+    use super::{rtases_ready_with, Root};
+    use crate::pipeline::host::Stage;
+
+    fn stage_with_rtases(slots: &[u8]) -> Stage {
+        // The shader is not read by the selection predicate.
+        Stage {
+            shader: panic!("selection predicate must not inspect shader"),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_rtases: slots.iter().map(|&slot| (slot, 0)).collect(),
+            root_uavs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn hwrt_selected_only_when_all_acceleration_structures_are_ready() {
+        let stages = [stage_with_rtases(&[2, 4])];
+        let roots = vec![Root::None, Root::None, Root::View(0x1000), Root::None, Root::View(0x2000)];
+        assert!(rtases_ready_with(&stages, &roots, |address| address == 0x1000 || address == 0x2000));
+        assert!(!rtases_ready_with(&stages, &roots, |address| address == 0x1000));
+        assert!(!rtases_ready_with(&stages, &roots, |_| false));
+    }
+
+    #[test]
+    fn variant_without_rtas_is_ready_and_missing_root_is_not() {
+        let no_rtas = [stage_with_rtases(&[])];
+        assert!(rtases_ready_with(&no_rtas, &[], |_| false));
+        let stages = [stage_with_rtases(&[3])];
+        assert!(!rtases_ready_with(&stages, &[], |_| true));
+    }
+}
+

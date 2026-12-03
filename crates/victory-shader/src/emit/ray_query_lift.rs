@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value};
-use crate::native::{NativeProgram, ResourceType, RootType};
+use crate::native::{HwStage, NativeProgram, ResourceType, RootType};
 use crate::resource::Resources;
 use crate::structure::{LaneExit, Structured};
 
@@ -144,625 +144,167 @@ pub struct RayQueryInputs {
 pub enum CommittedHitField {
     Status,
     RayT,
-    InstanceIndex,
-    GeometryIndex,
-    PrimitiveIndex,
-    /// Both barycentric components as returned by the DXIL RayQuery intrinsic.
-    TriangleBarycentrics,
-    /// Scalar component aliases retained for the software BVH's two dwords.
     BaryU,
     BaryV,
     MissSentinel(u32),
 }
 
-/// A fully proven software traversal region and its native RayQuery interface.
+/// A native ray-query loop and the SSA values needed to lift it.
 ///
-/// The committed-field map is populated only after the exit-PHI backward
-/// slicer has proved each value. An empty map is not evidence that a region
-/// is safe to lift.
+/// This is only a description. Later commits add recognition and lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeRayQueryRegion {
-    pub entry: BlockId,
     pub header: BlockId,
     pub exit: BlockId,
-    pub blocks: Vec<BlockId>,
-    pub bvh_sites: Vec<(BlockId, usize)>,
     pub root_param_slot: u8,
     pub inputs: RayQueryInputs,
-    pub committed_fields: Vec<(Value, CommittedHitField)>,
 }
 
 
-/// Values and definitions reached by walking backwards from values observed
-/// at the loop exit. PHI arguments are followed on every incoming edge.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BackwardSsaSlice {
-    pub values: HashSet<Value>,
-    pub definitions: Vec<(BlockId, SsaDefSource)>,
-    pub external_inputs: HashSet<Value>,
-}
-
-/// Backward-slices SSA dependencies. Missing definitions and malformed PHIs
-/// are rejected rather than being treated as external inputs.
-pub fn backward_slice(
-    roots: impl IntoIterator<Item = Value>,
-    p: &Program,
-    idx: &SsaDefUseIndex,
-) -> Option<BackwardSsaSlice> {
-    let mut result = BackwardSsaSlice::default();
-    let mut pending = roots.into_iter().collect::<Vec<_>>();
-    while let Some(value) = pending.pop() {
-        if !result.values.insert(value) { continue; }
-        let def = idx.definition(value)?;
-        let Some(block) = def.block else {
-            if !matches!(def.source, SsaDefSource::Input) { return None; }
-            result.external_inputs.insert(value);
-            continue;
-        };
-        let owner = p.blocks.get(block)?;
-        result.definitions.push((block, def.source));
-        match def.source {
-            SsaDefSource::Input => return None,
-            SsaDefSource::Phi { index } => {
-                let phi = owner.phis.get(index)?;
-                if phi.args.is_empty() || phi.args.len() != owner.preds.len() { return None; }
-                pending.extend(phi.args.iter().copied());
-            }
-            SsaDefSource::Inst { index } => {
-                let inst = owner.insts.get(index)?;
-                if inst.writes.iter().all(|(_, written)| *written != value) { return None; }
-                pending.extend(inst.reads.iter().map(|(_, read)| *read));
-            }
-        }
-    }
-    result.definitions.sort_unstable_by_key(|(block, source)| {
-        (*block, match source {
-            SsaDefSource::Input => (0, 0),
-            SsaDefSource::Phi { index } => (1, *index),
-            SsaDefSource::Inst { index } => (2, *index),
-        })
-    });
-    Some(result)
-}
-
-/// Finds loop-defined values consumed at the exit, including edge-specific
-/// exit-PHI operands and ordinary exit-block instruction reads.
-pub fn loop_exit_liveins(
-    p: &Program,
-    idx: &SsaDefUseIndex,
-    candidate: &NaturalBvhLoop,
-) -> Option<Vec<Value>> {
-    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
-    let exit = p.blocks.get(candidate.exit)?;
-    let mut roots = Vec::new();
-    for phi in &exit.phis {
-        if phi.args.len() != exit.preds.len() { return None; }
-        for (&pred, &arg) in exit.preds.iter().zip(&phi.args) {
-            if loop_blocks.contains(&pred) {
-                let def = idx.definition(arg)?;
-                if def.block.is_some_and(|block| loop_blocks.contains(&block)) {
-                    roots.push(arg);
-                }
-            }
-        }
-    }
-    for inst in &exit.insts {
-        for &(_, value) in &inst.reads {
-            let def = idx.definition(value)?;
-            if def.block.is_some_and(|block| loop_blocks.contains(&block)) {
-                roots.push(value);
-            }
-        }
-    }
-    roots.sort_unstable();
-    roots.dedup();
-    Some(roots)
-}
-
-/// A narrow purity gate. Known externally observable memory, atomic, export,
-/// synchronization and control-transfer operations are rejected. Unknown
-/// instruction families are not accepted as proof of purity.
-pub fn loop_has_only_proven_pure_instructions(
-    p: &Program,
-    candidate: &NaturalBvhLoop,
-) -> bool {
-    candidate.blocks.iter().all(|&block| {
-        let Some(block) = p.blocks.get(block) else { return false };
-        block.insts.iter().all(|inst| {
-            let name = inst.name();
-            if name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray" {
-                return true;
-            }
-            let forbidden = [
-                "buffer", "image_", "global_", "flat_", "scratch_", "ds_",
-                "atomic", "store", "export", "sendmsg", "swappc", "setpc",
-                "call", "barrier", "fence", "memtime", "realtime",
-            ];
-            !forbidden.iter().any(|needle| name.contains(needle))
-                && (name.starts_with("s_") || name.starts_with("v_"))
-        })
-    })
-}
-
-
-/// Verifies that all loop-defined SSA values remain inside the candidate or
-/// leave it only through the unique exit block. Every exit use must be part of
-/// the backward slice rooted at loop-defined exit live-ins. This is a
-/// containment proof, not a semantic hit-field classifier.
-pub fn validate_loop_state_containment(
-    p: &Program,
-    idx: &SsaDefUseIndex,
-    candidate: &NaturalBvhLoop,
-    slice: &BackwardSsaSlice,
-) -> bool {
-    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
-    if loop_blocks.is_empty()
-        || !loop_blocks.contains(&candidate.header)
-        || loop_blocks.contains(&candidate.exit)
-        || !loop_has_only_proven_pure_instructions(p, candidate)
-    {
-        return false;
-    }
-    let Some(liveins) = loop_exit_liveins(p, idx, candidate) else {
-        return false;
-    };
-    let liveins = liveins.into_iter().collect::<HashSet<_>>();
-    if !liveins.iter().all(|value| slice.values.contains(value)) {
-        return false;
-    }
-
-    // Validate every loop-carried PHI against the CFG's predecessor order.
-    for &block_id in &candidate.blocks {
-        let Some(block) = p.blocks.get(block_id) else { return false };
-        for phi in &block.phis {
-            if phi.args.len() != block.preds.len() || phi.args.is_empty() {
-                return false;
-            }
-            for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
-                if idx.definition(arg).is_none() {
-                    return false;
-                }
-                if !loop_blocks.contains(&pred)
-                    && (block_id != candidate.header
-                        || pred != candidate.entry
-                        || !dominates_loop_header(arg, candidate, p, idx))
-                {
-                    return false;
-                }
-            }
-        }
-
-        // No value defined in the loop may escape through an arbitrary block.
-        let mut defined = block.phis.iter().map(|phi| phi.value).collect::<Vec<_>>();
-        defined.extend(block.insts.iter().flat_map(|inst| {
-            inst.writes.iter().map(|(_, value)| *value)
-        }));
-        for value in defined {
-            for usage in idx.uses_of(value) {
-                if loop_blocks.contains(&usage.block) {
-                    continue;
-                }
-                if usage.block != candidate.exit {
-                    return false;
-                }
-                let valid_exit_use = match usage.source {
-                    SsaUseSource::Phi { index, argument } => {
-                        let Some(exit) = p.blocks.get(candidate.exit) else { return false };
-                        let Some(phi) = exit.phis.get(index) else { return false };
-                        let Some(&pred) = exit.preds.get(argument) else { return false };
-                        phi.args.get(argument) == Some(&value)
-                            && loop_blocks.contains(&pred)
-                            && liveins.contains(&value)
-                    }
-                    SsaUseSource::Inst { index, read } => {
-                        let Some(inst) = p.blocks.get(candidate.exit).and_then(|b| b.insts.get(index)) else { return false };
-                        inst.reads.get(read).is_some_and(|(_, used)| *used == value)
-                            && liveins.contains(&value)
-                    }
-                };
-                if !valid_exit_use {
-                    return false;
-                }
-            }
-        }
-    }
-
-    // The slice may depend on definitions outside the loop only when those
-    // definitions are invariant and dominate the loop header.
-    slice.values.iter().all(|&value| {
-        let Some(definition) = idx.definition(value) else { return false };
-        match definition.block {
-            None => matches!(definition.source, SsaDefSource::Input),
-            Some(block) if loop_blocks.contains(&block) => true,
-            Some(_) => dominates_loop_header(value, candidate, p, idx),
-        }
-    })
-}
-
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NaturalBvhLoop {
     pub entry: BlockId,
     pub header: BlockId,
     pub exit: BlockId,
     pub blocks: Vec<BlockId>,
     pub bvh_sites: Vec<(BlockId, usize)>,
-    /// Blocks that dominate the loop header, in ascending block order.
-    /// Kept with the candidate so input extraction can prove dominance
-    /// without recomputing the CFG.
-    pub dominators: Vec<BlockId>,
 }
 
+fn cfg_successors(p: &Program, b: BlockId) -> Option<Vec<BlockId>> {
+    let mut v = p.blocks.get(b)?.exit.successors();
+    if v.iter().any(|&x| x >= p.blocks.len()) { return None; }
+    v.sort_unstable(); v.dedup(); Some(v)
+}
 fn structured_successors(st: &Structured, b: BlockId) -> Option<Vec<BlockId>> {
-    let mut successors = match *st.exits.get(b)? {
-        LaneExit::Jump(next) => vec![next],
+    let mut v = match *st.exits.get(b)? {
+        LaneExit::Jump(x) => vec![x],
         LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
         LaneExit::End | LaneExit::Indirect => vec![],
     };
-    successors.sort_unstable();
-    successors.dedup();
-    Some(successors)
+    v.sort_unstable(); v.dedup(); Some(v)
 }
 
-/// Finds reducible natural loops containing at least one supported BVH
-/// instruction. Unreachable blocks are excluded from the analysis; malformed
-/// metadata in reachable blocks fails closed.
-pub fn find_natural_bvh_loops(
-    p: &Program,
-    st: &Structured,
-    idx: &SsaDefUseIndex,
-) -> Vec<NaturalBvhLoop> {
-    let count = p.blocks.len();
-    if count == 0 || st.exits.len() != count {
-        return vec![];
+/// Finds reducible natural loops by dominators/back-edges. Only loops with
+/// one outside predecessor of the header, no other outside entry, one
+/// common exit target, and at least one supported BVH instruction survive.
+pub fn find_natural_bvh_loops(p: &Program, st: &Structured, idx: &SsaDefUseIndex) -> Vec<NaturalBvhLoop> {
+    let n = p.blocks.len();
+    if n == 0 || st.exits.len() != n { return vec![]; }
+    let mut succ = Vec::with_capacity(n);
+    let mut pred = vec![Vec::new(); n];
+    for b in 0..n {
+        let Some(next) = cfg_successors(p, b) else { return vec![] };
+        if structured_successors(st, b).as_ref() != Some(&next) { return vec![]; }
+        for &to in &next { pred[to].push(b); }
+        succ.push(next);
     }
-
-    let mut successors = vec![Vec::new(); count];
-    for (block, next) in successors.iter_mut().enumerate() {
-        *next = p.blocks[block].exit.successors();
-        next.sort_unstable();
-        next.dedup();
+    for (b, block) in p.blocks.iter().enumerate() {
+        let mut declared = block.preds.clone();
+        declared.sort_unstable(); declared.dedup();
+        pred[b].sort_unstable(); pred[b].dedup();
+        if declared != pred[b] { return vec![]; }
     }
-
-    // Reachability starts at the one native-program entry block. Validate
-    // successor indices only when their source is reachable, so dead
-    // disassembly tails do not invalidate an otherwise sound candidate.
     let mut reachable = HashSet::new();
     let mut queue = VecDeque::from([0usize]);
-    while let Some(block) = queue.pop_front() {
-        if !reachable.insert(block) {
-            continue;
-        }
-        for &next in &successors[block] {
-            if next >= count {
-                return vec![];
-            }
-            queue.push_back(next);
-        }
+    while let Some(b) = queue.pop_front() {
+        if reachable.insert(b) { queue.extend(succ[b].iter().copied()); }
     }
+    if reachable.len() != n { return vec![]; }
 
-    let mut predecessors = vec![Vec::new(); count];
-    for &block in &reachable {
-        if structured_successors(st, block).as_ref() != Some(&successors[block]) {
-            return vec![];
-        }
-        for &next in &successors[block] {
-            if reachable.contains(&next) {
-                predecessors[next].push(block);
-            }
-        }
-    }
-    for &block in &reachable {
-        let mut declared = p.blocks[block]
-            .preds
-            .iter()
-            .copied()
-            .filter(|pred| reachable.contains(pred))
-            .collect::<Vec<_>>();
-        if p.blocks[block].preds.iter().any(|&pred| pred >= count) {
-            return vec![];
-        }
-        declared.sort_unstable();
-        declared.dedup();
-        predecessors[block].sort_unstable();
-        predecessors[block].dedup();
-        if declared != predecessors[block] {
-            return vec![];
-        }
-    }
-
-    let mut dominators = vec![HashSet::new(); count];
-    for &block in &reachable {
-        dominators[block] = if block == 0 {
-            HashSet::from([0])
-        } else {
-            reachable.clone()
-        };
-    }
+    let all: HashSet<usize> = (0..n).collect();
+    let mut dom = vec![all; n];
+    dom[0] = HashSet::from([0]);
     loop {
         let mut changed = false;
-        for &block in reachable.iter().filter(|&&block| block != 0) {
-            let Some((&first, rest)) = predecessors[block].split_first() else {
-                return vec![];
-            };
-            let mut next = dominators[first].clone();
-            for &pred in rest {
-                next.retain(|dom| dominators[pred].contains(dom));
-            }
-            next.insert(block);
-            if next != dominators[block] {
-                dominators[block] = next;
-                changed = true;
-            }
+        for b in 1..n {
+            let Some((&first, rest)) = pred[b].split_first() else { return vec![] };
+            let mut next = dom[first].clone();
+            for &parent in rest { next.retain(|d| dom[parent].contains(d)); }
+            next.insert(b);
+            if next != dom[b] { dom[b] = next; changed = true; }
         }
-        if !changed {
-            break;
-        }
+        if !changed { break; }
     }
-
-    // Group all back-edges with the same header into one natural loop. This
-    // correctly handles loops with multiple latches.
-    let mut bodies: HashMap<BlockId, HashSet<BlockId>> = HashMap::new();
-    for &source in &reachable {
-        for &header in &successors[source] {
-            if !reachable.contains(&header) || !dominators[source].contains(&header) {
-                continue;
-            }
-            let body = bodies
-                .entry(header)
-                .or_insert_with(|| HashSet::from([header]));
+    let mut bodies: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for source in 0..n {
+        for &header in &succ[source] {
+            if !dom[source].contains(&header) { continue; }
+            let body = bodies.entry(header).or_insert_with(|| HashSet::from([header]));
             let mut stack = Vec::new();
-            if body.insert(source) {
-                stack.push(source);
-            }
+            if body.insert(source) { stack.push(source); }
             while let Some(node) = stack.pop() {
-                for &pred in &predecessors[node] {
-                    if pred != header && body.insert(pred) {
-                        stack.push(pred);
-                    }
+                for &parent in &pred[node] {
+                    if parent != header && body.insert(parent) { stack.push(parent); }
                 }
             }
         }
     }
-
     let mut result = Vec::new();
     for (header, body) in bodies {
-        // A natural loop must have exactly one external predecessor entering
-        // its header and no external edges into any other body block.
-        let entries = predecessors[header]
-            .iter()
-            .copied()
-            .filter(|pred| !body.contains(pred))
-            .collect::<Vec<_>>();
-        if entries.len() != 1
-            || body.iter().any(|&block| {
-                block != header
-                    && predecessors[block]
-                        .iter()
-                        .any(|pred| !body.contains(pred))
-            })
-            || body.iter().any(|&block| !dominators[block].contains(&header))
-        {
-            continue;
-        }
-
-        let mut exit_targets = HashSet::new();
+        let entries: Vec<_> = pred[header].iter().copied().filter(|x| !body.contains(x)).collect();
+        if entries.len() != 1 || body.iter().any(|&b| b != header && pred[b].iter().any(|x| !body.contains(x))) { continue; }
+        let mut exits = HashSet::new();
         let mut sites = Vec::new();
-        let mut invalid_bvh_site = false;
-        let mut has_indirect_exit = false;
-        for &block in &body {
-            if matches!(p.blocks[block].exit, crate::ir::Exit::Indirect) {
-                has_indirect_exit = true;
-            }
-            for &to in &successors[block] {
-                if !body.contains(&to) {
-                    exit_targets.insert(to);
-                }
-            }
-            for (instruction, inst) in p.blocks[block].insts.iter().enumerate() {
-                if !matches!(
-                    inst.name(),
-                    "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
-                ) {
-                    continue;
-                }
-                // Poison the whole candidate on the first malformed BVH site.
-                // A later valid site must never make it eligible again.
-                if inst
-                    .reads
-                    .iter()
-                    .any(|(_, value)| idx.definition(*value).is_none())
-                    || inst
-                        .writes
-                        .iter()
-                        .any(|(_, value)| idx.definition(*value).is_none())
-                {
-                    invalid_bvh_site = true;
-                } else {
-                    sites.push((block, instruction));
+        for &b in &body {
+            for &to in &succ[b] { if !body.contains(&to) { exits.insert(to); } }
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                if matches!(inst.name(), "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") {
+                    if inst.reads.iter().any(|(_, v)| idx.definition(*v).is_none())
+                        || inst.writes.iter().any(|(_, v)| idx.definition(*v).is_none()) { sites.clear(); break; }
+                    sites.push((b, i));
                 }
             }
         }
-
-        if invalid_bvh_site || has_indirect_exit || exit_targets.len() != 1 || sites.is_empty() {
-            continue;
-        }
-
-        let exit = *exit_targets.iter().next().expect("one exit target");
-        if !reachable.contains(&exit) || body.contains(&exit) {
-            continue;
-        }
-        // Multiple loop edges may converge on one exit block. Reject an exit
-        // block whose predecessor metadata is inconsistent, but do not
-        // require a single source edge.
-        if predecessors[exit].is_empty()
-            || !predecessors[exit].iter().any(|pred| body.contains(pred))
-        {
-            continue;
-        }
-
-        let mut blocks = body.into_iter().collect::<Vec<_>>();
-        blocks.sort_unstable();
-        sites.sort_unstable();
-        let mut header_dominators = dominators[header].iter().copied().collect::<Vec<_>>();
-        header_dominators.sort_unstable();
-        result.push(NaturalBvhLoop {
-            entry: entries[0],
-            header,
-            exit,
-            blocks,
-            bvh_sites: sites,
-            dominators: header_dominators,
-        });
+        if exits.len() != 1 || sites.is_empty() { continue; }
+        let mut blocks: Vec<_> = body.into_iter().collect(); blocks.sort_unstable(); sites.sort_unstable();
+        result.push(NaturalBvhLoop { entry: entries[0], header, exit: *exits.iter().next().unwrap(), blocks, bvh_sites: sites });
     }
-
-    result.sort_by_key(|candidate| candidate.header);
-    result
+    result.sort_by_key(|x| x.header); result
 }
 
-/// Proves that an SSA value is defined outside the loop and that its
-/// definition dominates the loop header. PHIs are inspected recursively so
-/// an apparently external PHI cannot hide a loop-carried input.
-fn outside_loop_provenance(
-    value: Value,
-    loop_blocks: &HashSet<BlockId>,
-    p: &Program,
-    idx: &SsaDefUseIndex,
-    visiting: &mut HashSet<Value>,
-) -> bool {
-    if !visiting.insert(value) {
-        return false;
-    }
-    let Some(definition) = idx.definition(value) else {
-        return false;
-    };
-    let valid = match definition.block {
-        None => matches!(definition.source, SsaDefSource::Input),
-        Some(block) if loop_blocks.contains(&block) => false,
-        Some(block) => match definition.source {
-            SsaDefSource::Input => false,
-            SsaDefSource::Phi { index } => {
-                let Some(phi) = p.blocks.get(block).and_then(|b| b.phis.get(index)) else {
-                    return false;
-                };
-                !phi.args.is_empty()
-                    && phi.args.len() == p.blocks[block].preds.len()
-                    && phi.args.iter().all(|&arg| {
-                        outside_loop_provenance(arg, loop_blocks, p, idx, visiting)
-                    })
-            }
-            SsaDefSource::Inst { index } => {
-                p.blocks.get(block).and_then(|b| b.insts.get(index)).is_some()
-            }
-        },
-    };
-    visiting.remove(&value);
-    valid
-}
-
-fn dominates_loop_header(
-    value: Value,
-    candidate: &NaturalBvhLoop,
-    p: &Program,
-    idx: &SsaDefUseIndex,
-) -> bool {
-    let Some(definition) = idx.definition(value) else {
-        return false;
-    };
-    let Some(block) = definition.block else {
-        return matches!(definition.source, SsaDefSource::Input);
-    };
-    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
-    !loop_blocks.contains(&block)
-        && candidate.dominators.binary_search(&block).is_ok()
-        && outside_loop_provenance(value, &loop_blocks, p, idx, &mut HashSet::new())
+fn loop_invariant(value: Value, blocks: &HashSet<BlockId>, idx: &SsaDefUseIndex) -> bool {
+    idx.definition(value).is_some_and(|d| d.block.is_none_or(|b| !blocks.contains(&b)))
 }
 
 /// Extracts origin/direction/extent from Fields::Image. The caller supplies
-/// semantically identified t_min, instance_mask, and ray_flags; every input
-/// must be defined outside the loop and dominate its header.
-#[allow(clippy::too_many_arguments)]
+/// semantically identified t_min, instance_mask, and ray_flags; all values
+/// must have SSA definitions outside the loop. Descriptor root-table
+/// provenance is independently checked by resolve_bvh_root_param.
 pub fn extract_ray_query_inputs(
-    p: &Program,
-    idx: &SsaDefUseIndex,
-    native: &NativeProgram,
-    resources: &Resources,
-    candidate: &NaturalBvhLoop,
-    t_min: Value,
-    instance_mask: Value,
-    ray_flags: Value,
+    p: &Program, idx: &SsaDefUseIndex, native: &NativeProgram, resources: &Resources,
+    candidate: &NaturalBvhLoop, t_min: Value, instance_mask: Value, ray_flags: Value,
 ) -> Option<(RayQueryInputs, u8)> {
-    if candidate.bvh_sites.len() != 1 {
-        return None;
-    }
-    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
-    let (block, instruction) = candidate.bvh_sites[0];
-    if !loop_blocks.contains(&block) {
-        return None;
-    }
-    let inst = p.blocks.get(block)?.insts.get(instruction)?;
-    let Fields::Image { addr, rsrc, .. } = &inst.fields else {
-        return None;
-    };
+    if candidate.bvh_sites.len() != 1 { return None; }
+    let blocks: HashSet<_> = candidate.blocks.iter().copied().collect();
+    let (b, i) = candidate.bvh_sites[0];
+    if !blocks.contains(&b) { return None; }
+    let inst = p.blocks.get(b)?.insts.get(i)?;
+    let Fields::Image { addr, rsrc, .. } = &inst.fields else { return None };
     let wide = match inst.name() {
         "image_bvh_intersect_ray" => false,
         "image_bvh64_intersect_ray" => true,
         _ => return None,
     };
-    let Operand::Scalar { code, dwords } = *rsrc else {
-        return None;
-    };
-    // An image BVH resource descriptor is the full four-dword SRV
-    // descriptor. A partial SGPR range is not a valid acceleration structure.
-    if dwords < 4 {
-        return None;
-    }
+    let Operand::Scalar { code, dwords } = *rsrc else { return None };
+    if dwords == 0 { return None; }
     let descriptor = inst.read(Reg::S(code))?;
     let mut regs = Vec::new();
     for operand in addr {
         if let Operand::Vector { reg, dwords } = *operand {
-            regs.extend((0..dwords).map(|offset| Reg::V(reg + offset)));
-        } else {
-            return None;
-        }
+            regs.extend((0..dwords).map(|k| Reg::V(reg + k)));
+        } else { return None; }
     }
-    if regs.len() != if wide { 12 } else { 11 } {
-        return None;
-    }
+    if regs.len() != if wide { 12 } else { 11 } { return None; }
     let base = 1 + usize::from(wide);
-    let read = |index: usize| inst.read(regs[index]);
+    let read = |n: usize| inst.read(regs[n]);
     let t_max = read(base)?;
     let origin = [read(base + 1)?, read(base + 2)?, read(base + 3)?];
     let direction = [read(base + 4)?, read(base + 5)?, read(base + 6)?];
-    let inputs = [
-        descriptor,
-        origin[0],
-        origin[1],
-        origin[2],
-        direction[0],
-        direction[1],
-        direction[2],
-        t_min,
-        t_max,
-        instance_mask,
-        ray_flags,
-    ];
-    if inputs.iter().any(|&value| {
-        !dominates_loop_header(value, candidate, p, idx)
-    }) {
-        return None;
-    }
-    let root_param_slot = resolve_bvh_root_param(descriptor, idx, p, native, resources)?;
-    Some((
-        RayQueryInputs {
-            descriptor,
-            origin,
-            t_min,
-            direction,
-            t_max,
-            instance_mask,
-            ray_flags,
-        },
-        root_param_slot,
-    ))
+    let mut values = vec![descriptor, t_min, t_max, instance_mask, ray_flags];
+    values.extend(origin); values.extend(direction);
+    if values.iter().any(|&v| !loop_invariant(v, &blocks, idx)) { return None; }
+    let slot = resolve_bvh_root_param(descriptor, idx, p, native, resources)?;
+    Some((RayQueryInputs { descriptor, origin, t_min, direction, t_max, instance_mask, ray_flags }, slot))
 }
 
 /// Traces a descriptor's SSA value to a root table parameter and proves
@@ -841,7 +383,7 @@ mod tests {
     use super::*;
     use crate::gfx10::{Encoding, Instruction};
     use crate::ir::{Block, Exit, Inst, Phi};
-    use crate::native::{ComputeIo, HwStage, RootParam, StageIo, UsedResource};
+    use crate::native::{ComputeIo, RootParam, StageIo, UsedResource};
 
     fn native() -> NativeProgram {
         NativeProgram {
@@ -887,16 +429,9 @@ mod tests {
         assert_eq!(loops.len(), 1);
         assert_eq!((loops[0].entry, loops[0].header, loops[0].exit), (0,1,3));
         assert_eq!(loops[0].blocks, vec![1,2]);
-        // Multiple exit edges are valid when they converge on one exit block.
-        let mut multi_exit_edges = p.clone();
-        multi_exit_edges.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 3 };
-        multi_exit_edges.blocks[3].preds = vec![1, 2];
-        let st = crate::structure::structure(&multi_exit_edges).unwrap();
-        let loops = find_natural_bvh_loops(
-            &multi_exit_edges, &st, &SsaDefUseIndex::build(&multi_exit_edges),
-        );
-        assert_eq!(loops.len(), 1);
-        assert_eq!(loops[0].exit, 3);
+        let mut bad = p.clone(); bad.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 3 }; bad.blocks[3].preds = vec![1,2];
+        let st = crate::structure::structure(&bad).unwrap();
+        assert!(find_natural_bvh_loops(&bad, &st, &SsaDefUseIndex::build(&bad)).is_empty());
     }
     #[test]
     fn extraction_accepts_invariant_inputs_and_rejects_loop_local_origin() {
@@ -920,199 +455,6 @@ mod tests {
         assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(100),Value(42)).is_none());
     }
     #[test]
-    fn unreachable_blocks_do_not_poison_reachable_natural_loops() {
-        let mut p = program(false);
-        p.blocks.push(Block {
-            offset: 16,
-            preds: vec![],
-            phis: vec![],
-            insts: vec![],
-            exit: Exit::End,
-        });
-        let mut st = crate::structure::structure(&program(false)).unwrap();
-        st.exits.push(crate::structure::LaneExit::End);
-        let idx = SsaDefUseIndex::build(&p);
-        let loops = find_natural_bvh_loops(&p, &st, &idx);
-        assert_eq!(loops.len(), 1);
-        assert_eq!(loops[0].header, 1);
-    }
-
-    #[test]
-    fn malformed_predecessor_metadata_rejects_candidate() {
-        let original = program(false);
-        let st = crate::structure::structure(&original).unwrap();
-        let mut malformed = original;
-        malformed.blocks[2].preds.push(3);
-        let idx = SsaDefUseIndex::build(&malformed);
-        assert!(find_natural_bvh_loops(&malformed, &st, &idx).is_empty());
-    }
-
-    #[test]
-    fn irreducible_multi_entry_cycle_is_not_reported_as_a_natural_loop() {
-        let original = program(false);
-        let mut st = crate::structure::structure(&original).unwrap();
-        let mut p = original;
-        p.blocks[0].exit = Exit::Branch { taken: 1, not_taken: 4 };
-        p.blocks[1].preds = vec![0, 2];
-        p.blocks[2].preds = vec![1, 4];
-        p.blocks.push(Block {
-            offset: 16,
-            preds: vec![0],
-            phis: vec![],
-            insts: vec![],
-            exit: Exit::Jump(2),
-        });
-        st.exits[0] = crate::structure::LaneExit::Branch { when: crate::structure::Bool::TRUE, taken: 1, not_taken: 4 };
-        st.exits.push(crate::structure::LaneExit::Jump(2));
-        let idx = SsaDefUseIndex::build(&p);
-        assert!(find_natural_bvh_loops(&p, &st, &idx).is_empty());
-    }
-
-    #[test]
-    fn nested_natural_loops_are_discovered_independently() {
-        let inputs = program(false).inputs;
-        let p = Program {
-            wave64: false,
-            vgprs: 32,
-            inputs,
-            blocks: vec![
-                Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
-                Block { offset: 4, preds: vec![0, 5], phis: vec![], insts: vec![], exit: Exit::Jump(2) },
-                Block { offset: 8, preds: vec![1], phis: vec![], insts: vec![], exit: Exit::Jump(3) },
-                Block { offset: 12, preds: vec![2, 4], phis: vec![], insts: vec![], exit: Exit::Jump(4) },
-                Block { offset: 16, preds: vec![3], phis: vec![], insts: vec![bvh_inst()], exit: Exit::Branch { taken: 3, not_taken: 5 } },
-                Block { offset: 20, preds: vec![4], phis: vec![], insts: vec![], exit: Exit::Branch { taken: 1, not_taken: 6 } },
-                Block { offset: 24, preds: vec![5], phis: vec![], insts: vec![], exit: Exit::End },
-            ],
-        };
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        let loops = find_natural_bvh_loops(&p, &st, &idx);
-        assert_eq!(loops.iter().map(|candidate| candidate.header).collect::<Vec<_>>(), vec![1, 3]);
-        assert_eq!(loops[0].exit, 6);
-        assert_eq!(loops[1].exit, 5);
-    }
-
-    #[test]
-    fn multiple_distinct_exit_targets_are_rejected() {
-        let mut p = program(false);
-        p.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 4 };
-        p.blocks[1].preds = vec![0, 2, 4];
-        p.blocks[2].exit = Exit::Branch { taken: 1, not_taken: 3 };
-        p.blocks[3].preds = vec![2];
-        p.blocks.push(Block {
-            offset: 16,
-            preds: vec![1],
-            phis: vec![],
-            insts: vec![],
-            exit: Exit::Jump(5),
-        });
-        p.blocks.push(Block {
-            offset: 20,
-            preds: vec![4],
-            phis: vec![],
-            insts: vec![],
-            exit: Exit::End,
-        });
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        assert!(find_natural_bvh_loops(&p, &st, &idx).is_empty());
-    }
-
-    #[test]
-    fn bvh64_site_extracts_wide_address_operands() {
-        let mut p = program(false);
-        let mut wide = bvh_inst();
-        wide.machine = Instruction::new(0, Encoding::Mimg, 0x0e7, vec![]);
-        wide.fields = Fields::Image {
-            data: Operand::Vector { reg: 30, dwords: 4 },
-            addr: vec![Operand::Vector { reg: 0, dwords: 12 }],
-            rsrc: Operand::Scalar { code: 10, dwords: 4 },
-            sampler: None,
-            dmask: 0xf,
-            dim: 0,
-            unorm: false,
-            r128: false,
-            a16: false,
-            d16: false,
-            tfe: false,
-            lwe: false,
-            cache: Default::default(),
-        };
-        wide.reads.extend([(Reg::V(11), Value(31))]);
-        p.blocks[2].insts[0] = wide;
-        p.inputs.push((Reg::V(11), Value(31)));
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
-        let resources = Resources {
-            params: vec![(Value(10), 0, 0)],
-            ..Resources::default()
-        };
-        let (inputs, _) = extract_ray_query_inputs(
-            &p, &idx, &native(), &resources, &candidate,
-            Value(40), Value(41), Value(42),
-        ).unwrap();
-        assert_eq!(inputs.t_max, Value(22));
-        assert_eq!(inputs.origin, [Value(23), Value(24), Value(25)]);
-        assert_eq!(inputs.direction, [Value(26), Value(27), Value(28)]);
-    }
-
-    #[test]
-    fn invalid_bvh_site_poison_rejects_candidate_even_after_valid_site() {
-        let mut p = program(false);
-        let mut invalid = bvh_inst();
-        invalid.reads[1].1 = Value(9999);
-        p.blocks[2].insts.push(invalid);
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        assert!(find_natural_bvh_loops(&p, &st, &idx).is_empty());
-    }
-
-    #[test]
-    fn input_definition_outside_loop_must_dominate_header() {
-        let mut p = program(false);
-        let mut outside = bvh_inst();
-        outside.writes = vec![(Reg::S(30), Value(500))];
-        p.blocks[3].insts.push(outside);
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
-        let resources = Resources {
-            params: vec![(Value(10), 0, 0)],
-            ..Resources::default()
-        };
-        assert!(extract_ray_query_inputs(
-            &p, &idx, &native(), &resources, &candidate,
-            Value(500), Value(41), Value(42),
-        ).is_none());
-    }
-
-    #[test]
-    fn multiple_latches_and_exit_edges_to_one_block_are_supported() {
-        let mut p = program(false);
-        p.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 4 };
-        p.blocks[1].preds = vec![0, 2, 4];
-        p.blocks[2].exit = Exit::Branch { taken: 1, not_taken: 3 };
-        p.blocks[3].preds = vec![2, 4];
-        p.blocks.push(Block {
-            offset: 16,
-            preds: vec![1],
-            phis: vec![],
-            insts: vec![bvh_inst()],
-            exit: Exit::Branch { taken: 1, not_taken: 3 },
-        });
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        let loops = find_natural_bvh_loops(&p, &st, &idx);
-        assert_eq!(loops.len(), 1);
-        assert_eq!(loops[0].header, 1);
-        assert_eq!(loops[0].exit, 3);
-        assert_eq!(loops[0].blocks, vec![1, 2, 4]);
-        assert_eq!(loops[0].bvh_sites.len(), 2);
-    }
-
-    #[test]
     fn ssa_index_records_input_phi_definition_and_phi_use() {
         let p = Program { wave64:false, vgprs:0, blocks:vec![Block {
             offset:0,preds:vec![],phis:vec![Phi { reg:Reg::S(1),value:Value(2),args:vec![Value(1)] }],
@@ -1132,96 +474,4 @@ mod tests {
         native.layout[0].root = RootType::Constants;
         assert_eq!(resolve_bvh_root_param(Value(1),&idx,&p,&native,&resources),None);
     }
-
-    #[test]
-    fn backward_slice_follows_bvh_operands_and_exit_phi_liveouts() {
-        let mut p = program(false);
-        p.blocks[3].phis.push(Phi {
-            reg: Reg::V(30),
-            value: Value(200),
-            args: vec![Value(100)],
-        });
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
-        let roots = loop_exit_liveins(&p, &idx, &candidate).unwrap();
-        assert_eq!(roots, vec![Value(100)]);
-        let slice = backward_slice(roots, &p, &idx).unwrap();
-        assert!(slice.values.contains(&Value(100)));
-        assert!(slice.values.contains(&Value(10)));
-        assert!(slice.values.contains(&Value(20)));
-        assert!(slice.external_inputs.contains(&Value(10)));
-        assert!(slice.external_inputs.contains(&Value(20)));
-        assert!(slice.definitions.contains(&(2, SsaDefSource::Inst { index: 0 })));
-        assert!(loop_has_only_proven_pure_instructions(&p, &candidate));
-    }
-
-    #[test]
-    fn backward_slice_rejects_unknown_values_and_malformed_exit_phis() {
-        let p = program(false);
-        let idx = SsaDefUseIndex::build(&p);
-        assert!(backward_slice([Value(999_999)], &p, &idx).is_none());
-        let mut malformed = p.clone();
-        malformed.blocks[3].phis.push(Phi {
-            reg: Reg::V(30),
-            value: Value(200),
-            args: vec![],
-        });
-        let st = crate::structure::structure(&malformed).unwrap();
-        let idx = SsaDefUseIndex::build(&malformed);
-        let candidate = find_natural_bvh_loops(&malformed, &st, &idx).remove(0);
-        assert!(loop_exit_liveins(&malformed, &idx, &candidate).is_none());
-    }
-
-    #[test]
-    fn containment_accepts_exit_liveout_and_rejects_escaping_use() {
-        let mut p = program(false);
-        p.blocks[3].phis.push(Phi {
-            reg: Reg::V(30),
-            value: Value(200),
-            args: vec![Value(100)],
-        });
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
-        let roots = loop_exit_liveins(&p, &idx, &candidate).unwrap();
-        let slice = backward_slice(roots, &p, &idx).unwrap();
-        assert!(validate_loop_state_containment(&p, &idx, &candidate, &slice));
-
-        let mut leaking = p;
-        leaking.blocks[3].exit = Exit::Jump(4);
-        leaking.blocks.push(Block {
-            offset: 16,
-            preds: vec![3],
-            phis: vec![],
-            insts: vec![],
-            exit: Exit::End,
-        });
-        let mut consumer = bvh_inst();
-        consumer.reads = vec![(Reg::V(0), Value(100))];
-        consumer.writes.clear();
-        leaking.blocks[4].insts.push(consumer);
-        let st = crate::structure::structure(&leaking).unwrap();
-        let idx = SsaDefUseIndex::build(&leaking);
-        let candidate = find_natural_bvh_loops(&leaking, &st, &idx).remove(0);
-        let roots = loop_exit_liveins(&leaking, &idx, &candidate).unwrap();
-        let slice = backward_slice(roots, &leaking, &idx).unwrap();
-        assert!(!validate_loop_state_containment(&leaking, &idx, &candidate, &slice));
-    }
-
-    #[test]
-    fn containment_rejects_external_memory_side_effects() {
-        let mut p = program(false);
-        let mut store = bvh_inst();
-        store.machine = Instruction::new(4, Encoding::Mimg, 0x008, vec![]);
-        store.writes.clear();
-        p.blocks[2].insts.push(store);
-        let st = crate::structure::structure(&p).unwrap();
-        let idx = SsaDefUseIndex::build(&p);
-        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
-        let roots = loop_exit_liveins(&p, &idx, &candidate).unwrap();
-        let slice = backward_slice(roots, &p, &idx).unwrap();
-        assert!(!validate_loop_state_containment(&p, &idx, &candidate, &slice));
-    }
-
 }

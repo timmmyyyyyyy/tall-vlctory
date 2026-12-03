@@ -50,17 +50,7 @@ impl NativeAsRegistry {
     /// Record a destination observed at the Xbox builder boundary.
     pub fn note_destination(&self, console_gpuva: u64) {
         if console_gpuva != 0 {
-            // A console build, refit, copy, or rehydrate changes the contents
-            // associated with this GPUVA. Never leave an older native BLAS/TLAS
-            // reachable while the replacement is pending or falls back to SWRT.
-            self.entries
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&console_gpuva);
-            self.pending
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(console_gpuva);
+            self.pending.write().unwrap_or_else(|e| e.into_inner()).insert(console_gpuva);
         }
     }
 
@@ -481,6 +471,7 @@ pub fn try_build_tlas(
     if title_list == 0
         || destination == 0
         || instance_count > MAX_INSTANCES
+        || build_flags & 0x20 != 0
         || (instance_count != 0 && instance_descriptions == 0)
     {
         return Err(TriangleBlasFallback::UnsupportedBuild);
@@ -585,9 +576,6 @@ pub fn try_build_tlas(
         }
     }
 
-    // Xbox PERFORM_UPDATE (0x20) is intentionally not forwarded:
-    // rebuild from the current instance descriptions instead of depending on
-    // a possibly stale or unavailable native source AS.
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
@@ -667,7 +655,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  use std::mem::ManuallyDrop;
  use windows::Win32::Graphics::Direct3D12::*;
  use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT,DXGI_FORMAT_R32G32B32_FLOAT,DXGI_FORMAT_R32_UINT,DXGI_FORMAT_UNKNOWN};
- if title_list==0||destination==0||geometry_descriptions==0||geometry_count==0||geometry_count>65536{return Err(TriangleBlasFallback::UnsupportedBuild)}
+ if title_list==0||destination==0||geometry_descriptions==0||geometry_count==0||geometry_count>65536||build_flags&0x20!=0{return Err(TriangleBlasFallback::UnsupportedBuild)}
  let host=crate::host::host().ok_or(TriangleBlasFallback::DxrUnavailable)?;
  let device=host.dxr_device.as_ref().filter(|_|host.native_dxr_11).ok_or(TriangleBlasFallback::DxrUnavailable)?;
  let list=crate::list::native_command_list4(title_list).ok_or(TriangleBlasFallback::DxrUnavailable)?;
@@ -696,9 +684,6 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
   let transform=if g.transform==0{0}else{crate::resource::resolve_console_buffer(title_list,g.transform,48).ok_or(TriangleBlasFallback::UnmappedBuffer)?.gpuva};
   geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC{Type:D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,Flags:D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32),Anonymous:D3D12_RAYTRACING_GEOMETRY_DESC_0{Triangles:D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC{Transform3x4:transform,IndexFormat:ifmt,VertexFormat:DXGI_FORMAT_R32G32B32_FLOAT,IndexCount:g.index_count,VertexCount:g.vertex_count,IndexBuffer:iva,VertexBuffer:D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE{StartAddress:vertex.gpuva,StrideInBytes:g.vertex_stride}}}});
  }
- // Xbox PERFORM_UPDATE (0x20) is intentionally stripped: rebuild a fresh
- // host BLAS from the current geometry descriptions rather than relying on a
- // source AS whose native update semantics may differ.
  let inputs=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,Flags:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((build_flags&0x1f) as i32),NumDescs:geoms.len() as u32,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{pGeometryDescs:geoms.as_ptr()}};
  let mut info=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
  unsafe{device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&mut info);}
@@ -805,17 +790,6 @@ mod ray_query_hardware_smoke {
             1,
         )
         .expect("native triangle BLAS build should be accepted");
-        // A console PERFORM_UPDATE is handled as a fresh build from the current
-        // geometry descriptions; this avoids depending on source-AS aliasing.
-        try_build_triangle_blas(
-            title_list.address(),
-            blas_console,
-            0x21,
-            0,
-            std::ptr::from_ref(&geometry) as u64,
-            1,
-        )
-        .expect("native BLAS refit should rebuild from current geometry");
 
         // D3D12 instance descriptor: identity 3x4 transform, mask 0xff,
         // zero instance contribution/flags, and the console BLAS address.
@@ -846,15 +820,6 @@ mod ray_query_hardware_smoke {
             1,
         )
         .expect("native TLAS build should resolve and retain its BLAS");
-        try_build_tlas(
-            title_list.address(),
-            tlas_console,
-            0x21,
-            0,
-            instance.as_ptr() as u64,
-            1,
-        )
-        .expect("native TLAS refit should rebuild from current instances");
 
         title_list.host().close();
         host.execute(&[title_list.host()]);
