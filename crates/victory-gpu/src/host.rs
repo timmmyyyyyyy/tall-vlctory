@@ -3973,7 +3973,7 @@ pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
                 0 => "a view in a table".into(),
                 1 => "a raw address".into(),
                 p => crate::pipeline::host_pipeline(p as crate::object::This).map_or_else(String::new, |p| {
-                    p.stages.iter().map(|s| s.shader.hash.to_string()).collect::<Vec<_>>().join("+")
+                    p.swrt.stages.iter().map(|s| s.shader.hash.to_string()).collect::<Vec<_>>().join("+")
                 }),
             };
             (0, shaders)
