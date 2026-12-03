@@ -891,7 +891,7 @@ mod ray_query_hardware_smoke {
                         ..Default::default()
                     },
                     D3D12_HEAP_FLAG_NONE,
-                    &buffer_desc(16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                    &buffer_desc(28, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     None,
                     &mut made,
@@ -908,7 +908,7 @@ mod ray_query_hardware_smoke {
                         ..Default::default()
                     },
                     D3D12_HEAP_FLAG_NONE,
-                    &buffer_desc(16, D3D12_RESOURCE_FLAG_NONE),
+                    &buffer_desc(28, D3D12_RESOURCE_FLAG_NONE),
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                     &mut made,
@@ -942,7 +942,7 @@ mod ray_query_hardware_smoke {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             );
             list.ResourceBarrier(&[barrier]);
-            list.CopyBufferRegion(&readback, 0, &output, 0, 16);
+            list.CopyBufferRegion(&readback, 0, &output, 0, 28);
             list.Close().expect("close RayQuery list");
             queue.ExecuteCommandLists(&[Some(list.cast().expect("command-list interface"))]);
             let fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
@@ -961,7 +961,7 @@ mod ray_query_hardware_smoke {
             }
             let mut mapped = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut mapped)).expect("map RayQuery readback");
-            let values = std::slice::from_raw_parts(mapped.cast::<u32>(), 4).to_vec();
+            let values = std::slice::from_raw_parts(mapped.cast::<u32>(), 7).to_vec();
             readback.Unmap(0, None);
 
             assert_eq!(values[0], 1, "expected committed triangle hit; result={values:x?}");
@@ -971,6 +971,9 @@ mod ray_query_hardware_smoke {
             assert!((t - 5.0).abs() < 0.01, "expected t=5, got {t}; result={values:x?}");
             assert!((u - 0.25).abs() < 0.01, "expected barycentric u=0.25, got {u}; result={values:x?}");
             assert!((v - 0.5).abs() < 0.01, "expected barycentric v=0.5, got {v}; result={values:x?}");
+            assert_eq!(values[4], 0, "expected committed instance index 0; result={values:x?}");
+            assert_eq!(values[5], 0, "expected committed geometry index 0; result={values:x?}");
+            assert_eq!(values[6], 0, "expected committed primitive index 0; result={values:x?}");
         }
 
         NATIVE_AS.remove(tlas_console);
