@@ -1319,6 +1319,21 @@ mod ray_query_emitter_tests {
         assert!(shader.raytracing);
         let mut dxil = shader.finish();
         assert!(!dxil.is_empty());
+        let part = dxil
+            .windows(4)
+            .position(|bytes| bytes == b"DXIL")
+            .expect("DXIL program part");
+        // Container part header (8 bytes), then DXIL program header:
+        // SM 6.5 token, DXIL magic, and DXIL 1.5 version.
+        assert_eq!(
+            u32::from_le_bytes(dxil[part + 8..part + 12].try_into().unwrap()),
+            (5 << 16) | 0x65,
+        );
+        assert_eq!(&dxil[part + 16..part + 20], b"DXIL");
+        assert_eq!(
+            u32::from_le_bytes(dxil[part + 20..part + 24].try_into().unwrap()),
+            0x105,
+        );
         #[cfg(windows)]
         if let Ok(mut validator) = super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref(),
