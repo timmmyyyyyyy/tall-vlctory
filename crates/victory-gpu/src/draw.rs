@@ -3475,7 +3475,6 @@ impl State {
             .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
             .flatten();
         for stage in &p.swrt.stages {
-            let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &stage.host.user_data {
                 let v = match u.root {
