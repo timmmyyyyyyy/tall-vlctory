@@ -290,7 +290,15 @@ fn append_bytes(mut out: impl Write, bytes: &mut Vec<u8>) -> std::io::Result<()>
 /// Calls `f` with each container's stage, hash, place and length; where the
 /// last whole one ends.
 fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
-    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
+    let path = dir.join(SHADERS);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), error = %error, "could not read known shader sidecar");
+            return 0;
+        }
+    };
     let len = file.metadata().map_or(0, |m| m.len());
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
@@ -311,7 +319,15 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
 fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+    let path = dir.join(PIPELINES);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), error = %error, "could not read known pipeline sidecar");
+            return 0;
+        }
+    };
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -432,10 +448,25 @@ pub fn use_translations(dir: PathBuf) {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+pub fn make(
+    dir: &Path,
+    which: &[usize],
+    mut each: impl FnMut(usize, Option<(f64, bool)>),
+) -> std::io::Result<()> {
+    // Fail the worker instead of exiting successfully with an empty result
+    // when either required sidecar is missing or unreadable.
+    for name in [SHADERS, PIPELINES] {
+        let path = dir.join(name);
+        std::fs::File::open(&path).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("opening pipeline warm-up sidecar {}: {error}", path.display()),
+            )
+        })?;
+    }
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let mut file = std::fs::File::open(dir.join(SHADERS))?;
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -451,15 +482,28 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         Some(bytes)
     };
     for n in which {
-        let Some(entry) = entries.get(n) else { continue };
+        let Some(entry) = entries.get(n) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("pipeline record {n} is absent from {}", dir.join(PIPELINES).display()),
+            ));
+        };
         each(*n, None);
         let began = std::time::Instant::now();
+        let Some((shaders, graphics)) = parse(entry, &mut read) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "pipeline record {n} is malformed or references a missing shader in {}",
+                    dir.display()
+                ),
+            ));
+        };
         let mut driver_oom = false;
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref(), &mut driver_oom))
-            .is_some();
+        let made = HostPipeline::new(&shaders, graphics.as_deref(), &mut driver_oom).is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+    Ok(())
 }
 
 #[allow(clippy::type_complexity)]
@@ -677,6 +721,26 @@ mod tests {
         append_bytes(&mut rest, &mut pending).unwrap();
         assert!(pending.is_empty());
         assert_eq!(rest, [3, 4, 5]);
+    }
+
+    #[test]
+    fn warm_worker_requires_both_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let missing_shaders = make(root.path(), &[], |_, _| {});
+        assert_eq!(missing_shaders.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+
+        std::fs::write(root.path().join(SHADERS), []).unwrap();
+        let missing_pipelines = make(root.path(), &[], |_, _| {});
+        assert_eq!(missing_pipelines.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn warm_worker_rejects_a_requested_pipeline_index_that_is_absent() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(SHADERS), []).unwrap();
+        std::fs::write(root.path().join(PIPELINES), []).unwrap();
+        let error = make(root.path(), &[0], |_, _| {}).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
