@@ -828,15 +828,16 @@ mod ray_query_hardware_smoke {
             .get(tlas_console)
             .expect("completed TLAS should be in the native AS registry");
 
-        let shader = victory_shader::emit::ray_query_smoke_shader();
+        let mut shader = victory_shader::emit::ray_query_smoke_shader();
         assert_eq!(shader.root_rtases, [0]);
         assert_eq!(shader.root_uavs, [0]);
-        let mut validation_copy = shader.dxil.clone();
+        // Validation signs the DXIL container in place. Use the validated
+        // bytes for PSO creation rather than validating and discarding a copy.
         if let Ok(mut validator) = victory_shader::emit::validator::Validator::load(
             victory_shader::emit::validator::Validator::default_path().as_deref(),
         ) {
             validator
-                .validate(&mut validation_copy)
+                .validate(&mut shader.dxil)
                 .expect("DXIL validator rejected the RayQuery smoke shader");
         }
         let shader_host = victory_shader::emit::host::Host {
