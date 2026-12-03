@@ -239,6 +239,94 @@ pub fn retire_dxr_buffer(buffer: Arc<NativeDxrBuffer>) {
         .push(buffer);
 }
 
+
+/// CPU-mapped upload allocation used for translated TLAS instance descriptors.
+/// The mapping is established once and remains valid until the resource is dropped.
+pub struct NativeInstanceUploadBuffer {
+    pub resource: ID3D12Resource,
+    pub gpuva: u64,
+    pub mapped: *mut u8,
+    pub size: u64,
+    pub generation: u64,
+}
+unsafe impl Send for NativeInstanceUploadBuffer {}
+unsafe impl Sync for NativeInstanceUploadBuffer {}
+
+impl Drop for NativeInstanceUploadBuffer {
+    fn drop(&mut self) {
+        if !self.mapped.is_null() {
+            // SAFETY: this resource was mapped once by allocate_instance_upload_buffer.
+            unsafe { self.resource.Unmap(0, None) };
+            self.mapped = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Default)]
+struct InstanceUploadBuckets {
+    ready: HashMap<u64, Vec<Arc<NativeInstanceUploadBuffer>>>,
+    generation: u64,
+}
+static INSTANCE_UPLOADS: LazyLock<std::sync::Mutex<InstanceUploadBuckets>> =
+    LazyLock::new(|| std::sync::Mutex::new(InstanceUploadBuckets::default()));
+
+/// Return an upload allocation to its size bucket. The ready-pool's Arc is
+/// the only owner allowed when a later recording list may reuse the mapping.
+fn retire_instance_upload_buffer(buffer: Arc<NativeInstanceUploadBuffer>) {
+    INSTANCE_UPLOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ready
+        .entry(buffer.size)
+        .or_default()
+        .push(buffer);
+}
+
+/// Acquire a persistent-mapped upload buffer and keep both its COM resource
+/// and Rust owner alive through the recording list's existing fence lifecycle.
+fn allocate_instance_upload_buffer(
+    title_list: usize,
+    size: u64,
+) -> Option<Arc<NativeInstanceUploadBuffer>> {
+    if title_list == 0 || size == 0 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let bucket = buffer_bucket(size)?;
+    let mut pool = INSTANCE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let reused = pool.ready.get_mut(&bucket).and_then(|items| {
+        let index = items.iter().position(|item| Arc::strong_count(item) == 1)?;
+        Some(items.swap_remove(index))
+    });
+    let buffer = if let Some(buffer) = reused {
+        buffer
+    } else {
+        let (resource, mapped) = host.upload_buffer(bucket)?;
+        let gpuva = unsafe { resource.GetGPUVirtualAddress() };
+        if gpuva == 0 || mapped.is_null() {
+            return None;
+        }
+        pool.generation = pool.generation.wrapping_add(1).max(1);
+        Arc::new(NativeInstanceUploadBuffer {
+            resource,
+            gpuva,
+            mapped,
+            size: bucket,
+            generation: pool.generation,
+        })
+    };
+    drop(pool);
+
+    let list = crate::list::host_list(title_list as crate::object::This)?;
+    list.keep_owner(buffer.clone());
+    list.keep(&buffer.resource);
+
+    // Keep a pool reference immediately. Once the list releases its owner
+    // after its fence, strong_count returns to one and the mapping is reusable.
+    retire_instance_upload_buffer(buffer.clone());
+    Some(buffer)
+}
+
 /// Dedicated shader-visible heap for native acceleration-structure SRVs.
 /// Descriptor indices are monotonic: handles are never recycled while any
 /// NativeAs generation may still be referenced by a shader submission.
