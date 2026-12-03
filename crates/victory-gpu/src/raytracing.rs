@@ -918,7 +918,7 @@ mod ray_query_hardware_smoke {
         };
 
         unsafe {
-            let queue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ..Default::default()
             }).expect("RayQuery command queue");
