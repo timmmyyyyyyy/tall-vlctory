@@ -551,9 +551,7 @@ impl HostPipeline {
             stages
         };
         let Some(host) = host() else {
-            #[cfg(feature = "diagnostics")]
-            note_failure("the host D3D12 device is unavailable");
-            return None;
+            return refuse("the host D3D12 device is unavailable", shaders);
         };
         let missing = {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
@@ -574,7 +572,7 @@ impl HostPipeline {
                     }
                 };
             }
-            return None;
+            return refuse("one or more translated shaders are missing", shaders);
         }
         if mesh.is_some() && !host.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
