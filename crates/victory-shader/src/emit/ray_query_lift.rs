@@ -325,9 +325,7 @@ pub fn validate_loop_state_containment(
                 if !loop_blocks.contains(&pred)
                     && (block_id != candidate.header
                         || pred != candidate.entry
-                        || !outside_loop_provenance(
-                            arg, &loop_blocks, p, idx, &mut HashSet::new(),
-                        ))
+                        || !dominates_loop_header(arg, candidate, p, idx))
                 {
                     return false;
                 }
@@ -369,9 +367,16 @@ pub fn validate_loop_state_containment(
         }
     }
 
-    // The slice may depend on external inputs, but every in-loop definition
-    // it visits must belong to this region.
-    slice.definitions.iter().all(|(block, _)| loop_blocks.contains(block))
+    // The slice may depend on definitions outside the loop only when those
+    // definitions are invariant and dominate the loop header.
+    slice.values.iter().all(|&value| {
+        let Some(definition) = idx.definition(value) else { return false };
+        match definition.block {
+            None => matches!(definition.source, SsaDefSource::Input),
+            Some(block) if loop_blocks.contains(&block) => true,
+            Some(_) => dominates_loop_header(value, candidate, p, idx),
+        }
+    })
 }
 
 pub struct NaturalBvhLoop {
