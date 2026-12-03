@@ -1432,13 +1432,11 @@ fn create() -> windows::core::Result<Host> {
         // runtime or adapter does not expose Device5 / OPTIONS5.
         let dxr_device = device.cast::<ID3D12Device5>().ok();
         let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-        let options5_ok = unsafe {
-            device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS5,
-                (&raw mut options5).cast(),
-                size_of_val(&options5) as u32,
-            ).is_ok()
-        };
+        let options5_ok = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options5).cast(),
+            size_of_val(&options5) as u32,
+        ).is_ok();
         let raytracing_tier = if options5_ok { options5.RaytracingTier.0 } else { 0 };
         let dxr_11 = dxr_device.is_some() && raytracing_tier >= D3D12_RAYTRACING_TIER_1_1.0;
         let tier_name = match raytracing_tier {
