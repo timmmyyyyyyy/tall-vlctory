@@ -1310,6 +1310,9 @@ mod ray_query_emitter_tests {
         shader.threads = Some([1, 1, 1]);
         let block = shader.entry;
         let query = shader.allocate_ray_query(block, 0);
+        // A raw t1 SRV precedes the t0 RTAS in the emitted resource table;
+        // both must use DXIL 1.5's legacy CreateHandle opcode.
+        let _srv = shader.root_srv_handle(1);
         let acceleration_structure = shader.raytracing_acceleration_structure_handle(block, 0);
         let f0 = shader.m.f32(0.0f32.to_bits());
         let f1 = shader.m.f32(1.0f32.to_bits());
