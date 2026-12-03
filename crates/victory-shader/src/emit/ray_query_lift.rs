@@ -665,8 +665,7 @@ fn match_first_hit_selection(
     for &block in &candidate.blocks {
         let LaneExit::Branch { when, taken, not_taken } = *st.exits.get(block)? else { continue };
         let exits_on_true = taken == candidate.exit && candidate.blocks.contains(&not_taken);
-        let exits_on_false = not_taken == candidate.exit && candidate.blocks.contains(&taken);
-        if !exits_on_true && !exits_on_false { continue; }
+        if !exits_on_true { continue; }
         for &compare_block in &candidate.blocks {
             for cmp in &p.blocks[compare_block].insts {
                 if cmp.writes.len() != 1 || cmp.reads.len() < 2 { continue; }
@@ -676,11 +675,7 @@ fn match_first_hit_selection(
                     || (cmp.name() == "v_cmp_ge_f32"
                         && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_min);
                 if !valid_compare { continue; }
-                let exits_when = if exits_on_true {
-                    branch_implies_lane_value(&st.bools, when, condition, true)
-                } else {
-                    branch_implies_lane_value(&st.bools, when, condition, false)
-                };
+                let exits_when = branch_implies_lane_value(&st.bools, when, condition, true);
                 if exits_when && hit_branch.replace((block, condition)).is_some() { return None; }
             }
         }
