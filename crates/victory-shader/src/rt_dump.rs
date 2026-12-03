@@ -26,7 +26,7 @@ pub fn report(native: &NativeProgram) -> Result<Option<String>, crate::ShaderErr
         writeln!(out, "(no root parameters in NativeProgram.layout)").unwrap();
     }
     for (index, root) in native.layout.iter().enumerate() {
-        let first = native.stage.user_sgpr(root.user_data);
+        let first = u32::from(native.stage.user_sgpr(root.user_data));
         let last = first.saturating_add(root.sgprs.saturating_sub(1));
         let range = if root.sgprs == 0 { "-".to_owned() } else if first == last { format!("s{first}") } else { format!("s[{first}:{last}]") };
         writeln!(out, "param[{index}] slot={} type={:?} user_data_dword={} sgpr={} base_register={} table_offset_dwords={} sgpr_count={}",
@@ -53,9 +53,9 @@ pub fn report(native: &NativeProgram) -> Result<Option<String>, crate::ShaderErr
         };
         writeln!(out, "  rsrc=s[{}:{}] ({} dwords)", code, code.saturating_add(dwords.saturating_sub(1)), dwords).unwrap();
         for root in &native.layout {
-            let first = native.stage.user_sgpr(root.user_data);
+            let first = u32::from(native.stage.user_sgpr(root.user_data));
             let end = first.saturating_add(root.sgprs);
-            if u16::from(code) < u16::from(end) && u16::from(code.saturating_add(dwords.saturating_sub(1))) >= u16::from(first) {
+            if u32::from(code) < end && u32::from(code.saturating_add(dwords.saturating_sub(1))) >= first {
                 writeln!(out, "  overlaps root param slot={} type={:?} user_data_dword={} sgpr_range={}..{}",
                     root.slot, root.root, root.user_data, first, end.saturating_sub(1)).unwrap();
             }
