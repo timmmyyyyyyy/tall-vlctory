@@ -520,7 +520,7 @@ fn build_variant_pipeline(
             &translated.variants.swrt
         };
         let mut stage = Stage {
-            shader: shader.clone(),
+            shader: (*shader).clone(),
             host: selected.clone(),
             user_data: None,
             root_cbvs: Vec::new(),
