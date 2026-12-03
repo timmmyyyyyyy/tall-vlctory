@@ -1317,6 +1317,7 @@ mod ray_query_emitter_tests {
         let _primitive = shader.committed_primitive_index(block, query);
         let _bary_x = shader.committed_triangle_barycentrics(block, query, 0);
         let _bary_y = shader.committed_triangle_barycentrics(block, query, 1);
+        let _uav = shader.root_uav_handle(0);
         shader.m.terminate(block, Term::Ret);
 
         let names = shader.m.function_names();
@@ -1331,6 +1332,14 @@ mod ray_query_emitter_tests {
         ] {
             assert!(names.contains(&expected), "missing DXIL declaration {expected}");
         }
+        assert!(
+            !names.contains(&"dx.op.createHandleFromBinding"),
+            "SM 6.5 RayQuery must not use the DXIL 1.6 CreateHandleFromBinding opcode",
+        );
+        assert!(
+            !names.contains(&"dx.op.annotateHandle"),
+            "SM 6.5 RayQuery must not use the DXIL 1.6 AnnotateHandle opcode",
+        );
         assert!(shader.raytracing);
         let mut dxil = shader.finish();
         assert!(!dxil.is_empty());
