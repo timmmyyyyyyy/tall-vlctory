@@ -1091,9 +1091,13 @@ impl Shader {
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);
         let six = i32c(&mut self, 6);
-        let version = self.m.md_node(vec![Some(one), Some(six)]);
+        let raytracing = self.raytracing;
+        let dxil_minor = i32c(&mut self, if raytracing { 5 } else { 6 });
+        let validator_minor = i32c(&mut self, 6);
+        let version = self.m.md_node(vec![Some(one), Some(dxil_minor)]);
+        let validator_version = self.m.md_node(vec![Some(one), Some(validator_minor)]);
         self.m.named_md("dx.version", vec![version]);
-        self.m.named_md("dx.valver", vec![version]);
+        self.m.named_md("dx.valver", vec![validator_version]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
         let (name, kind) = match (self.threads, self.pixel) {
             _ if self.mesh.is_some() => ("ms", 13u32),
@@ -1245,7 +1249,7 @@ impl Shader {
 #[cfg(test)]
 mod ray_query_emitter_tests {
     use super::Shader;
-    use super::bitcode::Term;
+    use super::super::bitcode::Term;
 
     #[test]
     fn emits_sm65_ray_query_intrinsics_with_dxil_15_opcodes() {
@@ -1296,8 +1300,8 @@ mod ray_query_emitter_tests {
         let mut dxil = shader.finish();
         assert!(!dxil.is_empty());
         #[cfg(windows)]
-        if let Ok(mut validator) = super::validator::Validator::load(
-            super::validator::Validator::default_path().as_deref(),
+        if let Ok(mut validator) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
         ) {
             validator.validate(&mut dxil).unwrap();
         }
