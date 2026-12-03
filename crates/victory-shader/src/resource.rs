@@ -1301,9 +1301,14 @@ impl<'a> Tracer<'a> {
     /// which the join also sees, are what a wave with no such lane holds).
     /// None at loop headers and without the lanes' paths.
     fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
-        let lanes = self.lanes?;
         let preds = &self.p.blocks[block].preds;
-        if preds.len() < 2 {
+        if preds.len() == 1 {
+            // A single-predecessor PHI has no path ambiguity, even when
+            // structured lane reachability is unavailable.
+            return Some(0);
+        }
+        let lanes = self.lanes?;
+        if preds.is_empty() {
             return None;
         }
         let mut only = None;
