@@ -1068,6 +1068,26 @@ mod tests {
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
 
+    #[test]
+    fn canonical_closest_hit_emits_swrt_and_native_ray_query_variants() {
+        let native = super::ray_query_lift::tests::native();
+        let p = super::ray_query_lift::tests::closest_hit_program(false);
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let bytes = crate::dxbc::build(&[]);
+        let container = super::Container::parse(&bytes).unwrap();
+
+        let variants = super::emit_variants(&container, &native, &p, &st, &io, &res).unwrap();
+        assert!(!variants.swrt.dxil.is_empty(), "software traversal variant was lost");
+        let hwrt = variants.hwrt.expect("canonical closest-hit region should lift");
+        assert_eq!(hwrt.root_rtases, vec![3]);
+        assert!(hwrt.dxil.windows(b"allocateRayQuery".len()).any(|w| w == b"allocateRayQuery"));
+        assert!(hwrt.dxil.windows(b"rayQuery_TraceRayInline".len()).any(|w| w == b"rayQuery_TraceRayInline"));
+        assert!(hwrt.dxil.windows(b"rayQuery_Proceed".len()).any(|w| w == b"rayQuery_Proceed"));
+        assert!(hwrt.dxil.windows(b"rayQuery_StateScalar.f32".len()).any(|w| w == b"rayQuery_StateScalar.f32"));
+    }
+
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
