@@ -6710,6 +6710,16 @@ impl<'a> Lower<'a> {
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
+        // A proven exit live-out may replace a post-loop status comparison
+        // with the corresponding committed RayQuery field. Do not re-emit
+        // the original compare over the already-bound SSA value.
+        if inst.writes.len() == 1
+            && self.ray_query.is_some_and(|region| {
+                region.committed_fields.iter().any(|(value, _)| *value == inst.writes[0].1)
+            })
+        {
+            return Ok(());
+        }
         let offset = inst.machine.offset;
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
