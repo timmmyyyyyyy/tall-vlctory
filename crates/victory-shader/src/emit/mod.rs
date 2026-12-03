@@ -835,7 +835,7 @@ fn emit_program(
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
-        root_rtases: Vec::new(),
+        root_rtases: l.root_rtases,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
     };
