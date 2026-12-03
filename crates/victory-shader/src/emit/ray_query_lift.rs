@@ -735,7 +735,25 @@ fn match_hit_selection_phis(
             live_outs.push((phi.value, field));
         }
     }
-    if !live_outs.iter().any(|(_, f)| *f == CommittedHitField::RayT) { return None; }
+    let ray_t = live_outs.iter()
+        .find_map(|(value, field)| (*field == CommittedHitField::RayT).then_some(*value))?;
+    // Some closest-hit shaders export a hit boolean only after traversal by
+    // comparing the final best distance with the original t_max. Map that
+    // exact comparison result to committed status; the lowerer suppresses
+    // the source compare after binding the equivalent RayQuery status.
+    let mut status = None;
+    for inst in &exit.insts {
+        if inst.name() != "v_cmp_lt_f32" || inst.reads.len() < 2
+            || inst.reads[0].1 != ray_t || inst.reads[1].1 != t_max
+            || inst.writes.len() != 1 || idx.uses_of(inst.writes[0].1).is_empty() {
+            continue;
+        }
+        if status.replace(inst.writes[0].1).is_some() { return None; }
+    }
+    if let Some(status) = status {
+        if live_outs.iter().any(|(value, _)| *value == status) { return None; }
+        live_outs.push((status, CommittedHitField::Status));
+    }
     Some(HitSelection {
         live_outs,
         t_min: RayQueryOperand::ConstU32(0),
@@ -1034,6 +1052,26 @@ pub(super) mod tests {
         let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
         let region = analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).unwrap();
         assert!(region.committed_fields.contains(&(Value(301), CommittedHitField::RayT)));
+    }
+
+    #[test]
+    fn closest_hit_loop_maps_post_loop_best_t_status_comparison() {
+        let mut p = closest_hit_program(false);
+        p.blocks[3].insts.push(valu_inst(
+            Encoding::Vopc, 0x001,
+            &[(Reg::V(50), Value(301)), (Reg::V(1), Value(21))],
+            (Reg::S(110), Value(304)),
+        ));
+        p.blocks[3].insts.push(valu_inst(
+            Encoding::Vop2, 0x001,
+            &[(Reg::V(0), Value(130)), (Reg::V(0), Value(130)), (Reg::S(110), Value(304))],
+            (Reg::V(75), Value(305)),
+        ));
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        let region = analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).unwrap();
+        assert!(region.committed_fields.contains(&(Value(304), CommittedHitField::Status)));
     }
 
     #[test]
