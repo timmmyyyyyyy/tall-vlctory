@@ -325,33 +325,58 @@ impl Host {
                 ShaderVisibility: vis,
             })
             .collect();
-        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
+        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV, 3 RTAS SRV table.
         let mut views: Vec<(u8, u8)> = stages
             .iter()
             .flat_map(|(s, _)| {
                 let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
                 let srvs = s.root_srvs.iter().map(|&r| (r, 1));
-                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
+                let rtases = s.root_rtases.iter().map(|&r| (r, 3));
+                cbvs.chain(srvs).chain(rtases).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();
         views.sort_unstable();
         views.dedup();
+        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         for (slot, kind) in views {
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: match kind {
-                    1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
-                },
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: u32::from(slot),
-                        RegisterSpace: super::ROOT_CBV_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+            if kind == 3 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(slot),
+                    RegisterSpace: super::ROOT_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range = &**ranges.last().unwrap();
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
                     },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            } else {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: match kind {
+                        1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    },
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(slot),
+                            RegisterSpace: super::ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
         }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.
