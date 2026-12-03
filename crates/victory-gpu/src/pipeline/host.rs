@@ -743,7 +743,14 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let has_rtases = bound.iter().any(|stage| !stage.root_rtases.is_empty());
+        let (root, root_blob) = match root_signature_with_indexing(
+            &host.device,
+            &params,
+            &samplers,
+            compute.is_some(),
+            !has_rtases,
+        ) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
@@ -1182,8 +1189,8 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
-/// The heaps translated shaders index directly (shader model 6.6): every
-/// host pipeline's root signature carries both flags.
+/// The heaps translated SM 6.6 shaders index directly. RayQuery shaders use
+/// explicit t# descriptor tables and keep the root signature compatible with SM 6.5.
 pub(crate) const DIRECTLY_INDEXED: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAGS(
     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0
         | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0,
@@ -1408,12 +1415,27 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    root_signature_with_indexing(device, params, samplers, compute, true)
+}
+
+fn root_signature_with_indexing(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    directly_indexed: bool,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
-    root_signature_flags(device, params, samplers, input | DIRECTLY_INDEXED)
+    let heap_flags = if directly_indexed {
+        DIRECTLY_INDEXED
+    } else {
+        D3D12_ROOT_SIGNATURE_FLAG_NONE
+    };
+    root_signature_flags(device, params, samplers, input | heap_flags)
 }
 
 fn root_signature_flags(
