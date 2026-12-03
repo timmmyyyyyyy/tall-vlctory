@@ -9,7 +9,7 @@ use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value, VCC};
 use crate::native::{NativeProgram, ResourceType, RootType};
 use crate::resource::Resources;
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{LaneExit, Structured};
 
 /// A block number in the one-to-one native SSA program.
 pub type BlockId = usize;
@@ -630,17 +630,6 @@ struct HitSelection {
     ray_flags: RayQueryOperand,
 }
 
-fn branch_implies_lane_value(bools: &crate::structure::Bools, value: Bool, target: Value) -> bool {
-    if value == Bool::FALSE { return true; }
-    if value == Bool::TRUE { return false; }
-    let Some((atom, low, high)) = bools.node(value) else { return false };
-    if atom == Atom::Lane(target) {
-        low == Bool::FALSE && high != Bool::FALSE
-    } else {
-        branch_implies_lane_value(bools, low, target)
-            && branch_implies_lane_value(bools, high, target)
-    }
-}
 
 fn match_first_hit_selection(
     p: &Program,
@@ -660,26 +649,30 @@ fn match_first_hit_selection(
     // The structured branch predicate must imply the exact candidate-hit
     // comparison on the edge that exits the loop. Extra path conditions are
     // allowed, but alpha/any-hit conditions cannot replace the range proof.
-    let mut hit_branch = None;
+    let mut hit_block = None;
     for &block in &candidate.blocks {
-        let LaneExit::Branch { when, taken, not_taken } = *st.exits.get(block)? else { continue };
-        let exits_on_true = taken == candidate.exit && candidate.blocks.contains(&not_taken);
-        if !exits_on_true { continue; }
-        for &compare_block in &candidate.blocks {
-            for cmp in &p.blocks[compare_block].insts {
-                if cmp.writes.len() != 1 || cmp.reads.len() < 2 { continue; }
-                let condition = cmp.writes[0].1;
-                let valid_compare = (cmp.name() == "v_cmp_lt_f32"
-                    && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_max)
-                    || (cmp.name() == "v_cmp_ge_f32"
-                        && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_min);
-                if !valid_compare { continue; }
-                let exits_when = branch_implies_lane_value(&st.bools, when, condition);
-                if exits_when && hit_branch.replace((block, condition)).is_some() { return None; }
+        let LaneExit::Branch { taken, not_taken, .. } = *st.exits.get(block)? else { continue };
+        if taken != candidate.exit || !candidate.blocks.contains(&not_taken) { continue; }
+        let branch = p.blocks[block].insts.last()?;
+        // Only accept the direct VCCNZ terminator. Its taken edge is the
+        // early-hit edge; inverted and compound scalar branches stay SWRT.
+        if branch.name() != "s_cbranch_vccnz" { continue; }
+        let branch_vcc = branch.read(Reg::S(VCC))?;
+        let branch_vcc_hi = branch.read(Reg::S(VCC + 1));
+        for cmp in &p.blocks[block].insts[..p.blocks[block].insts.len() - 1] {
+            if cmp.reads.len() < 2 { continue; }
+            let valid_compare = (cmp.name() == "v_cmp_lt_f32"
+                && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_max)
+                || (cmp.name() == "v_cmp_ge_f32"
+                    && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_min);
+            if !valid_compare || cmp.write(Reg::S(VCC)) != Some(branch_vcc)
+                || cmp.write(Reg::S(VCC + 1)) != branch_vcc_hi {
+                continue;
             }
+            if hit_block.replace(block).is_some() { return None; }
         }
     }
-    let (hit_block, _condition) = hit_branch?;
+    let hit_block = hit_block?;
 
     // The exit PHI must be an explicit boolean live-out: one on the early
     // valid-hit edge and zero on every other edge leaving the loop. This
