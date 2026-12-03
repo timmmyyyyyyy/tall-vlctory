@@ -524,14 +524,6 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
-impl std::ops::Deref for HostPipeline {
-    type Target = VariantPipeline;
-
-    fn deref(&self) -> &Self::Target {
-        &self.swrt
-    }
-}
-
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     #[cfg(feature = "diagnostics")]
