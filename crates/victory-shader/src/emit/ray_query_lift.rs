@@ -670,9 +670,16 @@ mod tests {
         assert_eq!(loops.len(), 1);
         assert_eq!((loops[0].entry, loops[0].header, loops[0].exit), (0,1,3));
         assert_eq!(loops[0].blocks, vec![1,2]);
-        let mut bad = p.clone(); bad.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 3 }; bad.blocks[3].preds = vec![1,2];
-        let st = crate::structure::structure(&bad).unwrap();
-        assert!(find_natural_bvh_loops(&bad, &st, &SsaDefUseIndex::build(&bad)).is_empty());
+        // Multiple exit edges are valid when they converge on one exit block.
+        let mut multi_exit_edges = p.clone();
+        multi_exit_edges.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 3 };
+        multi_exit_edges.blocks[3].preds = vec![1, 2];
+        let st = crate::structure::structure(&multi_exit_edges).unwrap();
+        let loops = find_natural_bvh_loops(
+            &multi_exit_edges, &st, &SsaDefUseIndex::build(&multi_exit_edges),
+        );
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].exit, 3);
     }
     #[test]
     fn extraction_accepts_invariant_inputs_and_rejects_loop_local_origin() {
@@ -695,6 +702,71 @@ mod tests {
         assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(999),Value(41),Value(42)).is_none());
         assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(100),Value(42)).is_none());
     }
+    #[test]
+    fn multiple_distinct_exit_targets_are_rejected() {
+        let mut p = program(false);
+        p.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 4 };
+        p.blocks[1].preds = vec![0, 2, 4];
+        p.blocks[2].exit = Exit::Branch { taken: 1, not_taken: 3 };
+        p.blocks[3].preds = vec![2];
+        p.blocks.push(Block {
+            offset: 16,
+            preds: vec![1],
+            phis: vec![],
+            insts: vec![],
+            exit: Exit::Jump(5),
+        });
+        p.blocks.push(Block {
+            offset: 20,
+            preds: vec![4],
+            phis: vec![],
+            insts: vec![],
+            exit: Exit::End,
+        });
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        assert!(find_natural_bvh_loops(&p, &st, &idx).is_empty());
+    }
+
+    #[test]
+    fn bvh64_site_extracts_wide_address_operands() {
+        let mut p = program(false);
+        let mut wide = bvh_inst();
+        wide.machine = Instruction::new(0, Encoding::Mimg, 0x0e7, vec![]);
+        wide.fields = Fields::Image {
+            data: Operand::Vector { reg: 30, dwords: 4 },
+            addr: vec![Operand::Vector { reg: 0, dwords: 12 }],
+            rsrc: Operand::Scalar { code: 10, dwords: 4 },
+            sampler: None,
+            dmask: 0xf,
+            dim: 0,
+            unorm: false,
+            r128: false,
+            a16: false,
+            d16: false,
+            tfe: false,
+            lwe: false,
+            cache: Default::default(),
+        };
+        wide.reads.extend([(Reg::V(11), Value(31))]);
+        p.blocks[2].insts[0] = wide;
+        p.inputs.push((Reg::V(11), Value(31)));
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        let resources = Resources {
+            params: vec![(Value(10), 0, 0)],
+            ..Resources::default()
+        };
+        let (inputs, _) = extract_ray_query_inputs(
+            &p, &idx, &native(), &resources, &candidate,
+            Value(40), Value(41), Value(42),
+        ).unwrap();
+        assert_eq!(inputs.t_max, Value(22));
+        assert_eq!(inputs.origin, [Value(23), Value(24), Value(25)]);
+        assert_eq!(inputs.direction, [Value(26), Value(27), Value(28)]);
+    }
+
     #[test]
     fn invalid_bvh_site_poison_rejects_candidate_even_after_valid_site() {
         let mut p = program(false);
