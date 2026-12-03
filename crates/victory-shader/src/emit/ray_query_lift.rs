@@ -703,6 +703,80 @@ mod tests {
         assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(100),Value(42)).is_none());
     }
     #[test]
+    fn unreachable_blocks_do_not_poison_reachable_natural_loops() {
+        let mut p = program(false);
+        p.blocks.push(Block {
+            offset: 16,
+            preds: vec![],
+            phis: vec![],
+            insts: vec![],
+            exit: Exit::End,
+        });
+        let mut st = crate::structure::structure(&program(false)).unwrap();
+        st.exits.push(crate::structure::LaneExit::End);
+        let idx = SsaDefUseIndex::build(&p);
+        let loops = find_natural_bvh_loops(&p, &st, &idx);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].header, 1);
+    }
+
+    #[test]
+    fn malformed_predecessor_metadata_rejects_candidate() {
+        let original = program(false);
+        let st = crate::structure::structure(&original).unwrap();
+        let mut malformed = original;
+        malformed.blocks[2].preds.push(3);
+        let idx = SsaDefUseIndex::build(&malformed);
+        assert!(find_natural_bvh_loops(&malformed, &st, &idx).is_empty());
+    }
+
+    #[test]
+    fn irreducible_multi_entry_cycle_is_not_reported_as_a_natural_loop() {
+        let original = program(false);
+        let mut st = crate::structure::structure(&original).unwrap();
+        let mut p = original;
+        p.blocks[0].exit = Exit::Branch { taken: 1, not_taken: 4 };
+        p.blocks[1].preds = vec![0, 2];
+        p.blocks[2].preds = vec![1, 4];
+        p.blocks.push(Block {
+            offset: 16,
+            preds: vec![0],
+            phis: vec![],
+            insts: vec![],
+            exit: Exit::Jump(2),
+        });
+        st.exits[0] = crate::structure::LaneExit::Branch { taken: 1, not_taken: 4 };
+        st.exits.push(crate::structure::LaneExit::Jump(2));
+        let idx = SsaDefUseIndex::build(&p);
+        assert!(find_natural_bvh_loops(&p, &st, &idx).is_empty());
+    }
+
+    #[test]
+    fn nested_natural_loops_are_discovered_independently() {
+        let inputs = program(false).inputs;
+        let p = Program {
+            wave64: false,
+            vgprs: 32,
+            inputs,
+            blocks: vec![
+                Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
+                Block { offset: 4, preds: vec![0, 5], phis: vec![], insts: vec![], exit: Exit::Jump(2) },
+                Block { offset: 8, preds: vec![1], phis: vec![], insts: vec![], exit: Exit::Jump(3) },
+                Block { offset: 12, preds: vec![2, 4], phis: vec![], insts: vec![], exit: Exit::Jump(4) },
+                Block { offset: 16, preds: vec![3], phis: vec![], insts: vec![bvh_inst()], exit: Exit::Branch { taken: 3, not_taken: 5 } },
+                Block { offset: 20, preds: vec![4], phis: vec![], insts: vec![], exit: Exit::Branch { taken: 1, not_taken: 6 } },
+                Block { offset: 24, preds: vec![5], phis: vec![], insts: vec![], exit: Exit::End },
+            ],
+        };
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let loops = find_natural_bvh_loops(&p, &st, &idx);
+        assert_eq!(loops.iter().map(|candidate| candidate.header).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(loops[0].exit, 6);
+        assert_eq!(loops[1].exit, 5);
+    }
+
+    #[test]
     fn multiple_distinct_exit_targets_are_rejected() {
         let mut p = program(false);
         p.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 4 };
