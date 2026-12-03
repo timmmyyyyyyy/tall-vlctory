@@ -2615,6 +2615,7 @@ mod tests {
                 static_samplers: Vec::new(),
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
+                root_rtases: Vec::new(),
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
             };
@@ -3030,7 +3031,8 @@ mod barycentric_tests {
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
+            root_srvs: :new(),
+            root_rtases: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
         };
