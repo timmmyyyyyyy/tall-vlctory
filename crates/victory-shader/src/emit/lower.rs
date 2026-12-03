@@ -12787,15 +12787,15 @@ impl<'a> Lower<'a> {
             if name != "image_store" {
                 return Err("an image store to a mip level");
             }
+            // One channel goes into a view the program also counts in.
+            let counter = dmask == 1 && self.is_counter(src);
             // DXIL typed UAV stores require a full four-component write.
             // Do not invent values for channels the console instruction did
             // not write: those channels may belong to a different view format.
             // The one-channel counter case below is separately proven safe.
-            if dmask != 0xF && dmask != 1 {
+            if dmask != 0xF && !counter {
                 return Err("a typed image store with a partial channel mask");
             }
-            // One channel goes into a view the program also counts in.
-            let counter = dmask == 1 && self.is_counter(src);
             let iu = self.s.m.undef(self.s.t.i32);
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
