@@ -935,7 +935,7 @@ mod ray_query_hardware_smoke {
             list.CopyBufferRegion(&readback, 0, &output, 0, 28);
             list.Close().expect("close RayQuery list");
             queue.ExecuteCommandLists(&[Some(list.cast().expect("command-list interface"))]);
-            let fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
                 .expect("RayQuery fence");
             queue.Signal(&fence, 1).expect("signal RayQuery fence");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
