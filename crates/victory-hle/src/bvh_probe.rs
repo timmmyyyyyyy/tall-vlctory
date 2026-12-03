@@ -322,6 +322,13 @@ extern "system" fn build(this:usize,list:usize,count:u32,descs:*const BatchedDes
 
 extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     tally(|c, _| c.copies[(mode as usize).min(2)] += 1);
+    // A clone/compact/other copy is still performed by the console builder.
+    // Until we mirror that operation into DXR, the destination must not keep
+    // an older native mapping and be selected by a RayQuery shader.
+    #[cfg(windows)]
+    if dest != 0 {
+        victory_gpu::resource::note_native_acceleration_structure(dest);
+    }
     let original = ORIGINAL[1].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: CopyFn = unsafe { std::mem::transmute::<usize, CopyFn>(original) };
@@ -333,6 +340,18 @@ extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const
         c.rehydrate_calls += 1;
         c.rehydrated += u64::from(count);
     });
+    // Rehydrated console-format structures are not DXR structures. Mark
+    // every destination pending so a stale native mirror cannot be bound.
+    #[cfg(windows)]
+    if !descs.is_null() && count > 0 && count < 1 << 20 {
+        // SAFETY: this wrapper preserves the Xbox builder's descriptor-array
+        // contract and scans the same count the original routine receives.
+        for desc in unsafe { std::slice::from_raw_parts(descs, count as usize) } {
+            if desc.dest != 0 {
+                victory_gpu::resource::note_native_acceleration_structure(desc.dest);
+            }
+        }
+    }
     let original = ORIGINAL[2].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: RehydrateFn = unsafe { std::mem::transmute::<usize, RehydrateFn>(original) };
