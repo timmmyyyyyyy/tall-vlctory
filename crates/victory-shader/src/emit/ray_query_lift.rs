@@ -168,143 +168,368 @@ pub struct NaturalBvhLoop {
     pub exit: BlockId,
     pub blocks: Vec<BlockId>,
     pub bvh_sites: Vec<(BlockId, usize)>,
+    /// Blocks that dominate the loop header, in ascending block order.
+    /// Kept with the candidate so input extraction can prove dominance
+    /// without recomputing the CFG.
+    pub dominators: Vec<BlockId>,
 }
 
 fn cfg_successors(p: &Program, b: BlockId) -> Option<Vec<BlockId>> {
-    let mut v = p.blocks.get(b)?.exit.successors();
-    if v.iter().any(|&x| x >= p.blocks.len()) { return None; }
-    v.sort_unstable(); v.dedup(); Some(v)
+    let mut successors = p.blocks.get(b)?.exit.successors();
+    if successors.iter().any(|&next| next >= p.blocks.len()) {
+        return None;
+    }
+    successors.sort_unstable();
+    successors.dedup();
+    Some(successors)
 }
+
 fn structured_successors(st: &Structured, b: BlockId) -> Option<Vec<BlockId>> {
-    let mut v = match *st.exits.get(b)? {
-        LaneExit::Jump(x) => vec![x],
+    let mut successors = match *st.exits.get(b)? {
+        LaneExit::Jump(next) => vec![next],
         LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
         LaneExit::End | LaneExit::Indirect => vec![],
     };
-    v.sort_unstable(); v.dedup(); Some(v)
+    successors.sort_unstable();
+    successors.dedup();
+    Some(successors)
 }
 
-/// Finds reducible natural loops by dominators/back-edges. Only loops with
-/// one outside predecessor of the header, no other outside entry, one
-/// common exit target, and at least one supported BVH instruction survive.
-pub fn find_natural_bvh_loops(p: &Program, st: &Structured, idx: &SsaDefUseIndex) -> Vec<NaturalBvhLoop> {
-    let n = p.blocks.len();
-    if n == 0 || st.exits.len() != n { return vec![]; }
-    let mut succ = Vec::with_capacity(n);
-    let mut pred = vec![Vec::new(); n];
-    for b in 0..n {
-        let Some(next) = cfg_successors(p, b) else { return vec![] };
-        if structured_successors(st, b).as_ref() != Some(&next) { return vec![]; }
-        for &to in &next { pred[to].push(b); }
-        succ.push(next);
+/// Finds reducible natural loops containing at least one supported BVH
+/// instruction. Unreachable blocks are excluded from the analysis; malformed
+/// metadata in reachable blocks fails closed.
+pub fn find_natural_bvh_loops(
+    p: &Program,
+    st: &Structured,
+    idx: &SsaDefUseIndex,
+) -> Vec<NaturalBvhLoop> {
+    let count = p.blocks.len();
+    if count == 0 || st.exits.len() != count {
+        return vec![];
     }
-    for (b, block) in p.blocks.iter().enumerate() {
-        let mut declared = block.preds.clone();
-        declared.sort_unstable(); declared.dedup();
-        pred[b].sort_unstable(); pred[b].dedup();
-        if declared != pred[b] { return vec![]; }
+
+    let mut successors = vec![Vec::new(); count];
+    let mut predecessors = vec![Vec::new(); count];
+    for block in 0..count {
+        let Some(next) = cfg_successors(p, block) else {
+            return vec![];
+        };
+        if structured_successors(st, block).as_ref() != Some(&next) {
+            return vec![];
+        }
+        for &to in &next {
+            predecessors[to].push(block);
+        }
+        successors[block] = next;
     }
+
+    // Reachability starts at the one native-program entry block. Disconnected
+    // blocks are not part of any executable candidate and must not poison an
+    // otherwise valid loop.
     let mut reachable = HashSet::new();
     let mut queue = VecDeque::from([0usize]);
-    while let Some(b) = queue.pop_front() {
-        if reachable.insert(b) { queue.extend(succ[b].iter().copied()); }
+    while let Some(block) = queue.pop_front() {
+        if reachable.insert(block) {
+            queue.extend(successors[block].iter().copied());
+        }
     }
-    if reachable.len() != n { return vec![]; }
 
-    let all: HashSet<usize> = (0..n).collect();
-    let mut dom = vec![all; n];
-    dom[0] = HashSet::from([0]);
+    for block in 0..count {
+        if !reachable.contains(&block) {
+            continue;
+        }
+        let mut declared = p.blocks[block]
+            .preds
+            .iter()
+            .copied()
+            .filter(|pred| reachable.contains(pred))
+            .collect::<Vec<_>>();
+        declared.sort_unstable();
+        declared.dedup();
+        predecessors[block].retain(|pred| reachable.contains(pred));
+        predecessors[block].sort_unstable();
+        predecessors[block].dedup();
+        if declared != predecessors[block] {
+            return vec![];
+        }
+    }
+
+    let mut dominators = vec![HashSet::new(); count];
+    for &block in &reachable {
+        dominators[block] = if block == 0 {
+            HashSet::from([0])
+        } else {
+            reachable.clone()
+        };
+    }
     loop {
         let mut changed = false;
-        for b in 1..n {
-            let Some((&first, rest)) = pred[b].split_first() else { return vec![] };
-            let mut next = dom[first].clone();
-            for &parent in rest { next.retain(|d| dom[parent].contains(d)); }
-            next.insert(b);
-            if next != dom[b] { dom[b] = next; changed = true; }
+        for &block in reachable.iter().filter(|&&block| block != 0) {
+            let Some((&first, rest)) = predecessors[block].split_first() else {
+                return vec![];
+            };
+            let mut next = dominators[first].clone();
+            for &pred in rest {
+                next.retain(|dom| dominators[pred].contains(dom));
+            }
+            next.insert(block);
+            if next != dominators[block] {
+                dominators[block] = next;
+                changed = true;
+            }
         }
-        if !changed { break; }
+        if !changed {
+            break;
+        }
     }
-    let mut bodies: HashMap<usize, HashSet<usize>> = HashMap::new();
-    for source in 0..n {
-        for &header in &succ[source] {
-            if !dom[source].contains(&header) { continue; }
-            let body = bodies.entry(header).or_insert_with(|| HashSet::from([header]));
+
+    // Group all back-edges with the same header into one natural loop. This
+    // correctly handles loops with multiple latches.
+    let mut bodies: HashMap<BlockId, HashSet<BlockId>> = HashMap::new();
+    for &source in &reachable {
+        for &header in &successors[source] {
+            if !reachable.contains(&header) || !dominators[source].contains(&header) {
+                continue;
+            }
+            let body = bodies
+                .entry(header)
+                .or_insert_with(|| HashSet::from([header]));
             let mut stack = Vec::new();
-            if body.insert(source) { stack.push(source); }
+            if body.insert(source) {
+                stack.push(source);
+            }
             while let Some(node) = stack.pop() {
-                for &parent in &pred[node] {
-                    if parent != header && body.insert(parent) { stack.push(parent); }
+                for &pred in &predecessors[node] {
+                    if pred != header && body.insert(pred) {
+                        stack.push(pred);
+                    }
                 }
             }
         }
     }
+
     let mut result = Vec::new();
     for (header, body) in bodies {
-        let entries: Vec<_> = pred[header].iter().copied().filter(|x| !body.contains(x)).collect();
-        if entries.len() != 1 || body.iter().any(|&b| b != header && pred[b].iter().any(|x| !body.contains(x))) { continue; }
-        let mut exits = HashSet::new();
+        // A natural loop must have exactly one external predecessor entering
+        // its header and no external edges into any other body block.
+        let entries = predecessors[header]
+            .iter()
+            .copied()
+            .filter(|pred| !body.contains(pred))
+            .collect::<Vec<_>>();
+        if entries.len() != 1
+            || body.iter().any(|&block| {
+                block != header
+                    && predecessors[block]
+                        .iter()
+                        .any(|pred| !body.contains(pred))
+            })
+            || body.iter().any(|&block| !dominators[block].contains(&header))
+        {
+            continue;
+        }
+
+        let mut exit_targets = HashSet::new();
         let mut sites = Vec::new();
-        for &b in &body {
-            for &to in &succ[b] { if !body.contains(&to) { exits.insert(to); } }
-            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                if matches!(inst.name(), "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") {
-                    if inst.reads.iter().any(|(_, v)| idx.definition(*v).is_none())
-                        || inst.writes.iter().any(|(_, v)| idx.definition(*v).is_none()) { sites.clear(); break; }
-                    sites.push((b, i));
+        let mut invalid_bvh_site = false;
+        let mut has_indirect_exit = false;
+        for &block in &body {
+            if matches!(p.blocks[block].exit, crate::ir::Exit::Indirect) {
+                has_indirect_exit = true;
+            }
+            for &to in &successors[block] {
+                if !body.contains(&to) {
+                    exit_targets.insert(to);
+                }
+            }
+            for (instruction, inst) in p.blocks[block].insts.iter().enumerate() {
+                if !matches!(
+                    inst.name(),
+                    "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+                ) {
+                    continue;
+                }
+                // Poison the whole candidate on the first malformed BVH site.
+                // A later valid site must never make it eligible again.
+                if inst
+                    .reads
+                    .iter()
+                    .any(|(_, value)| idx.definition(*value).is_none())
+                    || inst
+                        .writes
+                        .iter()
+                        .any(|(_, value)| idx.definition(*value).is_none())
+                {
+                    invalid_bvh_site = true;
+                } else {
+                    sites.push((block, instruction));
                 }
             }
         }
-        if exits.len() != 1 || sites.is_empty() { continue; }
-        let mut blocks: Vec<_> = body.into_iter().collect(); blocks.sort_unstable(); sites.sort_unstable();
-        result.push(NaturalBvhLoop { entry: entries[0], header, exit: *exits.iter().next().unwrap(), blocks, bvh_sites: sites });
+
+        if invalid_bvh_site || has_indirect_exit || exit_targets.len() != 1 || sites.is_empty() {
+            continue;
+        }
+
+        let exit = *exit_targets.iter().next().expect("one exit target");
+        if !reachable.contains(&exit) || body.contains(&exit) {
+            continue;
+        }
+        // Multiple loop edges may converge on one exit block. Reject an exit
+        // block whose predecessor metadata is inconsistent, but do not
+        // require a single source edge.
+        if predecessors[exit].is_empty()
+            || !predecessors[exit].iter().any(|pred| body.contains(pred))
+        {
+            continue;
+        }
+
+        let mut blocks = body.into_iter().collect::<Vec<_>>();
+        blocks.sort_unstable();
+        sites.sort_unstable();
+        let mut header_dominators = dominators[header].iter().copied().collect::<Vec<_>>();
+        header_dominators.sort_unstable();
+        result.push(NaturalBvhLoop {
+            entry: entries[0],
+            header,
+            exit,
+            blocks,
+            bvh_sites: sites,
+            dominators: header_dominators,
+        });
     }
-    result.sort_by_key(|x| x.header); result
+
+    result.sort_by_key(|candidate| candidate.header);
+    result
 }
 
-fn loop_invariant(value: Value, blocks: &HashSet<BlockId>, idx: &SsaDefUseIndex) -> bool {
-    idx.definition(value).is_some_and(|d| d.block.is_none_or(|b| !blocks.contains(&b)))
+/// Proves that an SSA value is defined outside the loop and that its
+/// definition dominates the loop header. PHIs are inspected recursively so
+/// an apparently external PHI cannot hide a loop-carried input.
+fn dominates_loop_header(
+    value: Value,
+    candidate: &NaturalBvhLoop,
+    p: &Program,
+    idx: &SsaDefUseIndex,
+    visiting: &mut HashSet<Value>,
+) -> bool {
+    if !visiting.insert(value) {
+        return false;
+    }
+    let Some(definition) = idx.definition(value) else {
+        return false;
+    };
+    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
+    let valid = match definition.block {
+        None => matches!(definition.source, SsaDefSource::Input),
+        Some(block) => {
+            !loop_blocks.contains(&block)
+                && candidate.dominators.binary_search(&block).is_ok()
+                && match definition.source {
+                    SsaDefSource::Phi { index } => {
+                        let Some(phi) = p.blocks.get(block).and_then(|b| b.phis.get(index)) else {
+                            return false;
+                        };
+                        !phi.args.is_empty()
+                            && phi.args.iter().all(|&arg| {
+                                dominates_loop_header(arg, candidate, p, idx, visiting)
+                            })
+                    }
+                    SsaDefSource::Input => false,
+                    SsaDefSource::Inst { index } => {
+                        p.blocks.get(block).and_then(|b| b.insts.get(index)).is_some()
+                    }
+                }
+        }
+    };
+    visiting.remove(&value);
+    valid
 }
 
 /// Extracts origin/direction/extent from Fields::Image. The caller supplies
-/// semantically identified t_min, instance_mask, and ray_flags; all values
-/// must have SSA definitions outside the loop. Descriptor root-table
-/// provenance is independently checked by resolve_bvh_root_param.
+/// semantically identified t_min, instance_mask, and ray_flags; every input
+/// must be defined outside the loop and dominate its header.
 pub fn extract_ray_query_inputs(
-    p: &Program, idx: &SsaDefUseIndex, native: &NativeProgram, resources: &Resources,
-    candidate: &NaturalBvhLoop, t_min: Value, instance_mask: Value, ray_flags: Value,
+    p: &Program,
+    idx: &SsaDefUseIndex,
+    native: &NativeProgram,
+    resources: &Resources,
+    candidate: &NaturalBvhLoop,
+    t_min: Value,
+    instance_mask: Value,
+    ray_flags: Value,
 ) -> Option<(RayQueryInputs, u8)> {
-    if candidate.bvh_sites.len() != 1 { return None; }
-    let blocks: HashSet<_> = candidate.blocks.iter().copied().collect();
-    let (b, i) = candidate.bvh_sites[0];
-    if !blocks.contains(&b) { return None; }
-    let inst = p.blocks.get(b)?.insts.get(i)?;
-    let Fields::Image { addr, rsrc, .. } = &inst.fields else { return None };
+    if candidate.bvh_sites.len() != 1 {
+        return None;
+    }
+    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
+    let (block, instruction) = candidate.bvh_sites[0];
+    if !loop_blocks.contains(&block) {
+        return None;
+    }
+    let inst = p.blocks.get(block)?.insts.get(instruction)?;
+    let Fields::Image { addr, rsrc, .. } = &inst.fields else {
+        return None;
+    };
     let wide = match inst.name() {
         "image_bvh_intersect_ray" => false,
         "image_bvh64_intersect_ray" => true,
         _ => return None,
     };
-    let Operand::Scalar { code, dwords } = *rsrc else { return None };
-    if dwords == 0 { return None; }
+    let Operand::Scalar { code, dwords } = *rsrc else {
+        return None;
+    };
+    if dwords == 0 {
+        return None;
+    }
     let descriptor = inst.read(Reg::S(code))?;
     let mut regs = Vec::new();
     for operand in addr {
         if let Operand::Vector { reg, dwords } = *operand {
-            regs.extend((0..dwords).map(|k| Reg::V(reg + k)));
-        } else { return None; }
+            regs.extend((0..dwords).map(|offset| Reg::V(reg + offset)));
+        } else {
+            return None;
+        }
     }
-    if regs.len() != if wide { 12 } else { 11 } { return None; }
+    if regs.len() != if wide { 12 } else { 11 } {
+        return None;
+    }
     let base = 1 + usize::from(wide);
-    let read = |n: usize| inst.read(regs[n]);
+    let read = |index: usize| inst.read(regs[index]);
     let t_max = read(base)?;
     let origin = [read(base + 1)?, read(base + 2)?, read(base + 3)?];
     let direction = [read(base + 4)?, read(base + 5)?, read(base + 6)?];
-    let mut values = vec![descriptor, t_min, t_max, instance_mask, ray_flags];
-    values.extend(origin); values.extend(direction);
-    if values.iter().any(|&v| !loop_invariant(v, &blocks, idx)) { return None; }
-    let slot = resolve_bvh_root_param(descriptor, idx, p, native, resources)?;
-    Some((RayQueryInputs { descriptor, origin, t_min, direction, t_max, instance_mask, ray_flags }, slot))
+    let inputs = [
+        descriptor,
+        origin[0],
+        origin[1],
+        origin[2],
+        direction[0],
+        direction[1],
+        direction[2],
+        t_min,
+        t_max,
+        instance_mask,
+        ray_flags,
+    ];
+    if inputs.iter().any(|&value| {
+        !dominates_loop_header(value, candidate, p, idx, &mut HashSet::new())
+    }) {
+        return None;
+    }
+    let root_param_slot = resolve_bvh_root_param(descriptor, idx, p, native, resources)?;
+    Some((
+        RayQueryInputs {
+            descriptor,
+            origin,
+            t_min,
+            direction,
+            t_max,
+            instance_mask,
+            ray_flags,
+        },
+        root_param_slot,
+    ))
 }
 
 /// Traces a descriptor's SSA value to a root table parameter and proves
