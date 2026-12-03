@@ -24,8 +24,6 @@ pub struct Config {
     /// What titles write and must keep (persistent local storage). Never
     /// inside the cache, which may be deleted at any time.
     pub data_dir: PathBuf,
-    /// Other titles used to exercise platform-level code.
-    pub test_titles: Vec<PathBuf>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
 }
@@ -45,8 +43,6 @@ struct FilePaths {
     cache_dir: Option<PathBuf>,
     audio_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
-    #[serde(default)]
-    test_titles: Vec<PathBuf>,
 }
 
 impl FilePaths {
@@ -59,9 +55,6 @@ impl FilePaths {
         resolve(base, &mut self.cache_dir);
         resolve(base, &mut self.audio_dir);
         resolve(base, &mut self.data_dir);
-        for path in &mut self.test_titles {
-            if path.is_relative() { *path = base.join(&*path); }
-        }
     }
 }
 
@@ -113,12 +106,6 @@ impl Config {
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
         let env_path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let test_titles = match env("VICTORY_TEST_TITLES") {
-            Some(v) if !v.is_empty() => std::env::split_paths(&v)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect(),
-            _ => file.test_titles,
-        };
         let audio_dir = env_path("VICTORY_AUDIO_DIR").or(file.audio_dir).unwrap_or_else(default_audio_dir);
         let cache_dir = env_path("VICTORY_CACHE_DIR")
             .or(file.cache_dir)
@@ -132,7 +119,6 @@ impl Config {
             audio_dir,
             cache_dir,
             data_dir,
-            test_titles,
             source,
         })
     }
@@ -347,29 +333,6 @@ mod tests {
         let env = |k: &str| (k == "VICTORY_GAME_DIR").then(OsString::new);
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
-    }
-
-    #[test]
-    fn empty_test_titles_env_is_ignored() {
-        let file = FilePaths {
-            test_titles: vec!["from-file".into()],
-            ..Default::default()
-        };
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(OsString::new);
-        let cfg = Config::resolve(file, None, env).unwrap();
-        assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
-    }
-
-    #[test]
-    fn test_titles_env_splits_paths() {
-        let value = std::env::join_paths(["first", "second"]).unwrap();
-        let file = FilePaths::default();
-        let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(|| value.clone());
-        let cfg = Config::resolve(file, None, env).unwrap();
-        assert_eq!(
-            cfg.test_titles,
-            vec![PathBuf::from("first"), PathBuf::from("second")]
-        );
     }
 
     #[test]
