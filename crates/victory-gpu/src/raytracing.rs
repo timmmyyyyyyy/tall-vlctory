@@ -39,6 +39,13 @@ pub struct NativeAs {
 unsafe impl Send for NativeAs {}
 unsafe impl Sync for NativeAs {}
 
+/// Why a native acceleration structure could not be installed in the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeAsInsertError {
+    NullConsoleGpuva,
+    NullHostGpuva,
+}
+
 /// Concurrent mapping from console acceleration-structure addresses to DXR.
 #[derive(Default)]
 pub struct NativeAsRegistry {
@@ -56,8 +63,9 @@ impl NativeAsRegistry {
 
     /// Install or replace the native resource for a console acceleration structure.
     ///
-    /// Returns the previous mapping when replacing one; `None` is normal
-    /// when this is the first mapping for the destination.
+    /// Returns the previous mapping when replacing one. The outer `Result`
+    /// reports whether a valid nonzero mapping was installed; its inner
+    /// `Option` is `None` on the first mapping for this destination.
     ///
     /// # Safety
     /// resource must be a live D3D12 acceleration-structure resource in the
@@ -72,14 +80,14 @@ impl NativeAsRegistry {
         scratch_owner: Option<Arc<NativeDxrBuffer>>,
         srv_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
         srv: D3D12_GPU_DESCRIPTOR_HANDLE,
-    ) -> Option<Arc<NativeAs>> {
+    ) -> Result<Option<Arc<NativeAs>>, NativeAsInsertError> {
         if console_gpuva == 0 {
-            return None;
+            return Err(NativeAsInsertError::NullConsoleGpuva);
         }
         // SAFETY: required by this method's contract; resource is a live COM object.
         let host_gpuva = unsafe { resource.GetGPUVirtualAddress() };
         if host_gpuva == 0 {
-            return None;
+            return Err(NativeAsInsertError::NullHostGpuva);
         }
         let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
         let generation = entries.get(&console_gpuva).map_or(1, |old| old.generation + 1);
@@ -97,7 +105,7 @@ impl NativeAsRegistry {
         });
         let old = entries.insert(console_gpuva, entry);
         self.pending.write().unwrap_or_else(|e| e.into_inner()).remove(&console_gpuva);
-        old
+        Ok(old)
     }
 
     /// Find a native acceleration structure by the title's destination GPUVA.
@@ -638,10 +646,10 @@ pub fn try_build_tlas(
     // Keep the referenced owners live through the end of this recording; the
     // vector makes the ownership intent explicit in addition to HostList's Arc set.
     let _retained_blas_owners = blas_owners;
-    // `insert` returns the replaced entry, not a success flag:
-    // a first-time installation correctly returns `None`.
-    unsafe {
-        let _replaced = NATIVE_AS.insert(
+    // A first insertion has no previous mapping; only an invalid GPUVA
+    // makes registration fail.
+    let _replaced = unsafe {
+        NATIVE_AS.insert(
             destination,
             result.resource.clone(),
             Some(scratch.resource.clone()),
@@ -649,8 +657,9 @@ pub fn try_build_tlas(
             Some(scratch),
             cpu,
             gpu,
-        );
+        )
     }
+    .map_err(|_| TriangleBlasFallback::AllocationFailed)?;
     Ok(())
 }
 
@@ -696,8 +705,10 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  let desc=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC{DestAccelerationStructureData:result.gpuva,Inputs:inputs,SourceAccelerationStructureData:0,ScratchAccelerationStructureData:scratch.gpuva};
  unsafe{list.BuildRaytracingAccelerationStructure(&desc,None);let barrier=D3D12_RESOURCE_BARRIER{Type:D3D12_RESOURCE_BARRIER_TYPE_UAV,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,Anonymous:D3D12_RESOURCE_BARRIER_0{UAV:ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER{pResource:ManuallyDrop::new(Some(result.resource.clone()))})}};list.ResourceBarrier(&[barrier]);}
  let (cpu,gpu)=create_native_as_srv(&result.resource).ok_or(TriangleBlasFallback::AllocationFailed)?;
- // The registry returns the previous value; None is success on first install.
- unsafe{let _replaced=NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),cpu,gpu);}
+ // A first insertion has no previous mapping; only an invalid GPUVA
+ // makes registration fail.
+ let _replaced=unsafe{NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),cpu,gpu)}
+  .map_err(|_|TriangleBlasFallback::AllocationFailed)?;
  Ok(())
 }
 
