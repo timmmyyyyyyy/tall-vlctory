@@ -174,6 +174,118 @@ pub struct NativeRayQueryRegion {
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+
+/// Values and definitions reached by walking backwards from values observed
+/// at the loop exit. PHI arguments are followed on every incoming edge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackwardSsaSlice {
+    pub values: HashSet<Value>,
+    pub definitions: Vec<(BlockId, SsaDefSource)>,
+    pub external_inputs: HashSet<Value>,
+}
+
+/// Backward-slices SSA dependencies. Missing definitions and malformed PHIs
+/// are rejected rather than being treated as external inputs.
+pub fn backward_slice(
+    roots: impl IntoIterator<Item = Value>,
+    p: &Program,
+    idx: &SsaDefUseIndex,
+) -> Option<BackwardSsaSlice> {
+    let mut result = BackwardSsaSlice::default();
+    let mut pending = roots.into_iter().collect::<Vec<_>>();
+    while let Some(value) = pending.pop() {
+        if !result.values.insert(value) { continue; }
+        let def = idx.definition(value)?;
+        let Some(block) = def.block else {
+            if !matches!(def.source, SsaDefSource::Input) { return None; }
+            result.external_inputs.insert(value);
+            continue;
+        };
+        let owner = p.blocks.get(block)?;
+        result.definitions.push((block, def.source));
+        match def.source {
+            SsaDefSource::Input => return None,
+            SsaDefSource::Phi { index } => {
+                let phi = owner.phis.get(index)?;
+                if phi.args.is_empty() || phi.args.len() != owner.preds.len() { return None; }
+                pending.extend(phi.args.iter().copied());
+            }
+            SsaDefSource::Inst { index } => {
+                let inst = owner.insts.get(index)?;
+                if inst.writes.iter().all(|(_, written)| *written != value) { return None; }
+                pending.extend(inst.reads.iter().map(|(_, read)| *read));
+            }
+        }
+    }
+    result.definitions.sort_unstable_by_key(|(block, source)| {
+        (*block, match source {
+            SsaDefSource::Input => (0, 0),
+            SsaDefSource::Phi { index } => (1, *index),
+            SsaDefSource::Inst { index } => (2, *index),
+        })
+    });
+    Some(result)
+}
+
+/// Finds loop-defined values consumed at the exit, including edge-specific
+/// exit-PHI operands and ordinary exit-block instruction reads.
+pub fn loop_exit_liveins(
+    p: &Program,
+    idx: &SsaDefUseIndex,
+    candidate: &NaturalBvhLoop,
+) -> Option<Vec<Value>> {
+    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
+    let exit = p.blocks.get(candidate.exit)?;
+    let mut roots = Vec::new();
+    for phi in &exit.phis {
+        if phi.args.len() != exit.preds.len() { return None; }
+        for (&pred, &arg) in exit.preds.iter().zip(&phi.args) {
+            if loop_blocks.contains(&pred) {
+                let def = idx.definition(arg)?;
+                if def.block.is_some_and(|block| loop_blocks.contains(&block)) {
+                    roots.push(arg);
+                }
+            }
+        }
+    }
+    for inst in &exit.insts {
+        for &(_, value) in &inst.reads {
+            let def = idx.definition(value)?;
+            if def.block.is_some_and(|block| loop_blocks.contains(&block)) {
+                roots.push(value);
+            }
+        }
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    Some(roots)
+}
+
+/// A narrow purity gate. Known externally observable memory, atomic, export,
+/// synchronization and control-transfer operations are rejected. Unknown
+/// instruction families are not accepted as proof of purity.
+pub fn loop_has_only_proven_pure_instructions(
+    p: &Program,
+    candidate: &NaturalBvhLoop,
+) -> bool {
+    candidate.blocks.iter().all(|&block| {
+        let Some(block) = p.blocks.get(block) else { return false };
+        block.insts.iter().all(|inst| {
+            let name = inst.name();
+            if name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray" {
+                return true;
+            }
+            let forbidden = [
+                "buffer", "image_", "global_", "flat_", "scratch_", "ds_",
+                "atomic", "store", "export", "sendmsg", "swappc", "setpc",
+                "call", "barrier", "fence", "memtime", "realtime",
+            ];
+            !forbidden.iter().any(|needle| name.contains(needle))
+                && (name.starts_with("s_") || name.starts_with("v_"))
+        })
+    })
+}
+
 pub struct NaturalBvhLoop {
     pub entry: BlockId,
     pub header: BlockId,
