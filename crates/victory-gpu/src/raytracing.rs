@@ -449,6 +449,209 @@ pub enum TriangleBlasFallback { UnsupportedBuild,InvalidGeometry,UnsupportedForm
 #[derive(Clone,Copy,Default)]
 struct ConsoleTriangleGeometry { kind:u32,flags:u32,transform:u64,index_format:u32,vertex_format:u32,index_count:u32,vertex_count:u32,index_buffer:u64,vertex_start:u64,vertex_stride:u64 }
 #[cfg(windows)]
+
+
+/// Translate and record a native top-level acceleration structure build.
+/// Console instance records are copied into a persistent upload allocation
+/// after every referenced console BLAS has been resolved to a native owner.
+#[cfg(windows)]
+pub fn try_build_tlas(
+    title_list: usize,
+    destination: u64,
+    build_flags: u32,
+    layout: u32,
+    instance_descriptions: u64,
+    instance_count: u32,
+) -> Result<(), TriangleBlasFallback> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    const MAX_INSTANCES: u32 = 1 << 20;
+    const INSTANCE_BYTES: usize = size_of::<D3D12_RAYTRACING_INSTANCE_DESC>();
+
+    if title_list == 0
+        || destination == 0
+        || instance_count > MAX_INSTANCES
+        || build_flags & 0x20 != 0
+        || (instance_count != 0 && instance_descriptions == 0)
+    {
+        return Err(TriangleBlasFallback::UnsupportedBuild);
+    }
+
+    let host = crate::host::host().ok_or(TriangleBlasFallback::DxrUnavailable)?;
+    let device = host
+        .dxr_device
+        .as_ref()
+        .filter(|_| host.native_dxr_11)
+        .ok_or(TriangleBlasFallback::DxrUnavailable)?;
+    let command_list =
+        crate::list::native_command_list4(title_list).ok_or(TriangleBlasFallback::DxrUnavailable)?;
+
+    let mut instances = Vec::with_capacity(instance_count as usize);
+    match layout {
+        0 => {
+            let byte_count = (instance_count as usize)
+                .checked_mul(INSTANCE_BYTES)
+                .ok_or(TriangleBlasFallback::InvalidGeometry)?;
+            let mut bytes = vec![0u8; byte_count];
+            if byte_count != 0
+                && !crate::host::read_into(instance_descriptions as *const u8, &mut bytes)
+            {
+                return Err(TriangleBlasFallback::InvalidGeometry);
+            }
+            for bytes in bytes.chunks_exact(INSTANCE_BYTES) {
+                instances.push(unsafe {
+                    std::ptr::read_unaligned(
+                        bytes.as_ptr().cast::<D3D12_RAYTRACING_INSTANCE_DESC>(),
+                    )
+                });
+            }
+        }
+        1 => {
+            let pointer_bytes = (instance_count as usize)
+                .checked_mul(size_of::<u64>())
+                .ok_or(TriangleBlasFallback::InvalidGeometry)?;
+            let mut pointers = vec![0u8; pointer_bytes];
+            if pointer_bytes != 0
+                && !crate::host::read_into(instance_descriptions as *const u8, &mut pointers)
+            {
+                return Err(TriangleBlasFallback::InvalidGeometry);
+            }
+            for pointer in pointers.chunks_exact(size_of::<u64>()) {
+                let address = u64::from_ne_bytes(
+                    pointer
+                        .try_into()
+                        .map_err(|_| TriangleBlasFallback::InvalidGeometry)?,
+                );
+                if address == 0 {
+                    return Err(TriangleBlasFallback::InvalidGeometry);
+                }
+                let mut bytes = [0u8; INSTANCE_BYTES];
+                if !crate::host::read_into(address as *const u8, &mut bytes) {
+                    return Err(TriangleBlasFallback::InvalidGeometry);
+                }
+                instances.push(unsafe {
+                    std::ptr::read_unaligned(
+                        bytes.as_ptr().cast::<D3D12_RAYTRACING_INSTANCE_DESC>(),
+                    )
+                });
+            }
+        }
+        _ => return Err(TriangleBlasFallback::UnsupportedBuild),
+    }
+
+    // Resolve every non-null console BLAS before allocating or registering a
+    // TLAS. Holding these Arcs also prevents their result buffers being reused.
+    let list_owner = crate::list::host_list(title_list as crate::object::This)
+        .ok_or(TriangleBlasFallback::DxrUnavailable)?;
+    let mut blas_owners = Vec::new();
+    for instance in &mut instances {
+        if instance.AccelerationStructure == 0 {
+            continue;
+        }
+        let blas = NATIVE_AS
+            .get(instance.AccelerationStructure)
+            .ok_or(TriangleBlasFallback::UnmappedBuffer)?;
+        instance.AccelerationStructure = blas.host_gpuva;
+        list_owner.keep_owner(blas.clone());
+        list_owner.keep(&blas.resource);
+        blas_owners.push(blas);
+    }
+
+    // Even an empty TLAS gets a valid, aligned upload GPUVA. No instance bytes
+    // are read or copied when NumDescs is zero.
+    let upload_size = (instances.len().max(1) as u64)
+        .checked_mul(INSTANCE_BYTES as u64)
+        .ok_or(TriangleBlasFallback::AllocationFailed)?;
+    let upload = allocate_instance_upload_buffer(title_list, upload_size)
+        .ok_or(TriangleBlasFallback::AllocationFailed)?;
+    if !instances.is_empty() {
+        // SAFETY: the pool allocation is persistently mapped for at least
+        // instances.len() * INSTANCE_BYTES bytes and this list owns its Arc.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                instances.as_ptr().cast::<u8>(),
+                upload.mapped,
+                instances.len() * INSTANCE_BYTES,
+            );
+        }
+    }
+
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+            (build_flags & 0x1f) as i32,
+        ),
+        NumDescs: instance_count,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: upload.gpuva,
+        },
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: inputs is a valid CPU description; prebuild queries do not
+    // dereference the upload GPUVA.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    if info.ResultDataMaxSizeInBytes == 0 || info.ScratchDataSizeInBytes == 0 {
+        return Err(TriangleBlasFallback::AllocationFailed);
+    }
+
+    let result = allocate_dxr_buffer(
+        title_list,
+        info.ResultDataMaxSizeInBytes,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    )
+    .ok_or(TriangleBlasFallback::AllocationFailed)?;
+    let scratch = allocate_dxr_buffer(
+        title_list,
+        info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    )
+    .ok_or(TriangleBlasFallback::AllocationFailed)?;
+
+    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+        DestAccelerationStructureData: result.gpuva,
+        Inputs: inputs,
+        SourceAccelerationStructureData: 0,
+        ScratchAccelerationStructureData: scratch.gpuva,
+    };
+    // SAFETY: command list is open, all referenced resources are retained by
+    // the list, and the descriptor upload remains mapped and alive.
+    unsafe {
+        command_list.BuildRaytracingAccelerationStructure(&desc, None);
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: ManuallyDrop::new(Some(result.resource.clone())),
+                }),
+            },
+        };
+        command_list.ResourceBarrier(&[barrier]);
+    }
+
+    let (cpu, gpu) = create_native_as_srv(&result.resource)
+        .ok_or(TriangleBlasFallback::AllocationFailed)?;
+    // Keep the referenced owners live through the end of this recording; the
+    // vector makes the ownership intent explicit in addition to HostList's Arc set.
+    let _retained_blas_owners = blas_owners;
+    unsafe {
+        NATIVE_AS
+            .insert(
+                destination,
+                result.resource.clone(),
+                Some(scratch.resource.clone()),
+                Some(result),
+                Some(scratch),
+                cpu,
+                gpu,
+            )
+            .ok_or(TriangleBlasFallback::AllocationFailed)?;
+    }
+    Ok(())
+}
+
 pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,layout:u32,geometry_descriptions:u64,geometry_count:u32)->Result<(),TriangleBlasFallback>{
  use std::mem::ManuallyDrop;
  use windows::Win32::Graphics::Direct3D12::*;
