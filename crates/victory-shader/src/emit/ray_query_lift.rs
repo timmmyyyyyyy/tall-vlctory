@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value};
-use crate::native::{HwStage, NativeProgram, ResourceType, RootType};
+use crate::native::{NativeProgram, ResourceType, RootType};
+#[cfg(test)]
+use crate::native::HwStage;
 use crate::resource::Resources;
 use crate::structure::{LaneExit, Structured};
 
@@ -172,16 +174,6 @@ pub struct NaturalBvhLoop {
     /// Kept with the candidate so input extraction can prove dominance
     /// without recomputing the CFG.
     pub dominators: Vec<BlockId>,
-}
-
-fn cfg_successors(p: &Program, b: BlockId) -> Option<Vec<BlockId>> {
-    let mut successors = p.blocks.get(b)?.exit.successors();
-    if successors.iter().any(|&next| next >= p.blocks.len()) {
-        return None;
-    }
-    successors.sort_unstable();
-    successors.dedup();
-    Some(successors)
 }
 
 fn structured_successors(st: &Structured, b: BlockId) -> Option<Vec<BlockId>> {
@@ -437,6 +429,7 @@ fn outside_loop_provenance(
                     return false;
                 };
                 !phi.args.is_empty()
+                    && phi.args.len() == p.blocks[block].preds.len()
                     && phi.args.iter().all(|&arg| {
                         outside_loop_provenance(arg, loop_blocks, p, idx, visiting)
                     })
@@ -471,6 +464,7 @@ fn dominates_loop_header(
 /// Extracts origin/direction/extent from Fields::Image. The caller supplies
 /// semantically identified t_min, instance_mask, and ray_flags; every input
 /// must be defined outside the loop and dominate its header.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_ray_query_inputs(
     p: &Program,
     idx: &SsaDefUseIndex,
@@ -701,6 +695,60 @@ mod tests {
         assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(999),Value(41),Value(42)).is_none());
         assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(100),Value(42)).is_none());
     }
+    #[test]
+    fn invalid_bvh_site_poison_rejects_candidate_even_after_valid_site() {
+        let mut p = program(false);
+        let mut invalid = bvh_inst();
+        invalid.reads[1].1 = Value(9999);
+        p.blocks[2].insts.push(invalid);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        assert!(find_natural_bvh_loops(&p, &st, &idx).is_empty());
+    }
+
+    #[test]
+    fn input_definition_outside_loop_must_dominate_header() {
+        let mut p = program(false);
+        let mut outside = bvh_inst();
+        outside.writes = vec![(Reg::S(30), Value(500))];
+        p.blocks[3].insts.push(outside);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        let resources = Resources {
+            params: vec![(Value(10), 0, 0)],
+            ..Resources::default()
+        };
+        assert!(extract_ray_query_inputs(
+            &p, &idx, &native(), &resources, &candidate,
+            Value(500), Value(41), Value(42),
+        ).is_none());
+    }
+
+    #[test]
+    fn multiple_latches_and_exit_edges_to_one_block_are_supported() {
+        let mut p = program(false);
+        p.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 4 };
+        p.blocks[1].preds = vec![0, 2, 4];
+        p.blocks[2].exit = Exit::Branch { taken: 1, not_taken: 3 };
+        p.blocks[3].preds = vec![2, 4];
+        p.blocks.push(Block {
+            offset: 16,
+            preds: vec![1],
+            phis: vec![],
+            insts: vec![bvh_inst()],
+            exit: Exit::Branch { taken: 1, not_taken: 3 },
+        });
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let loops = find_natural_bvh_loops(&p, &st, &idx);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].header, 1);
+        assert_eq!(loops[0].exit, 3);
+        assert_eq!(loops[0].blocks, vec![1, 2, 4]);
+        assert_eq!(loops[0].bvh_sites.len(), 2);
+    }
+
     #[test]
     fn ssa_index_records_input_phi_definition_and_phi_use() {
         let p = Program { wave64:false, vgprs:0, blocks:vec![Block {
