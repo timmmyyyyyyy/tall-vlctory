@@ -224,10 +224,12 @@ impl TestTitleList {
 /// A real host command list behind a minimal title-list wrapper for DXR tests.
 #[cfg(all(test, windows))]
 pub(crate) fn test_title_list() -> Option<TestTitleList> {
+    static TEST_TABLE: crate::object::Table<1> =
+        crate::object::Table([std::ptr::null()]);
     let host = crate::host::host()?;
     let host_list = host.new_list().ok()?;
     Some(TestTitleList(Box::new(List {
-        object: std::ptr::null_mut(),
+        object: crate::object::Object::new(&TEST_TABLE),
         kind: 0,
         put: [0; 5],
         reserved: [0; 64],
