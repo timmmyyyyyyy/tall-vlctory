@@ -1409,6 +1409,7 @@ fn stub_pipeline(
     })
 }
 
+#[cfg(test)]
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
