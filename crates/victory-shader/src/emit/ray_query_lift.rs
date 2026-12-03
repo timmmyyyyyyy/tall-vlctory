@@ -585,13 +585,13 @@ pub fn analyze_native_ray_queries(
 
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::gfx10::{Encoding, Instruction, Valu};
     use crate::ir::{Block, Exit, Inst, Phi};
     use crate::native::{ComputeIo, RootParam, StageIo, UsedResource};
 
-    fn native() -> NativeProgram {
+    pub(super) fn native() -> NativeProgram {
         NativeProgram {
             stage: HwStage::Cs, wave64: false, vgprs: 32,
             layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 4, sgprs: 1, base_register: 0, user_data: 4, slot: 3 }],
@@ -624,7 +624,7 @@ mod tests {
         }
     }
 
-    fn closest_hit_program(broken: bool) -> Program {
+    pub(super) fn closest_hit_program(broken: bool) -> Program {
         let mut blocks = vec![
             Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
             Block { offset: 4, preds: vec![0,2], phis: vec![
