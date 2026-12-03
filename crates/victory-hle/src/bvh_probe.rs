@@ -18,9 +18,12 @@
 //! first thing a host-side (DXR) build would need: the geometry
 //! descriptions of the dynamic structures.
 //!
-//! On while the builder runs (`VICTORY_BVH_BUILDER=1`) unless
-//! `VICTORY_BVH_PROBE=0`; `VICTORY_BVH_PROBE=1` turns it on without the
-//! builder.
+//! The wrapper is installed by default so a DXR 1.1 adapter can build
+//! native mirrors when the title asks for them. It always calls the original
+//! Xbox builder as well: that keeps the software BVH intact for shaders that
+//! are not yet eligible for native RayQuery. Set `VICTORY_BVH_PROBE=0` to
+//! disable interception; set `VICTORY_BVH_PROBE=1` (or the legacy
+//! `VICTORY_BVH_BUILDER=1`) to print per-frame builder statistics.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,13 +41,21 @@ const NAMES: [&str; 3] = [
 /// The DLL's own addresses of [`NAMES`].
 static ORIGINAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
-/// Whether the probe is on (`VICTORY_BVH_PROBE`, see the module).
+/// Whether native acceleration-structure interception is enabled.
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_BVH_PROBE").as_deref().map(str::trim) {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => std::env::var("VICTORY_BVH_BUILDER").is_ok_and(|v| v.trim() == "1"),
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_BVH_PROBE")
+            .is_ok_and(|value| value.trim() == "0")
+    })
+}
+
+/// Statistics are opt-in even though native mirroring is automatic.
+fn probe_on() -> bool {
+    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| {
+        std::env::var("VICTORY_BVH_PROBE").is_ok_and(|value| value.trim() == "1")
+            || std::env::var("VICTORY_BVH_BUILDER").is_ok_and(|value| value.trim() == "1")
     })
 }
 
@@ -301,25 +312,101 @@ type CopyFn = extern "system" fn(usize, usize, u64, u64, u32);
 type RehydrateFn = extern "system" fn(usize, usize, u32, *const BuildDesc, *const u64) -> i32;
 
 
-extern "system" fn build(this:usize,list:usize,count:u32,descs:*const BatchedDesc2){
- if descs.is_null()||count==0||count>=1<<20{let original=ORIGINAL[0].load(Ordering::Relaxed);let f:BuildFn=unsafe{std::mem::transmute::<usize,BuildFn>(original)};f(this,list,count,descs);return}
- let all=unsafe{std::slice::from_raw_parts(descs,count as usize)};
- let mut seen=Vec::new();let mut each=Vec::with_capacity(all.len());let mut fallback=Vec::with_capacity(all.len());
- for d in all{
-  #[cfg(windows)] if d.desc.dest!=0{victory_gpu::resource::note_native_acceleration_structure(d.desc.dest);}
-  let g=unsafe{geometries(&d.desc.inputs)};
-  seen.extend(g.iter().filter(|g|g.kind==TRIANGLES).map(|g|(g.vertex_format,g.index_format)));
-  each.push((d.desc,g,d.postbuild_count));
-  #[cfg(windows)] let native=if d.postbuild_count!=0{false}else if d.desc.inputs.kind==TOP{victory_gpu::raytracing::try_build_tlas(list,d.desc.dest,d.desc.inputs.flags,d.desc.inputs.layout,d.desc.inputs.descs,d.desc.inputs.count).is_ok()}else if d.desc.inputs.kind==BOTTOM{victory_gpu::raytracing::try_build_triangle_blas(list,d.desc.dest,d.desc.inputs.flags,d.desc.inputs.layout,d.desc.inputs.descs,d.desc.inputs.count).is_ok()}else{false};
-  #[cfg(not(windows))] let native=false;
-  if !native{fallback.push(*d)}
- }
- tally(|c,formats|{c.calls+=1;for(desc,g,postbuild)in &each{c.build(desc,g,*postbuild)}for f in seen{if !formats.contains(&f)&&formats.len()<32{formats.push(f);tracing::info!(vertex_format=f.0,index_format=f.1,"structure builder (VICTORY_BVH_PROBE): a bottom level's triangles in a format not seen before (DXGI numbers)");}}});
- if fallback.is_empty(){return}
- let original=ORIGINAL[0].load(Ordering::Relaxed);let f:BuildFn=unsafe{std::mem::transmute::<usize,BuildFn>(original)};
- f(this,list,fallback.len() as u32,fallback.as_ptr())
-}
+extern "system" fn build(this: usize, list: usize, count: u32, descs: *const BatchedDesc2) {
+    if descs.is_null() || count == 0 || count >= 1 << 20 {
+        let original = ORIGINAL[0].load(Ordering::Relaxed);
+        let function: BuildFn = unsafe { std::mem::transmute::<usize, BuildFn>(original) };
+        function(this, list, count, descs);
+        return;
+    }
 
+    let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
+
+    // Invalidate every requested destination before attempting replacements.
+    // If a native build cannot represent it, only the software structure
+    // produced by the original builder remains eligible for fallback.
+    #[cfg(windows)]
+    for description in all {
+        if description.desc.dest != 0 {
+            victory_gpu::resource::note_native_acceleration_structure(description.desc.dest);
+        }
+    }
+
+    // A batch may contain both levels. Always record all BLAS builds before
+    // TLAS builds so each instance can resolve the current native BLAS.
+    #[cfg(windows)]
+    for kind in [BOTTOM, TOP] {
+        for description in all.iter().filter(|item| item.desc.inputs.kind == kind) {
+            if description.postbuild_count != 0 {
+                continue;
+            }
+            let desc = &description.desc;
+            if kind == BOTTOM {
+                let _ = victory_gpu::raytracing::try_build_triangle_blas(
+                    list,
+                    desc.dest,
+                    desc.inputs.flags,
+                    desc.inputs.layout,
+                    desc.inputs.descs,
+                    desc.inputs.count,
+                );
+            } else {
+                let _ = victory_gpu::raytracing::try_build_tlas(
+                    list,
+                    desc.dest,
+                    desc.inputs.flags,
+                    desc.inputs.layout,
+                    desc.inputs.descs,
+                    desc.inputs.count,
+                );
+            }
+        }
+    }
+
+    if probe_on() {
+        let mut seen = Vec::new();
+        let mut each = Vec::with_capacity(all.len());
+        for description in all {
+            let geometry_descriptions = unsafe { geometries(&description.desc.inputs) };
+            seen.extend(
+                geometry_descriptions
+                    .iter()
+                    .filter(|geometry| geometry.kind == TRIANGLES)
+                    .map(|geometry| (geometry.vertex_format, geometry.index_format)),
+            );
+            each.push((
+                description.desc,
+                geometry_descriptions,
+                description.postbuild_count,
+            ));
+        }
+        tally(|counts, formats| {
+            counts.calls += 1;
+            for (desc, geometry_descriptions, postbuild) in &each {
+                counts.build(desc, geometry_descriptions, *postbuild);
+            }
+            for format in seen {
+                if !formats.contains(&format) && formats.len() < 32 {
+                    formats.push(format);
+                    tracing::info!(
+                        vertex_format = format.0,
+                        index_format = format.1,
+                        "structure builder (VICTORY_BVH_PROBE): a bottom level's triangles in a format not seen before (DXGI numbers)"
+                    );
+                }
+            }
+        });
+    }
+
+    // Keep the complete title-built software representation. Some ray-query
+    // shaders cannot yet be lifted, and static/rehydrated structures are not
+    // necessarily mirrored as native DXR structures. Sending only native
+    // build failures to the original builder would leave SWRT fallback with
+    // incomplete or absent BVH data.
+    let original = ORIGINAL[0].load(Ordering::Relaxed);
+    let function: BuildFn = unsafe { std::mem::transmute::<usize, BuildFn>(original) };
+    function(this, list, count, descs);
+}
 extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     tally(|c, _| c.copies[(mode as usize).min(2)] += 1);
     // A clone/compact/other copy is still performed by the console builder.
