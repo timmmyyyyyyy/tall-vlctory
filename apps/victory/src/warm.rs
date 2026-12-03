@@ -341,6 +341,15 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     if well {
         return Ok(None);
     }
+    if status.as_ref().is_ok_and(|s| s.code() == Some(2)) {
+        let input = active.map_or_else(
+            || "pipeline warm-up sidecars".to_owned(),
+            |n| format!("pipeline record {n}"),
+        );
+        anyhow::bail!(
+            "warm worker rejected {input}; see the worker input error above (it was not quarantined as a driver failure)"
+        );
+    }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
@@ -355,7 +364,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    if let Err(error) = known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -364,7 +373,13 @@ fn make(dir: &Path, these: &str) -> Result<()> {
             // Whoever asked is gone.
             std::process::exit(1);
         }
-    })?;
+    }) {
+        // Exit 2 is reserved for invalid/unreadable warm-up input. The parent
+        // must stop and report this rather than quarantining the record as a
+        // driver crash, which would poison warm-bad.txt.
+        eprintln!("warm worker input error: {error:#}");
+        std::process::exit(2);
+    }
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
@@ -455,6 +470,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("stdout"));
+    }
+
+    #[test]
+    fn worker_input_error_stops_without_quarantining_a_pipeline() {
+        let bad = Mutex::new(Vec::new());
+        let result = run_batches(
+            &[7],
+            1,
+            |_| fake_child("exit /b 2", Stdio::piped()),
+            |_, _, _| panic!("unexpected completion"),
+            |n, why| lock(&bad).push((n, why)),
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("rejected pipeline warm-up sidecars"));
+        assert!(lock(&bad).is_empty(), "invalid input must not be marked as a driver crash");
     }
 
     #[test]
