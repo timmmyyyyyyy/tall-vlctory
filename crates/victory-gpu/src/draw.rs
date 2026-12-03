@@ -117,12 +117,12 @@ impl TableGroup {
 /// Check every RTAS required by a candidate HWRT variant before binding
 /// its root signature or PSO. The callback keeps this predicate unit-testable.
 fn rtases_ready_with(
-    stages: &[crate::pipeline::host::Stage],
+    slots: impl IntoIterator<Item = u8>,
     roots: &[Root],
     mut ready: impl FnMut(u64) -> bool,
 ) -> bool {
-    stages.iter().flat_map(|stage| stage.root_rtases.iter()).all(|(slot, _)| {
-        let address = match roots.get(usize::from(*slot)) {
+    slots.into_iter().all(|slot| {
+        let address = match roots.get(usize::from(slot)) {
             Some(Root::View(address)) => Some(*address),
             Some(Root::Table(table)) => crate::descriptor::view(*table)
                 .and_then(|view| crate::descriptor::host::view_address(&view)),
@@ -136,7 +136,7 @@ fn hwrt_rtases_ready(
     stages: &[crate::pipeline::host::Stage],
     roots: &[Root],
 ) -> bool {
-    rtases_ready_with(stages, roots, |address| {
+    rtases_ready_with(stages.iter().flat_map(|stage| stage.root_rtases.iter().map(|(slot, _)| *slot)), roots, |address| {
         !crate::raytracing::NATIVE_AS.is_pending(address)
             && crate::raytracing::NATIVE_AS.get(address).is_some()
     })
@@ -5237,35 +5237,19 @@ mod full_card_admission_tests {
 #[cfg(test)]
 mod hwrt_variant_selection_tests {
     use super::{rtases_ready_with, Root};
-    use crate::pipeline::host::Stage;
-
-    fn stage_with_rtases(slots: &[u8]) -> Stage {
-        // The shader is not read by the selection predicate.
-        Stage {
-            shader: panic!("selection predicate must not inspect shader"),
-            user_data: None,
-            root_cbvs: Vec::new(),
-            root_srvs: Vec::new(),
-            root_rtases: slots.iter().map(|&slot| (slot, 0)).collect(),
-            root_uavs: Vec::new(),
-        }
-    }
 
     #[test]
     fn hwrt_selected_only_when_all_acceleration_structures_are_ready() {
-        let stages = [stage_with_rtases(&[2, 4])];
+        let slots = [2, 4];
         let roots = vec![Root::None, Root::None, Root::View(0x1000), Root::None, Root::View(0x2000)];
-        assert!(rtases_ready_with(&stages, &roots, |address| address == 0x1000 || address == 0x2000));
-        assert!(!rtases_ready_with(&stages, &roots, |address| address == 0x1000));
-        assert!(!rtases_ready_with(&stages, &roots, |_| false));
+        assert!(rtases_ready_with(slots, &roots, |address| address == 0x1000 || address == 0x2000));
+        assert!(!rtases_ready_with(slots, &roots, |address| address == 0x1000));
+        assert!(!rtases_ready_with(slots, &roots, |_| false));
     }
 
     #[test]
     fn variant_without_rtas_is_ready_and_missing_root_is_not() {
-        let no_rtas = [stage_with_rtases(&[])];
-        assert!(rtases_ready_with(&no_rtas, &[], |_| false));
-        let stages = [stage_with_rtases(&[3])];
-        assert!(!rtases_ready_with(&stages, &[], |_| true));
+        assert!(rtases_ready_with([], &[], |_| false));
+        assert!(!rtases_ready_with([3], &[], |_| true));
     }
 }
-
