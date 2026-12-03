@@ -299,43 +299,24 @@ type BuildFn = extern "system" fn(usize, usize, u32, *const BatchedDesc2);
 type CopyFn = extern "system" fn(usize, usize, u64, u64, u32);
 type RehydrateFn = extern "system" fn(usize, usize, u32, *const BuildDesc, *const u64) -> i32;
 
-extern "system" fn build(this: usize, list: usize, count: u32, descs: *const BatchedDesc2) {
-    if !descs.is_null() && count < 1 << 20 {
-        // SAFETY: the title passes `count` descriptions, valid for the call.
-        let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
-        let mut seen = Vec::new();
-        let mut each = Vec::with_capacity(all.len());
-        for d in all {
-            #[cfg(windows)]
-            if d.desc.dest != 0 {
-                victory_gpu::resource::note_native_acceleration_structure(d.desc.dest);
-            }
-            // SAFETY: as above.
-            let g = unsafe { geometries(&d.desc.inputs) };
-            seen.extend(g.iter().filter(|g| g.kind == TRIANGLES).map(|g| (g.vertex_format, g.index_format)));
-            each.push((d.desc, g, d.postbuild_count));
-        }
-        tally(|c, formats| {
-            c.calls += 1;
-            for (desc, g, postbuild) in &each {
-                c.build(desc, g, *postbuild);
-            }
-            for f in seen {
-                if !formats.contains(&f) && formats.len() < 32 {
-                    formats.push(f);
-                    tracing::info!(
-                        vertex_format = f.0,
-                        index_format = f.1,
-                        "structure builder (VICTORY_BVH_PROBE): a bottom level's triangles in a format not seen before (DXGI numbers)"
-                    );
-                }
-            }
-        });
-    }
-    let original = ORIGINAL[0].load(Ordering::Relaxed);
-    // SAFETY: the DLL's export of this signature, bound before the title ran.
-    let f: BuildFn = unsafe { std::mem::transmute::<usize, BuildFn>(original) };
-    f(this, list, count, descs)
+
+extern "system" fn build(this:usize,list:usize,count:u32,descs:*const BatchedDesc2){
+ if descs.is_null()||count==0||count>=1<<20{let original=ORIGINAL[0].load(Ordering::Relaxed);let f:BuildFn=unsafe{std::mem::transmute::<usize,BuildFn>(original)};f(this,list,count,descs);return}
+ let all=unsafe{std::slice::from_raw_parts(descs,count as usize)};
+ let mut seen=Vec::new();let mut each=Vec::with_capacity(all.len());let mut fallback=Vec::with_capacity(all.len());
+ for d in all{
+  #[cfg(windows)] if d.desc.dest!=0{victory_gpu::resource::note_native_acceleration_structure(d.desc.dest);}
+  let g=unsafe{geometries(&d.desc.inputs)};
+  seen.extend(g.iter().filter(|g|g.kind==TRIANGLES).map(|g|(g.vertex_format,g.index_format)));
+  each.push((d.desc,g,d.postbuild_count));
+  #[cfg(windows)] let native=d.desc.inputs.kind!=TOP&&d.postbuild_count==0&&victory_gpu::raytracing::try_build_triangle_blas(list,d.desc.dest,d.desc.inputs.flags,d.desc.inputs.layout,d.desc.inputs.descs,d.desc.inputs.count).is_ok();
+  #[cfg(not(windows))] let native=false;
+  if !native{fallback.push(*d)}
+ }
+ tally(|c,formats|{c.calls+=1;for(desc,g,postbuild)in &each{c.build(desc,g,*postbuild)}for f in seen{if !formats.contains(&f)&&formats.len()<32{formats.push(f);tracing::info!(vertex_format=f.0,index_format=f.1,"structure builder (VICTORY_BVH_PROBE): a bottom level's triangles in a format not seen before (DXGI numbers)");}}});
+ if fallback.is_empty(){return}
+ let original=ORIGINAL[0].load(Ordering::Relaxed);let f:BuildFn=unsafe{std::mem::transmute::<usize,BuildFn>(original)};
+ f(this,list,fallback.len() as u32,fallback.as_ptr())
 }
 
 extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {

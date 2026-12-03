@@ -352,3 +352,57 @@ mod tests {
         assert!(!registry.is_pending(0x1234));
     }
 }
+
+#[cfg(windows)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum TriangleBlasFallback { UnsupportedBuild,InvalidGeometry,UnsupportedFormat,UnmappedBuffer,AllocationFailed,DxrUnavailable }
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone,Copy,Default)]
+struct ConsoleTriangleGeometry { kind:u32,flags:u32,transform:u64,index_format:u32,vertex_format:u32,index_count:u32,vertex_count:u32,index_buffer:u64,vertex_start:u64,vertex_stride:u64 }
+#[cfg(windows)]
+pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,layout:u32,geometry_descriptions:u64,geometry_count:u32)->Result<(),TriangleBlasFallback>{
+ use std::mem::ManuallyDrop;
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT,DXGI_FORMAT_R32G32B32_FLOAT,DXGI_FORMAT_R32_UINT,DXGI_FORMAT_UNKNOWN};
+ if title_list==0||destination==0||geometry_descriptions==0||geometry_count==0||geometry_count>65536||build_flags&0x20!=0{return Err(TriangleBlasFallback::UnsupportedBuild)}
+ let host=crate::host::host().ok_or(TriangleBlasFallback::DxrUnavailable)?;
+ let device=host.dxr_device.as_ref().filter(|_|host.native_dxr_11).ok_or(TriangleBlasFallback::DxrUnavailable)?;
+ let list=crate::list::native_command_list4(title_list).ok_or(TriangleBlasFallback::DxrUnavailable)?;
+ let mut raw=Vec::with_capacity(geometry_count as usize);
+ if layout==0 {
+  let mut bytes=vec![0u8;geometry_count as usize*size_of::<ConsoleTriangleGeometry>()];
+  if !crate::host::read_into(geometry_descriptions as *const u8,&mut bytes){return Err(TriangleBlasFallback::InvalidGeometry)}
+  for c in bytes.chunks_exact(size_of::<ConsoleTriangleGeometry>()){raw.push(unsafe{std::ptr::read_unaligned(c.as_ptr().cast::<ConsoleTriangleGeometry>())})}
+ }else if layout==1{
+  let mut pointers=vec![0u8;geometry_count as usize*8];
+  if !crate::host::read_into(geometry_descriptions as *const u8,&mut pointers){return Err(TriangleBlasFallback::InvalidGeometry)}
+  for c in pointers.chunks_exact(8){let p=u64::from_ne_bytes(c.try_into().unwrap());if p==0{return Err(TriangleBlasFallback::InvalidGeometry)}let mut bytes=[0u8;size_of::<ConsoleTriangleGeometry>()];if !crate::host::read_into(p as *const u8,&mut bytes){return Err(TriangleBlasFallback::InvalidGeometry)}raw.push(unsafe{std::ptr::read_unaligned(bytes.as_ptr().cast::<ConsoleTriangleGeometry>())})}
+ }else{return Err(TriangleBlasFallback::UnsupportedBuild)}
+ let mut geoms=Vec::with_capacity(raw.len());
+ for g in raw{
+  if g.kind!=0||g.vertex_count==0||g.vertex_stride<12||g.vertex_stride>u32::MAX as u64||g.vertex_format!=DXGI_FORMAT_R32G32B32_FLOAT.0 as u32{return Err(TriangleBlasFallback::UnsupportedFormat)}
+  let vlen=g.vertex_stride.checked_mul(u64::from(g.vertex_count-1)).and_then(|n|n.checked_add(12)).ok_or(TriangleBlasFallback::InvalidGeometry)?;
+  let vertex=crate::resource::resolve_console_buffer(title_list,g.vertex_start,vlen).ok_or(TriangleBlasFallback::UnmappedBuffer)?;
+  let (ifmt,iva)=if g.index_format==DXGI_FORMAT_UNKNOWN.0 as u32{if g.index_buffer!=0||g.index_count!=0||g.vertex_count%3!=0{return Err(TriangleBlasFallback::InvalidGeometry)}(DXGI_FORMAT_UNKNOWN,0)}else{
+   let w=match g.index_format{x if x==DXGI_FORMAT_R16_UINT.0 as u32=>2u64,x if x==DXGI_FORMAT_R32_UINT.0 as u32=>4u64,_=>return Err(TriangleBlasFallback::UnsupportedFormat)};
+   if g.index_buffer==0||g.index_count==0||g.index_count%3!=0{return Err(TriangleBlasFallback::InvalidGeometry)}
+   let n=u64::from(g.index_count).checked_mul(w).ok_or(TriangleBlasFallback::InvalidGeometry)?;
+   let i=crate::resource::resolve_console_buffer(title_list,g.index_buffer,n).ok_or(TriangleBlasFallback::UnmappedBuffer)?;
+   (if w==2{DXGI_FORMAT_R16_UINT}else{DXGI_FORMAT_R32_UINT},i.gpuva)
+  };
+  let transform=if g.transform==0{0}else{crate::resource::resolve_console_buffer(title_list,g.transform,48).ok_or(TriangleBlasFallback::UnmappedBuffer)?.gpuva};
+  geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC{Type:D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,Flags:D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags),Anonymous:D3D12_RAYTRACING_GEOMETRY_DESC_0{Triangles:D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC{Transform3x4:transform,IndexFormat:ifmt,VertexFormat:DXGI_FORMAT_R32G32B32_FLOAT,IndexCount:g.index_count,VertexCount:g.vertex_count,IndexBuffer:iva,VertexBuffer:D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE{StartAddress:vertex.gpuva,StrideInBytes:g.vertex_stride}}}});
+ }
+ let inputs=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,Flags:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(build_flags&0x1f),NumDescs:geoms.len() as u32,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{pGeometryDescs:geoms.as_ptr()}};
+ let mut info=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+ unsafe{device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&mut info);}
+ if info.ResultDataMaxSizeInBytes==0||info.ScratchDataSizeInBytes==0{return Err(TriangleBlasFallback::AllocationFailed)}
+ let result=allocate_dxr_buffer(title_list,info.ResultDataMaxSizeInBytes,D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE).ok_or(TriangleBlasFallback::AllocationFailed)?;
+ let scratch=allocate_dxr_buffer(title_list,info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes),D3D12_RESOURCE_STATE_UNORDERED_ACCESS).ok_or(TriangleBlasFallback::AllocationFailed)?;
+ let desc=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC{DestAccelerationStructureData:result.gpuva,Inputs:inputs,SourceAccelerationStructureData:0,ScratchAccelerationStructureData:scratch.gpuva};
+ unsafe{list.BuildRaytracingAccelerationStructure(&desc,None);let barrier=D3D12_RESOURCE_BARRIER{Type:D3D12_RESOURCE_BARRIER_TYPE_UAV,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,Anonymous:D3D12_RESOURCE_BARRIER_0{UAV:ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER{pResource:ManuallyDrop::new(Some(result.resource.clone()))})}};list.ResourceBarrier(&[barrier]);}
+ let (cpu,gpu)=create_native_as_srv(&result.resource).ok_or(TriangleBlasFallback::AllocationFailed)?;
+ unsafe{NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),cpu,gpu).ok_or(TriangleBlasFallback::AllocationFailed)?;}
+ Ok(())
+}
