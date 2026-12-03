@@ -357,6 +357,8 @@ pub struct HostShader {
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
+    /// RaytracingAccelerationStructure SRVs (`t<index>`), always descriptor-table bindings.
+    pub root_rtases: Vec<u8>,
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
@@ -833,6 +835,7 @@ fn emit_program(
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
+        root_rtases: Vec::new(),
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
     };
@@ -1703,6 +1706,7 @@ mod tests {
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            root_rtases: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
         };
@@ -1715,6 +1719,7 @@ mod tests {
                 static_samplers: Vec::new(),
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
+                root_rtases: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
             })
@@ -2324,6 +2329,7 @@ mod tests {
             static_samplers: Vec::new(),
             root_cbvs: l.root_cbvs,
             root_srvs: l.root_srvs,
+            root_rtases: Vec::new(),
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
         };
@@ -2460,6 +2466,7 @@ mod tests {
                 static_samplers: Vec::new(),
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
+                root_rtases: Vec::new(),
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
             };
