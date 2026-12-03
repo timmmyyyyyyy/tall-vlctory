@@ -458,7 +458,7 @@ fn division_result(
     denominator: Value,
 ) -> Option<Value> {
     let scales: Vec<_> = instructions.iter().filter_map(|inst| {
-        if inst.name() != "v_div_scale_f32" || inst.writes.len() != 1 || inst.reads.len() != 3 {
+        if inst.name() != "v_div_scale_f32" || inst.writes.is_empty() || inst.reads.len() < 3 {
             return None;
         }
         let scale_input = inst.reads[0].1;
@@ -514,7 +514,7 @@ fn division_result(
     }
 
     let results: Vec<_> = instructions.iter().filter_map(|inst| {
-        if inst.name() != "v_div_fmas_f32" || inst.writes.len() != 1 || inst.reads.len() != 3
+        if inst.name() != "v_div_fmas_f32" || inst.writes.is_empty() || inst.reads.len() < 3
             || inst.reads[1].1 != scaled_denominator || inst.reads[2].1 != scaled_numerator {
             return None;
         }
@@ -930,6 +930,76 @@ pub(super) mod tests {
             (Value(302), CommittedHitField::BaryU),
             (Value(303), CommittedHitField::BaryV),
         ]);
+    }
+
+    fn closest_hit_ieee_division_program() -> Program {
+        let mut p = closest_hit_program(false);
+        let mut division = Vec::new();
+        for (n, numerator, scaled_d, scaled_n, reciprocal, approximate, refined, result) in [
+            (0u8, Value(100), Value(114), Value(115), Value(116), Value(117), Value(118), Value(119)),
+            (1u8, Value(102), Value(120), Value(121), Value(122), Value(123), Value(124), Value(125)),
+            (2u8, Value(103), Value(126), Value(127), Value(128), Value(129), Value(130), Value(131)),
+        ] {
+            let _ = n;
+            division.push(valu_inst(
+                Encoding::Vop3, 0x16d,
+                &[(Reg::V(31), Value(101)), (Reg::V(31), Value(101)), (Reg::V(30 + n), numerator)],
+                (Reg::V(70 + n), scaled_d),
+            ));
+            division.push(valu_inst(
+                Encoding::Vop3, 0x16d,
+                &[(Reg::V(30 + n), numerator), (Reg::V(31), Value(101)), (Reg::V(30 + n), numerator)],
+                (Reg::V(73 + n), scaled_n),
+            ));
+            division.push(valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(70 + n), scaled_d)], (Reg::V(76 + n), reciprocal)));
+            division.push(valu_inst(
+                Encoding::Vop2, 0x008,
+                &[(Reg::V(76 + n), reciprocal), (Reg::V(73 + n), scaled_n)],
+                (Reg::V(79 + n), approximate),
+            ));
+            division.push(valu_inst(
+                Encoding::Vop3, 0x14b,
+                &[(Reg::V(79 + n), approximate), (Reg::V(70 + n), scaled_d), (Reg::V(73 + n), scaled_n)],
+                (Reg::V(82 + n), refined),
+            ));
+            division.push(valu_inst(
+                Encoding::Vop3, 0x16f,
+                &[(Reg::V(82 + n), refined), (Reg::V(70 + n), scaled_d), (Reg::V(73 + n), scaled_n)],
+                (Reg::V(85 + n), result),
+            ));
+        }
+        p.blocks[2].insts.splice(0..4, division);
+        p.blocks[2].insts[18] = valu_inst(
+            Encoding::Vopc, 0x001,
+            &[(Reg::V(85), Value(119)), (Reg::V(40), Value(200))],
+            (Reg::S(106), Value(1200)),
+        );
+        p.blocks[2].insts[19] = valu_inst(
+            Encoding::Vop2, 0x001,
+            &[(Reg::V(40), Value(200)), (Reg::V(85), Value(119)), (Reg::S(106), Value(1200))],
+            (Reg::V(65), Value(206)),
+        );
+        p.blocks[2].insts[20] = valu_inst(
+            Encoding::Vop2, 0x001,
+            &[(Reg::V(41), Value(201)), (Reg::V(88), Value(125)), (Reg::S(106), Value(1200))],
+            (Reg::V(66), Value(207)),
+        );
+        p.blocks[2].insts[21] = valu_inst(
+            Encoding::Vop2, 0x001,
+            &[(Reg::V(42), Value(202)), (Reg::V(91), Value(131)), (Reg::S(106), Value(1200))],
+            (Reg::V(67), Value(208)),
+        );
+        p
+    }
+
+    #[test]
+    fn closest_hit_loop_accepts_ieee_div_scale_fmas_sequence() {
+        let p = closest_hit_ieee_division_program();
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        let region = analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).unwrap();
+        assert!(region.committed_fields.contains(&(Value(301), CommittedHitField::RayT)));
     }
 
     #[test]
