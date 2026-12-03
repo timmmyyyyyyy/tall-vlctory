@@ -298,7 +298,7 @@ pub fn validate_loop_state_containment(
     let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
     if loop_blocks.is_empty()
         || !loop_blocks.contains(&candidate.header)
-        || !loop_blocks.contains(&candidate.exit).not()
+        || loop_blocks.contains(&candidate.exit)
         || !loop_has_only_proven_pure_instructions(p, candidate)
     {
         return false;
@@ -1166,6 +1166,59 @@ mod tests {
         let idx = SsaDefUseIndex::build(&malformed);
         let candidate = find_natural_bvh_loops(&malformed, &st, &idx).remove(0);
         assert!(loop_exit_liveins(&malformed, &idx, &candidate).is_none());
+    }
+
+    #[test]
+    fn containment_accepts_exit_liveout_and_rejects_escaping_use() {
+        let mut p = program(false);
+        p.blocks[3].phis.push(Phi {
+            reg: Reg::V(30),
+            value: Value(200),
+            args: vec![Value(100)],
+        });
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        let roots = loop_exit_liveins(&p, &idx, &candidate).unwrap();
+        let slice = backward_slice(roots, &p, &idx).unwrap();
+        assert!(validate_loop_state_containment(&p, &idx, &candidate, &slice));
+
+        let mut leaking = p;
+        leaking.blocks[3].exit = Exit::Jump(4);
+        leaking.blocks.push(Block {
+            offset: 16,
+            preds: vec![3],
+            phis: vec![],
+            insts: vec![],
+            exit: Exit::End,
+        });
+        let mut consumer = bvh_inst();
+        consumer.reads = vec![(Reg::V(0), Value(100))];
+        consumer.writes.clear();
+        leaking.blocks[4].insts.push(consumer);
+        let st = crate::structure::structure(&leaking).unwrap();
+        let idx = SsaDefUseIndex::build(&leaking);
+        let candidate = find_natural_bvh_loops(&leaking, &st, &idx).remove(0);
+        let roots = loop_exit_liveins(&leaking, &idx, &candidate).unwrap();
+        let slice = backward_slice(roots, &leaking, &idx).unwrap();
+        assert!(!validate_loop_state_containment(&leaking, &idx, &candidate, &slice));
+    }
+
+    #[test]
+    fn containment_rejects_external_memory_side_effects() {
+        let mut p = program(false);
+        p.blocks[2].insts.push(Inst {
+            machine: Instruction::new(4, Encoding::Mimg, 0x008, vec![]),
+            fields: Fields::None,
+            reads: vec![],
+            writes: vec![],
+        });
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        let roots = loop_exit_liveins(&p, &idx, &candidate).unwrap();
+        let slice = backward_slice(roots, &p, &idx).unwrap();
+        assert!(!validate_loop_state_containment(&p, &idx, &candidate, &slice));
     }
 
 }
