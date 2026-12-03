@@ -2516,8 +2516,8 @@ mod tests {
         ];
         let p = build(&w, false);
         let insts = &p.blocks[0].insts;
-        let v2_val = insts[3].write(Reg::V(2)).unwrap();
-        let v3_val = insts[6].write(Reg::V(3)).unwrap();
+        let v2_val = insts.iter().find_map(|inst| inst.write(Reg::V(2))).unwrap();
+        let v3_val = insts.iter().find_map(|inst| inst.write(Reg::V(3))).unwrap();
         let sec = &sections(&p, 0)[&0];
         assert_eq!(sec.shapes.get(&v2_val), Some(&Shape::K(7)));
         assert_eq!(sec.shapes.get(&v3_val), Some(&Shape::K(7)));
