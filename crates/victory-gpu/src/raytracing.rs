@@ -907,10 +907,6 @@ mod ray_query_hardware_tests {
             )
         }
         .expect("create RayQuery descriptor heap");
-        let increment = unsafe {
-            host.device
-                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-        };
         let srv_cpu = unsafe { descriptor_heap.GetCPUDescriptorHandleForHeapStart() };
         let srv_gpu = unsafe { descriptor_heap.GetGPUDescriptorHandleForHeapStart() };
         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -946,7 +942,7 @@ mod ray_query_hardware_tests {
         let list = title_list.host().raytracing_list4().expect("DXR 1.1 list");
         // SAFETY: all root parameters, descriptors and resources are live for this recording.
         unsafe {
-            list.SetDescriptorHeaps(&[Some(descriptor_heap)]);
+            list.SetDescriptorHeaps(&[Some(descriptor_heap.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             list.SetComputeRootDescriptorTable(0, srv_gpu);
