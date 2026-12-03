@@ -102,7 +102,7 @@ pub fn report(native: &NativeProgram) -> Result<Option<String>, crate::ShaderErr
         let mut ranges = Vec::new();
         for (tail, block) in program.blocks.iter().enumerate() {
             for head in block.exit.successors().into_iter().filter(|head| *head <= tail) {
-                if hit_blocks.iter().any(|hit| (*head..=tail).contains(hit)) {
+                if hit_blocks.iter().any(|hit| (head..=tail).contains(hit)) {
                     ranges.push((head, tail));
                     selected.extend(head..=tail);
                 }
