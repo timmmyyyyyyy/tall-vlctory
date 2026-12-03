@@ -983,6 +983,7 @@ mod ray_query_hardware_tests {
 mod ray_query_hardware_smoke {
     use super::{ConsoleTriangleGeometry, NATIVE_AS, try_build_tlas, try_build_triangle_blas};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
 
