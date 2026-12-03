@@ -502,10 +502,13 @@ fn match_hit_selection_phis(
                 let condition = cmp.writes[0].1;
                 for &sb in &candidate.blocks {
                     for select in &p.blocks[sb].insts {
-                        if select.name() == "v_cndmask_b32" && select.reads.len() >= 3
+                        if ((select.name() == "v_cndmask_b32" && select.reads.len() >= 3
                             && select.reads[0].1 == phi.value && select.reads[1].1 == math.t
-                            && select.reads[2].1 == condition && select.writes.len() == 1
-                            && select.writes[0].1 == latch_value {
+                            && select.reads[2].1 == condition)
+                            || (select.name() == "v_min_f32" && select.reads.len() == 2
+                                && ((select.reads[0].1 == phi.value && select.reads[1].1 == math.t)
+                                    || (select.reads[1].1 == phi.value && select.reads[0].1 == math.t))))
+                            && select.writes.len() == 1 && select.writes[0].1 == latch_value {
                             best = Some((phi.value, latch_value, condition));
                         }
                     }
