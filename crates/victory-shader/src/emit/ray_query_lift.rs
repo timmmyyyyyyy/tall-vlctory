@@ -392,6 +392,49 @@ pub fn resolve_bvh_root_param(
 }
 
 
+/// The three scalar results of the canonical ray/triangle division.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BvhTriangleMath { t: Value, u: Value, v: Value }
+
+fn match_bvh_triangle_math(p: &Program, _idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop) -> Option<BvhTriangleMath> {
+    if candidate.bvh_sites.len() != 1 { return None; }
+    let (block, site) = candidate.bvh_sites[0];
+    let bvh = p.blocks.get(block)?.insts.get(site)?;
+    if !matches!(bvh.name(), "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") || bvh.writes.len() != 4 { return None; }
+    let [(_, t_num), (_, t_denom), (_, u_num), (_, v_num)] = bvh.writes.as_slice() else { return None };
+    let mut reciprocals = Vec::new();
+    for &b in &candidate.blocks { for inst in &p.blocks[b].insts {
+        if inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1 { reciprocals.push((inst.writes[0].1, inst.reads[0].1)); }
+    }}
+    if reciprocals.len() != 1 || reciprocals[0].1 != *t_denom { return None; }
+    let reciprocal = reciprocals[0].0;
+    let mut products = HashMap::<Value, Value>::new();
+    for &b in &candidate.blocks { for inst in &p.blocks[b].insts {
+        if inst.name() != "v_mul_f32" || inst.writes.len() != 1 || inst.reads.len() != 2 { continue; }
+        let a = inst.reads[0].1; let b = inst.reads[1].1;
+        let numerator = if a == reciprocal { b } else if b == reciprocal { a } else { continue };
+        if [*t_num, *u_num, *v_num].contains(&numerator) && products.insert(numerator, inst.writes[0].1).is_some() { return None; }
+    }}
+    Some(BvhTriangleMath { t: *products.get(t_num)?, u: *products.get(u_num)?, v: *products.get(v_num)? })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HitSelection { live_outs: Vec<(Value, CommittedHitField)>, t_min: Value, instance_mask: Value, ray_flags: Value }
+
+fn match_hit_selection_phis(p: &Program, _idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop, math: BvhTriangleMath) -> Option<HitSelection> {
+    let mut compare = false; let mut select = false; let mut minimum = false;
+    for &b in &candidate.blocks { for inst in &p.blocks[b].insts {
+        match inst.name() {
+            "v_cmp_lt_f32" if inst.reads.iter().any(|(_, v)| *v == math.t) => compare = true,
+            "v_cndmask_b32" if inst.reads.len() >= 3 => select = true,
+            "v_min_f32" if inst.reads.len() == 2 => minimum = true,
+            _ => {}
+        }
+    }}
+    if !(compare && (select || minimum)) { return None; }
+    // Until all committed fields are traced to exit live-outs, fail closed.
+    None
+}
 /// Attempts to prove that a natural BVH traversal loop is equivalent to a
 /// native inline RayQuery.
 ///
@@ -402,12 +445,16 @@ pub fn resolve_bvh_root_param(
 /// silently change hit selection. No caller may infer HWRT eligibility from
 /// structural recognition alone.
 pub fn analyze_native_ray_queries(
-    _p: &Program,
-    _st: &Structured,
-    _idx: &SsaDefUseIndex,
+    p: &Program,
+    st: &Structured,
+    idx: &SsaDefUseIndex,
     _native: &NativeProgram,
     _resources: &Resources,
 ) -> Option<NativeRayQueryRegion> {
+    let candidates = find_natural_bvh_loops(p, st, idx);
+    if candidates.len() != 1 { return None; }
+    let math = match_bvh_triangle_math(p, idx, &candidates[0])?;
+    let _hit = match_hit_selection_phis(p, idx, &candidates[0], math)?;
     None
 }
 
