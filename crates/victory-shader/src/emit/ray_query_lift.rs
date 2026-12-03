@@ -869,7 +869,7 @@ mod tests {
             insts: vec![],
             exit: Exit::Jump(2),
         });
-        st.exits[0] = crate::structure::LaneExit::Branch { taken: 1, not_taken: 4 };
+        st.exits[0] = crate::structure::LaneExit::Branch { when: crate::structure::Bool::TRUE, taken: 1, not_taken: 4 };
         st.exits.push(crate::structure::LaneExit::Jump(2));
         let idx = SsaDefUseIndex::build(&p);
         assert!(find_natural_bvh_loops(&p, &st, &idx).is_empty());
