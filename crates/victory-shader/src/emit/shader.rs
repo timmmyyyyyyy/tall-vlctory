@@ -245,6 +245,8 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// Root SRV descriptor-table bindings whose resource kind is RTAS (t#).
+    pub root_rtases: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     /// The module uses DXIL inline RayQuery operations (SM 6.5 / DXR 1.1).
@@ -305,6 +307,7 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            root_rtases: Vec::new(),
             root_uavs: Vec::new(),
             raytracing: false,
             flags: 0,
@@ -565,6 +568,30 @@ impl Shader {
         h
     }
 
+    /// The handle of a root RaytracingAccelerationStructure descriptor at t<slot>.
+    /// Unlike a raw root SRV, an RTAS is a descriptor-table resource.
+    pub(crate) fn raytracing_acceleration_structure_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, handle)) = self.root_rtases.iter().find(|r| r.0 == slot) {
+            return handle;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let nonuniform = self.m.bool(false);
+        let block = self.entry;
+        let handle = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, nonuniform],
+        );
+        let handle = self.annotate(block, handle, 16, 0);
+        self.root_rtases.push((slot, handle));
+        handle
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -759,6 +786,7 @@ impl Shader {
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
+            || !self.root_rtases.is_empty()
             || !self.root_uavs.is_empty()
         {
             let empty = self.m.md_str("");
@@ -814,7 +842,7 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || !self.root_rtases.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -839,6 +867,33 @@ impl Shader {
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
                         dxil_kind: 11,
+                    });
+                }
+                for (n, (slot, _)) in self.root_rtases.clone().into_iter().enumerate() {
+                    let ty = self.m.named_struct(
+                        "struct.RaytracingAccelerationStructure",
+                        Vec::new(),
+                    );
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    let id = self.root_srvs.len() as u32 + n as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 0)),
+                        Some(i32c(&mut self, 0)),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space: ROOT_CBV_SPACE,
+                        register: u32::from(slot),
+                        dxil_kind: 16,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -1198,7 +1253,7 @@ mod ray_query_emitter_tests {
         shader.threads = Some([1, 1, 1]);
         let block = shader.entry;
         let query = shader.allocate_ray_query(block, 0);
-        let acceleration_structure = shader.m.undef(shader.t.handle);
+        let acceleration_structure = shader.raytracing_acceleration_structure_handle(0);
         let f0 = shader.m.f32(0.0f32.to_bits());
         let f1 = shader.m.f32(1.0f32.to_bits());
         let i0 = shader.m.i32(0);
