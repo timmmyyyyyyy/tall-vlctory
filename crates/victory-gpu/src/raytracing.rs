@@ -14,7 +14,6 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 /// A native host acceleration structure corresponding to one Xbox GPUVA.
-#[derive(Clone)]
 pub struct NativeAs {
     /// The Xbox destination address used as the stable lookup key.
     pub console_gpuva: u64,
@@ -33,6 +32,9 @@ pub struct NativeAs {
     /// GPU descriptor handle for the acceleration-structure SRV.
     pub srv_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
     pub srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Slot in the process-wide shader-visible AS SRV heap, released when
+    /// the last registry/list/TLAS owner drops this entry.
+    srv_slot: u32,
     /// State required for a shader to read the acceleration structure.
     pub state: D3D12_RESOURCE_STATES,
     /// Monotonic replacement generation for refits/rebuilds.
@@ -82,6 +84,7 @@ impl NativeAsRegistry {
         result_owner: Option<Arc<NativeDxrBuffer>>,
         scratch_owner: Option<Arc<NativeDxrBuffer>>,
         dependencies: Vec<Arc<NativeAs>>,
+        srv_slot: u32,
         srv_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
         srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) -> Result<Option<Arc<NativeAs>>, NativeAsInsertError> {
@@ -105,6 +108,7 @@ impl NativeAsRegistry {
             host_gpuva,
             srv_cpu,
             srv,
+            srv_slot,
             state: D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
             generation,
         });
@@ -166,7 +170,15 @@ impl NativeAsRegistry {
 
 /// A native DXR buffer allocation. The list that records its use retains
 /// an Arc until that list is recycled after its submission fence completes.
-pub struct NativeDxrBuffer {
+impl Drop for NativeAs {
+    fn drop(&mut self) {
+        if let Some(heap) = NATIVE_AS_SRV_HEAP.as_ref() {
+            heap.release_slot(self.srv_slot);
+        }
+    }
+}
+
+/// A native DXR buffer allocation.
     pub resource: ID3D12Resource,
     pub gpuva: u64,
     pub size: u64,
@@ -378,10 +390,36 @@ pub struct NativeAsSrvHeap {
     gpu_start: u64,
     increment: u32,
     capacity: u32,
-    next: std::sync::atomic::AtomicU32,
+    slots: std::sync::Mutex<NativeAsSrvSlots>,
 }
 unsafe impl Send for NativeAsSrvHeap {}
 unsafe impl Sync for NativeAsSrvHeap {}
+
+#[derive(Default)]
+struct NativeAsSrvSlots {
+    next: u32,
+    free: Vec<u32>,
+}
+
+impl NativeAsSrvSlots {
+    fn take(&mut self, capacity: u32) -> Option<u32> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        if self.next >= capacity {
+            return None;
+        }
+        let slot = self.next;
+        self.next += 1;
+        Some(slot)
+    }
+
+    fn give_back(&mut self, slot: u32, capacity: u32) {
+        if slot < self.next && slot < capacity {
+            self.free.push(slot);
+        }
+    }
+}
 
 impl NativeAsSrvHeap {
     fn new() -> Option<Self> {
@@ -406,7 +444,7 @@ impl NativeAsSrvHeap {
             ) },
             heap,
             capacity: CAPACITY,
-            next: std::sync::atomic::AtomicU32::new(0),
+            slots: std::sync::Mutex::new(NativeAsSrvSlots::default()),
         })
     }
 
@@ -417,14 +455,15 @@ impl NativeAsSrvHeap {
     pub fn create_srv(
         &self,
         resource: &ID3D12Resource,
-    ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+    ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, u32)> {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
-        let slot = self.next.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if slot >= self.capacity {
-            self.next.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            return None;
-        }
+        let host = crate::host::host()?;
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(self.capacity)?;
         let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu_start + (slot * self.increment) as usize,
         };
@@ -443,11 +482,16 @@ impl NativeAsSrvHeap {
         };
         // SAFETY: unique live heap slot; the view references a live AS resource.
         unsafe {
-            crate::host::host()?
-                .device
-                .CreateShaderResourceView(None, Some(&desc), cpu);
+            host.device.CreateShaderResourceView(None, Some(&desc), cpu);
         }
-        Some((cpu, gpu))
+        Some((cpu, gpu, slot))
+    }
+
+    fn release_slot(&self, slot: u32) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give_back(slot, self.capacity);
     }
 }
 
@@ -456,7 +500,7 @@ pub static NATIVE_AS_SRV_HEAP: LazyLock<Option<NativeAsSrvHeap>> =
 
 pub fn create_native_as_srv(
     resource: &ID3D12Resource,
-) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, u32)> {
     NATIVE_AS_SRV_HEAP.as_ref()?.create_srv(resource)
 }
 
@@ -671,7 +715,7 @@ pub fn try_build_tlas(
         command_list.ResourceBarrier(&[barrier]);
     }
 
-    let (cpu, gpu) = create_native_as_srv(&result.resource)
+    let (cpu, gpu, srv_slot) = create_native_as_srv(&result.resource)
         .ok_or(TriangleBlasFallback::AllocationFailed)?;
     // The TLAS owns the exact BLAS generations it was built against. Keep
     // the list references as well until this command list has completed.
@@ -683,6 +727,7 @@ pub fn try_build_tlas(
             Some(result),
             Some(scratch),
             blas_owners,
+            srv_slot,
             cpu,
             gpu,
         )
@@ -732,10 +777,10 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  let scratch=allocate_dxr_buffer(title_list,info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes),D3D12_RESOURCE_STATE_UNORDERED_ACCESS).ok_or(TriangleBlasFallback::AllocationFailed)?;
  let desc=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC{DestAccelerationStructureData:result.gpuva,Inputs:inputs,SourceAccelerationStructureData:0,ScratchAccelerationStructureData:scratch.gpuva};
  unsafe{list.BuildRaytracingAccelerationStructure(&desc,None);let barrier=D3D12_RESOURCE_BARRIER{Type:D3D12_RESOURCE_BARRIER_TYPE_UAV,Flags:D3D12_RESOURCE_BARRIER_FLAG_NONE,Anonymous:D3D12_RESOURCE_BARRIER_0{UAV:ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER{pResource:ManuallyDrop::new(Some(result.resource.clone()))})}};list.ResourceBarrier(&[barrier]);}
- let (cpu,gpu)=create_native_as_srv(&result.resource).ok_or(TriangleBlasFallback::AllocationFailed)?;
+ let (cpu,gpu,srv_slot)=create_native_as_srv(&result.resource).ok_or(TriangleBlasFallback::AllocationFailed)?;
  // A first insertion has no previous mapping; only an invalid GPUVA
  // makes registration fail.
- let _replaced=unsafe{NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),Vec::new(),cpu,gpu)}
+ let _replaced=unsafe{NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),Vec::new(),srv_slot,cpu,gpu)}
   .map_err(|_|TriangleBlasFallback::AllocationFailed)?;
  Ok(())
 }
