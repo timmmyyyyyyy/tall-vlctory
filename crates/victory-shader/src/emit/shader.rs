@@ -1107,7 +1107,6 @@ impl Shader {
             (None, false) => ("vs", 1),
         };
         let name = self.m.md_str(name);
-        let raytracing = self.raytracing;
         let sm_minor = i32c(&mut self, if raytracing { 5 } else { 6 });
         let sm = self.m.md_node(vec![Some(name), Some(six), Some(sm_minor)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
