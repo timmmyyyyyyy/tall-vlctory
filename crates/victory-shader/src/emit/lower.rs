@@ -2851,12 +2851,13 @@ impl<'a> Lower<'a> {
             RayQueryOperand::ConstU32(flags) => flags,
             RayQueryOperand::Value(_) => return Err(unsupported(0, "dynamic RayQuery allocation flags")),
         };
-        let as_handle = self.s.raytracing_acceleration_structure_handle(block, region.root_param_slot);
+        // DXIL 1.5 requires AllocateRayQuery before CreateHandle for the RTAS.
         let query = self.s.allocate_ray_query(block, ray_flags);
+        let as_handle = self.s.raytracing_acceleration_structure_handle(block, region.root_param_slot);
         let i32_value = |this: &mut Self, value: Value| -> Result<V, Stop> {
             match this.get(value).map_err(|w| unsupported(0, w))? {
                 Val::I32(v) => Ok(v),
-                Val::Bit(v) => Ok(v),
+                Val::Bit(_) => Err(unsupported(0, "an i1 value used as a RayQuery scalar")),
                 Val::Missing(w) => Err(unsupported(0, w)),
             }
         };
