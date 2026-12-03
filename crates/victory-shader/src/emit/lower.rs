@@ -299,6 +299,8 @@ struct Lower<'a> {
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     ray_query: Option<&'a NativeRayQueryRegion>,
+    /// Query object and RTAS handle allocated in the DXIL entry prologue.
+    ray_query_handles: Option<(V, V)>,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -2108,6 +2110,7 @@ impl<'a> Lower<'a> {
             x,
             bad,
             ray_query,
+            ray_query_handles: None,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -2847,13 +2850,8 @@ impl<'a> Lower<'a> {
     /// Replace a proven software BVH traversal with DXIL 1.5 inline RayQuery.
     fn emit_native_ray_query(&mut self, region: &NativeRayQueryRegion) -> Result<usize, Stop> {
         let block = self.cur;
-        let ray_flags = match region.inputs.ray_flags {
-            RayQueryOperand::ConstU32(flags) => flags,
-            RayQueryOperand::Value(_) => return Err(unsupported(0, "dynamic RayQuery allocation flags")),
-        };
-        // DXIL 1.5 requires AllocateRayQuery before CreateHandle for the RTAS.
-        let query = self.s.allocate_ray_query(block, ray_flags);
-        let as_handle = self.s.raytracing_acceleration_structure_handle(block, region.root_param_slot);
+        let (query, as_handle) = self.ray_query_handles
+            .ok_or_else(|| unsupported(0, "RayQuery entry handles were not allocated"))?;
         let i32_value = |this: &mut Self, value: Value| -> Result<V, Stop> {
             match this.get(value).map_err(|w| unsupported(0, w))? {
                 Val::I32(v) => Ok(v),
@@ -2925,6 +2923,20 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        // DXIL 1.5 changes resource-handle construction for the whole module.
+        // Allocate the query and its RTAS handle before any ordinary lowering
+        // can create a CBV/SRV/UAV handle, even when the lifted loop is later
+        // in the program.
+        if let Some(region) = self.ray_query {
+            let flags = match region.inputs.ray_flags {
+                RayQueryOperand::ConstU32(flags) => flags,
+                RayQueryOperand::Value(_) => return Err(unsupported(0, "dynamic RayQuery allocation flags")),
+            };
+            let query = self.s.allocate_ray_query(self.s.entry, flags);
+            let acceleration_structure =
+                self.s.raytracing_acceleration_structure_handle(self.s.entry, region.root_param_slot);
+            self.ray_query_handles = Some((query, acceleration_structure));
+        }
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
