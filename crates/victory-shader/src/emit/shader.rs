@@ -247,6 +247,8 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// The module uses DXIL inline RayQuery operations (SM 6.5 / DXR 1.1).
+    pub raytracing: bool,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -304,6 +306,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            raytracing: false,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -337,16 +340,158 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.op_with_attr(block, name, Some(attr), ret, opcode, args)
+    }
+
+    fn op_with_attr(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Option<Attr>,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
         self.m.ptr(fty);
         let f = self
             .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
+            .function(&format!("dx.op.{name}"), fty, attr, false);
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         self.m.call(block, f, all)
+    }
+
+    /// Allocate per-invocation RayQuery state. const_ray_flags must be a
+    /// compile-time RAY_FLAG_* value as required by the DXIL validator.
+    pub(crate) fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
+        self.raytracing = true;
+        let flags = self.m.i32(const_ray_flags);
+        self.op_with_attr(
+            block,
+            "allocateRayQuery",
+            None,
+            self.t.i32,
+            super::bitcode::dxil_op::ALLOCATE_RAY_QUERY,
+            &[flags],
+        )
+    }
+
+    /// Initialize an inline ray query against an already-created DXIL
+    /// RaytracingAccelerationStructure handle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trace_ray_inline(
+        &mut self,
+        block: usize,
+        query: V,
+        acceleration_structure: V,
+        ray_flags: V,
+        instance_mask: V,
+        origin: [V; 3],
+        t_min: V,
+        direction: [V; 3],
+        t_max: V,
+    ) {
+        self.raytracing = true;
+        self.op_with_attr(
+            block,
+            "rayQuery_TraceRayInline",
+            None,
+            self.t.void,
+            super::bitcode::dxil_op::TRACE_RAY_INLINE,
+            &[
+                query,
+                acceleration_structure,
+                ray_flags,
+                instance_mask,
+                origin[0],
+                origin[1],
+                origin[2],
+                t_min,
+                direction[0],
+                direction[1],
+                direction[2],
+                t_max,
+            ],
+        );
+    }
+
+    pub(crate) fn proceed_ray_query(&mut self, block: usize, query: V) -> V {
+        self.raytracing = true;
+        self.op_with_attr(
+            block,
+            "rayQuery_Proceed",
+            None,
+            self.t.i1,
+            super::bitcode::dxil_op::PROCEED_RAY_QUERY,
+            &[query],
+        )
+    }
+
+    fn ray_query_state_i32(&mut self, block: usize, query: V, opcode: u32) -> V {
+        self.raytracing = true;
+        self.op(
+            block,
+            "rayQuery_StateScalar.i32",
+            Attr::ReadOnly,
+            self.t.i32,
+            opcode,
+            &[query],
+        )
+    }
+
+    fn ray_query_state_f32(&mut self, block: usize, query: V, opcode: u32) -> V {
+        self.raytracing = true;
+        self.op(
+            block,
+            "rayQuery_StateScalar.f32",
+            Attr::ReadOnly,
+            self.t.f32,
+            opcode,
+            &[query],
+        )
+    }
+
+    pub(crate) fn committed_status(&mut self, block: usize, query: V) -> V {
+        self.ray_query_state_i32(block, query, super::bitcode::dxil_op::COMMITTED_STATUS)
+    }
+
+    pub(crate) fn committed_ray_t(&mut self, block: usize, query: V) -> V {
+        self.ray_query_state_f32(block, query, super::bitcode::dxil_op::COMMITTED_RAY_T)
+    }
+
+    pub(crate) fn committed_instance_index(&mut self, block: usize, query: V) -> V {
+        self.ray_query_state_i32(block, query, super::bitcode::dxil_op::COMMITTED_INSTANCE_INDEX)
+    }
+
+    pub(crate) fn committed_geometry_index(&mut self, block: usize, query: V) -> V {
+        self.ray_query_state_i32(block, query, super::bitcode::dxil_op::COMMITTED_GEOMETRY_INDEX)
+    }
+
+    pub(crate) fn committed_primitive_index(&mut self, block: usize, query: V) -> V {
+        self.ray_query_state_i32(block, query, super::bitcode::dxil_op::COMMITTED_PRIMITIVE_INDEX)
+    }
+
+    /// Read one component (0, 1 or 2) of committed triangle barycentrics.
+    pub(crate) fn committed_triangle_barycentrics(
+        &mut self,
+        block: usize,
+        query: V,
+        component: u8,
+    ) -> V {
+        assert!(component < 3, "RayQuery barycentric component must be 0..=2");
+        self.raytracing = true;
+        let component = self.m.i8(component);
+        self.op(
+            block,
+            "rayQuery_StateVector.f32",
+            Attr::ReadOnly,
+            self.t.f32,
+            super::bitcode::dxil_op::COMMITTED_TRIANGLE_BARYCENTRICS,
+            &[query, component],
+        )
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -904,7 +1049,8 @@ impl Shader {
             (None, false) => ("vs", 1),
         };
         let name = self.m.md_str(name);
-        let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
+        let sm_minor = i32c(&mut self, if self.raytracing { 5 } else { 6 });
+        let sm = self.m.md_node(vec![Some(name), Some(six), Some(sm_minor)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
@@ -955,6 +1101,10 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        if self.raytracing {
+            // DXIL feature bit 25: raytracing tier 1.1 (SM 6.5+).
+            features |= 1 << 25;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
@@ -1034,5 +1184,58 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod ray_query_emitter_tests {
+    use super::Shader;
+    use super::bitcode::Term;
+
+    #[test]
+    fn emits_sm65_ray_query_intrinsics_with_dxil_15_opcodes() {
+        let mut shader = Shader::new(false);
+        shader.threads = Some([1, 1, 1]);
+        let block = shader.entry;
+        let query = shader.allocate_ray_query(block, 0);
+        let acceleration_structure = shader.m.undef(shader.t.handle);
+        let f0 = shader.m.f32(0.0f32.to_bits());
+        let f1 = shader.m.f32(1.0f32.to_bits());
+        let i0 = shader.m.i32(0);
+        let mask = shader.m.i32(0xff);
+        shader.trace_ray_inline(
+            block,
+            query,
+            acceleration_structure,
+            i0,
+            mask,
+            [f0, f0, f0],
+            f0,
+            [f0, f0, f1],
+            f1,
+        );
+        let _proceed = shader.proceed_ray_query(block, query);
+        let _status = shader.committed_status(block, query);
+        let _t = shader.committed_ray_t(block, query);
+        let _instance = shader.committed_instance_index(block, query);
+        let _geometry = shader.committed_geometry_index(block, query);
+        let _primitive = shader.committed_primitive_index(block, query);
+        let _bary_x = shader.committed_triangle_barycentrics(block, query, 0);
+        let _bary_y = shader.committed_triangle_barycentrics(block, query, 1);
+        shader.m.terminate(block, Term::Ret);
+
+        let names = shader.m.function_names();
+        for expected in [
+            "dx.op.allocateRayQuery",
+            "dx.op.rayQuery_TraceRayInline",
+            "dx.op.rayQuery_Proceed",
+            "dx.op.rayQuery_StateScalar.i32",
+            "dx.op.rayQuery_StateScalar.f32",
+            "dx.op.rayQuery_StateVector.f32",
+        ] {
+            assert!(names.contains(&expected), "missing DXIL declaration {expected}");
+        }
+        assert!(shader.raytracing);
+        assert!(!shader.finish().is_empty());
     }
 }
