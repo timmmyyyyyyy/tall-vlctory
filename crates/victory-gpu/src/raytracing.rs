@@ -858,6 +858,16 @@ mod ray_query_hardware_smoke {
                 })
                 .expect("shader-visible descriptor heap")
         };
+        let sampler_heap = unsafe {
+            host.device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .expect("shader-visible sampler heap")
+        };
         let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
         let rtas_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start.ptr };
@@ -918,7 +928,7 @@ mod ray_query_hardware_smoke {
                 &allocator,
                 Some(&pso),
             ).expect("RayQuery command list");
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(sampler_heap.clone())]);
             list.SetComputeRootSignature(&root);
             // Host::compute_pipeline sorts root parameters by (register, kind):
             // the u0 root UAV is parameter 0, and the t0 RTAS table is parameter 1.
