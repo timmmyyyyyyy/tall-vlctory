@@ -355,6 +355,7 @@ pub fn run(
         tracing::debug!("{scan}");
     }
     if rt_dump_done.as_ref().is_some_and(|done| done.load(Ordering::Acquire)) {
+        anyhow::ensure!(rt_dump_path.is_file(), "native RT shader capture was claimed but could not be written to {}", rt_dump_path.display());
         println!("native RT shader sample written to {}", rt_dump_path.display());
         return Ok(());
     }
