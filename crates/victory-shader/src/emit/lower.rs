@@ -2932,9 +2932,10 @@ impl<'a> Lower<'a> {
                 RayQueryOperand::ConstU32(flags) => flags,
                 RayQueryOperand::Value(_) => return Err(unsupported(0, "dynamic RayQuery allocation flags")),
             };
-            let query = self.s.allocate_ray_query(self.s.entry, flags);
+            let entry = self.s.entry;
+            let query = self.s.allocate_ray_query(entry, flags);
             let acceleration_structure =
-                self.s.raytracing_acceleration_structure_handle(self.s.entry, region.root_param_slot);
+                self.s.raytracing_acceleration_structure_handle(entry, region.root_param_slot);
             self.ray_query_handles = Some((query, acceleration_structure));
         }
         if counted {
