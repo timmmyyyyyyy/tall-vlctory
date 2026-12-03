@@ -144,6 +144,9 @@ pub struct RayQueryInputs {
 pub enum CommittedHitField {
     Status,
     RayT,
+    InstanceIndex,
+    GeometryIndex,
+    PrimitiveIndex,
     BaryU,
     BaryV,
     MissSentinel(u32),
@@ -151,11 +154,22 @@ pub enum CommittedHitField {
 
 /// A native ray-query loop and the SSA values needed to lift it.
 ///
-/// This is only a description. Later commits add recognition and lowering.
+/// `blocks` is the complete traversal region to replace. `committed_fields`
+/// maps each proven exit live-out to the corresponding DXR committed-hit
+/// query result. Values absent from this map must never be synthesized by
+/// the HWRT emitter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeRayQueryRegion {
+    /// The unique predecessor entering the traversal region.
+    pub entry: BlockId,
+    /// The natural-loop header.
     pub header: BlockId,
+    /// The unique block reached after traversal.
     pub exit: BlockId,
+    /// Every block whose software traversal is replaced by RayQuery.
+    pub blocks: Vec<BlockId>,
+    /// Proven exit live-outs and their committed-hit meanings.
+    pub committed_fields: Vec<(Value, CommittedHitField)>,
     pub root_param_slot: u8,
     pub inputs: RayQueryInputs,
 }
