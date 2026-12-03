@@ -642,9 +642,7 @@ fn match_first_hit_selection(
     let Fields::Image { addr, .. } = &bvh.fields else { return None };
     let Operand::Vector { reg, dwords } = *addr.first()? else { return None };
     if dwords < 2 { return None; }
-    let t_min = bvh.read(Reg::V(reg))?;
     let t_max = bvh.read(Reg::V(reg + 1))?;
-    if constant_u32(t_min, p, idx)? != 0 { return None; }
 
     // The structured branch predicate must imply the exact candidate-hit
     // comparison on the edge that exits the loop. Extra path conditions are
@@ -664,7 +662,7 @@ fn match_first_hit_selection(
             let valid_compare = (cmp.name() == "v_cmp_lt_f32"
                 && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_max)
                 || (cmp.name() == "v_cmp_ge_f32"
-                    && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_min);
+                    && cmp.reads[0].1 == math.t && constant_u32(cmp.reads[1].1, p, idx) == Some(0));
             if !valid_compare || cmp.write(Reg::S(VCC)) != Some(branch_vcc)
                 || cmp.write(Reg::S(VCC + 1)) != branch_vcc_hi {
                 continue;
