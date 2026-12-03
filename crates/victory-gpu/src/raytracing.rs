@@ -916,7 +916,7 @@ mod ray_query_hardware_smoke {
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
                 &allocator,
-                &pso,
+                Some(&pso),
             ).expect("RayQuery command list");
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&root);
