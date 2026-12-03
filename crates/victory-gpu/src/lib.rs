@@ -124,7 +124,7 @@ pub fn native_dxr_11_supported() -> bool {
 /// Numeric D3D12 ray-tracing tier reported by the host (zero if unavailable).
 #[cfg(windows)]
 pub fn native_raytracing_tier() -> u32 {
-    host::host().map_or(0, |h| h.raytracing_tier)
+    host::host().map_or(0, |h| h.raytracing_tier as u32)
 }
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
