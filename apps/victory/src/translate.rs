@@ -6,7 +6,7 @@ pub(crate) mod host_wave;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use victory_shader::emit::host::{self, Host};
@@ -270,10 +270,15 @@ pub fn run(
     list: bool,
     jobs: Option<usize>,
     wave: Option<u32>,
+    dump_one_rt_shader: bool,
 ) -> Result<()> {
     // All optional shader dumps are game-derived (rule #1). Check every
     // destination before any worker thread can create or append to a file.
     check_translation_output_paths()?;
+    let dump_rt = dump_one_rt_shader || std::env::var("VICTORY_DUMP_ONE_RT").is_ok_and(|v| v == "1");
+    let rt_dump_done = dump_rt.then(|| std::sync::Arc::new(AtomicBool::new(false)));
+    let rt_dump_path = PathBuf::from("target/paths/logs/rt_sample.txt");
+    if dump_rt { check_output_path(&rt_dump_path)?; }
     let paths = crate::default_paths(paths)?;
     let host_caps = if pipelines {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
@@ -316,8 +321,10 @@ pub fn run(
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
+        if rt_dump_done.as_ref().is_some_and(|done| done.load(Ordering::Acquire)) { break; }
         let mut scan = FileScan::new(MAX_FILE, false);
         for (path, data) in scan.files(root) {
+            if rt_dump_done.as_ref().is_some_and(|done| done.load(Ordering::Acquire)) { break; }
             let jobs = sources(&data)?;
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
@@ -336,8 +343,9 @@ pub fn run(
                                 .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
                         };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, &path, &seen, &mut t, &mut checks);
+                        while !rt_dump_done.as_ref().is_some_and(|done| done.load(Ordering::Acquire)) {
+                            let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                            translate(job, &path, &seen, &mut t, &mut checks, rt_dump_done.as_ref());
                         }
                         lock(&total).merge(t);
                     });
@@ -345,6 +353,10 @@ pub fn run(
             });
         }
         tracing::debug!("{scan}");
+    }
+    if rt_dump_done.as_ref().is_some_and(|done| done.load(Ordering::Acquire)) {
+        println!("native RT shader sample written to {}", rt_dump_path.display());
+        return Ok(());
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
@@ -515,6 +527,7 @@ fn translate(
     seen: &Mutex<HashSet<blake3::Hash>>,
     t: &mut Tally,
     checks: &mut Checks,
+    rt_dump: Option<&std::sync::Arc<AtomicBool>>,
 ) {
     let example = || format!("{}{}", path.display(), source.label());
     let Some(bytes) = source.bytes() else {
@@ -583,7 +596,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    translate_programs(&container, programs, &example, t, checks, rt_dump);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -596,8 +609,26 @@ fn translate(
     }
 }
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
-    for p in programs {
+fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks, rt_dump: Option<&std::sync::Arc<AtomicBool>>) {
+    for (program_index, p) in programs.into_iter().enumerate() {
+        if rt_dump.is_some_and(|done| done.load(Ordering::Acquire)) { break; }
+        if let Some(done) = rt_dump {
+            match victory_shader::rt_dump::report(&p) {
+                Ok(Some(mut report)) if done.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+                    report.insert_str(0, &format!("source={}\nprogram_index={}\n\n", example(), program_index));
+                    let path = PathBuf::from("target/paths/logs/rt_sample.txt");
+                    let write = std::fs::create_dir_all(path.parent().expect("report has parent"))
+                        .and_then(|()| std::fs::write(&path, report));
+                    match write {
+                        Ok(()) => println!("captured first native RT shader: {}", path.display()),
+                        Err(error) => eprintln!("could not write native RT shader report {}: {error}", path.display()),
+                    }
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("RT shader report decode failed for {}: {error}", example()),
+            }
+        }
         t.programs += 1;
         match victory_shader::spill::build(&p) {
             Ok(program) => {
