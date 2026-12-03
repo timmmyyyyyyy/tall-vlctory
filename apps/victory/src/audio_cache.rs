@@ -53,8 +53,10 @@ fn wave_xma(data: &[u8]) -> Option<(&[u8], usize, u32)> {
             }
             at = end.checked_add(len & 1)?;
         }
-        if xma2 && (1..=2).contains(&channels) && rate > 0 {
-            if let Some(payload) = payload { return Some((payload, channels, rate)); }
+        if xma2 && (1..=2).contains(&channels) && rate > 0
+            && let Some(payload) = payload
+        {
+            return Some((payload, channels, rate));
         }
         search = riff + 4;
     }
