@@ -174,8 +174,6 @@ impl NativeAsRegistry {
     }
 }
 
-/// A native DXR buffer allocation. The list that records its use retains
-/// an Arc until that list is recycled after its submission fence completes.
 impl Drop for NativeAs {
     fn drop(&mut self) {
         if let Some(heap) = NATIVE_AS_SRV_HEAP.as_ref() {
@@ -184,7 +182,9 @@ impl Drop for NativeAs {
     }
 }
 
-/// A native DXR buffer allocation.
+/// A native DXR buffer allocation. The list that records its use retains
+/// an Arc until that list is recycled after its submission fence completes.
+pub struct NativeDxrBuffer {
     pub resource: ID3D12Resource,
     pub gpuva: u64,
     pub size: u64,
