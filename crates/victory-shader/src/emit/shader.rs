@@ -247,6 +247,10 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root SRV descriptor-table bindings whose resource kind is RTAS (t#).
     pub root_rtases: Vec<(u8, V)>,
+    /// Stable DXIL resource IDs shared by the SRV and RTAS binding classes.
+    root_srv_ids: Vec<u32>,
+    root_rtases_ids: Vec<u32>,
+    next_srv_id: u32,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     /// The module uses DXIL inline RayQuery operations (SM 6.5 / DXR 1.1).
@@ -308,6 +312,9 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_rtases: Vec::new(),
+            root_srv_ids: Vec::new(),
+            root_rtases_ids: Vec::new(),
+            next_srv_id: 0,
             root_uavs: Vec::new(),
             raytracing: false,
             flags: 0,
@@ -550,11 +557,13 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
+        let resource_id = self.next_srv_id;
+        self.next_srv_id += 1;
         let block = self.entry;
         let h = if self.raytracing {
             // DXIL 1.5 uses the original CreateHandle operation and resource ID.
             let class = self.m.i8(0); // SRV
-            let range_id = self.m.i32(self.root_srvs.len() as u32);
+            let range_id = self.m.i32(resource_id);
             let index = self.m.i32(0);
             let nonuniform = self.m.bool(false);
             self.op(
@@ -581,6 +590,7 @@ impl Shader {
         };
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        self.root_srv_ids.push(resource_id);
         h
     }
 
@@ -592,8 +602,10 @@ impl Shader {
         if let Some(&(_, handle)) = self.root_rtases.iter().find(|r| r.0 == slot) {
             return handle;
         }
+        let resource_id = self.next_srv_id;
+        self.next_srv_id += 1;
         let class = self.m.i8(0); // SRV
-        let range_id = self.m.i32((self.root_srvs.len() + self.root_rtases.len()) as u32);
+        let range_id = self.m.i32(resource_id);
         let index = self.m.i32(0); // zero-based within this one-descriptor range
         let nonuniform = self.m.bool(false);
         let handle = self.op(
@@ -605,6 +617,7 @@ impl Shader {
             &[class, range_id, index, nonuniform],
         );
         self.root_rtases.push((slot, handle));
+        self.root_rtases_ids.push(resource_id);
         handle
     }
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
@@ -875,40 +888,40 @@ impl Shader {
             }
             let mut srvs = None;
             if !self.root_srvs.is_empty() || !self.root_rtases.is_empty() {
-                let ty = self
-                    .m
-                    .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
+                let mut resources: Vec<(u32, bool, u8)> = self
+                    .root_srvs
+                    .iter()
+                    .zip(&self.root_srv_ids)
+                    .map(|((slot, _), id)| (*id, false, *slot))
+                    .collect();
+                resources.extend(
+                    self.root_rtases
+                        .iter()
+                        .zip(&self.root_rtases_ids)
+                        .map(|((slot, _), id)| (*id, true, *slot)),
+                );
+                resources.sort_unstable_by_key(|(id, _, _)| *id);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    let ops = vec![
-                        Some(i32c(&mut self, n as u32)),
-                        Some(self.m.md_value(u)),
-                        Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
-                        Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
-                        Some(i32c(&mut self, 0)),
-                        None,
-                    ];
-                    list.push(Some(self.m.md_node(ops)));
-                    bindings.push(Binding {
-                        kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
-                        dxil_kind: 11,
-                    });
-                }
-                for (n, (slot, _)) in self.root_rtases.clone().into_iter().enumerate() {
-                    let ty = self.m.named_struct(
-                        "struct.RaytracingAccelerationStructure",
-                        Vec::new(),
-                    );
+                for (id, is_rtas, slot) in resources {
+                    let (ty, dxil_kind, shape) = if is_rtas {
+                        (
+                            self.m.named_struct(
+                                "struct.RaytracingAccelerationStructure",
+                                Vec::new(),
+                            ),
+                            16,
+                            0,
+                        )
+                    } else {
+                        (
+                            self.m
+                                .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]),
+                            11,
+                            11,
+                        )
+                    };
                     let p = self.m.ptr(ty);
                     let u = self.m.undef(p);
-                    let id = self.root_srvs.len() as u32 + n as u32;
                     let ops = vec![
                         Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
@@ -916,7 +929,7 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 0)),
+                        Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
                         None,
                     ];
@@ -925,7 +938,7 @@ impl Shader {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 16,
+                        dxil_kind,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
