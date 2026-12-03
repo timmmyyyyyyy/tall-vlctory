@@ -643,8 +643,19 @@ pub(crate) fn pipeline(
     storing.next("pipeline: store a PSO in the driver library");
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    match unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) } {
+        Ok(()) => {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(error) => {
+            // The PSO is usable for this run, but a failed store means the
+            // next run cannot reuse it from this pipeline library.
+            tracing::warn!(
+                pipeline = %name,
+                error = %error,
+                "host pipeline created but not stored in the D3D12 pipeline library"
+            );
+        }
     }
     Ok(pso)
 }
