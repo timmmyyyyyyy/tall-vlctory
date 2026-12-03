@@ -444,26 +444,121 @@ fn constant_u32(value: Value, p: &Program, idx: &SsaDefUseIndex) -> Option<u32> 
     }
 }
 
+fn division_result(
+    instructions: &[&crate::ir::Inst],
+    numerator: Value,
+    denominator: Value,
+) -> Option<Value> {
+    let scales: Vec<_> = instructions.iter().filter_map(|inst| {
+        if inst.name() != "v_div_scale_f32" || inst.writes.len() != 1 || inst.reads.len() != 3 {
+            return None;
+        }
+        let scale_input = inst.reads[0].1;
+        (inst.reads[1].1 == denominator && inst.reads[2].1 == numerator)
+            .then_some((scale_input, inst.writes[0].1))
+    }).collect();
+    let scaled_denominator: Vec<_> = scales.iter()
+        .filter(|(input, _)| *input == denominator)
+        .map(|(_, output)| *output).collect();
+    let scaled_numerator: Vec<_> = scales.iter()
+        .filter(|(input, _)| *input == numerator)
+        .map(|(_, output)| *output).collect();
+    if scaled_denominator.len() != 1 || scaled_numerator.len() != 1 { return None; }
+    let (scaled_denominator, scaled_numerator) = (scaled_denominator[0], scaled_numerator[0]);
+
+    let reciprocals: Vec<_> = instructions.iter().filter_map(|inst| {
+        (inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1
+            && inst.reads[0].1 == scaled_denominator)
+            .then_some(inst.writes[0].1)
+    }).collect();
+    if reciprocals.len() != 1 { return None; }
+    let approximate: Vec<_> = instructions.iter().filter_map(|inst| {
+        if inst.name() != "v_mul_f32" || inst.writes.len() != 1 || inst.reads.len() != 2 {
+            return None;
+        }
+        let a = inst.reads[0].1;
+        let b = inst.reads[1].1;
+        ((a == reciprocals[0] && b == scaled_numerator)
+            || (b == reciprocals[0] && a == scaled_numerator))
+            .then_some(inst.writes[0].1)
+    }).collect();
+    if approximate.len() != 1 { return None; }
+
+    let mut producers = HashMap::<Value, (&str, Vec<Value>)>::new();
+    for inst in instructions {
+        if inst.writes.len() == 1 {
+            producers.insert(inst.writes[0].1, (inst.name(), inst.reads.iter().map(|x| x.1).collect()));
+        }
+    }
+    fn reaches_approx(
+        value: Value,
+        approximate: Value,
+        producers: &HashMap<Value, (&str, Vec<Value>)>,
+        visiting: &mut HashSet<Value>,
+        saw_fma: &mut bool,
+    ) -> bool {
+        if value == approximate { return true; }
+        if !visiting.insert(value) { return false; }
+        let Some((name, reads)) = producers.get(&value) else { return false; };
+        if *name != "v_fma_f32" && *name != "v_mul_f32" { return false; }
+        if *name == "v_fma_f32" { *saw_fma = true; }
+        reads.iter().any(|&read| reaches_approx(read, approximate, producers, visiting, saw_fma))
+    }
+
+    let results: Vec<_> = instructions.iter().filter_map(|inst| {
+        if inst.name() != "v_div_fmas_f32" || inst.writes.len() != 1 || inst.reads.len() != 3
+            || inst.reads[1].1 != scaled_denominator || inst.reads[2].1 != scaled_numerator {
+            return None;
+        }
+        let mut saw_fma = false;
+        reaches_approx(inst.reads[0].1, approximate[0], &producers, &mut HashSet::new(), &mut saw_fma)
+            .then_some((inst.writes[0].1, saw_fma))
+    }).filter_map(|(value, saw_fma)| saw_fma.then_some(value)).collect();
+    if results.len() == 1 { Some(results[0]) } else { None }
+}
+
 fn match_bvh_triangle_math(p: &Program, _idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop) -> Option<BvhTriangleMath> {
     if candidate.bvh_sites.len() != 1 { return None; }
     let (block, site) = candidate.bvh_sites[0];
     let bvh = p.blocks.get(block)?.insts.get(site)?;
-    if !matches!(bvh.name(), "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") || bvh.writes.len() != 4 { return None; }
+    if !matches!(bvh.name(), "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") || bvh.writes.len() != 4 {
+        return None;
+    }
     let [(_, t_num), (_, t_denom), (_, u_num), (_, v_num)] = bvh.writes.as_slice() else { return None };
-    let mut reciprocals = Vec::new();
-    for &b in &candidate.blocks { for inst in &p.blocks[b].insts {
-        if inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1 { reciprocals.push((inst.writes[0].1, inst.reads[0].1)); }
-    }}
-    if reciprocals.len() != 1 || reciprocals[0].1 != *t_denom { return None; }
-    let reciprocal = reciprocals[0].0;
-    let mut products = HashMap::<Value, Value>::new();
-    for &b in &candidate.blocks { for inst in &p.blocks[b].insts {
-        if inst.name() != "v_mul_f32" || inst.writes.len() != 1 || inst.reads.len() != 2 { continue; }
-        let a = inst.reads[0].1; let b = inst.reads[1].1;
-        let numerator = if a == reciprocal { b } else if b == reciprocal { a } else { continue };
-        if [*t_num, *u_num, *v_num].contains(&numerator) && products.insert(numerator, inst.writes[0].1).is_some() { return None; }
-    }}
-    Some(BvhTriangleMath { t: *products.get(t_num)?, u: *products.get(u_num)?, v: *products.get(v_num)? })
+    let instructions: Vec<_> = candidate.blocks.iter()
+        .flat_map(|&b| p.blocks[b].insts.iter())
+        .collect();
+
+    // Fast-math division: one reciprocal of the BVH denominator and explicit
+    // numerator multiplies for all three quotient components.
+    let reciprocals: Vec<_> = instructions.iter().filter_map(|inst| {
+        (inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1)
+            .then_some((inst.writes[0].1, inst.reads[0].1))
+    }).collect();
+    if reciprocals.len() == 1 && reciprocals[0].1 == *t_denom {
+        let reciprocal = reciprocals[0].0;
+        let mut products = HashMap::<Value, Value>::new();
+        for inst in &instructions {
+            if inst.name() != "v_mul_f32" || inst.writes.len() != 1 || inst.reads.len() != 2 { continue; }
+            let a = inst.reads[0].1;
+            let b = inst.reads[1].1;
+            let numerator = if a == reciprocal { b } else if b == reciprocal { a } else { continue };
+            if [*t_num, *u_num, *v_num].contains(&numerator)
+                && products.insert(numerator, inst.writes[0].1).is_some() { return None; }
+        }
+        if let (Some(&t), Some(&u), Some(&v)) =
+            (products.get(t_num), products.get(u_num), products.get(v_num)) {
+            return Some(BvhTriangleMath { t, u, v });
+        }
+    }
+
+    // IEEE division: validate the complete scale -> reciprocal -> multiply ->
+    // FMA refinement -> DIV_FMAS chain separately for t, u and v.
+    Some(BvhTriangleMath {
+        t: division_result(&instructions, *t_num, *t_denom)?,
+        u: division_result(&instructions, *u_num, *t_denom)?,
+        v: division_result(&instructions, *v_num, *t_denom)?,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
