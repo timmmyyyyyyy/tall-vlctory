@@ -1251,6 +1251,22 @@ mod ray_query_emitter_tests {
     use super::super::bitcode::Term;
 
     #[test]
+    fn smoke_shader_declares_tlas_and_uav_bindings() {
+        let shader = super::ray_query_smoke_shader();
+        assert_eq!(shader.stage, super::super::HwStage::Cs);
+        assert_eq!(shader.root_rtases, vec![0]);
+        assert_eq!(shader.root_uavs, vec![0]);
+        assert!(!shader.dxil.is_empty());
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut dxil = shader.dxil.clone();
+            validator.validate(&mut dxil).unwrap();
+        }
+    }
+
+    #[test]
     fn emits_sm65_ray_query_intrinsics_with_dxil_15_opcodes() {
         let mut shader = Shader::new(false);
         shader.threads = Some([1, 1, 1]);
