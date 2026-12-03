@@ -59,6 +59,7 @@ impl NativeAsRegistry {
     /// # Safety
     /// resource must be a live D3D12 acceleration-structure resource in the
     /// D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE state.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn insert(
         &self,
         console_gpuva: u64,
@@ -449,8 +450,6 @@ pub enum TriangleBlasFallback { UnsupportedBuild,InvalidGeometry,UnsupportedForm
 #[derive(Clone,Copy,Default)]
 struct ConsoleTriangleGeometry { kind:u32,flags:u32,transform:u64,index_format:u32,vertex_format:u32,index_count:u32,vertex_count:u32,index_buffer:u64,vertex_start:u64,vertex_stride:u64 }
 #[cfg(windows)]
-
-
 /// Translate and record a native top-level acceleration structure build.
 /// Console instance records are copied into a persistent upload allocation
 /// after every referenced console BLAS has been resolved to a native owner.
@@ -912,7 +911,7 @@ mod ray_query_hardware_smoke {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ..Default::default()
             }).expect("RayQuery command queue");
-            let allocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .expect("RayQuery command allocator");
             let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
                 0,
