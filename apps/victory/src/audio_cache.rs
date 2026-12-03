@@ -346,17 +346,22 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
             };
             scanned += 1;
 
-            match scan_adat_file(path, &cache, true) {
-                Ok(stats) => {
-                    adat_banks += stats.banks;
-                    xma2_streams += stats.xma2_streams;
-                    cached += stats.cached;
-                    unsupported_xma_layouts += stats.unsupported_xma_layouts;
-                    errors += stats.errors;
-                }
-                Err(error) => {
-                    errors += 1;
-                    eprintln!("{}: ADAT scan failed: {error:#}", path.display());
+            let is_audio_archive = path.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("rpf") || extension.eq_ignore_ascii_case("awc")
+            });
+            if is_audio_archive {
+                match scan_adat_file(path, &cache, true) {
+                    Ok(stats) => {
+                        adat_banks += stats.banks;
+                        xma2_streams += stats.xma2_streams;
+                        cached += stats.cached;
+                        unsupported_xma_layouts += stats.unsupported_xma_layouts;
+                        errors += stats.errors;
+                    }
+                    Err(error) => {
+                        errors += 1;
+                        eprintln!("{}: ADAT scan failed: {error:#}", path.display());
+                    }
                 }
             }
 
