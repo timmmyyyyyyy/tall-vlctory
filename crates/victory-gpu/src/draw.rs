@@ -136,8 +136,7 @@ fn hwrt_rtases_ready(
     roots: &[Root],
 ) -> bool {
     rtases_ready_with(stages.iter().flat_map(|stage| stage.root_rtases.iter().map(|(slot, _)| *slot)), roots, |address| {
-        !crate::raytracing::NATIVE_AS.is_pending(address)
-            && crate::raytracing::NATIVE_AS.get(address).is_some()
+        crate::raytracing::NATIVE_AS.get_ready(address).is_some()
     })
 }
 
@@ -2106,7 +2105,7 @@ impl State {
                     once!(slot, "a RaytracingAccelerationStructure root SRV is unset or its descriptor has no AS address; refusing to bind a null AS");
                     return false;
                 };
-                let Some(native_as) = crate::raytracing::NATIVE_AS.get(address) else {
+                let Some(native_as) = crate::raytracing::NATIVE_AS.get_ready(address) else {
                     once!(slot, "a RaytracingAccelerationStructure has no current native DXR mapping; refusing to bind a null or stale AS");
                     // Until a dual HWRT/SWRT pipeline variant is available, fail
                     // closed rather than dispatching RayQuery against a null AS.

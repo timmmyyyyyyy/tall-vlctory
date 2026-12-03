@@ -25,6 +25,9 @@ pub struct NativeAs {
     /// Pool leases prevent result/scratch allocations from being reused while this AS exists.
     pub result_owner: Option<Arc<NativeDxrBuffer>>,
     pub scratch_owner: Option<Arc<NativeDxrBuffer>>,
+    /// BLAS versions referenced by this TLAS. Keeping them here prevents a
+    /// later BLAS rebuild from freeing resources an existing TLAS still uses.
+    dependencies: Vec<Arc<NativeAs>>,
     /// Host GPU virtual address consumed by the acceleration-structure SRV.
     pub host_gpuva: u64,
     /// GPU descriptor handle for the acceleration-structure SRV.
@@ -78,6 +81,7 @@ impl NativeAsRegistry {
         scratch: Option<ID3D12Resource>,
         result_owner: Option<Arc<NativeDxrBuffer>>,
         scratch_owner: Option<Arc<NativeDxrBuffer>>,
+        dependencies: Vec<Arc<NativeAs>>,
         srv_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
         srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) -> Result<Option<Arc<NativeAs>>, NativeAsInsertError> {
@@ -97,6 +101,7 @@ impl NativeAsRegistry {
             scratch,
             result_owner,
             scratch_owner,
+            dependencies,
             host_gpuva,
             srv_cpu,
             srv,
@@ -111,6 +116,31 @@ impl NativeAsRegistry {
     /// Find a native acceleration structure by the title's destination GPUVA.
     pub fn get(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
         self.entries.read().unwrap_or_else(|e| e.into_inner()).get(&console_gpuva).cloned()
+    }
+
+    /// Return a mapping only while it and every BLAS it depends on still
+    /// represent the latest completed native build.
+    ///
+    /// TLAS instances contain host GPUVAs, not references that keep their
+    /// BLAS allocations alive. The TLAS entry therefore owns the exact BLAS
+    /// generations it was built against, and this check rejects the TLAS
+    /// after any of those BLAS destinations is rebuilt, copied, or rehydrated.
+    pub fn get_ready(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let pending = self.pending.read().unwrap_or_else(|e| e.into_inner());
+        if pending.contains(&console_gpuva) {
+            return None;
+        }
+        let native = entries.get(&console_gpuva)?;
+        if native.dependencies.iter().any(|dependency| {
+            pending.contains(&dependency.console_gpuva)
+                || !entries
+                    .get(&dependency.console_gpuva)
+                    .is_some_and(|current| Arc::ptr_eq(current, dependency))
+        }) {
+            return None;
+        }
+        Some(native.clone())
     }
 
     /// Remove an entry when the corresponding Xbox structure is destroyed.
@@ -435,7 +465,7 @@ pub static NATIVE_AS: LazyLock<NativeAsRegistry> = LazyLock::new(NativeAsRegistr
 
 /// Look up a console acceleration-structure address for shader binding.
 pub fn lookup(console_gpuva: u64) -> Option<Arc<NativeAs>> {
-    NATIVE_AS.get(console_gpuva)
+    NATIVE_AS.get_ready(console_gpuva)
 }
 
 #[cfg(test)]
@@ -560,7 +590,7 @@ pub fn try_build_tlas(
             continue;
         }
         let blas = NATIVE_AS
-            .get(instance.AccelerationStructure)
+            .get_ready(instance.AccelerationStructure)
             .ok_or(TriangleBlasFallback::UnmappedBuffer)?;
         instance.AccelerationStructure = blas.host_gpuva;
         list_owner.keep_owner(blas.clone());
@@ -643,11 +673,8 @@ pub fn try_build_tlas(
 
     let (cpu, gpu) = create_native_as_srv(&result.resource)
         .ok_or(TriangleBlasFallback::AllocationFailed)?;
-    // Keep the referenced owners live through the end of this recording; the
-    // vector makes the ownership intent explicit in addition to HostList's Arc set.
-    let _retained_blas_owners = blas_owners;
-    // A first insertion has no previous mapping; only an invalid GPUVA
-    // makes registration fail.
+    // The TLAS owns the exact BLAS generations it was built against. Keep
+    // the list references as well until this command list has completed.
     let _replaced = unsafe {
         NATIVE_AS.insert(
             destination,
@@ -655,6 +682,7 @@ pub fn try_build_tlas(
             Some(scratch.resource.clone()),
             Some(result),
             Some(scratch),
+            blas_owners,
             cpu,
             gpu,
         )
@@ -707,7 +735,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  let (cpu,gpu)=create_native_as_srv(&result.resource).ok_or(TriangleBlasFallback::AllocationFailed)?;
  // A first insertion has no previous mapping; only an invalid GPUVA
  // makes registration fail.
- let _replaced=unsafe{NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),cpu,gpu)}
+ let _replaced=unsafe{NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),Vec::new(),cpu,gpu)}
   .map_err(|_|TriangleBlasFallback::AllocationFailed)?;
  Ok(())
 }
