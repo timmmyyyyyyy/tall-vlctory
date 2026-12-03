@@ -24,6 +24,7 @@ pub(crate) mod dxil_op {
     pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
     pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
     pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
+    pub const RAW_BUFFER_STORE: u32 = 140;
 }
 
 /// What the lowering made an instruction for, where it says so (counted by
