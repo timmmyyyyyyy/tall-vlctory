@@ -577,9 +577,85 @@ struct HitSelection {
     ray_flags: RayQueryOperand,
 }
 
-fn match_hit_selection_phis(
-    p: &Program, idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop, math: BvhTriangleMath,
+fn match_first_hit_selection(
+    p: &Program,
+    st: &Structured,
+    idx: &SsaDefUseIndex,
+    candidate: &NaturalBvhLoop,
+    math: BvhTriangleMath,
 ) -> Option<HitSelection> {
+    let bvh = &p.blocks[candidate.bvh_sites[0].0].insts[candidate.bvh_sites[0].1];
+    let Fields::Image { addr, .. } = &bvh.fields else { return None };
+    let Operand::Vector { reg, dwords } = *addr.first()? else { return None };
+    if dwords < 2 { return None; }
+    let t_min = bvh.read(Reg::V(reg))?;
+    let t_max = bvh.read(Reg::V(reg + 1))?;
+    if constant_u32(t_min, p, idx)? != 0 { return None; }
+
+    // A single-atom branch must leave the natural loop immediately when the
+    // proven candidate-hit predicate is true. Compound conditions are
+    // deliberately rejected because they may encode alpha/any-hit behavior.
+    let mut hit_branch = None;
+    for &block in &candidate.blocks {
+        let LaneExit::Branch { when, taken, not_taken } = *st.exits.get(block)? else { continue };
+        let exits_on_true = taken == candidate.exit && candidate.blocks.contains(&not_taken);
+        let exits_on_false = not_taken == candidate.exit && candidate.blocks.contains(&taken);
+        if !exits_on_true && !exits_on_false { continue; }
+        let (atom, low, high) = st.bools.node(when)?;
+        let Atom::Lane(condition) = atom else { continue };
+        let positive = low == crate::structure::Bool::FALSE && high == crate::structure::Bool::TRUE;
+        let negative = low == crate::structure::Bool::TRUE && high == crate::structure::Bool::FALSE;
+        if (exits_on_true && positive) || (exits_on_false && negative) {
+            if hit_branch.replace((block, condition)).is_some() { return None; }
+        }
+    }
+    let (hit_block, condition) = hit_branch?;
+
+    let mut proves_first_hit = false;
+    for &block in &candidate.blocks {
+        for inst in &p.blocks[block].insts {
+            if inst.writes.len() != 1 || inst.writes[0].1 != condition { continue; }
+            if inst.name() == "v_cmp_lt_f32" && inst.reads.len() >= 2
+                && inst.reads[0].1 == math.t && inst.reads[1].1 == t_max {
+                proves_first_hit = true;
+            }
+            if inst.name() == "v_cmp_ge_f32" && inst.reads.len() >= 2
+                && inst.reads[0].1 == math.t && inst.reads[1].1 == t_min {
+                proves_first_hit = true;
+            }
+        }
+    }
+    if !proves_first_hit { return None; }
+
+    // The exit PHI must be an explicit boolean live-out: one on the early
+    // valid-hit edge and zero on every other edge leaving the loop. This
+    // proves the native committed-status substitution preserves the caller's
+    // miss/hit contract instead of guessing from a best-distance value.
+    let exit = p.blocks.get(candidate.exit)?;
+    let hit_pred = exit.preds.iter().position(|&pred| pred == hit_block)?;
+    let mut status = None;
+    for phi in &exit.phis {
+        if phi.args.len() != exit.preds.len() { return None; }
+        if constant_u32(phi.args[hit_pred], p, idx) != Some(1) { continue; }
+        if phi.args.iter().enumerate().any(|(i, &value)| {
+            i != hit_pred && constant_u32(value, p, idx) != Some(0)
+        }) { continue; }
+        if status.replace(phi.value).is_some() { return None; }
+    }
+    Some(HitSelection {
+        live_outs: vec![(status?, CommittedHitField::Status)],
+        t_min: RayQueryOperand::ConstU32(0),
+        instance_mask: RayQueryOperand::ConstU32(0xff),
+        ray_flags: RayQueryOperand::ConstU32(0x4), // ACCEPT_FIRST_HIT_AND_END_SEARCH
+    })
+}
+
+fn match_hit_selection_phis(
+    p: &Program, st: &Structured, idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop, math: BvhTriangleMath,
+) -> Option<HitSelection> {
+    if let Some(first_hit) = match_first_hit_selection(p, st, idx, candidate, math) {
+        return Some(first_hit);
+    }
     let header = p.blocks.get(candidate.header)?;
     let latch = candidate.blocks.iter().copied()
         .find(|&b| p.blocks[b].exit.successors().contains(&candidate.header))?;
