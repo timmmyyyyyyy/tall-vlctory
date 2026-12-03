@@ -985,7 +985,7 @@ mod ray_query_hardware_smoke {
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     static NEXT_CONSOLE_AS: AtomicU64 = AtomicU64::new(0x7a00_0000_0000);
 
