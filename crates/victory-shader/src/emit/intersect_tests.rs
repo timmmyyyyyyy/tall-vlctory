@@ -192,6 +192,7 @@ pub(super) fn build_compute_shader(
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_rtases: Vec::new(),
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
     };
