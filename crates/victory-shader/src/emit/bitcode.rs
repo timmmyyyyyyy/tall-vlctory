@@ -13,9 +13,6 @@ pub mod opt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
 
-/// What the lowering made an instruction for, where it says so (counted by
-/// [`census`], nothing else reads it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// DXIL inline RayQuery operation numbers (DXIL 1.5+, Shader Model 6.5).
 pub(crate) mod dxil_op {
     pub const ALLOCATE_RAY_QUERY: u32 = 178;
@@ -29,6 +26,9 @@ pub(crate) mod dxil_op {
     pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
 }
 
+/// What the lowering made an instruction for, where it says so (counted by
+/// [`census`], nothing else reads it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tag {
     /// The select that keeps a register's old value in lanes a guard masks.
     Guard,
