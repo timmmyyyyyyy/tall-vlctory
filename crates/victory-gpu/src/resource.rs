@@ -4684,6 +4684,17 @@ pub(crate) fn test_buffer(width: u64) -> This {
     out
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn test_buffer_with_data(bytes: &[u8]) -> (This, u64) {
+    let this = test_buffer(bytes.len().max(1) as u64);
+    let resource = resource(this);
+    if !bytes.is_empty() {
+        // SAFETY: this test-only buffer owns at least bytes.len() writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), resource.data(), bytes.len()) };
+    }
+    (this, resource.data() as u64)
+}
+
 #[cfg(test)]
 mod host_memory_admission_tests {
     use super::{host_memory_fits, host_memory_reserves};
