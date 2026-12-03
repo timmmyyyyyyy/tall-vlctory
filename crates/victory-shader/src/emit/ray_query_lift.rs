@@ -609,9 +609,9 @@ fn match_first_hit_selection(
     let t_max = bvh.read(Reg::V(reg + 1))?;
     if constant_u32(t_min, p, idx)? != 0 { return None; }
 
-    // A single-atom branch must leave the natural loop immediately when the
-    // proven candidate-hit predicate is true. Compound conditions are
-    // deliberately rejected because they may encode alpha/any-hit behavior.
+    // The structured branch predicate must imply the exact candidate-hit
+    // comparison on the edge that exits the loop. Extra path conditions are
+    // allowed, but alpha/any-hit conditions cannot replace the range proof.
     let mut hit_branch = None;
     for &block in &candidate.blocks {
         let LaneExit::Branch { when, taken, not_taken } = *st.exits.get(block)? else { continue };
