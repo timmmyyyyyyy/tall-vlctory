@@ -1297,6 +1297,90 @@ impl Shader {
     }
 }
 
+pub fn ray_query_smoke_shader() -> super::HostShader {
+    use super::bitcode::Term;
+    let mut shader = Shader::new(false);
+    shader.threads = Some([1, 1, 1]);
+    let block = shader.entry;
+    let query = shader.allocate_ray_query(block, 0);
+    let acceleration_structure = shader.raytracing_acceleration_structure_handle(block, 0);
+    let zero = shader.m.f32(0.0f32.to_bits());
+    let one = shader.m.f32(1.0f32.to_bits());
+    let ten = shader.m.f32(10.0f32.to_bits());
+    let ray_flags = shader.m.i32(0);
+    let instance_mask = shader.m.i32(0xff);
+    shader.trace_ray_inline(
+        block,
+        query,
+        acceleration_structure,
+        ray_flags,
+        instance_mask,
+        [zero, zero, zero],
+        zero,
+        [zero, zero, one],
+        ten,
+    );
+    let _ = shader.proceed_ray_query(block, query);
+    let status = shader.committed_status(block, query);
+    let ray_t = shader.committed_ray_t(block, query);
+    let instance_index = shader.committed_instance_index(block, query);
+    let geometry_index = shader.committed_geometry_index(block, query);
+    let primitive_index = shader.committed_primitive_index(block, query);
+    let bary_x = shader.committed_triangle_barycentrics(block, query, 0);
+    let bary_y = shader.committed_triangle_barycentrics(block, query, 1);
+    let output = shader.root_uav_handle(0);
+
+    let store = |shader: &mut Shader, offset: u32, value: V, float: bool| {
+        let i32_zero = shader.m.i32(0);
+        let undef = shader.m.undef(if float { shader.t.f32 } else { shader.t.i32 });
+        let mask = shader.m.i8(1);
+        let alignment = shader.m.i32(4);
+        let args = [
+            output,
+            shader.m.i32(offset),
+            i32_zero,
+            value,
+            undef,
+            undef,
+            undef,
+            mask,
+            alignment,
+        ];
+        shader.op_with_attr(
+            block,
+            if float { "rawBufferStore.f32" } else { "rawBufferStore.i32" },
+            None,
+            shader.t.void,
+            super::bitcode::dxil_op::RAW_BUFFER_STORE,
+            &args,
+        );
+    };
+    store(&mut shader, 0, status, false);
+    store(&mut shader, 4, ray_t, true);
+    store(&mut shader, 8, bary_x, true);
+    store(&mut shader, 12, bary_y, true);
+    store(&mut shader, 16, instance_index, false);
+    store(&mut shader, 20, geometry_index, false);
+    store(&mut shader, 24, primitive_index, false);
+    shader.m.terminate(block, Term::Ret);
+
+    let root_rtases = shader.root_rtases.iter().map(|(slot, _)| *slot).collect();
+    let root_uavs = shader.root_uavs.iter().map(|(slot, _)| *slot).collect();
+    let dxil = shader.finish();
+    super::HostShader {
+        stage: super::HwStage::Cs,
+        dxil,
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_rtases,
+        root_uavs,
+        root_indexed_views: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod ray_query_emitter_tests {
     use super::Shader;
@@ -1400,88 +1484,3 @@ mod ray_query_emitter_tests {
         }
     }
 }
-
-pub fn ray_query_smoke_shader() -> super::HostShader {
-    use super::bitcode::Term;
-    let mut shader = Shader::new(false);
-    shader.threads = Some([1, 1, 1]);
-    let block = shader.entry;
-    let query = shader.allocate_ray_query(block, 0);
-    let acceleration_structure = shader.raytracing_acceleration_structure_handle(block, 0);
-    let zero = shader.m.f32(0.0f32.to_bits());
-    let one = shader.m.f32(1.0f32.to_bits());
-    let ten = shader.m.f32(10.0f32.to_bits());
-    let ray_flags = shader.m.i32(0);
-    let instance_mask = shader.m.i32(0xff);
-    shader.trace_ray_inline(
-        block,
-        query,
-        acceleration_structure,
-        ray_flags,
-        instance_mask,
-        [zero, zero, zero],
-        zero,
-        [zero, zero, one],
-        ten,
-    );
-    let _ = shader.proceed_ray_query(block, query);
-    let status = shader.committed_status(block, query);
-    let ray_t = shader.committed_ray_t(block, query);
-    let instance_index = shader.committed_instance_index(block, query);
-    let geometry_index = shader.committed_geometry_index(block, query);
-    let primitive_index = shader.committed_primitive_index(block, query);
-    let bary_x = shader.committed_triangle_barycentrics(block, query, 0);
-    let bary_y = shader.committed_triangle_barycentrics(block, query, 1);
-    let output = shader.root_uav_handle(0);
-
-    let store = |shader: &mut Shader, offset: u32, value: V, float: bool| {
-        let i32_zero = shader.m.i32(0);
-        let undef = shader.m.undef(if float { shader.t.f32 } else { shader.t.i32 });
-        let mask = shader.m.i8(1);
-        let alignment = shader.m.i32(4);
-        let args = [
-            output,
-            shader.m.i32(offset),
-            i32_zero,
-            value,
-            undef,
-            undef,
-            undef,
-            mask,
-            alignment,
-        ];
-        shader.op_with_attr(
-            block,
-            if float { "rawBufferStore.f32" } else { "rawBufferStore.i32" },
-            None,
-            shader.t.void,
-            super::bitcode::dxil_op::RAW_BUFFER_STORE,
-            &args,
-        );
-    };
-    store(&mut shader, 0, status, false);
-    store(&mut shader, 4, ray_t, true);
-    store(&mut shader, 8, bary_x, true);
-    store(&mut shader, 12, bary_y, true);
-    store(&mut shader, 16, instance_index, false);
-    store(&mut shader, 20, geometry_index, false);
-    store(&mut shader, 24, primitive_index, false);
-    shader.m.terminate(block, Term::Ret);
-
-    let root_rtases = shader.root_rtases.iter().map(|(slot, _)| *slot).collect();
-    let root_uavs = shader.root_uavs.iter().map(|(slot, _)| *slot).collect();
-    let dxil = shader.finish();
-    super::HostShader {
-        stage: super::HwStage::Cs,
-        dxil,
-        user_data: Vec::new(),
-        samplers: Vec::new(),
-        static_samplers: Vec::new(),
-        root_cbvs: Vec::new(),
-        root_srvs: Vec::new(),
-        root_rtases,
-        root_uavs,
-        root_indexed_views: Vec::new(),
-    }
-}
-
