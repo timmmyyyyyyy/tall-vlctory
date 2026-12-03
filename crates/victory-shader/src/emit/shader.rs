@@ -1115,10 +1115,15 @@ impl Shader {
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
+        // The DXIL program header must agree with dx.shaderModel and
+        // dx.version. RayQuery was introduced in DXIL 1.5 / SM 6.5; keep
+        // ordinary shaders on the existing DXIL 1.6 / SM 6.6 target.
+        let program_minor = if raytracing { 5 } else { 6 };
+        let dxil_version = if raytracing { 0x105u32 } else { 0x106u32 };
+        dxil.extend((kind << 16 | (0x60 | program_minor)).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
         dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
+        dxil.extend(dxil_version.to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
