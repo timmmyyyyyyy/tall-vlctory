@@ -205,6 +205,10 @@ enum Command {
     Prepare {
         /// Game directory or asset roots (defaults to the configured game directory).
         paths: Vec<PathBuf>,
+        /// Explicit game directory or asset root; repeat to add more roots.
+        /// When supplied, these paths are used instead of the configured game_dir.
+        #[arg(long = "path", value_name = "PATH")]
+        path: Vec<PathBuf>,
         /// Worker threads for shader translation and pipeline warming.
         #[arg(long, value_parser = parse_jobs)]
         jobs: Option<usize>,
@@ -301,7 +305,12 @@ fn main() -> Result<()> {
             rpf_scan::run(&archive, &out, &find, all, labels)
         },
         Command::AudioCache { paths } => audio_cache::run(paths),
-        Command::Prepare { paths, jobs } => prepare::run(paths, jobs),
+        Command::Prepare { paths, path, jobs } => {
+            // --path is an explicit override for a missing or incorrect
+            // configured game_dir. Multiple --path values are supported.
+            let paths = if path.is_empty() { paths } else { path };
+            prepare::run(paths, jobs)
+        },
         Command::Config => show_config(),
     }
 }
