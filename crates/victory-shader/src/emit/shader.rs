@@ -112,6 +112,8 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
     pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
+    /// Shader uses DXIL 1.1 ray-tracing tier 1.1 operations (inline RayQuery).
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
@@ -433,7 +435,7 @@ impl Shader {
         self.raytracing = true;
         self.op_with_attr(
             block,
-            "rayQuery_Proceed",
+            "rayQuery_Proceed.i1",
             None,
             self.t.i1,
             super::bitcode::dxil_op::PROCEED_RAY_QUERY,
@@ -771,6 +773,9 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if self.raytracing {
+            self.flags |= flags::RAYTRACING_TIER_1_1;
+        }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -911,7 +916,7 @@ impl Shader {
                                 Vec::new(),
                             ),
                             16,
-                            0,
+                            16,
                         )
                     } else {
                         (
@@ -1331,14 +1336,14 @@ pub fn ray_query_smoke_shader() -> super::HostShader {
     let output = shader.root_uav_handle(0);
 
     let store = |shader: &mut Shader, offset: u32, value: V, float: bool| {
-        let i32_zero = shader.m.i32(0);
+        let i32_undef = shader.m.undef(shader.t.i32);
         let undef = shader.m.undef(if float { shader.t.f32 } else { shader.t.i32 });
         let mask = shader.m.i8(1);
         let alignment = shader.m.i32(4);
         let args = [
             output,
             shader.m.i32(offset),
-            i32_zero,
+            i32_undef,
             value,
             undef,
             undef,
@@ -1442,7 +1447,7 @@ mod ray_query_emitter_tests {
         for expected in [
             "dx.op.allocateRayQuery",
             "dx.op.rayQuery_TraceRayInline",
-            "dx.op.rayQuery_Proceed",
+            "dx.op.rayQuery_Proceed.i1",
             "dx.op.rayQuery_StateScalar.i32",
             "dx.op.rayQuery_StateScalar.f32",
             "dx.op.rayQuery_StateVector.f32",
