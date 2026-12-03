@@ -838,7 +838,7 @@ pub(super) mod tests {
             valu_inst(Encoding::Vop2, 0x008, &[(Reg::V(60), Value(110)), (Reg::V(33), Value(103))], (Reg::V(63), Value(113))),
             valu_inst(Encoding::Vopc, 0x001, &[(Reg::V(61), Value(111)), (Reg::V(40), if broken { Value(999) } else { Value(200) })], (Reg::S(106), Value(120))),
             if use_min {
-                valu_inst(Encoding::Vop2, 0x00b, &[(Reg::V(40), Value(200)), (Reg::V(61), Value(111))], (Reg::V(65), Value(206)))
+                valu_inst(Encoding::Vop2, 0x00f, &[(Reg::V(40), Value(200)), (Reg::V(61), Value(111))], (Reg::V(65), Value(206)))
             } else {
                 valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(40), Value(200)), (Reg::V(61), Value(111)), (Reg::S(106), Value(120))], (Reg::V(65), Value(206)))
             },
