@@ -374,8 +374,9 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
-    /// Allocate per-invocation RayQuery state. const_ray_flags must be a
-    /// compile-time RAY_FLAG_* value as required by the DXIL validator.
+    /// Allocate per-invocation RayQuery state. Call this before allocating
+    /// root resource handles in a RayQuery shader so they use DXIL 1.5 CreateHandle.
+    /// const_ray_flags must be a compile-time RAY_FLAG_* value.
     pub(crate) fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
         self.raytracing = true;
         let flags = self.m.i32(const_ray_flags);
@@ -1408,8 +1409,8 @@ pub fn ray_query_smoke_shader() -> super::HostShader {
     let mut shader = Shader::new(false);
     shader.threads = Some([1, 1, 1]);
     let block = shader.entry;
-    let acceleration_structure = shader.raytracing_acceleration_structure_handle(block, 0);
     let query = shader.allocate_ray_query(block, 0);
+    let acceleration_structure = shader.raytracing_acceleration_structure_handle(block, 0);
     let zero = shader.m.f32(0.0f32.to_bits());
     let one = shader.m.f32(1.0f32.to_bits());
     let ten = shader.m.f32(10.0f32.to_bits());
