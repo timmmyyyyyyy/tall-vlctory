@@ -984,6 +984,7 @@ pub(super) mod tests {
                 (Reg::V(85 + n), result),
             ));
         }
+        p.vgprs = 96;
         p.blocks[2].insts.splice(0..4, division);
         p.blocks[2].insts[18] = valu_inst(
             Encoding::Vopc, 0x001,
