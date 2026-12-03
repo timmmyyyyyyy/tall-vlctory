@@ -3822,6 +3822,29 @@ impl HostHeap {
         self.raw_at_with_owner(index, buffer, offset, len, None);
     }
 
+    /// Makes a shader-visible RaytracingAccelerationStructure SRV at a
+    /// dynamic view slot. A zero location creates a null AS SRV (always miss).
+    pub(crate) fn rtas_at(&self, index: u32, location: u64) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                    Location: location,
+                },
+            },
+        };
+        // SAFETY: `at(index)` is a slot in this heap or its staging heap;
+        // a null resource is required for an AS SRV, whose GPUVA is in desc.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index));
+        }
+        self.put(index);
+    }
+
     pub(crate) fn raw_at_shadow(
         &self,
         index: u32,
