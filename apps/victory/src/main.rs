@@ -49,8 +49,7 @@ enum Command {
         exports: bool,
     },
     /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the configured
-    /// game and test-title directories.
+    /// show which ones our runtime covers. Defaults to the configured game directory.
     Census {
         paths: Vec<PathBuf>,
         /// Do not count host pass-through as covered.
@@ -204,7 +203,7 @@ enum Command {
     /// Builds shader/audio caches, native shader catalogs and (on Windows)
     /// pipelines recorded by earlier runs. Unhandled assets still use runtime fallbacks.
     Prepare {
-        /// Game/title directories or asset roots (defaults to configured game + test titles).
+        /// Game directory or asset roots (defaults to the configured game directory).
         paths: Vec<PathBuf>,
         /// Worker threads for shader translation and pipeline warming.
         #[arg(long, value_parser = parse_jobs)]
@@ -324,13 +323,9 @@ fn show_config() -> Result<()> {
     println!("audio_dir   : {}", cfg.audio_dir.display());
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
-    for t in &cfg.test_titles {
-        println!("test_title  : {}", status(&Some(t.clone())));
-    }
     check_policy(
         cfg.game_dir
             .iter()
-            .chain(&cfg.test_titles)
             .chain([&cfg.cache_dir, &cfg.data_dir]),
     )
 }
@@ -349,13 +344,13 @@ fn check_policy<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> 
     Ok(())
 }
 
-/// Paths given on the command line, or the configured game + test titles.
+/// Paths given on the command line, or the configured game directory.
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     if !paths.is_empty() {
         return Ok(paths);
     }
     let cfg = victory_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
+    let all: Vec<PathBuf> = cfg.game_dir.into_iter().collect();
     anyhow::ensure!(
         !all.is_empty(),
         "no paths given and none configured (see victory.example.toml)"
