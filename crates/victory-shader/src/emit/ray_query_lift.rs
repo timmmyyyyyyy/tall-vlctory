@@ -9,7 +9,7 @@ use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value};
 use crate::native::{NativeProgram, ResourceType, RootType};
 use crate::resource::Resources;
-use crate::structure::{Atom, LaneExit, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// A block number in the one-to-one native SSA program.
 pub type BlockId = usize;
@@ -581,6 +581,19 @@ struct HitSelection {
     ray_flags: RayQueryOperand,
 }
 
+fn branch_implies_lane_value(bools: &crate::structure::Bools, value: Bool, target: Value, positive: bool) -> bool {
+    if value == Bool::FALSE { return true; }
+    if value == Bool::TRUE { return false; }
+    let Some((atom, low, high)) = bools.node(value) else { return false };
+    if atom == Atom::Lane(target) {
+        if positive { low == Bool::FALSE && high != Bool::FALSE }
+        else { high == Bool::FALSE && low != Bool::FALSE }
+    } else {
+        branch_implies_lane_value(bools, low, target, positive)
+            && branch_implies_lane_value(bools, high, target, positive)
+    }
+}
+
 fn match_first_hit_selection(
     p: &Program,
     st: &Structured,
@@ -605,12 +618,16 @@ fn match_first_hit_selection(
         let exits_on_true = taken == candidate.exit && candidate.blocks.contains(&not_taken);
         let exits_on_false = not_taken == candidate.exit && candidate.blocks.contains(&taken);
         if !exits_on_true && !exits_on_false { continue; }
-        let (atom, low, high) = st.bools.node(when)?;
-        let Atom::Lane(condition) = atom else { continue };
-        let positive = low == crate::structure::Bool::FALSE && high == crate::structure::Bool::TRUE;
-        let negative = low == crate::structure::Bool::TRUE && high == crate::structure::Bool::FALSE;
-        if ((exits_on_true && positive) || (exits_on_false && negative))
-            && hit_branch.replace((block, condition)).is_some() { return None; }
+        let support = st.bools.support(when);
+        for atom in support {
+            let Atom::Lane(condition) = atom else { continue };
+            let proves_exit = if exits_on_true {
+                branch_implies_lane_value(&st.bools, when, condition, true)
+            } else {
+                branch_implies_lane_value(&st.bools, when, condition, false)
+            };
+            if proves_exit && hit_branch.replace((block, condition)).is_some() { return None; }
+        }
     }
     let (hit_block, condition) = hit_branch?;
 
