@@ -127,16 +127,20 @@ impl SsaDefUseIndex {
     }
 }
 
+/// An SSA operand or a literal bit pattern supplied directly to DXR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RayQueryOperand { Value(Value), ConstU32(u32) }
+
 /// The native values that supply the ray-query operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RayQueryInputs {
     pub descriptor: Value,
     pub origin: [Value; 3],
-    pub t_min: Value,
+    pub t_min: RayQueryOperand,
     pub direction: [Value; 3],
     pub t_max: Value,
-    pub instance_mask: Value,
-    pub ray_flags: Value,
+    pub instance_mask: RayQueryOperand,
+    pub ray_flags: RayQueryOperand,
 }
 
 /// The committed hit value recovered from the native BVH result path.
@@ -286,7 +290,7 @@ fn loop_invariant(value: Value, blocks: &HashSet<BlockId>, idx: &SsaDefUseIndex)
 /// provenance is independently checked by resolve_bvh_root_param.
 pub fn extract_ray_query_inputs(
     p: &Program, idx: &SsaDefUseIndex, native: &NativeProgram, resources: &Resources,
-    candidate: &NaturalBvhLoop, t_min: Value, instance_mask: Value, ray_flags: Value,
+    candidate: &NaturalBvhLoop, t_min: RayQueryOperand, instance_mask: RayQueryOperand, ray_flags: RayQueryOperand,
 ) -> Option<(RayQueryInputs, u8)> {
     if candidate.bvh_sites.len() != 1 { return None; }
     let blocks: HashSet<_> = candidate.blocks.iter().copied().collect();
@@ -314,8 +318,11 @@ pub fn extract_ray_query_inputs(
     let t_max = read(base)?;
     let origin = [read(base + 1)?, read(base + 2)?, read(base + 3)?];
     let direction = [read(base + 4)?, read(base + 5)?, read(base + 6)?];
-    let mut values = vec![descriptor, t_min, t_max, instance_mask, ray_flags];
+    let mut values = vec![descriptor, t_max];
     values.extend(origin); values.extend(direction);
+    for operand in [t_min, instance_mask, ray_flags] {
+        if let RayQueryOperand::Value(value) = operand { values.push(value); }
+    }
     if values.iter().any(|&v| !loop_invariant(v, &blocks, idx)) { return None; }
     let slot = resolve_bvh_root_param(descriptor, idx, p, native, resources)?;
     Some((RayQueryInputs { descriptor, origin, t_min, direction, t_max, instance_mask, ray_flags }, slot))
@@ -421,6 +428,22 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     saw_bvh && candidate.bvh_sites.len() == 1
 }
 
+
+fn constant_u32(value: Value, p: &Program, idx: &SsaDefUseIndex) -> Option<u32> {
+    let definition = idx.definition(value)?;
+    let block = p.blocks.get(definition.block?)?;
+    let SsaDefSource::Inst { index } = definition.source else { return None };
+    let inst = block.insts.get(index)?;
+    if inst.name() != "v_mov_b32" { return None; }
+    let Fields::Valu(valu) = &inst.fields else { return None };
+    match *valu.src.first()? {
+        Operand::Const(128) => Some(0),
+        Operand::Const(code @ 129..=192) => Some(u32::from(code - 128)),
+        Operand::Literal(value) => Some(value),
+        _ => None,
+    }
+}
+
 fn match_bvh_triangle_math(p: &Program, _idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop) -> Option<BvhTriangleMath> {
     if candidate.bvh_sites.len() != 1 { return None; }
     let (block, site) = candidate.bvh_sites[0];
@@ -444,22 +467,90 @@ fn match_bvh_triangle_math(p: &Program, _idx: &SsaDefUseIndex, candidate: &Natur
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HitSelection { live_outs: Vec<(Value, CommittedHitField)>, t_min: Value, instance_mask: Value, ray_flags: Value }
-
-fn match_hit_selection_phis(p: &Program, _idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop, math: BvhTriangleMath) -> Option<HitSelection> {
-    let mut compare = false; let mut select = false; let mut minimum = false;
-    for &b in &candidate.blocks { for inst in &p.blocks[b].insts {
-        match inst.name() {
-            "v_cmp_lt_f32" if inst.reads.iter().any(|(_, v)| *v == math.t) => compare = true,
-            "v_cndmask_b32" if inst.reads.len() >= 3 => select = true,
-            "v_min_f32" if inst.reads.len() == 2 => minimum = true,
-            _ => {}
-        }
-    }}
-    if !(compare && (select || minimum)) { return None; }
-    // Until all committed fields are traced to exit live-outs, fail closed.
-    None
+struct HitSelection {
+    live_outs: Vec<(Value, CommittedHitField)>,
+    t_min: RayQueryOperand,
+    instance_mask: RayQueryOperand,
+    ray_flags: RayQueryOperand,
 }
+
+fn match_hit_selection_phis(
+    p: &Program, idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop, math: BvhTriangleMath,
+) -> Option<HitSelection> {
+    let header = p.blocks.get(candidate.header)?;
+    let latch = candidate.blocks.iter().copied()
+        .find(|&b| p.blocks[b].exit.successors().contains(&candidate.header))?;
+    let pre_idx = header.preds.iter().position(|&b| b == candidate.entry)?;
+    let latch_idx = header.preds.iter().position(|&b| b == latch)?;
+    let bvh = &p.blocks[candidate.bvh_sites[0].0].insts[candidate.bvh_sites[0].1];
+    let Fields::Image { addr, .. } = &bvh.fields else { return None };
+    let Operand::Vector { reg, dwords } = *addr.first()? else { return None };
+    if dwords < 2 { return None; }
+    let t_min_value = bvh.read(Reg::V(reg))?;
+    if constant_u32(t_min_value, p, idx)? != 0 { return None; }
+    let t_max = bvh.read(Reg::V(reg + 1))?;
+
+    let mut best = None;
+    for phi in &header.phis {
+        if phi.args.len() != header.preds.len() || phi.args[pre_idx] != t_max { continue; }
+        let latch_value = phi.args[latch_idx];
+        for &block in &candidate.blocks {
+            for cmp in &p.blocks[block].insts {
+                if cmp.name() != "v_cmp_lt_f32" || cmp.reads.len() < 2
+                    || cmp.reads[0].1 != math.t || cmp.reads[1].1 != phi.value
+                    || cmp.writes.len() != 1 { continue; }
+                let condition = cmp.writes[0].1;
+                for &sb in &candidate.blocks {
+                    for select in &p.blocks[sb].insts {
+                        if select.name() == "v_cndmask_b32" && select.reads.len() >= 3
+                            && select.reads[0].1 == phi.value && select.reads[1].1 == math.t
+                            && select.reads[2].1 == condition && select.writes.len() == 1
+                            && select.writes[0].1 == latch_value {
+                            best = Some((phi.value, latch_value, condition));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (best_t, selected_t, condition) = best?;
+    let mut selected = HashMap::from([(selected_t, CommittedHitField::RayT)]);
+    for phi in &header.phis {
+        if phi.value == best_t || phi.args.len() != header.preds.len() { continue; }
+        let initial = phi.args[pre_idx];
+        let latch_value = phi.args[latch_idx];
+        for &block in &candidate.blocks {
+            for inst in &p.blocks[block].insts {
+                if inst.name() != "v_cndmask_b32" || inst.reads.len() < 3
+                    || inst.reads[0].1 != initial || inst.reads[2].1 != condition
+                    || inst.writes.first().is_none_or(|w| w.1 != latch_value) { continue; }
+                let field = if inst.reads[1].1 == math.u { Some(CommittedHitField::BaryU) }
+                    else if inst.reads[1].1 == math.v { Some(CommittedHitField::BaryV) }
+                    else { selected.get(&inst.reads[1].1).copied() };
+                if let Some(field) = field { selected.insert(phi.value, field); }
+            }
+        }
+    }
+    let exit = p.blocks.get(candidate.exit)?;
+    let exit_pred = exit.preds.iter().position(|&b| b == latch)?;
+    let mut live_outs = Vec::new();
+    for phi in &exit.phis {
+        if phi.args.len() != exit.preds.len() { return None; }
+        if let Some(field) = selected.get(&phi.args[exit_pred]).copied() {
+            if live_outs.iter().any(|(v, _)| *v == phi.value)
+                || live_outs.iter().any(|(_, f)| *f == field) { return None; }
+            live_outs.push((phi.value, field));
+        }
+    }
+    if !live_outs.iter().any(|(_, f)| *f == CommittedHitField::RayT) { return None; }
+    Some(HitSelection {
+        live_outs,
+        t_min: RayQueryOperand::ConstU32(0),
+        instance_mask: RayQueryOperand::ConstU32(0xff),
+        ray_flags: RayQueryOperand::ConstU32(0),
+    })
+}
+
 /// Attempts to prove that a natural BVH traversal loop is equivalent to a
 /// native inline RayQuery.
 ///
@@ -473,22 +564,30 @@ pub fn analyze_native_ray_queries(
     p: &Program,
     st: &Structured,
     idx: &SsaDefUseIndex,
-    _native: &NativeProgram,
-    _resources: &Resources,
+    native: &NativeProgram,
+    resources: &Resources,
 ) -> Option<NativeRayQueryRegion> {
     let candidates = find_natural_bvh_loops(p, st, idx);
     if candidates.len() != 1 { return None; }
     if !loop_is_pure_register_math(p, &candidates[0]) { return None; }
     let math = match_bvh_triangle_math(p, idx, &candidates[0])?;
-    let _hit = match_hit_selection_phis(p, idx, &candidates[0], math)?;
-    None
+    let candidate = &candidates[0];
+    let hit = match_hit_selection_phis(p, idx, candidate, math)?;
+    let (inputs, root_param_slot) = extract_ray_query_inputs(
+        p, idx, native, resources, candidate, hit.t_min, hit.instance_mask, hit.ray_flags,
+    )?;
+    Some(NativeRayQueryRegion {
+        entry: candidate.entry, header: candidate.header, exit: candidate.exit,
+        blocks: candidate.blocks.clone(), committed_fields: hit.live_outs,
+        root_param_slot, inputs,
+    })
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx10::{Encoding, Instruction};
+    use crate::gfx10::{Encoding, Instruction, Valu};
     use crate::ir::{Block, Exit, Inst, Phi};
     use crate::native::{ComputeIo, RootParam, StageIo, UsedResource};
 
@@ -515,6 +614,53 @@ mod tests {
             reads, writes: (0..4).map(|k| (Reg::V(30+k), Value(100+u32::from(k)))).collect(),
         }
     }
+
+    fn valu_inst(encoding: Encoding, opcode: u16, reads: &[(Reg, Value)], write: (Reg, Value)) -> Inst {
+        Inst {
+            machine: Instruction::new(0, encoding, opcode, vec![]),
+            fields: Fields::Valu(Valu { dst: None, carry: None, src: vec![], neg: 0, abs: 0,
+                neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None }),
+            reads: reads.to_vec(), writes: vec![write],
+        }
+    }
+
+    fn closest_hit_program(broken: bool) -> Program {
+        let mut blocks = vec![
+            Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
+            Block { offset: 4, preds: vec![0,2], phis: vec![
+                Phi { reg: Reg::V(40), value: Value(200), args: vec![Value(21), Value(206)] },
+                Phi { reg: Reg::V(41), value: Value(201), args: vec![Value(130), Value(207)] },
+                Phi { reg: Reg::V(42), value: Value(202), args: vec![Value(131), Value(208)] },
+            ], insts: vec![], exit: Exit::Jump(2) },
+            Block { offset: 8, preds: vec![1], phis: vec![], insts: vec![bvh_inst()], exit: Exit::Branch { taken: 1, not_taken: 3 } },
+            Block { offset: 12, preds: vec![2], phis: vec![
+                Phi { reg: Reg::V(50), value: Value(301), args: vec![Value(206)] },
+                Phi { reg: Reg::V(51), value: Value(302), args: vec![Value(201)] },
+                Phi { reg: Reg::V(52), value: Value(303), args: vec![Value(202)] },
+            ], insts: vec![], exit: Exit::End },
+        ];
+        blocks[0].insts.push(Inst {
+            machine: Instruction::new(0, Encoding::Vop1, 0x001, vec![]),
+            fields: Fields::Valu(Valu { dst: None, carry: None, src: vec![Operand::Const(128)], neg: 0,
+                abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None }),
+            reads: vec![], writes: vec![(Reg::V(0), Value(20))],
+        });
+        blocks[2].insts.extend([
+            valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(31), Value(101))], (Reg::V(60), Value(110))),
+            valu_inst(Encoding::Vop2, 0x008, &[(Reg::V(60), Value(110)), (Reg::V(30), Value(100))], (Reg::V(61), Value(111))),
+            valu_inst(Encoding::Vop2, 0x008, &[(Reg::V(60), Value(110)), (Reg::V(32), Value(102))], (Reg::V(62), Value(112))),
+            valu_inst(Encoding::Vop2, 0x008, &[(Reg::V(60), Value(110)), (Reg::V(33), Value(103))], (Reg::V(63), Value(113))),
+            valu_inst(Encoding::Vopc, 0x001, &[(Reg::V(61), Value(111)), (Reg::V(40), if broken { Value(999) } else { Value(200) })], (Reg::S(106), Value(120))),
+            valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(40), Value(200)), (Reg::V(61), Value(111)), (Reg::S(106), Value(120))], (Reg::V(65), Value(206))),
+            valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(41), Value(201)), (Reg::V(62), Value(112)), (Reg::S(106), Value(120))], (Reg::V(66), Value(207))),
+            valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(42), Value(202)), (Reg::V(63), Value(113)), (Reg::S(106), Value(120))], (Reg::V(67), Value(208))),
+        ]);
+        let mut inputs = vec![(Reg::S(10), Value(10))];
+        for reg in 1..11u8 { inputs.push((Reg::V(reg), Value(20 + u32::from(reg)))); }
+        inputs.extend([(Reg::V(40), Value(130)), (Reg::V(41), Value(130)), (Reg::V(42), Value(131))]);
+        Program { wave64: false, vgprs: 80, blocks, inputs }
+    }
+
     fn program(varying: bool) -> Program {
         let mut blocks = vec![
             Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
@@ -529,6 +675,35 @@ mod tests {
         inputs.extend([(Reg::S(20), Value(40)), (Reg::S(21), Value(41)), (Reg::S(22), Value(42))]);
         Program { wave64: false, vgprs: 32, blocks, inputs }
     }
+
+    #[test]
+    fn canonical_closest_hit_loop_produces_native_ray_query_region() {
+        let p = closest_hit_program(false);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        let region = analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).unwrap();
+        assert_eq!((region.entry, region.header, region.exit), (0, 1, 3));
+        assert_eq!(region.root_param_slot, 3);
+        assert_eq!(region.inputs.t_min, RayQueryOperand::ConstU32(0));
+        assert_eq!(region.inputs.instance_mask, RayQueryOperand::ConstU32(0xff));
+        assert_eq!(region.inputs.ray_flags, RayQueryOperand::ConstU32(0));
+        assert_eq!(region.committed_fields, vec![
+            (Value(301), CommittedHitField::RayT),
+            (Value(302), CommittedHitField::BaryU),
+            (Value(303), CommittedHitField::BaryV),
+        ]);
+    }
+
+    #[test]
+    fn closest_hit_loop_rejects_a_broken_best_t_compare() {
+        let p = closest_hit_program(true);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).is_none());
+    }
+
     #[test]
     fn native_ray_query_analysis_fails_closed_without_hit_selection_proof() {
         let p = Program {
@@ -595,21 +770,21 @@ mod tests {
         let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
         let resources = Resources { params: vec![(Value(10),0,0)], ..Resources::default() };
-        let (inputs, slot) = extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(41),Value(42)).unwrap();
+        let (inputs, slot) = extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryOperand::Value(Value(40)), RayQueryOperand::Value(Value(41)), RayQueryOperand::Value(Value(42))).unwrap();
         assert_eq!(inputs.origin,[Value(22),Value(23),Value(24)]);
         assert_eq!(inputs.direction,[Value(25),Value(26),Value(27)]);
         assert_eq!(inputs.t_max,Value(21)); assert_eq!(slot,3);
         let p = program(true); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p,&st,&idx).remove(0);
-        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(41),Value(42)).is_none());
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryOperand::Value(Value(40)), RayQueryOperand::Value(Value(41)), RayQueryOperand::Value(Value(42))).is_none());
     }
     #[test]
     fn extraction_rejects_explicit_values_without_ssa_provenance() {
         let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p,&st,&idx).remove(0);
         let resources = Resources { params: vec![(Value(10),0,0)], ..Resources::default() };
-        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(999),Value(41),Value(42)).is_none());
-        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate,Value(40),Value(100),Value(42)).is_none());
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryOperand::Value(Value(999)), RayQueryOperand::Value(Value(41)), RayQueryOperand::Value(Value(42))).is_none());
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryOperand::Value(Value(40)), RayQueryOperand::Value(Value(100)), RayQueryOperand::Value(Value(42))).is_none());
     }
     #[test]
     fn ssa_index_records_input_phi_definition_and_phi_use() {
