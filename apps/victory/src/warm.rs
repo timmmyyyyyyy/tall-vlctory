@@ -143,6 +143,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         early_orphaned,
         all.len()
     );
+    if used && !keys.is_empty() && early_known == 0 {
+        eprintln!(
+            "No recorded pipelines are marked for early use: {} has no matching keys. A normal title run must record pipeline use before prepare's used-only warm-up can select anything.",
+            early_file.display()
+        );
+    }
     if keys.is_empty() {
         let pipeline_file = dir.join("known-pipelines.bin");
         let detail = match std::fs::metadata(&pipeline_file) {
@@ -152,7 +158,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             Err(_) => "the file metadata could not be read",
         };
         eprintln!(
-            "No recorded pipelines: {} ({}) . Pipeline recording is opt-in; run the title once with VICTORY_PIPELINE_BOOK=1, then prepare again.",
+            "No recorded pipelines: {} ({}). Pipeline recording is opt-in; run the title once with VICTORY_PIPELINE_BOOK=1, then prepare again.",
             pipeline_file.display(),
             detail
         );
