@@ -495,7 +495,9 @@ pub fn extract_ray_query_inputs(
     let Operand::Scalar { code, dwords } = *rsrc else {
         return None;
     };
-    if dwords == 0 {
+    // An image BVH resource descriptor is the full four-dword SRV
+    // descriptor. A partial SGPR range is not a valid acceleration structure.
+    if dwords < 4 {
         return None;
     }
     let descriptor = inst.read(Reg::S(code))?;
@@ -624,7 +626,7 @@ mod tests {
     use super::*;
     use crate::gfx10::{Encoding, Instruction};
     use crate::ir::{Block, Exit, Inst, Phi};
-    use crate::native::{ComputeIo, RootParam, StageIo, UsedResource};
+    use crate::native::{ComputeIo, HwStage, RootParam, StageIo, UsedResource};
 
     fn native() -> NativeProgram {
         NativeProgram {
