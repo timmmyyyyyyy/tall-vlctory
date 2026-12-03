@@ -23,8 +23,8 @@ pub(crate) fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
 
     let audio_cache = cfg.audio_cache_dir()?;
     let shader_cache = cfg.cache_subdir("shaders")?;
-    std::fs::create_dir_all(&cfg.data_dir)?;
     victory_core::ensure_outside_repo(&cfg.data_dir)?;
+    std::fs::create_dir_all(&cfg.data_dir)?;
 
     if roots.is_empty() {
         println!("No game directory configured; skipping game-asset scans.");
