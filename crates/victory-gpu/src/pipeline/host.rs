@@ -476,17 +476,35 @@ impl Stage {
     }
 }
 
+/// Root signature, PSO and per-stage root-parameter maps form one
+/// inseparable binding variant.
+pub(crate) struct VariantPipeline {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
+    pub(crate) stages: Vec<Stage>,
+}
+
+/// Builds the independently bindable portion after its shader-specific
+/// root layout and PSO have been created.
+fn build_variant_pipeline(
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    stages: Vec<Stage>,
+) -> VariantPipeline {
+    VariantPipeline { root, pso, stages }
+}
+
 pub(crate) struct HostPipeline {
+    /// The always-available software traversal binding variant.
+    pub(crate) swrt: VariantPipeline,
+    /// Native ray-query variant, absent until every stage has one.
+    pub(crate) hwrt: Option<VariantPipeline>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     /// A diagnostic no-op replacement for a shader that did not translate.
     pub(crate) stub: bool,
-    pub(crate) pso: ID3D12PipelineState,
-    pub(crate) root: ID3D12RootSignature,
-    /// Vertex, then pixel stage, or the compute stage.
-    pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -500,6 +518,14 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+}
+
+impl std::ops::Deref for HostPipeline {
+    type Target = VariantPipeline;
+
+    fn deref(&self) -> &Self::Target {
+        &self.swrt
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -798,9 +824,8 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 stub: false,
-                pso,
-                root,
-                stages: bound,
+                swrt: build_variant_pipeline(root, pso, bound),
+                hwrt: None,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -975,9 +1000,8 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             stub: false,
-            pso,
-            root,
-            stages: bound,
+            swrt: build_variant_pipeline(root, pso, bound),
+            hwrt: None,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
@@ -1396,9 +1420,8 @@ fn stub_pipeline(
         compute,
         mesh,
         stub: true,
-        pso,
-        root,
-        stages: Vec::new(),
+        swrt: build_variant_pipeline(root, pso, Vec::new()),
+        hwrt: None,
         slots: 0,
         inputs: Vec::new(),
         rects: false,
