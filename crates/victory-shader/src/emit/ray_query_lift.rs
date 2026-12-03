@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Program, Reg, Value};
+use crate::ir::{Program, Reg, Value, VCC};
 use crate::native::{NativeProgram, ResourceType, RootType};
 use crate::resource::Resources;
 use crate::structure::{Atom, Bool, LaneExit, Structured};
@@ -462,21 +462,26 @@ fn division_result(
     denominator: Value,
 ) -> Option<Value> {
     let scales: Vec<_> = instructions.iter().filter_map(|inst| {
-        if inst.name() != "v_div_scale_f32" || inst.writes.is_empty() || inst.reads.len() < 3 {
+        if inst.name() != "v_div_scale_f32" || inst.reads.len() < 3 {
             return None;
         }
         let scale_input = inst.reads[0].1;
+        let output = inst.writes.iter()
+            .find_map(|(reg, value)| matches!(reg, Reg::V(_)).then_some(*value))?;
+        let carry = inst.write(Reg::S(VCC));
+        let carry_hi = inst.write(Reg::S(VCC + 1));
         (inst.reads[1].1 == denominator && inst.reads[2].1 == numerator)
-            .then_some((scale_input, inst.writes[0].1))
+            .then_some((scale_input, output, carry, carry_hi))
     }).collect();
     let scaled_denominator: Vec<_> = scales.iter()
-        .filter(|(input, _)| *input == denominator)
-        .map(|(_, output)| *output).collect();
+        .filter(|(input, _, _, _)| *input == denominator)
+        .map(|(_, output, _, _)| *output).collect();
     let scaled_numerator: Vec<_> = scales.iter()
-        .filter(|(input, _)| *input == numerator)
-        .map(|(_, output)| *output).collect();
+        .filter(|(input, _, carry, _)| *input == numerator && carry.is_some())
+        .map(|(_, output, carry, carry_hi)| (*output, *carry?, *carry_hi)).collect();
     if scaled_denominator.len() != 1 || scaled_numerator.len() != 1 { return None; }
-    let (scaled_denominator, scaled_numerator) = (scaled_denominator[0], scaled_numerator[0]);
+    let scaled_denominator = scaled_denominator[0];
+    let (scaled_numerator, scale_flag, scale_flag_hi) = scaled_numerator[0];
 
     let reciprocals: Vec<_> = instructions.iter().filter_map(|inst| {
         (inst.name() == "v_rcp_f32" && inst.writes.len() == 1 && inst.reads.len() == 1
@@ -534,7 +539,9 @@ fn division_result(
 
         for inst in instructions {
             if inst.name() != "v_div_fmas_f32" || inst.writes.is_empty() || inst.reads.len() < 3
-                || inst.reads[1].1 != refined_reciprocal {
+                || inst.reads[1].1 != refined_reciprocal
+                || inst.read(Reg::S(VCC)) != Some(scale_flag)
+                || scale_flag_hi.is_some_and(|flag| inst.read(Reg::S(VCC + 1)) != Some(flag)) {
                 continue;
             }
             // DIV_FMAS performs the final fused correction:
