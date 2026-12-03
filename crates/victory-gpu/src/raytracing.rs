@@ -977,3 +977,297 @@ mod ray_query_hardware_tests {
         assert!((bary_y - 0.5).abs() < 0.02, "barycentric y was {bary_y}");
     }
 }
+
+
+#[cfg(all(test, windows))]
+mod ray_query_hardware_smoke {
+    use super::{ConsoleTriangleGeometry, NATIVE_AS, try_build_tlas, try_build_triangle_blas};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+
+    static NEXT_CONSOLE_AS: AtomicU64 = AtomicU64::new(0x7a00_0000_0000);
+
+    fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    fn transition(
+        resource: &ID3D12Resource,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+    ) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: unsafe { std::mem::transmute_copy(resource) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn native_blas_tlas_ray_query_hits_triangle_on_dxr_11_hardware() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 host device; DXR smoke test skipped");
+            return;
+        };
+        if !host.native_dxr_11 || host.dxr_device.is_none() {
+            eprintln!("adapter has no DXR 1.1; RayQuery smoke test skipped");
+            return;
+        }
+
+        let title_list = crate::list::test_title_list()
+            .expect("DXR 1.1 host should create a test command list");
+        let vertex_bytes: [f32; 9] = [
+            -1.0, -1.0, 5.0,
+             1.0, -1.0, 5.0,
+             0.0,  1.0, 5.0,
+        ];
+        let (vertex_resource, vertex_gpuva) =
+            crate::resource::test_buffer_with_data(bytemuckless_bytes(&vertex_bytes));
+        crate::shadow::register(
+            vertex_resource as usize,
+            vertex_gpuva,
+            std::mem::size_of_val(&vertex_bytes) as u64,
+        );
+
+        let blas_console = NEXT_CONSOLE_AS.fetch_add(0x1000, Ordering::Relaxed);
+        let tlas_console = NEXT_CONSOLE_AS.fetch_add(0x1000, Ordering::Relaxed);
+        let geometry = ConsoleTriangleGeometry {
+            kind: 0,
+            flags: 1,
+            transform: 0,
+            index_format: 0,
+            vertex_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT.0 as u32,
+            index_count: 0,
+            vertex_count: 3,
+            index_buffer: 0,
+            vertex_start: vertex_gpuva,
+            vertex_stride: 12,
+        };
+        try_build_triangle_blas(
+            title_list.address(),
+            blas_console,
+            0,
+            0,
+            std::ptr::from_ref(&geometry) as u64,
+            1,
+        )
+        .expect("native triangle BLAS build should be accepted");
+
+        // D3D12 instance descriptor: identity 3x4 transform, mask 0xff,
+        // zero instance contribution/flags, and the console BLAS address.
+        let mut instance = [0u8; 64];
+        let transform = [
+            1.0f32, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+        ];
+        // SAFETY: the byte array has the 48-byte transform prefix and the
+        // source array contains exactly 12 floats.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                transform.as_ptr().cast::<u8>(),
+                instance.as_mut_ptr(),
+                48,
+            );
+        }
+        instance[48..52].copy_from_slice(&0xff00_0000u32.to_ne_bytes());
+        instance[52..56].copy_from_slice(&0u32.to_ne_bytes());
+        instance[56..64].copy_from_slice(&blas_console.to_ne_bytes());
+        try_build_tlas(
+            title_list.address(),
+            tlas_console,
+            0,
+            0,
+            instance.as_ptr() as u64,
+            1,
+        )
+        .expect("native TLAS build should resolve and retain its BLAS");
+
+        title_list.host().close();
+        host.execute(&[title_list.host()]);
+        let native_tlas = NATIVE_AS
+            .get(tlas_console)
+            .expect("completed TLAS should be in the native AS registry");
+
+        let shader = victory_shader::emit::ray_query_smoke_shader();
+        assert_eq!(shader.root_rtases, [0]);
+        assert_eq!(shader.root_uavs, [0]);
+        let shader_host = victory_shader::emit::host::Host {
+            device: host.device.clone(),
+        };
+        let (root, pso) = shader_host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("RayQuery cs_6_5 pipeline creation failed: {e}"));
+
+        // Root parameters are sorted by (register, kind): u0 is parameter
+        // zero and t0 (RTAS) is parameter one.
+        let heap = unsafe {
+            host.device
+                .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .expect("shader-visible descriptor heap")
+        };
+        let increment = unsafe {
+            host.device.GetDescriptorHandleIncrementSize(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            )
+        };
+        let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+        let rtas_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start.ptr };
+        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu_start.ptr + increment as usize,
+        };
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                1,
+                rtas_cpu,
+                native_tlas.srv_cpu,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+
+        let output = unsafe {
+            let mut made = None;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buffer_desc(16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut made,
+                )
+                .expect("RayQuery output UAV");
+            made.expect("output resource")
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: 4,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        unsafe {
+            host.device
+                .CreateUnorderedAccessView(&output, None, Some(&uav_desc), uav_cpu);
+        }
+        let readback = unsafe {
+            let mut made = None;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_READBACK,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &buffer_desc(16, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut made,
+                )
+                .expect("RayQuery readback buffer");
+            made.expect("readback resource")
+        };
+
+        unsafe {
+            let queue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }).expect("RayQuery command queue");
+            let allocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("RayQuery command allocator");
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &allocator,
+                &pso,
+            ).expect("RayQuery command list");
+            list.SetDescriptorHeaps(&[Some(heap)]);
+            list.SetComputeRootSignature(&root);
+            list.SetComputeRootDescriptorTable(
+                0,
+                D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: gpu_start.ptr + u64::from(increment),
+                },
+            );
+            list.SetComputeRootDescriptorTable(1, gpu_start);
+            list.Dispatch(1, 1, 1);
+            let barrier = transition(
+                &output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            list.ResourceBarrier(&[barrier]);
+            list.CopyBufferRegion(&readback, 0, &output, 0, 16);
+            list.Close().expect("close RayQuery list");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("command-list interface"))]);
+            let fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("RayQuery fence");
+            queue.Signal(&fence, 1).expect("signal RayQuery fence");
+            while fence.GetCompletedValue() < 1 {
+                if let Err(error) = host.device.GetDeviceRemovedReason() {
+                    panic!("device removed during RayQuery smoke test: {error}");
+                }
+                std::thread::yield_now();
+            }
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped)).expect("map RayQuery readback");
+            let values = std::slice::from_raw_parts(mapped.cast::<u32>(), 4).to_vec();
+            readback.Unmap(0, None);
+
+            assert_eq!(values[0], 1, "expected committed triangle hit; result={values:x?}");
+            let t = f32::from_bits(values[1]);
+            let u = f32::from_bits(values[2]);
+            let v = f32::from_bits(values[3]);
+            assert!((t - 5.0).abs() < 0.01, "expected t=5, got {t}; result={values:x?}");
+            assert!((u - 0.25).abs() < 0.01, "expected barycentric u=0.25, got {u}; result={values:x?}");
+            assert!((v - 0.5).abs() < 0.01, "expected barycentric v=0.5, got {v}; result={values:x?}");
+        }
+
+        NATIVE_AS.remove(tlas_console);
+        NATIVE_AS.remove(blas_console);
+        crate::shadow::unregister(vertex_resource as usize, vertex_gpuva);
+    }
+
+    fn bytemuckless_bytes<T>(value: &T) -> &[u8] {
+        // SAFETY: the returned slice borrows value and has its exact object size.
+        unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(value).cast::<u8>(),
+                std::mem::size_of::<T>(),
+            )
+        }
+    }
+}
