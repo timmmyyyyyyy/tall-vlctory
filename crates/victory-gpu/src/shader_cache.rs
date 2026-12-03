@@ -671,6 +671,13 @@ mod tests {
     }
 
     #[test]
+    fn swrt_only_entries_round_trip_without_an_hwrt_payload() {
+        let value = HostShaderVariants { swrt: shader(), hwrt: None };
+        let bytes = encode_variants(&value, "build");
+        assert_eq!(decode_variants(&bytes), Some((value, b"build".to_vec())));
+    }
+
+    #[test]
     fn entries_round_trip_and_reject_damage() {
         let bytes = encode_variants(&variants(), "made by");
         assert_eq!(decode_variants(&bytes), Some((variants(), b"made by".to_vec())));
@@ -712,7 +719,7 @@ mod tests {
         assert_eq!(cached_by(&cache, &build, "build b", container, now, false), Ok(old()));
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         // Refreshing: translated again and kept.
-        assert_eq!(cached_by(&cache, &build, "build b", container, now, true), Ok(shader()));
+        assert_eq!(cached_by(&cache, &build, "build b", container, now, true), Ok(variants()));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
         // Now the entry is this build's: served when refreshing too.
         assert_eq!(cached_by(&cache, &build, "build b", container, now, true), Ok(shader()));
