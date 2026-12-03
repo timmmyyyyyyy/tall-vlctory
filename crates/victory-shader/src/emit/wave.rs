@@ -1347,17 +1347,6 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             continue;
         }
         if inst.write(Reg::S(EXEC + 1)).is_some() {
-            if wave == 32 {
-                // Wave32 has no upper EXEC word. Treat writes to the paired
-                // register as architecturally inactive instead of allowing
-                // them to manufacture lanes 32..63 in the simulator.
-                for &(reg, value) in &inst.writes {
-                    if reg == Reg::S(EXEC + 1) {
-                        uni.insert(value, Sym::K(0));
-                    }
-                }
-                continue;
-            }
             let Some(k) = scalar_written(inst, EXEC + 1, &uni) else {
                 return (vec, uni);
             };
