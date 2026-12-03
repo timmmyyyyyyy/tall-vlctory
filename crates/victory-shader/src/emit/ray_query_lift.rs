@@ -8,8 +8,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value};
 use crate::native::{NativeProgram, ResourceType, RootType};
-#[cfg(test)]
-use crate::native::HwStage;
 use crate::resource::Resources;
 use crate::structure::{LaneExit, Structured};
 
