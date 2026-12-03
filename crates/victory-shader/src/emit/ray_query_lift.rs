@@ -591,7 +591,7 @@ pub(super) mod tests {
     use crate::ir::{Block, Exit, Inst, Phi};
     use crate::native::{ComputeIo, RootParam, StageIo, UsedResource};
 
-    pub(super) fn native() -> NativeProgram {
+    pub(crate) fn native() -> NativeProgram {
         NativeProgram {
             stage: HwStage::Cs, wave64: false, vgprs: 32,
             layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 4, sgprs: 1, base_register: 0, user_data: 4, slot: 3 }],
@@ -624,7 +624,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(super) fn closest_hit_program(broken: bool) -> Program {
+    pub(crate) fn closest_hit_program(broken: bool) -> Program {
         let mut blocks = vec![
             Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
             Block { offset: 4, preds: vec![0,2], phis: vec![
