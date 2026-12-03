@@ -1800,6 +1800,117 @@ mod tests {
 
     use super::*;
 
+    fn synthetic_compute_shader(
+        swrt_dxil: Vec<u8>,
+        hwrt_dxil: Option<Vec<u8>>,
+    ) -> Arc<Shader> {
+        use victory_shader::emit::{HostShader, HostShaderVariants};
+        use victory_shader::native::HwStage;
+
+        let make_host = |dxil, root_cbvs, root_rtases| HostShader {
+            stage: HwStage::Cs,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs,
+            root_srvs: Vec::new(),
+            root_rtases,
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        };
+        let swrt = make_host(swrt_dxil, vec![1], Vec::new());
+        let hwrt = hwrt_dxil.map(|dxil| make_host(dxil, Vec::new(), vec![2]));
+        let translated = Translated {
+            variants: HostShaderVariants {
+                swrt: swrt.clone(),
+                hwrt,
+            },
+            host: swrt,
+            threads: None,
+            used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false,
+            stores_by_address: false,
+            picks: std::sync::atomic::AtomicU8::new(0),
+        };
+        let mut shader = Shader {
+            stage: "compute",
+            hash: "layer3-test".to_owned(),
+            content_hash: [0; 32],
+            container: Vec::new(),
+            ambient: None,
+            probe: None,
+            translated: std::sync::OnceLock::new(),
+        };
+        assert!(shader.translated.set(Some(translated)).is_ok());
+        Arc::new(shader)
+    }
+
+    /// The native variant owns a separately built root signature, PSO and
+    /// stage binding map; SWRT-only shaders leave the optional variant absent.
+    #[test]
+    fn host_pipeline_builds_independent_swrt_and_hwrt_variants() {
+        let Some(host) = host() else {
+            eprintln!("no host D3D12 device; skipped");
+            return;
+        };
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let supports_sm66 = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
+        }
+        .is_ok()
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        if !supports_sm66 || runtime_refuses(DIRECTLY_INDEXED).is_some() {
+            eprintln!("host runtime does not support the SWRT direct-indexed root signature; skipped");
+            return;
+        }
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let swrt_dxil = compile(
+            &dxc,
+            dir.path(),
+            "[numthreads(1, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { uint x = id.x; }",
+            "cs_6_6",
+        );
+        let hwrt_dxil = compile(
+            &dxc,
+            dir.path(),
+            "[numthreads(2, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { uint x = id.x + 1; }",
+            "cs_6_6",
+        );
+
+        let shader = synthetic_compute_shader(swrt_dxil.clone(), Some(hwrt_dxil.clone()));
+        let mut driver_oom = false;
+        let pipeline = HostPipeline::new(&[shader], None, &mut driver_oom)
+            .expect("SWRT compute pipeline should build");
+        let hwrt = pipeline.hwrt.as_ref().expect("HWRT variant should build");
+        assert_ne!(pipeline.swrt.root.as_raw(), hwrt.root.as_raw());
+        assert_ne!(pipeline.swrt.pso.as_raw(), hwrt.pso.as_raw());
+        assert_eq!(pipeline.swrt.stages.len(), 1);
+        assert_eq!(hwrt.stages.len(), 1);
+        assert_eq!(pipeline.swrt.stages[0].host.dxil, swrt_dxil);
+        assert_eq!(hwrt.stages[0].host.dxil, hwrt_dxil);
+        assert_eq!(pipeline.swrt.stages[0].root_cbvs, [(1, 0)]);
+        assert!(pipeline.swrt.stages[0].root_rtases.is_empty());
+        assert_eq!(hwrt.stages[0].root_rtases, [(2, 0)]);
+        assert!(hwrt.stages[0].root_cbvs.is_empty());
+
+        let swrt_only = synthetic_compute_shader(swrt_dxil, None);
+        let pipeline = HostPipeline::new(&[swrt_only], None, &mut driver_oom)
+            .expect("SWRT-only compute pipeline should build");
+        assert!(pipeline.hwrt.is_none());
+    }
+
     #[test]
     fn diagnostic_stub_shaders_compile_as_d3d12_sm51() {
         assert!(!stub_vertex_shader().expect("stub vertex shader").is_empty());
