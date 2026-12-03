@@ -714,7 +714,7 @@ fn build_variant_pipeline(
 pub(crate) struct HostPipeline {
     /// The always-available software traversal binding variant.
     pub(crate) swrt: VariantPipeline,
-    /// Native ray-query variant, absent until every stage has one.
+    /// Native ray-query variant when any stage has one; other stages retain SWRT.
     pub(crate) hwrt: Option<VariantPipeline>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -1859,9 +1859,9 @@ mod tests {
         assert_eq!(hwrt.stages.len(), 1);
         assert_eq!(pipeline.swrt.stages[0].host.dxil, swrt_dxil);
         assert_eq!(hwrt.stages[0].host.dxil, hwrt_dxil);
-        assert_eq!(pipeline.swrt.stages[0].root_cbvs, [(1, 0)]);
+        assert_eq!(pipeline.swrt.stages[0].root_cbvs, vec![(1, 0)]);
         assert!(pipeline.swrt.stages[0].root_rtases.is_empty());
-        assert_eq!(hwrt.stages[0].root_rtases, [(2, 0)]);
+        assert_eq!(hwrt.stages[0].root_rtases, vec![(2, 0)]);
         assert!(hwrt.stages[0].root_cbvs.is_empty());
 
         let swrt_only = synthetic_compute_shader(swrt_dxil, None);
