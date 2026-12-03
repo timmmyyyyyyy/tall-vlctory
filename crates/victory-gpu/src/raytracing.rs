@@ -846,8 +846,9 @@ mod ray_query_hardware_smoke {
             .compute_pipeline(&shader)
             .unwrap_or_else(|e| panic!("RayQuery cs_6_5 pipeline creation failed: {e}"));
 
-        // Root parameters are sorted by (register, kind): u0 is parameter
-        // zero and t0 (RTAS) is parameter one.
+        // Parameter zero is the stage's user-data root constants (one
+        // placeholder dword even when unused); views follow sorted by
+        // (register, kind): u0 is parameter one and t0 (RTAS) is parameter two.
         let heap = unsafe {
             host.device
                 .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -930,10 +931,9 @@ mod ray_query_hardware_smoke {
             ).expect("RayQuery command list");
             list.SetDescriptorHeaps(&[Some(heap.clone()), Some(sampler_heap.clone())]);
             list.SetComputeRootSignature(&root);
-            // Host::compute_pipeline sorts root parameters by (register, kind):
-            // the u0 root UAV is parameter 0, and the t0 RTAS table is parameter 1.
-            list.SetComputeRootUnorderedAccessView(0, output.GetGPUVirtualAddress());
-            list.SetComputeRootDescriptorTable(1, gpu_start);
+            list.SetComputeRoot32BitConstant(0, 0, 0);
+            list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            list.SetComputeRootDescriptorTable(2, gpu_start);
             list.Dispatch(1, 1, 1);
             let barrier = transition(
                 &output,
