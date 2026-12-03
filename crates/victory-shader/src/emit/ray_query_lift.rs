@@ -671,7 +671,7 @@ struct HitSelection {
 
 fn match_first_hit_selection(
     p: &Program,
-    st: &Structured,
+    _st: &Structured,
     idx: &SsaDefUseIndex,
     candidate: &NaturalBvhLoop,
     math: BvhTriangleMath,
@@ -688,7 +688,7 @@ fn match_first_hit_selection(
     // allowed, but alpha/any-hit conditions cannot replace the range proof.
     let mut hit_block = None;
     for &block in &candidate.blocks {
-        let LaneExit::Branch { taken, not_taken, .. } = *st.exits.get(block)? else { continue };
+        let crate::ir::Exit::Branch { taken, not_taken } = p.blocks.get(block)?.exit else { continue };
         if taken != candidate.exit || !candidate.blocks.contains(&not_taken) { continue; }
         let Some(branch) = p.blocks[block].insts.last() else { continue };
         // Only accept the direct VCCNZ terminator. Its taken edge is the
