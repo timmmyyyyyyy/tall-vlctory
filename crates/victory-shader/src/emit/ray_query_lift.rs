@@ -478,7 +478,7 @@ fn division_result(
         .map(|(_, output, _, _)| *output).collect();
     let scaled_numerator: Vec<_> = scales.iter()
         .filter(|(input, _, carry, _)| *input == numerator && carry.is_some())
-        .map(|(_, output, carry, carry_hi)| (*output, *carry?, *carry_hi)).collect();
+        .filter_map(|(_, output, carry, carry_hi)| Some((*output, (*carry)?, *carry_hi))).collect();
     if scaled_denominator.len() != 1 || scaled_numerator.len() != 1 { return None; }
     let scaled_denominator = scaled_denominator[0];
     let (scaled_numerator, scale_flag, scale_flag_hi) = scaled_numerator[0];
