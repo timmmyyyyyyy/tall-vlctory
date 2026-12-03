@@ -378,6 +378,26 @@ pub fn resolve_bvh_root_param(
 }
 
 
+/// Attempts to prove that a natural BVH traversal loop is equivalent to a
+/// native inline RayQuery.
+///
+/// This matcher intentionally fails closed for now: structural loop shape,
+/// invariant ray operands, and a root-table descriptor are necessary but not
+/// sufficient. Until the GCN closest-hit / accept-first-hit update chain is
+/// recognized and every exit live-out is proven, returning a region would
+/// silently change hit selection. No caller may infer HWRT eligibility from
+/// structural recognition alone.
+pub fn analyze_native_ray_queries(
+    _p: &Program,
+    _st: &Structured,
+    _idx: &SsaDefUseIndex,
+    _native: &NativeProgram,
+    _resources: &Resources,
+) -> Option<NativeRayQueryRegion> {
+    None
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,6 +442,25 @@ mod tests {
         inputs.extend([(Reg::S(20), Value(40)), (Reg::S(21), Value(41)), (Reg::S(22), Value(42))]);
         Program { wave64: false, vgprs: 32, blocks, inputs }
     }
+    #[test]
+    fn native_ray_query_analysis_fails_closed_without_hit_selection_proof() {
+        let p = Program {
+            wave64: false,
+            vgprs: 0,
+            blocks: vec![Block {
+                offset: 0,
+                preds: vec![],
+                phis: vec![],
+                insts: vec![],
+                exit: Exit::End,
+            }],
+            inputs: vec![],
+        };
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
+    }
+
     #[test]
     fn natural_loop_detection_validates_entry_dominance_and_exit() {
         let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
