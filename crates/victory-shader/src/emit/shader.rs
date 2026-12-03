@@ -550,19 +550,35 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        let f = self.m.bool(false);
         let block = self.entry;
-        let h = self.op(
-            block,
-            "createHandleFromBinding",
-            Attr::ReadNone,
-            self.t.handle,
-            217,
-            &[bind, r, f],
-        );
-        let h = self.annotate(block, h, 11, 0);
+        let h = if self.raytracing {
+            // DXIL 1.5 uses the original CreateHandle operation and resource ID.
+            let class = self.m.i8(0); // SRV
+            let range_id = self.m.i32(self.root_srvs.len() as u32);
+            let index = self.m.i32(0);
+            let nonuniform = self.m.bool(false);
+            self.op(
+                block,
+                "createHandle",
+                Attr::ReadNone,
+                self.t.handle,
+                super::bitcode::dxil_op::CREATE_HANDLE,
+                &[class, range_id, index, nonuniform],
+            )
+        } else {
+            let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+            let bind = self.m.aggregate(self.t.bind, &bind);
+            let nonuniform = self.m.bool(false);
+            let handle = self.op(
+                block,
+                "createHandleFromBinding",
+                Attr::ReadNone,
+                self.t.handle,
+                217,
+                &[bind, r, nonuniform],
+            );
+            self.annotate(block, handle, 11, 0)
+        };
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
         h
@@ -572,6 +588,7 @@ impl Shader {
     /// DXIL 1.5 predates CreateHandleFromBinding/AnnotateHandle (DXIL 1.6),
     /// so use the original CreateHandle opcode and the RTAS range's metadata ID.
     pub(crate) fn raytracing_acceleration_structure_handle(&mut self, block: usize, slot: u8) -> V {
+        self.raytracing = true;
         if let Some(&(_, handle)) = self.root_rtases.iter().find(|r| r.0 == slot) {
             return handle;
         }
