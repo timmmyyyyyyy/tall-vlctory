@@ -59,9 +59,11 @@ fn warm_bad_fingerprint_override_again_and_help() {
     let [k_fp_bad, k_legacy_bad, k_fresh, k_other] = ids.map(|id| format!("{id:02x}").repeat(16));
     let mut book = Vec::new();
     for id in ids {
-        // Minimal 16-byte record so known::keys reads the key while workers safely skip compilation.
-        book.extend(16u32.to_le_bytes());
+        // A valid empty pipeline entry: key, zero shaders, no graphics state.
+        // The worker can parse it and safely reports that no host pipeline was made.
+        book.extend(18u32.to_le_bytes());
         book.extend([id; 16]);
+        book.extend([0, 0]);
     }
     fs::write(pipelines.join("known-pipelines.bin"), book).unwrap();
     fs::write(pipelines.join("known-shaders.bin"), b"").unwrap();
