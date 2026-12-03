@@ -10,7 +10,7 @@
 
 # Shared decoded audio cache. Relative to the executable directory;
 # debug, release and diag executables share target/paths/audio.
-audio_dir = '../paths/audio'
+audio_dir = 'target/paths/audio'
 
 # PC FSR 4.1.2 upscaler for -Fsr4K.   env: VICTORY_FIDELITYFX_DIR
 # fidelityfx_dir = 'D:\\victory-data\\fidelityfx-4.1.2'
