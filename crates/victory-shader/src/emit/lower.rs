@@ -1903,6 +1903,8 @@ impl<'a> Lower<'a> {
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
+                    || n.starts_with("ds_append")
+                    || n.starts_with("ds_consume")
                     || n.contains("permute")
                     || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
