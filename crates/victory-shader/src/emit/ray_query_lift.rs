@@ -973,7 +973,7 @@ pub(super) mod tests {
             Block { offset: 12, preds: vec![2], phis: vec![], insts: vec![], exit: Exit::End },
         ];
         if varying { blocks[2].phis.push(Phi { reg: Reg::V(2), value: Value(22), args: vec![Value(99)] }); }
-        let mut inputs = vec![(Reg::S(10), Value(10))];
+        let mut inputs: Vec<_> = (10..14).map(|r| (Reg::S(r), Value(u32::from(r)))).collect();
         for r in 0..11u8 { if !varying || r != 2 { inputs.push((Reg::V(r), Value(20+u32::from(r)))); } }
         if varying { inputs.push((Reg::V(31), Value(99))); }
         inputs.extend([(Reg::S(20), Value(40)), (Reg::S(21), Value(41)), (Reg::S(22), Value(42))]);
