@@ -1303,7 +1303,7 @@ impl<'a> Tracer<'a> {
     fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
         let lanes = self.lanes?;
         let preds = &self.p.blocks[block].preds;
-        if preds.len() < 2 || preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
+        if preds.len() < 2 {
             return None;
         }
         let mut only = None;
