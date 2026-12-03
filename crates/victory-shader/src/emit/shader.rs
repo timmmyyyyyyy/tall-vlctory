@@ -1229,8 +1229,10 @@ impl Shader {
             features |= 0x1000_0000;
         }
         if self.raytracing {
-            // DXIL feature bit 25: raytracing tier 1.1 (SM 6.5+).
-            features |= 1 << 25;
+            // SFI0 uses its own feature-bit layout: Raytracing Tier 1.1 is
+            // bit 20 (0x0010_0000). The entry-point ShaderFlags metadata
+            // above stores the corresponding raw ShaderFlags field at bit 25.
+            features |= 1 << 20;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
