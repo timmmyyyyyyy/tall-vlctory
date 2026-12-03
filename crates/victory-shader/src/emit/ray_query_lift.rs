@@ -777,7 +777,6 @@ fn match_hit_selection_phis(
     let mut selected = HashMap::from([(selected_t, CommittedHitField::RayT)]);
     for phi in &header.phis {
         if phi.value == best_t || phi.args.len() != header.preds.len() { continue; }
-        let initial = phi.args[pre_idx];
         let latch_value = phi.args[latch_idx];
         for &block in &candidate.blocks {
             for inst in &p.blocks[block].insts {
