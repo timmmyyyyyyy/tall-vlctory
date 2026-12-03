@@ -16,6 +16,19 @@ pub(crate) struct Ty(u32);
 /// What the lowering made an instruction for, where it says so (counted by
 /// [`census`], nothing else reads it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// DXIL inline RayQuery operation numbers (DXIL 1.5+, Shader Model 6.5).
+pub(crate) mod dxil_op {
+    pub const ALLOCATE_RAY_QUERY: u32 = 178;
+    pub const TRACE_RAY_INLINE: u32 = 179;
+    pub const PROCEED_RAY_QUERY: u32 = 180;
+    pub const COMMITTED_STATUS: u32 = 184;
+    pub const COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
+    pub const COMMITTED_RAY_T: u32 = 200;
+    pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
+    pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
+    pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
+}
+
 pub(crate) enum Tag {
     /// The select that keeps a register's old value in lanes a guard masks.
     Guard,
@@ -334,6 +347,11 @@ impl Module {
     }
 
     /// A function declaration (or `main` with `body`), found by name.
+    #[cfg(test)]
+    pub(crate) fn function_names(&self) -> Vec<&str> {
+        self.funcs.iter().map(|f| f.name.as_str()).collect()
+    }
+
     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
         if let Some(&i) = self.func_ids.get(name) {
             return V::Func(i);
