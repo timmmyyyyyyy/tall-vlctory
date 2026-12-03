@@ -80,25 +80,25 @@ fn warm_bad_fingerprint_override_again_and_help() {
 
     let out_default = run_warm(root.path(), &cache, &[], &[]);
     assert!(
-        out_default.contains(&format!("4 pipelines recorded, 0 previously attempted (0 orphaned), 2 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 to attempt, 1 processes")),
+        out_default.contains("4 pipelines recorded, 0 previously attempted (0 orphaned), 2 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 to attempt, 1 processes")),
         "{out_default}"
     );
 
     let out_repeat = run_warm(root.path(), &cache, &[], &[]);
     assert!(
-        out_repeat.contains(&format!("4 pipelines recorded, 2 previously attempted (0 orphaned), 2 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 0 to attempt, 1 processes")),
+        out_repeat.contains("4 pipelines recorded, 2 previously attempted (0 orphaned), 2 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 0 to attempt, 1 processes")),
         "{out_repeat}"
     );
 
     let out_override = run_warm(root.path(), &cache, &[("VICTORY_WARM_BAD", "0")], &[]);
     assert!(
-        out_override.contains(&format!("4 pipelines recorded, 2 previously attempted (0 orphaned), 0 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 to attempt, 1 processes")),
+        out_override.contains("4 pipelines recorded, 2 previously attempted (0 orphaned), 0 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 to attempt, 1 processes")),
         "{out_override}"
     );
 
     let out_again = run_warm(root.path(), &cache, &[], &["--again", "--used"]);
     assert!(
-        out_again.contains(&format!("4 pipelines recorded, 2 previously attempted (0 orphaned), 2 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 to attempt, 1 processes")),
+        out_again.contains("4 pipelines recorded, 2 previously attempted (0 orphaned), 2 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 to attempt, 1 processes")),
         "{out_again}"
     );
 
@@ -107,7 +107,7 @@ fn warm_bad_fingerprint_override_again_and_help() {
     let fp_new = parse_fingerprint(&out_new_fp);
     assert_ne!(fp_new, fp_base);
     assert!(
-        out_new_fp.contains(&format!("4 pipelines recorded, 0 previously attempted (0 orphaned), 1 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 3 to attempt, 1 processes")),
+        out_new_fp.contains("4 pipelines recorded, 0 previously attempted (0 orphaned), 1 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 3 to attempt, 1 processes")),
         "{out_new_fp}"
     );
 
