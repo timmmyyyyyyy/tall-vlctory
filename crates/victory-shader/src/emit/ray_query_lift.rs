@@ -875,7 +875,7 @@ pub(super) mod tests {
         p.blocks[0].insts.push(valu_inst(
             Encoding::Vopc, 0x001,
             &[(Reg::V(0), Value(20)), (Reg::V(1), Value(21))],
-            (Reg::S(140), Value(140)),
+            (Reg::S(106), Value(140)),
         ));
         p.blocks[0].insts.push(Inst {
             machine: Instruction::new(0, Encoding::Sopp, 0x007, vec![]),
