@@ -433,10 +433,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// Translates a container into both host variants. Native RayQuery is
 /// absent unless the full native traversal can be proven equivalent.
 pub fn translate_variants(container: &[u8]) -> Result<HostShaderVariants, ShaderError> {
-    Ok(HostShaderVariants {
-        swrt: translate(container)?,
-        hwrt: None,
-    })
+    let c = Container::parse(container)?;
+    let dxil = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))
+        .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    let native = crate::native_programs(dxil.data)?.into_iter().find(|p|
+        matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+    ).ok_or(ShaderError::Unsupported {
+        offset: 0,
+        what: "a container without a vertex, pixel, compute or mesh program",
+    })?;
+    let p = crate::spill::build(&native)?;
+    let structured = structure::structure(&p);
+    let res = resource::track(&p, &native.layout, native.stage, structured.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let st = structured?;
+    emit_variants(&c, &native, &p, &st, &io, &res)
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -752,9 +763,7 @@ fn widen(
 }
 
 /// The translated program, and the wave size it requires of the host.
-/// Emits both supported host variants. Until the native traversal matcher
-/// can prove the complete hit-selection semantics, this deliberately returns
-/// only the software traversal shader (fail closed).
+/// The software form is always retained; HWRT is emitted only for a proven region.
 pub fn emit_variants(
     c: &Container,
     native: &NativeProgram,
@@ -763,10 +772,15 @@ pub fn emit_variants(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShaderVariants, ShaderError> {
-    Ok(HostShaderVariants {
-        swrt: emit(c, native, p, st, io, res)?,
-        hwrt: None,
-    })
+    let swrt = emit(c, native, p, st, io, res)?;
+    let index = ray_query_lift::SsaDefUseIndex::build(p);
+    let region = ray_query_lift::analyze_native_ray_queries(p, st, &index, native, res);
+    let hwrt = region.and_then(|region| {
+        emit_program_region(c, native, p, st, io, res, Some(&region))
+            .ok()
+            .map(|(shader, _)| shader)
+    });
+    Ok(HostShaderVariants { swrt, hwrt })
 }
 
 fn emit_program(
@@ -776,6 +790,18 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_program_region(c, native, p, st, io, res, None)
+}
+
+fn emit_program_region(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    ray_query: Option<&ray_query_lift::NativeRayQueryRegion>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -840,7 +866,7 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -850,7 +876,12 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    };
+    let l = if let Some(region) = ray_query {
+        lower::lower_ray_query(&parts, region)?
+    } else {
+        lower::lower(&parts)?
+    };
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
