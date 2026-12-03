@@ -705,7 +705,7 @@ mod tests {
         assert_eq!(cached_by(&cache, &build, "build a", container, first, false), Ok(old()));
         let now = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
+            Ok(variants())
         };
         let (stale, refreshed, changed) = stale_counts();
         // The next build, same version: the old translation, not translated.
