@@ -807,6 +807,10 @@ pub(super) mod tests {
     }
 
     pub(crate) fn closest_hit_program(broken: bool) -> Program {
+        closest_hit_program_with_min(broken, false)
+    }
+
+    fn closest_hit_program_with_min(broken: bool, use_min: bool) -> Program {
         let mut blocks = vec![
             Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit: Exit::Jump(1) },
             Block { offset: 4, preds: vec![0,2], phis: vec![
@@ -833,7 +837,11 @@ pub(super) mod tests {
             valu_inst(Encoding::Vop2, 0x008, &[(Reg::V(60), Value(110)), (Reg::V(32), Value(102))], (Reg::V(62), Value(112))),
             valu_inst(Encoding::Vop2, 0x008, &[(Reg::V(60), Value(110)), (Reg::V(33), Value(103))], (Reg::V(63), Value(113))),
             valu_inst(Encoding::Vopc, 0x001, &[(Reg::V(61), Value(111)), (Reg::V(40), if broken { Value(999) } else { Value(200) })], (Reg::S(106), Value(120))),
-            valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(40), Value(200)), (Reg::V(61), Value(111)), (Reg::S(106), Value(120))], (Reg::V(65), Value(206))),
+            if use_min {
+                valu_inst(Encoding::Vop2, 0x00b, &[(Reg::V(40), Value(200)), (Reg::V(61), Value(111))], (Reg::V(65), Value(206)))
+            } else {
+                valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(40), Value(200)), (Reg::V(61), Value(111)), (Reg::S(106), Value(120))], (Reg::V(65), Value(206)))
+            },
             valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(41), Value(201)), (Reg::V(62), Value(112)), (Reg::S(106), Value(120))], (Reg::V(66), Value(207))),
             valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(42), Value(202)), (Reg::V(63), Value(113)), (Reg::S(106), Value(120))], (Reg::V(67), Value(208))),
         ]);
@@ -875,6 +883,16 @@ pub(super) mod tests {
             (Value(302), CommittedHitField::BaryU),
             (Value(303), CommittedHitField::BaryV),
         ]);
+    }
+
+    #[test]
+    fn closest_hit_loop_accepts_v_min_f32_best_distance_update() {
+        let p = closest_hit_program_with_min(false, true);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        let region = analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).unwrap();
+        assert!(region.committed_fields.contains(&(Value(301), CommittedHitField::RayT)));
     }
 
     #[test]
