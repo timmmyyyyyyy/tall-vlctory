@@ -396,6 +396,31 @@ pub fn resolve_bvh_root_param(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BvhTriangleMath { t: Value, u: Value, v: Value }
 
+/// Rejects traversal regions with memory, synchronization, control-state, or
+/// unknown instructions. The first HWRT matcher intentionally supports only
+/// register-local arithmetic around a single BVH query; LDS-backed stacks and
+/// multi-level traversal remain on the software path.
+fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
+    let mut saw_bvh = false;
+    for &block in &candidate.blocks {
+        let Some(block) = p.blocks.get(block) else { return false };
+        for inst in &block.insts {
+            let name = inst.name();
+            if matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") {
+                saw_bvh = true;
+                continue;
+            }
+            // VALU arithmetic/comparisons are register-only. Scalar moves
+            // are accepted for constants and descriptor-independent copies.
+            if name.starts_with("v_") || matches!(name, "s_mov_b32" | "s_mov_b64") {
+                continue;
+            }
+            return false;
+        }
+    }
+    saw_bvh && candidate.bvh_sites.len() == 1
+}
+
 fn match_bvh_triangle_math(p: &Program, _idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop) -> Option<BvhTriangleMath> {
     if candidate.bvh_sites.len() != 1 { return None; }
     let (block, site) = candidate.bvh_sites[0];
@@ -453,6 +478,7 @@ pub fn analyze_native_ray_queries(
 ) -> Option<NativeRayQueryRegion> {
     let candidates = find_natural_bvh_loops(p, st, idx);
     if candidates.len() != 1 { return None; }
+    if !loop_is_pure_register_math(p, &candidates[0]) { return None; }
     let math = match_bvh_triangle_math(p, idx, &candidates[0])?;
     let _hit = match_hit_selection_phis(p, idx, &candidates[0], math)?;
     None
@@ -519,6 +545,34 @@ mod tests {
         };
         let st = crate::structure::structure(&p).unwrap();
         let idx = SsaDefUseIndex::build(&p);
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
+    }
+
+    #[test]
+    fn hwrt_region_rejects_multiple_bvh_sites_and_memory_side_effects() {
+        let mut p = program(false);
+        p.blocks[2].insts.push(bvh_inst());
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let loops = find_natural_bvh_loops(&p, &st, &idx);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].bvh_sites.len(), 2);
+        assert!(!loop_is_pure_register_math(&p, &loops[0]));
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
+
+        let mut p = program(false);
+        // An LDS operation inside the traversal invalidates the register-only
+        // proof even if the single BVH instruction and CFG remain canonical.
+        p.blocks[2].insts.push(Inst {
+            machine: Instruction::new(0, Encoding::Ds, 0, vec![]),
+            fields: Fields::default(),
+            reads: vec![],
+            writes: vec![],
+        });
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        assert!(!loop_is_pure_register_math(&p, &candidate));
         assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
     }
 
