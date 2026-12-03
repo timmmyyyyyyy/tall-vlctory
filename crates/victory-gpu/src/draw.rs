@@ -1857,7 +1857,7 @@ impl State {
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
-            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty() || !s.root_rtases.is_empty())
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
@@ -2058,6 +2058,46 @@ impl State {
                             (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
                             (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
                         }
+                    }
+                }
+            }
+            for &(slot, param) in &stage.root_rtases {
+                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => {
+                        once!(slot, "a shader reads a RaytracingAccelerationStructure root SRV the title did not set");
+                        None
+                    }
+                };
+                let heap = match self.heaps[0] {
+                    0 => None,
+                    handle => Some(crate::descriptor::heap(handle as This)),
+                };
+                let Some((heap, owner)) = heap.and_then(|heap| Some((heap, heap.host_owner()?))) else {
+                    once!("a RaytracingAccelerationStructure SRV without a bound view heap: the dispatch is dropped");
+                    return false;
+                };
+                let Some(index) = owner.dynamic(1) else {
+                    once!("no dynamic descriptor slot for a RaytracingAccelerationStructure SRV");
+                    return false;
+                };
+                self.dynamic.push((owner.clone(), index, 1));
+                let native_as = address.and_then(|address| crate::raytracing::NATIVE_AS.get(address));
+                let location = native_as.as_ref().map_or(0, |as_| as_.host_gpuva);
+                if let Some(as_) = native_as {
+                    list.keep_owner(as_.clone());
+                    list.keep(&as_.resource);
+                } else if address.is_some() {
+                    once!(slot, "the title's RaytracingAccelerationStructure has no native DXR mapping; binding a null AS SRV");
+                }
+                owner.rtas_at(index, location);
+                let handle = owner.gpu_handle(index);
+                // SAFETY: an open list and a descriptor table in its bound view heap.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootDescriptorTable(param, handle);
+                    } else {
+                        l.SetGraphicsRootDescriptorTable(param, handle);
                     }
                 }
             }
@@ -3411,7 +3451,7 @@ impl State {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
-            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
+            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_rtases).chain(&stage.root_uavs) {
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
