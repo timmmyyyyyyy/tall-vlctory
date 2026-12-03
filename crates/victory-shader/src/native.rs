@@ -1333,7 +1333,7 @@ mod tests {
 
     fn fspx_with_metadata(meta: &[u8]) -> Vec<u8> {
         let packet = vec![0u8; PACKET_RSRC2 + 4];
-        let code = [0u8; 4];
+        let code = [0u8; 8];
         let entries: [(u32, &[u8]); 3] = [
             (FSPX_PACKET, &packet),
             (FSPX_CODE, &code),
