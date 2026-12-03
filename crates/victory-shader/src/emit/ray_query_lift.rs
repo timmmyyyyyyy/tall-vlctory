@@ -1207,12 +1207,10 @@ mod tests {
     #[test]
     fn containment_rejects_external_memory_side_effects() {
         let mut p = program(false);
-        p.blocks[2].insts.push(Inst {
-            machine: Instruction::new(4, Encoding::Mimg, 0x008, vec![]),
-            fields: Fields::None,
-            reads: vec![],
-            writes: vec![],
-        });
+        let mut store = bvh_inst();
+        store.machine = Instruction::new(4, Encoding::Mimg, 0x008, vec![]);
+        store.writes.clear();
+        p.blocks[2].insts.push(store);
         let st = crate::structure::structure(&p).unwrap();
         let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
