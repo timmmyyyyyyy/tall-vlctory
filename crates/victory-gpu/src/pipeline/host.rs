@@ -456,6 +456,10 @@ pub(crate) fn bounded_root_srvs() -> bool {
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Exact emitted host shader whose resource layout this stage binds.
+    /// Keep it beside the binding map: SWRT and HWRT can have different
+    /// root resources even when they originate from the same title shader.
+    pub(crate) host: victory_shader::emit::HostShader,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -624,15 +628,16 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                host: shader.translated()?.variants.swrt.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_rtases: Vec::new(),
                 root_uavs: Vec::new(),
             };
+            let t = &stage.host;
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
