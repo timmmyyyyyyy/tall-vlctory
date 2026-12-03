@@ -1372,6 +1372,8 @@ pub fn ray_query_smoke_shader() -> super::HostShader {
     store(&mut shader, 12, bary_y, true);
     shader.m.terminate(block, Term::Ret);
 
+    let root_rtases = shader.root_rtases.iter().map(|(slot, _)| *slot).collect();
+    let root_uavs = shader.root_uavs.iter().map(|(slot, _)| *slot).collect();
     let dxil = shader.finish();
     super::HostShader {
         stage: super::HwStage::Cs,
@@ -1381,8 +1383,8 @@ pub fn ray_query_smoke_shader() -> super::HostShader {
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
-        root_rtases: shader.root_rtases.iter().map(|(slot, _)| *slot).collect(),
-        root_uavs: shader.root_uavs.iter().map(|(slot, _)| *slot).collect(),
+        root_rtases,
+        root_uavs,
         root_indexed_views: Vec::new(),
     }
 }
