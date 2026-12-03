@@ -866,6 +866,53 @@ pub(super) mod tests {
         Program { wave64: false, vgprs: 32, blocks, inputs }
     }
 
+    fn first_hit_shadow_program() -> Program {
+        let mut p = closest_hit_program(false);
+        p.blocks[0].exit = Exit::Branch { taken: 1, not_taken: 4 };
+        p.blocks[0].insts.push(valu_inst(
+            Encoding::Vopc, 0x001,
+            &[(Reg::V(0), Value(20)), (Reg::V(1), Value(21))],
+            (Reg::S(140), Value(140)),
+        ));
+        p.blocks[2].insts[4] = valu_inst(
+            Encoding::Vopc, 0x001,
+            &[(Reg::V(61), Value(111)), (Reg::V(1), Value(21))],
+            (Reg::S(106), Value(120)),
+        );
+        p.blocks[2].exit = Exit::Branch { taken: 3, not_taken: 1 };
+        p.blocks[2].insts.push(Inst {
+            machine: Instruction::new(0, Encoding::Vop1, 0x001, vec![]),
+            fields: Fields::Valu(Valu {
+                dst: None, carry: None, src: vec![Operand::Const(129)], neg: 0,
+                abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false,
+                omod: 0, sdwa: None, dpp: None,
+            }),
+            reads: vec![],
+            writes: vec![(Reg::V(70), Value(132))],
+        });
+        p.blocks[3].preds = vec![2, 4];
+        p.blocks[3].phis = vec![Phi {
+            reg: Reg::V(71),
+            value: Value(304),
+            args: vec![Value(132), Value(20)],
+        }];
+        p.blocks.push(Block {
+            offset: 16, preds: vec![0], phis: vec![], insts: vec![], exit: Exit::Jump(3),
+        });
+        p
+    }
+
+    #[test]
+    fn first_hit_shadow_ray_exports_status_and_accept_first_hit_flag() {
+        let p = first_hit_shadow_program();
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        let region = analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).unwrap();
+        assert_eq!(region.committed_fields, vec![(Value(304), CommittedHitField::Status)]);
+        assert_eq!(region.inputs.ray_flags, RayQueryOperand::ConstU32(0x4));
+    }
+
     #[test]
     fn canonical_closest_hit_loop_produces_native_ray_query_region() {
         let p = closest_hit_program(false);
