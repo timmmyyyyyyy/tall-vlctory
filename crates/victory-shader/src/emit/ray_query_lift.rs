@@ -1040,3 +1040,43 @@ mod tests {
         assert_eq!(resolve_bvh_root_param(Value(1),&idx,&p,&native,&resources),None);
     }
 }
+    #[test]
+    fn backward_slice_follows_bvh_operands_and_exit_phi_liveouts() {
+        let mut p = program(false);
+        p.blocks[3].phis.push(Phi {
+            reg: Reg::V(30),
+            value: Value(200),
+            args: vec![Value(100)],
+        });
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        let roots = loop_exit_liveins(&p, &idx, &candidate).unwrap();
+        assert_eq!(roots, vec![Value(100)]);
+        let slice = backward_slice(roots, &p, &idx).unwrap();
+        assert!(slice.values.contains(&Value(100)));
+        assert!(slice.values.contains(&Value(10)));
+        assert!(slice.values.contains(&Value(20)));
+        assert!(slice.external_inputs.contains(&Value(10)));
+        assert!(slice.external_inputs.contains(&Value(20)));
+        assert!(slice.definitions.contains(&(2, SsaDefSource::Inst { index: 0 })));
+        assert!(loop_has_only_proven_pure_instructions(&p, &candidate));
+    }
+
+    #[test]
+    fn backward_slice_rejects_unknown_values_and_malformed_exit_phis() {
+        let p = program(false);
+        let idx = SsaDefUseIndex::build(&p);
+        assert!(backward_slice([Value(999_999)], &p, &idx).is_none());
+        let mut malformed = p.clone();
+        malformed.blocks[3].phis.push(Phi {
+            reg: Reg::V(30),
+            value: Value(200),
+            args: vec![],
+        });
+        let st = crate::structure::structure(&malformed).unwrap();
+        let idx = SsaDefUseIndex::build(&malformed);
+        let candidate = find_natural_bvh_loops(&malformed, &st, &idx).remove(0);
+        assert!(loop_exit_liveins(&malformed, &idx, &candidate).is_none());
+    }
+
