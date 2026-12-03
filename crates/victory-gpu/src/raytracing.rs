@@ -947,10 +947,15 @@ mod ray_query_hardware_smoke {
             let fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
                 .expect("RayQuery fence");
             queue.Signal(&fence, 1).expect("signal RayQuery fence");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while fence.GetCompletedValue() < 1 {
                 if let Err(error) = host.device.GetDeviceRemovedReason() {
                     panic!("device removed during RayQuery smoke test: {error}");
                 }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "RayQuery GPU submission did not complete within 30 seconds",
+                );
                 std::thread::yield_now();
             }
             let mut mapped = std::ptr::null_mut();
