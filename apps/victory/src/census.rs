@@ -1,4 +1,4 @@
-//! Which imports do titles need, and which do we cover?
+//! Which imports does the configured title need, and which do we cover?
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
