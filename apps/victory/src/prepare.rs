@@ -45,10 +45,10 @@ pub(crate) fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         if !roots.is_empty() {
             println!("== 3/4: preparing native graphics shader catalogs ==");
             for root in &roots {
-                if root.is_dir() {
-                    if let Some(index) = crate::native_pso::prepare(&cfg, root)? {
-                        println!("native shader index: {}", index.display());
-                    }
+                if root.is_dir()
+                    && let Some(index) = crate::native_pso::prepare(&cfg, root)?
+                {
+                    println!("native shader index: {}", index.display());
                 }
             }
         }
