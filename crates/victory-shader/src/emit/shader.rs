@@ -1344,8 +1344,8 @@ mod ray_query_emitter_tests {
 }
 
 /// Build the one-thread compute shader used by the native DXR RayQuery smoke test.
-/// It traces +Z from the origin through t0 and writes status, committed T and
-/// the two committed triangle barycentric components to the raw UAV at u0.
+/// It traces +Z from the origin through t0 and writes committed status, T,
+/// triangle barycentrics, and committed instance/geometry/primitive indices to u0.
 pub fn ray_query_smoke_shader() -> super::HostShader {
     use super::bitcode::Term;
     let mut shader = Shader::new(false);
