@@ -15,6 +15,8 @@ pub(crate) struct Ty(u32);
 
 /// DXIL inline RayQuery operation numbers (DXIL 1.5+, Shader Model 6.5).
 pub(crate) mod dxil_op {
+    /// DXIL 1.0 CreateHandle; still required by SM 6.5 / DXIL 1.5.
+    pub const CREATE_HANDLE: u32 = 57;
     pub const ALLOCATE_RAY_QUERY: u32 = 178;
     pub const TRACE_RAY_INLINE: u32 = 179;
     pub const PROCEED_RAY_QUERY: u32 = 180;
