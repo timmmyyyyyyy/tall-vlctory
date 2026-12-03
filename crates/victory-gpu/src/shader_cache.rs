@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const FORMAT: u32 = 2;
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, HostShaderVariants, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -171,12 +171,15 @@ fn validate_enabled() -> bool {
 /// Translate one container and, when requested, validate the resulting host
 /// DXIL before returning it. Validation uses a thread-local DXC validator:
 /// its COM object is Send but is not shared between worker threads.
-fn translate(container: &[u8]) -> Result<HostShader, String> {
-    let mut shader = victory_shader::emit::translate(container).map_err(|e| e.to_string())?;
+fn translate(container: &[u8]) -> Result<HostShaderVariants, String> {
+    let mut variants = victory_shader::emit::translate_variants(container).map_err(|e| e.to_string())?;
     if validate_enabled() {
-        validate_host_dxil(&mut shader)?;
+        validate_host_dxil(&mut variants.swrt)?;
+        if let Some(hwrt) = variants.hwrt.as_mut() {
+            validate_host_dxil(hwrt)?;
+        }
     }
-    Ok(shader)
+    Ok(variants)
 }
 
 #[cfg(windows)]
@@ -233,7 +236,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 
 /// The translation of a console shader container, from the cache when
 /// there is one. Validation mode deliberately bypasses cached translations.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+pub(crate) fn host_shader_variants(container: &[u8]) -> Result<HostShaderVariants, String> {
     if validate_enabled() {
         return translate(container);
     }
@@ -253,7 +256,7 @@ struct Translate<'a, F> {
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
+impl<F: Fn(&[u8]) -> Result<HostShaderVariants, String> + Send + Sync> Converter for Translate<'_, F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
     }
@@ -264,7 +267,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader, self.source))
+        Ok(encode_variants(&shader, self.source))
     }
 }
 
@@ -274,9 +277,9 @@ fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl Fn(&[u8]) -> Result<HostShaderVariants, String> + Send + Sync,
     refresh: bool,
-) -> Result<HostShader, String> {
+) -> Result<HostShaderVariants, String> {
     cached_by(cache, build, SOURCE, container, translate, refresh)
 }
 
@@ -295,12 +298,12 @@ fn cached_by(
         source,
         ran: AtomicBool::new(false),
     };
-    let mut old: Option<HostShader> = None;
+    let mut old: Option<HostShaderVariants> = None;
     for _ in 0..3 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode_variants(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
@@ -339,7 +342,8 @@ fn cached_by(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH3";
+const MAGIC: &[u8; 4] = b"VSH4";
+const SINGLE_MAGIC: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -378,7 +382,7 @@ fn root_type(code: u32) -> RootType {
 /// Little-endian words and length-prefixed lists, after the build of the
 /// translator that made the entry (`source`, length-prefixed).
 fn encode(s: &HostShader, source: &str) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let mut out = SINGLE_MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     word(&mut out, source.len() as u32);
     out.extend(source.as_bytes());
@@ -436,8 +440,59 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
     out
 }
 
+/// A VSH4 cache entry stores the always-available SWRT translation and an
+/// optional HWRT translation. Each nested shader retains the VSH3 field
+/// encoding, so root_rtases and every existing binding class round-trip.
+fn encode_variants(v: &HostShaderVariants, source: &str) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    let word = |out: &mut Vec<u8>, n: u32| out.extend(n.to_le_bytes());
+    let swrt = encode(&v.swrt, source);
+    word(&mut out, swrt.len() as u32);
+    out.extend(swrt);
+    match &v.hwrt {
+        Some(hwrt) => {
+            out.push(1);
+            let hwrt = encode(hwrt, source);
+            word(&mut out, hwrt.len() as u32);
+            out.extend(hwrt);
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn decode_variants(bytes: &[u8]) -> Option<(HostShaderVariants, Vec<u8>)> {
+    let mut r = bytes;
+    if r.get(..4)? != MAGIC { return None; }
+    r = &r[4..];
+    let take_word = |r: &mut &[u8]| -> Option<u32> {
+        let (head, tail) = r.split_at_checked(4)?;
+        *r = tail;
+        Some(u32::from_le_bytes(head.try_into().ok()?))
+    };
+    let take_list = |r: &mut &[u8]| -> Option<&[u8]> {
+        let n = take_word(r)? as usize;
+        let (head, tail) = r.split_at_checked(n)?;
+        *r = tail;
+        Some(head)
+    };
+    let (swrt, source) = decode_single(take_list(&mut r)?)?;
+    let has_hwrt = *r.first()?;
+    r = &r[1..];
+    let hwrt = match has_hwrt {
+        0 => None,
+        1 => {
+            let (hwrt, hwrt_source) = decode_single(take_list(&mut r)?)?;
+            if hwrt_source != source { return None; }
+            Some(hwrt)
+        }
+        _ => return None,
+    };
+    r.is_empty().then_some((HostShaderVariants { swrt, hwrt }, source))
+}
+
 /// The shader and the build of the translator that made it.
-fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
+fn decode_single(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -454,7 +509,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    if r.take(4)? != SINGLE_MAGIC {
         return None;
     }
     let made_by = r.list()?;
@@ -556,6 +611,15 @@ mod tests {
         }
     }
 
+    fn variants() -> HostShaderVariants {
+        HostShaderVariants { swrt: shader(), hwrt: Some({
+            let mut hwrt = shader();
+            hwrt.dxil = b"DXIL RayQuery variant".to_vec();
+            hwrt.root_rtases = vec![3, 4];
+            hwrt
+        }) }
+    }
+
     #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -565,27 +629,27 @@ mod tests {
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
-            Ok(shader())
+            Ok(variants())
         };
-        assert_eq!(cached(&cache, &build, container, translate, false), Ok(shader()));
-        assert_eq!(cached(&cache, &build, container, translate, false), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate, false), Ok(variants()));
+        assert_eq!(cached(&cache, &build, container, translate, false), Ok(variants()));
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
-        assert_eq!(cached(&cache, &[8; 32], container, translate, false), Ok(shader()));
+        assert_eq!(cached(&cache, &[8; 32], container, translate, false), Ok(variants()));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path()) {
             std::fs::write(e, b"VSH2 broken").unwrap();
         }
-        assert_eq!(cached(&cache, &build, container, translate, false), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate, false), Ok(variants()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
         assert_eq!(cached(&cache, &build, container, translate, false), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // Failures are not stored.
-        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
+        let fail = |_: &[u8]| Err::<HostShaderVariants, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail, false).is_err());
     }
 
@@ -603,15 +667,15 @@ mod tests {
 
     #[test]
     fn entries_round_trip_and_reject_damage() {
-        let bytes = encode(&shader(), "made by");
-        assert_eq!(decode(&bytes), Some((shader(), b"made by".to_vec())));
-        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
-        assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
-        assert_eq!(decode(b"VSH0"), None);
+        let bytes = encode_variants(&variants(), "made by");
+        assert_eq!(decode_variants(&bytes), Some((variants(), b"made by".to_vec())));
+        assert_eq!(decode_variants(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(decode_variants(&[bytes.as_slice(), &[0]].concat()), None);
+        assert_eq!(decode_variants(b"VSH0"), None);
         // Entries of the encoding before the translator's build was in them.
         let mut v1 = bytes.clone();
-        v1[3] = b'1';
-        assert_eq!(decode(&v1), None);
+        v1[3] = b'3';
+        assert_eq!(decode_variants(&v1), None);
     }
 
     /// An entry an earlier build of the translator made, under the same
@@ -625,8 +689,8 @@ mod tests {
         let container = b"a container of an earlier build".as_slice();
         let runs = AtomicU64::new(0);
         let old = || {
-            let mut s = shader();
-            s.dxil = b"the old translation".to_vec();
+            let mut s = variants();
+            s.swrt.dxil = b"the old translation".to_vec();
             s
         };
         let first = |_: &[u8]| {
