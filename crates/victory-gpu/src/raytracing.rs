@@ -22,6 +22,9 @@ pub struct NativeAs {
     pub resource: ID3D12Resource,
     /// Optional scratch resource retained while builds/updates may reference it.
     pub scratch: Option<ID3D12Resource>,
+    /// Pool leases prevent result/scratch allocations from being reused while this AS exists.
+    pub result_owner: Option<Arc<NativeDxrBuffer>>,
+    pub scratch_owner: Option<Arc<NativeDxrBuffer>>,
     /// Host GPU virtual address consumed by the acceleration-structure SRV.
     pub host_gpuva: u64,
     /// GPU descriptor handle for the acceleration-structure SRV.
@@ -61,6 +64,8 @@ impl NativeAsRegistry {
         console_gpuva: u64,
         resource: ID3D12Resource,
         scratch: Option<ID3D12Resource>,
+        result_owner: Option<Arc<NativeDxrBuffer>>,
+        scratch_owner: Option<Arc<NativeDxrBuffer>>,
         srv_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
         srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) -> Option<Arc<NativeAs>> {
@@ -78,6 +83,8 @@ impl NativeAsRegistry {
             console_gpuva,
             resource,
             scratch,
+            result_owner,
+            scratch_owner,
             host_gpuva,
             srv_cpu,
             srv,
