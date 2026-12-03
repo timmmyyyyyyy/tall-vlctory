@@ -1401,7 +1401,7 @@ mod ray_query_emitter_tests {
     }
 }
 
-fn ray_query_smoke_shader() -> super::HostShader {
+pub fn ray_query_smoke_shader() -> super::HostShader {
     use super::bitcode::Term;
     let mut shader = Shader::new(false);
     shader.threads = Some([1, 1, 1]);
