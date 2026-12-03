@@ -382,8 +382,8 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let outside = outside.path().to_path_buf();
         let inside = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cache");
-        assert!(check_policy([&outside]).is_ok());
-        let err = check_policy([&outside, &inside, &inside]).unwrap_err();
+        assert!(check_policy(None, [&outside, &outside, &outside]).is_ok());
+        let err = check_policy(None, [&outside, &inside, &inside]).unwrap_err();
         assert_eq!(err.to_string(), "2 policy violation(s)");
     }
 }
