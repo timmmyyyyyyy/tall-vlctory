@@ -12825,7 +12825,11 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
-            let mut vals = vec![self.s.m.undef(self.s.t.f32); 4];
+            // DXIL typed UAV stores require defined values for every component,
+            // even when the console dmask selects fewer channels. Zero-fill the
+            // channels that the source instruction does not write.
+            let zero = self.s.m.f32(0.0);
+            let mut vals = vec![zero; 4];
             for channel in 0..4u8 {
                 let Some(component) = image_store_component(dmask, channel) else {
                     continue;
@@ -12852,9 +12856,7 @@ impl<'a> Lower<'a> {
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
-            // DXIL typed UAV stores require all four components even when the
-            // console image instruction has a narrower dmask. Unselected
-            // channels remain undef in `vals` above.
+            // DXIL typed UAV stores require all four defined components.
             args.push(self.s.m.i8(0xF));
             let void = self.s.t.void;
             self.s.op(
