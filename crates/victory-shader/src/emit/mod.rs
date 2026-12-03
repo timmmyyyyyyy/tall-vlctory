@@ -381,6 +381,23 @@ impl HostShader {
     }
 }
 
+/// The two translations of a shader. SWRT is always present and remains the
+/// correctness fallback; HWRT is present only when the lifter proves that a
+/// traversal region can be replaced without changing its observable results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostShaderVariants {
+    pub swrt: HostShader,
+    pub hwrt: Option<HostShader>,
+}
+
+impl HostShaderVariants {
+    /// Returns the variant that is safe when native acceleration structures
+    /// are unavailable.
+    pub fn fallback(&self) -> &HostShader {
+        &self.swrt
+    }
+}
+
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserData {
@@ -419,6 +436,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     }
+}
+
+/// Translates both execution paths. Until a traversal region has passed the
+/// semantic proof and a DXIL region rewrite is available, the HWRT slot is
+/// deliberately empty and the ordinary translation is retained verbatim.
+pub fn translate_variants(container: &[u8]) -> Result<HostShaderVariants, ShaderError> {
+    Ok(HostShaderVariants {
+        swrt: translate(container)?,
+        hwrt: None,
+    })
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -469,6 +496,22 @@ pub fn emit_with_retries(
         }
         other => other,
     }
+}
+
+/// Emits the safe software variant and reserves the optional hardware slot
+/// for a region that has passed the native-ray-query proof.
+pub fn emit_variants(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShaderVariants, ShaderError> {
+    Ok(HostShaderVariants {
+        swrt: emit_with_retries(c, native, p, st, io, res)?,
+        hwrt: None,
+    })
 }
 
 /// Emits a program whose earlier stages already ran.
