@@ -375,7 +375,7 @@ impl Shader {
     }
 
     /// Allocate per-invocation RayQuery state. Call this before allocating
-    /// root resource handles in a RayQuery shader so they use DXIL 1.5 CreateHandle.
+    /// root SRV, RTAS, or UAV handles so they use DXIL 1.5 CreateHandle.
     /// const_ray_flags must be a compile-time RAY_FLAG_* value.
     pub(crate) fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
         self.raytracing = true;
