@@ -913,7 +913,7 @@ impl Shader {
                         (
                             self.m.named_struct(
                                 "struct.RaytracingAccelerationStructure",
-                                Vec::new(),
+                                vec![self.t.i32],
                             ),
                             16,
                             16,
@@ -928,6 +928,18 @@ impl Shader {
                     };
                     let p = self.m.ptr(ty);
                     let u = self.m.undef(p);
+                    // DXC represents an RTAS as a scalar signed-integer
+                    // resource (DXIL ComponentType::I32). The resource
+                    // metadata must include tag 0/value 4; omitting it makes
+                    // DXIL validation reject the RTAS with INVALIDRESOURCECOMPTYPE.
+                    let extra = if is_rtas {
+                        Some(self.m.md_node(vec![
+                            Some(i32c(&mut self, 0)),
+                            Some(i32c(&mut self, 4)),
+                        ]))
+                    } else {
+                        None
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
@@ -937,7 +949,7 @@ impl Shader {
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
