@@ -461,7 +461,7 @@ fn division_result(
     instructions: &[&crate::ir::Inst],
     numerator: Value,
     denominator: Value,
- ) -> Option<Value> {
+) -> Option<Value> {
     fn location(p: &Program, target: &crate::ir::Inst) -> Option<(usize, usize)> {
         p.blocks.iter().enumerate().find_map(|(block, body)| {
             body.insts.iter().position(|inst| std::ptr::eq(inst, target)).map(|index| (block, index))
