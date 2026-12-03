@@ -140,6 +140,7 @@ fn lowered_counted(
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_rtases: Vec::new(),
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
     })
@@ -279,6 +280,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_rtases: Vec::new(),
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
     };
@@ -1202,6 +1204,7 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_rtases: Vec::new(),
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
     };
