@@ -1,4 +1,5 @@
 //! Portable clean-room PSO blueprints: metadata only, never shader bytes.
+#![allow(clippy::possible_missing_else)]
 use std::fmt;
 pub const BLUEPRINT_SCHEMA_VERSION:u32=1;
 pub const ROOT_SIGNATURE_BLUEPRINT_VERSION:u32=1;
