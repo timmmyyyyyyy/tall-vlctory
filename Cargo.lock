@@ -683,6 +683,7 @@ name = "victory-gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "windows-core",
  "blake3",
  "tempfile",
  "tracing",
