@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value};
-use crate::native::{HwStage, NativeProgram, ResourceType, RootType};
+use crate::native::{NativeProgram, ResourceType, RootType};
 use crate::resource::Resources;
 use crate::structure::{LaneExit, Structured};
 
@@ -130,6 +130,14 @@ impl SsaDefUseIndex {
 /// An SSA operand or a literal bit pattern supplied directly to DXR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RayQueryOperand { Value(Value), ConstU32(u32) }
+
+/// Explicit ray-query policy operands proven by the traversal matcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RayQueryPolicy {
+    pub t_min: RayQueryOperand,
+    pub instance_mask: RayQueryOperand,
+    pub ray_flags: RayQueryOperand,
+}
 
 /// The native values that supply the ray-query operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,7 +298,7 @@ fn loop_invariant(value: Value, blocks: &HashSet<BlockId>, idx: &SsaDefUseIndex)
 /// provenance is independently checked by resolve_bvh_root_param.
 pub fn extract_ray_query_inputs(
     p: &Program, idx: &SsaDefUseIndex, native: &NativeProgram, resources: &Resources,
-    candidate: &NaturalBvhLoop, t_min: RayQueryOperand, instance_mask: RayQueryOperand, ray_flags: RayQueryOperand,
+    candidate: &NaturalBvhLoop, policy: RayQueryPolicy,
 ) -> Option<(RayQueryInputs, u8)> {
     if candidate.bvh_sites.len() != 1 { return None; }
     let blocks: HashSet<_> = candidate.blocks.iter().copied().collect();
@@ -320,7 +328,7 @@ pub fn extract_ray_query_inputs(
     let direction = [read(base + 4)?, read(base + 5)?, read(base + 6)?];
     let mut values = vec![descriptor, t_max];
     values.extend(origin); values.extend(direction);
-    for operand in [t_min, instance_mask, ray_flags] {
+    for operand in [policy.t_min, policy.instance_mask, policy.ray_flags] {
         if let RayQueryOperand::Value(value) = operand { values.push(value); }
     }
     if values.iter().any(|&v| !loop_invariant(v, &blocks, idx)) { return None; }
@@ -672,7 +680,7 @@ pub fn analyze_native_ray_queries(
     let candidate = &candidates[0];
     let hit = match_hit_selection_phis(p, idx, candidate, math)?;
     let (inputs, root_param_slot) = extract_ray_query_inputs(
-        p, idx, native, resources, candidate, hit.t_min, hit.instance_mask, hit.ray_flags,
+        p, idx, native, resources, candidate, RayQueryPolicy { t_min: hit.t_min, instance_mask: hit.instance_mask, ray_flags: hit.ray_flags },
     )?;
     Some(NativeRayQueryRegion {
         entry: candidate.entry, header: candidate.header, exit: candidate.exit,
@@ -868,7 +876,7 @@ pub(super) mod tests {
         let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
         let resources = Resources { params: vec![(Value(10),0,0)], ..Resources::default() };
-        let (inputs, slot) = extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryOperand::Value(Value(40)), RayQueryOperand::Value(Value(41)), RayQueryOperand::Value(Value(42))).unwrap();
+        let (inputs, slot) = extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryPolicy { t_min: RayQueryOperand::Value(Value(40)), instance_mask: RayQueryOperand::Value(Value(41)), ray_flags: RayQueryOperand::Value(Value(42)) }).unwrap();
         assert_eq!(inputs.origin,[Value(22),Value(23),Value(24)]);
         assert_eq!(inputs.direction,[Value(25),Value(26),Value(27)]);
         assert_eq!(inputs.t_max,Value(21)); assert_eq!(slot,3);
@@ -881,8 +889,8 @@ pub(super) mod tests {
         let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p,&st,&idx).remove(0);
         let resources = Resources { params: vec![(Value(10),0,0)], ..Resources::default() };
-        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryOperand::Value(Value(999)), RayQueryOperand::Value(Value(41)), RayQueryOperand::Value(Value(42))).is_none());
-        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryOperand::Value(Value(40)), RayQueryOperand::Value(Value(100)), RayQueryOperand::Value(Value(42))).is_none());
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryPolicy { t_min: RayQueryOperand::Value(Value(999)), instance_mask: RayQueryOperand::Value(Value(41)), ray_flags: RayQueryOperand::Value(Value(42)) }).is_none());
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryPolicy { t_min: RayQueryOperand::Value(Value(40)), instance_mask: RayQueryOperand::Value(Value(100)), ray_flags: RayQueryOperand::Value(Value(42)) }).is_none());
     }
     #[test]
     fn ssa_index_records_input_phi_definition_and_phi_use() {
