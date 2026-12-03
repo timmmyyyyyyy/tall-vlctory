@@ -123,16 +123,40 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let early_file = dir.join("early-pipelines.txt");
     let early = read_state_file(&early_file)?;
     let early: HashSet<&str> = early.lines().collect();
+    let known_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let completed_known = done.intersection(&known_keys).count();
+    let completed_orphaned = done.len().saturating_sub(completed_known);
+    let bad_known = bad.iter().filter(|key| known_keys.contains(key.as_str())).count();
+    let bad_orphaned = bad.len().saturating_sub(bad_known);
+    let early_known = early.intersection(&known_keys).count();
+    let early_orphaned = early.len().saturating_sub(early_known);
     let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit)?;
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines recorded, {} attempts already completed ({fingerprint}), {} quarantined after crashes/hangs; {} to attempt, {jobs} processes",
+        "{} pipelines recorded, {} previously attempted, {} quarantined ({} orphaned), {} marked early-use ({} orphaned); {} to attempt, {jobs} processes; fingerprint {fingerprint}",
         keys.len(),
-        done.len(),
-        bad.len(),
+        completed_known,
+        bad_known,
+        bad_orphaned,
+        early_known,
+        early_orphaned,
         all.len()
     );
+    if keys.is_empty() {
+        let pipeline_file = dir.join("known-pipelines.bin");
+        let detail = match std::fs::metadata(&pipeline_file) {
+            Ok(metadata) if metadata.len() == 0 => "the file exists but is empty",
+            Ok(_) => "the file exists but contains no complete pipeline records",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "the file does not exist",
+            Err(_) => "the file metadata could not be read",
+        };
+        eprintln!(
+            "No recorded pipelines: {} ({}) . Pipeline recording is opt-in; run the title once with VICTORY_PIPELINE_BOOK=1, then prepare again.",
+            pipeline_file.display(),
+            detail
+        );
+    }
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
