@@ -15,6 +15,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub mod rt_dump;
 pub mod spill;
 pub mod structure;
 
