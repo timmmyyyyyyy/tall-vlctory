@@ -1111,6 +1111,14 @@ mod ray_query_hardware_smoke {
         let shader = victory_shader::emit::ray_query_smoke_shader();
         assert_eq!(shader.root_rtases, [0]);
         assert_eq!(shader.root_uavs, [0]);
+        let mut validation_copy = shader.dxil.clone();
+        if let Ok(mut validator) = victory_shader::emit::validator::Validator::load(
+            victory_shader::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            validator
+                .validate(&mut validation_copy)
+                .expect("DXIL validator rejected the RayQuery smoke shader");
+        }
         let shader_host = victory_shader::emit::host::Host {
             device: host.device.clone(),
         };
