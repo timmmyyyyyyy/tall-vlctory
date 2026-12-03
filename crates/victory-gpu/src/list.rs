@@ -207,6 +207,43 @@ pub fn native_command_list4(
     host_list(this)?.raytracing_list4()
 }
 
+#[cfg(all(test, windows))]
+pub(crate) struct TestTitleList(Box<List>);
+
+#[cfg(all(test, windows))]
+impl TestTitleList {
+    pub(crate) fn address(&self) -> usize {
+        std::ptr::from_ref(self.0.as_ref()) as usize
+    }
+
+    pub(crate) fn host(&self) -> &crate::host::HostList {
+        self.0.host.as_ref().expect("test list has a host list")
+    }
+}
+
+/// A real host command list behind a minimal title-list wrapper for DXR tests.
+#[cfg(all(test, windows))]
+pub(crate) fn test_title_list() -> Option<TestTitleList> {
+    let host = crate::host::host()?;
+    let host_list = host.new_list().ok()?;
+    Some(TestTitleList(Box::new(List {
+        object: std::ptr::null_mut(),
+        kind: 0,
+        put: [0; 5],
+        reserved: [0; 64],
+        graphics_root_headers: [0; 128],
+        compute_root_headers: [0; 128],
+        pipeline_shadow: [0; 8],
+        newer: [0; 256],
+        uploads: std::sync::Mutex::new(Vec::new()),
+        host: Some(host_list),
+        state: std::sync::Mutex::new(crate::draw::State::default()),
+        earlier: Vec::new(),
+        gate: Vec::new(),
+        thin: thin::Front::default(),
+    })))
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
