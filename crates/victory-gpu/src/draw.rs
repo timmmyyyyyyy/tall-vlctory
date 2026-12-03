@@ -1686,7 +1686,7 @@ impl State {
                 _ => {}
             }
         }
-        for u in &stage.host.user_data {
+        for u in &t.host.user_data {
             if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
