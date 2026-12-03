@@ -2073,7 +2073,7 @@ impl State {
                     0 => None,
                     handle => Some(crate::descriptor::heap(handle as This)),
                 };
-                let Some((heap, owner)) = heap.and_then(|heap| Some((heap, heap.host_owner()?))) else {
+                let Some(owner) = heap.and_then(|heap| heap.host_owner()) else {
                     once!("a RaytracingAccelerationStructure SRV without a bound view heap: the dispatch is dropped");
                     return false;
                 };
