@@ -882,7 +882,7 @@ pub(super) mod tests {
         assert_eq!(inputs.t_max,Value(21)); assert_eq!(slot,3);
         let p = program(true); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p,&st,&idx).remove(0);
-        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryOperand::Value(Value(40)), RayQueryOperand::Value(Value(41)), RayQueryOperand::Value(Value(42))).is_none());
+        assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryPolicy { t_min: RayQueryOperand::Value(Value(40)), instance_mask: RayQueryOperand::Value(Value(41)), ray_flags: RayQueryOperand::Value(Value(42)) }).is_none());
     }
     #[test]
     fn extraction_rejects_explicit_values_without_ssa_provenance() {
