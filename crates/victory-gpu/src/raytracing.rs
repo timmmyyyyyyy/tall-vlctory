@@ -89,11 +89,17 @@ impl NativeAsRegistry {
         srv: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) -> Result<Option<Arc<NativeAs>>, NativeAsInsertError> {
         if console_gpuva == 0 {
+            if let Some(heap) = NATIVE_AS_SRV_HEAP.as_ref() {
+                heap.release_slot(srv_slot);
+            }
             return Err(NativeAsInsertError::NullConsoleGpuva);
         }
         // SAFETY: required by this method's contract; resource is a live COM object.
         let host_gpuva = unsafe { resource.GetGPUVirtualAddress() };
         if host_gpuva == 0 {
+            if let Some(heap) = NATIVE_AS_SRV_HEAP.as_ref() {
+                heap.release_slot(srv_slot);
+            }
             return Err(NativeAsInsertError::NullHostGpuva);
         }
         let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
@@ -382,8 +388,8 @@ fn allocate_instance_upload_buffer(
 }
 
 /// Dedicated shader-visible heap for native acceleration-structure SRVs.
-/// Descriptor indices are monotonic: handles are never recycled while any
-/// NativeAs generation may still be referenced by a shader submission.
+/// A descriptor slot is owned by its NativeAs entry and is recycled only
+/// after the registry, TLAS dependencies, and submitted command lists release it.
 pub struct NativeAsSrvHeap {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
     cpu_start: usize,
@@ -497,6 +503,33 @@ impl NativeAsSrvHeap {
 
 pub static NATIVE_AS_SRV_HEAP: LazyLock<Option<NativeAsSrvHeap>> =
     LazyLock::new(NativeAsSrvHeap::new);
+
+#[cfg(test)]
+mod srv_slot_tests {
+    use super::NativeAsSrvSlots;
+
+    #[test]
+    fn released_slots_are_reused_without_growing_the_heap() {
+        let mut slots = NativeAsSrvSlots::default();
+        assert_eq!(slots.take(2), Some(0));
+        assert_eq!(slots.take(2), Some(1));
+        assert_eq!(slots.take(2), None);
+        slots.give_back(0, 2);
+        assert_eq!(slots.take(2), Some(0));
+        assert_eq!(slots.take(2), None);
+    }
+
+    #[test]
+    fn invalid_or_duplicate_returns_do_not_expand_slot_range() {
+        let mut slots = NativeAsSrvSlots::default();
+        assert_eq!(slots.take(1), Some(0));
+        slots.give_back(1, 1);
+        slots.give_back(0, 1);
+        slots.give_back(0, 1);
+        assert_eq!(slots.take(1), Some(0));
+        assert_eq!(slots.take(1), None);
+    }
+}
 
 pub fn create_native_as_srv(
     resource: &ID3D12Resource,
