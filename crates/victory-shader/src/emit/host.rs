@@ -411,6 +411,15 @@ impl Host {
                 });
             }
         }
+        let has_rtases = stages.iter().any(|(shader, _)| !shader.root_rtases.is_empty());
+        let heap_flags = if has_rtases {
+            // RayQuery is SM 6.5 and uses explicit root descriptor tables;
+            // direct heap indexing would unnecessarily require SM 6.6.
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        } else {
+            D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+        };
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -420,8 +429,7 @@ impl Host {
                     NumStaticSamplers: samplers.len() as u32,
                     pStaticSamplers: samplers.as_ptr(),
                     Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-                        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                        | heap_flags,
                 },
             },
         };
