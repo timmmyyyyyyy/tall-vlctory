@@ -1215,7 +1215,7 @@ mod ray_query_hardware_smoke {
                 &allocator,
                 &pso,
             ).expect("RayQuery command list");
-            list.SetDescriptorHeaps(&[Some(heap)]);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetComputeRootDescriptorTable(
                 0,
