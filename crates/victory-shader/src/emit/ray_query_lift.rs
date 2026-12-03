@@ -609,9 +609,8 @@ fn match_first_hit_selection(
         let Atom::Lane(condition) = atom else { continue };
         let positive = low == crate::structure::Bool::FALSE && high == crate::structure::Bool::TRUE;
         let negative = low == crate::structure::Bool::TRUE && high == crate::structure::Bool::FALSE;
-        if (exits_on_true && positive) || (exits_on_false && negative) {
-            if hit_branch.replace((block, condition)).is_some() { return None; }
-        }
+        if ((exits_on_true && positive) || (exits_on_false && negative))
+            && hit_branch.replace((block, condition)).is_some() { return None; }
     }
     let (hit_block, condition) = hit_branch?;
 
