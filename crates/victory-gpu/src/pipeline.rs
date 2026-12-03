@@ -1580,7 +1580,40 @@ mod tests {
 
 #[cfg(test)]
 mod console_subobject_tests {
-    use super::subobject;
+    use super::{PIPELINE_IIDS, StreamDesc, create_stream, subobject};
+
+    #[test]
+    fn stream_parser_rejects_truncated_known_subobjects() {
+        // A vertex subobject occupies 24 bytes (type/padding plus Bytecode),
+        // but this stream supplies only its 16-byte header.
+        let mut stream = [0u8; 16];
+        stream[..4].copy_from_slice(&1u32.to_le_bytes());
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut pipeline = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut pipeline),
+            super::super::E_INVALIDARG
+        );
+        assert!(pipeline.is_null());
+    }
+
+    #[test]
+    fn stream_parser_rejects_a_truncated_subobject_header() {
+        let stream = [0u8; 4];
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut pipeline = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut pipeline),
+            super::super::E_INVALIDARG
+        );
+        assert!(pipeline.is_null());
+    }
 
     #[test]
     fn xbox_console_subobjects_25_through_29_are_sized_and_skipped() {
