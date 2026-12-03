@@ -1090,47 +1090,6 @@ impl HostPipeline {
                 },
             )
         };
-        if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
-                ..Default::default()
-            };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
-            let pso = match made {
-                Ok(pso) => pso,
-                Err(e) => {
-                    *driver_oom |= e.code().0 == 0x8007_000Eu32 as i32;
-                    tracing::warn!(error = %e, ?shaders, "host pipeline refused");
-                    #[cfg(feature = "diagnostics")]
-                    note_failure(format!("compute pipeline-state creation failed: {e}"));
-                    host.log_messages();
-                    return None;
-                }
-            };
-            tracing::info!(?shaders, "host pipeline");
-            crate::host::name(&pso, || format!("{shaders:?}"));
-            return Some(HostPipeline {
-                compute: true,
-                mesh: false,
-                stub: false,
-                swrt: VariantPipeline { root, pso, stages: bound },
-                hwrt: None,
-                name: format!("{shaders:?}"),
-                slots: 0,
-                inputs: Vec::new(),
-                rects: false,
-                state: String::new(),
-            });
-        }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
