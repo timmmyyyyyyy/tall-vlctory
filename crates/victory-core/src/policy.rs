@@ -70,7 +70,7 @@ pub fn ensure_output_path(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
-            if resolved.starts_with(&ancestor.join("target")) {
+            if resolved.starts_with(ancestor.join("target")) {
                 return Ok(());
             }
             return Err(PolicyError::InsideRepo {
