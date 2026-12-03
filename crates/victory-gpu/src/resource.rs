@@ -3245,6 +3245,58 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// A host D3D12 buffer range corresponding to a console GPUVA range.
+#[cfg(windows)]
+pub struct HostBufferRange {
+    pub resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub byte_offset: u64,
+    pub gpuva: u64,
+    pub byte_len: u64,
+    _shadow: std::sync::Arc<crate::shadow::Shadow>,
+}
+
+/// Resolve a console GPUVA range to its host buffer shadow and schedule its
+/// refresh before this list executes. Ranges spanning shadows are rejected.
+#[cfg(windows)]
+pub fn resolve_console_buffer(
+    title_list: usize,
+    console_gpuva: u64,
+    byte_len: u64,
+) -> Option<HostBufferRange> {
+    if title_list == 0 || console_gpuva == 0 || byte_len == 0 {
+        return None;
+    }
+    let end = console_gpuva.checked_add(byte_len)?;
+    let list = crate::list::host_list(title_list as This)?;
+    let shadow = crate::shadow::find_any(console_gpuva, byte_len)?;
+    if byte_len > shadow.left(console_gpuva) {
+        return None;
+    }
+    let byte_offset = shadow.offset(console_gpuva);
+    if byte_offset.checked_add(byte_len)? > shadow.width() {
+        return None;
+    }
+    let gpuva = shadow.gpu(console_gpuva);
+    if gpuva == 0 || gpuva.checked_add(byte_len).is_none() || end <= console_gpuva {
+        return None;
+    }
+
+    // This refresh is run by Host::submit before the recorded DXR build.
+    // The list's owner reference survives until its fence-completed recycle.
+    shadow.refresh(list, console_gpuva, byte_len);
+    list.keep_owner(shadow.clone());
+    let resource = shadow.buffer.clone();
+    list.keep(&resource);
+
+    Some(HostBufferRange {
+        resource,
+        byte_offset,
+        gpuva,
+        byte_len,
+        _shadow: shadow,
+    })
+}
+
 /// Native DXR acceleration structure registered for a title GPU virtual address.
 /// This is the resolver used by shader binding; it deliberately does not
 /// reinterpret the opaque host acceleration-structure resource as title memory.
