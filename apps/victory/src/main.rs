@@ -99,6 +99,9 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
+        /// Dump the first native BVH ray-traversal shader and stop.
+        #[arg(long)]
+        dump_one_rt_shader: bool,
         /// Worker threads (default: every logical core).
         #[arg(long, value_parser = parse_jobs)]
         jobs: Option<usize>,
@@ -267,6 +270,7 @@ fn main() -> Result<()> {
             validate,
             pipelines,
             list,
+            dump_one_rt_shader,
             jobs,
             warm,
         } => {
@@ -282,7 +286,7 @@ fn main() -> Result<()> {
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs, wave);
             }
-            translate::run(paths, validate, pipelines, list, jobs, wave)
+            translate::run(paths, validate, pipelines, list, jobs, wave, dump_one_rt_shader)
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
