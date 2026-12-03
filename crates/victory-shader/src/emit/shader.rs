@@ -933,10 +933,9 @@ impl Shader {
                     // metadata must include tag 0/value 4; omitting it makes
                     // DXIL validation reject the RTAS with INVALIDRESOURCECOMPTYPE.
                     let extra = if is_rtas {
-                        Some(self.m.md_node(vec![
-                            Some(i32c(&mut self, 0)),
-                            Some(i32c(&mut self, 4)),
-                        ]))
+                        let tag = i32c(&mut self, 0);
+                        let component_type = i32c(&mut self, 4);
+                        Some(self.m.md_node(vec![Some(tag), Some(component_type)]))
                     } else {
                         None
                     };
