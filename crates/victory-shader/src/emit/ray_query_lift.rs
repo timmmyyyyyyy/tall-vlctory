@@ -630,16 +630,15 @@ struct HitSelection {
     ray_flags: RayQueryOperand,
 }
 
-fn branch_implies_lane_value(bools: &crate::structure::Bools, value: Bool, target: Value, positive: bool) -> bool {
+fn branch_implies_lane_value(bools: &crate::structure::Bools, value: Bool, target: Value) -> bool {
     if value == Bool::FALSE { return true; }
     if value == Bool::TRUE { return false; }
     let Some((atom, low, high)) = bools.node(value) else { return false };
     if atom == Atom::Lane(target) {
-        if positive { low == Bool::FALSE && high != Bool::FALSE }
-        else { high == Bool::FALSE && low != Bool::FALSE }
+        low == Bool::FALSE && high != Bool::FALSE
     } else {
-        branch_implies_lane_value(bools, low, target, positive)
-            && branch_implies_lane_value(bools, high, target, positive)
+        branch_implies_lane_value(bools, low, target)
+            && branch_implies_lane_value(bools, high, target)
     }
 }
 
@@ -675,7 +674,7 @@ fn match_first_hit_selection(
                     || (cmp.name() == "v_cmp_ge_f32"
                         && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_min);
                 if !valid_compare { continue; }
-                let exits_when = branch_implies_lane_value(&st.bools, when, condition, true);
+                let exits_when = branch_implies_lane_value(&st.bools, when, condition);
                 if exits_when && hit_branch.replace((block, condition)).is_some() { return None; }
             }
         }
