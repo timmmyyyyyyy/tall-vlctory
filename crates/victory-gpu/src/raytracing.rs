@@ -883,7 +883,7 @@ mod ray_query_hardware_smoke {
         }
 
         let output = unsafe {
-            let mut made = None;
+            let mut made: Option<ID3D12Resource> = None;
             host.device
                 .CreateCommittedResource(
                     &D3D12_HEAP_PROPERTIES {
@@ -900,7 +900,7 @@ mod ray_query_hardware_smoke {
             made.expect("output resource")
         };
         let readback = unsafe {
-            let mut made = None;
+            let mut made: Option<ID3D12Resource> = None;
             host.device
                 .CreateCommittedResource(
                     &D3D12_HEAP_PROPERTIES {
