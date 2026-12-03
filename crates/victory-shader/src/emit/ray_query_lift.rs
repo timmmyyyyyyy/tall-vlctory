@@ -284,6 +284,96 @@ pub fn loop_has_only_proven_pure_instructions(
     })
 }
 
+
+/// Verifies that all loop-defined SSA values remain inside the candidate or
+/// leave it only through the unique exit block. Every exit use must be part of
+/// the backward slice rooted at loop-defined exit live-ins. This is a
+/// containment proof, not a semantic hit-field classifier.
+pub fn validate_loop_state_containment(
+    p: &Program,
+    idx: &SsaDefUseIndex,
+    candidate: &NaturalBvhLoop,
+    slice: &BackwardSsaSlice,
+) -> bool {
+    let loop_blocks = candidate.blocks.iter().copied().collect::<HashSet<_>>();
+    if loop_blocks.is_empty()
+        || !loop_blocks.contains(&candidate.header)
+        || !loop_blocks.contains(&candidate.exit).not()
+        || !loop_has_only_proven_pure_instructions(p, candidate)
+    {
+        return false;
+    }
+    let Some(liveins) = loop_exit_liveins(p, idx, candidate) else {
+        return false;
+    };
+    let liveins = liveins.into_iter().collect::<HashSet<_>>();
+    if !liveins.iter().all(|value| slice.values.contains(value)) {
+        return false;
+    }
+
+    // Validate every loop-carried PHI against the CFG's predecessor order.
+    for &block_id in &candidate.blocks {
+        let Some(block) = p.blocks.get(block_id) else { return false };
+        for phi in &block.phis {
+            if phi.args.len() != block.preds.len() || phi.args.is_empty() {
+                return false;
+            }
+            for (&pred, &arg) in block.preds.iter().zip(&phi.args) {
+                if idx.definition(arg).is_none() {
+                    return false;
+                }
+                if !loop_blocks.contains(&pred)
+                    && (block_id != candidate.header
+                        || pred != candidate.entry
+                        || !outside_loop_provenance(
+                            arg, &loop_blocks, p, idx, &mut HashSet::new(),
+                        ))
+                {
+                    return false;
+                }
+            }
+        }
+
+        // No value defined in the loop may escape through an arbitrary block.
+        let mut defined = block.phis.iter().map(|phi| phi.value).collect::<Vec<_>>();
+        defined.extend(block.insts.iter().flat_map(|inst| {
+            inst.writes.iter().map(|(_, value)| *value)
+        }));
+        for value in defined {
+            for usage in idx.uses_of(value) {
+                if loop_blocks.contains(&usage.block) {
+                    continue;
+                }
+                if usage.block != candidate.exit {
+                    return false;
+                }
+                let valid_exit_use = match usage.source {
+                    SsaUseSource::Phi { index, argument } => {
+                        let Some(exit) = p.blocks.get(candidate.exit) else { return false };
+                        let Some(phi) = exit.phis.get(index) else { return false };
+                        let Some(&pred) = exit.preds.get(argument) else { return false };
+                        phi.args.get(argument) == Some(&value)
+                            && loop_blocks.contains(&pred)
+                            && liveins.contains(&value)
+                    }
+                    SsaUseSource::Inst { index, read } => {
+                        let Some(inst) = p.blocks.get(candidate.exit).and_then(|b| b.insts.get(index)) else { return false };
+                        inst.reads.get(read).is_some_and(|(_, used)| *used == value)
+                            && liveins.contains(&value)
+                    }
+                };
+                if !valid_exit_use {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // The slice may depend on external inputs, but every in-loop definition
+    // it visits must belong to this region.
+    slice.definitions.iter().all(|(block, _)| loop_blocks.contains(block))
+}
+
 pub struct NaturalBvhLoop {
     pub entry: BlockId,
     pub header: BlockId,
