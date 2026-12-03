@@ -1994,29 +1994,6 @@ impl<'a> Tracer<'a> {
         if joins.len() >= MAX_JOINS {
             return Err("a descriptor joined too often");
         }
-        if preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
-            // A loop-header PHI is safe to trace only when the lanes that
-            // read this address can have arrived through exactly one edge.
-            let Some(edge_index) = self.only_edge(block, known) else {
-                return Err("a descriptor read from the first lane of a phi at a loop header");
-            };
-            joins.push(block);
-            let phis = &self.p.blocks[block].phis;
-            let edge: Vec<Term> = words
-                .iter()
-                .map(|w| match phi_of(w) {
-                    Some((_, i)) => Term::Value(phis[i].args[edge_index]),
-                    None => *w,
-                })
-                .collect();
-            let source = self.per_lane(&edge, joins, known);
-            joins.pop();
-            return match source {
-                Ok(source) if self.anywhere(&source) => Ok(Some(source)),
-                Ok(_) => Err("a descriptor on the only reaching loop edge cannot be named"),
-                Err(e) => Err(e),
-            };
-        }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
         let mut args = Vec::new();
