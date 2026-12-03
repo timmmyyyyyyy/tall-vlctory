@@ -882,7 +882,7 @@ mod ray_query_hardware_smoke {
             );
         }
 
-        let output = unsafe {
+        let output: ID3D12Resource = unsafe {
             let mut made: Option<ID3D12Resource> = None;
             host.device
                 .CreateCommittedResource(
@@ -899,7 +899,7 @@ mod ray_query_hardware_smoke {
                 .expect("RayQuery output UAV");
             made.expect("output resource")
         };
-        let readback = unsafe {
+        let readback: ID3D12Resource = unsafe {
             let mut made: Option<ID3D12Resource> = None;
             host.device
                 .CreateCommittedResource(
