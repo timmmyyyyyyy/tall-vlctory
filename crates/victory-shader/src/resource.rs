@@ -1409,26 +1409,6 @@ impl<'a> Tracer<'a> {
         if joins.len() >= MAX_JOINS {
             return Err("a descriptor joined too often");
         }
-        if preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
-            // A loop-header PHI is safe to trace only when the lanes that
-            // read this address can have arrived through exactly one edge.
-            // This covers headers whose back-edge is unreachable for the
-            // current access, without guessing what a later loop pass holds.
-            let Some(edge_index) = self.only_edge(block, known) else {
-                return Err("a descriptor read from the first lane of a phi at a loop header");
-            };
-            joins.push(block);
-            let edge: Vec<Term> = words
-                .iter()
-                .map(|w| match phi_of(w) {
-                    Some((_, i)) => Term::Value(self.p.blocks[block].phis[i].args[edge_index]),
-                    None => *w,
-                })
-                .collect();
-            let source = self.per_lane(&edge, joins, known);
-            joins.pop();
-            return source.map(Some);
-        }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
         let edge = |j: usize| -> Vec<Term> {
@@ -2013,6 +1993,25 @@ impl<'a> Tracer<'a> {
         }
         if joins.len() >= MAX_JOINS {
             return Err("a descriptor joined too often");
+        }
+        if preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
+            // A loop-header PHI is safe to trace only when the lanes that
+            // read this address can have arrived through exactly one edge.
+            let Some(edge_index) = self.only_edge(block, known) else {
+                return Err("a descriptor read from the first lane of a phi at a loop header");
+            };
+            joins.push(block);
+            let phis = &self.p.blocks[block].phis;
+            let edge: Vec<Term> = words
+                .iter()
+                .map(|w| match phi_of(w) {
+                    Some((_, i)) => Term::Value(phis[i].args[edge_index]),
+                    None => *w,
+                })
+                .collect();
+            let source = self.per_lane(&edge, joins, known);
+            joins.pop();
+            return source.map(Some);
         }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
