@@ -889,13 +889,13 @@ pub(super) mod tests {
     pub(crate) fn native() -> NativeProgram {
         NativeProgram {
             stage: HwStage::Cs, wave64: false, vgprs: 32,
-            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 4, sgprs: 1, base_register: 10, user_data: 10, slot: 3 }],
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 4, sgprs: 4, base_register: 10, user_data: 10, slot: 3 }],
             used: vec![UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 4, lower_bound: 0, stride: 1, dwords: 4, user_data: 10, slot: 3 }],
             io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }), code: vec![],
         }
     }
     fn bvh_inst() -> Inst {
-        let mut reads = vec![(Reg::S(10), Value(10))];
+        let mut reads: Vec<_> = (10..14).map(|r| (Reg::S(r), Value(u32::from(r)))).collect();
         for r in 0..11u8 { reads.push((Reg::V(r), Value(20 + u32::from(r)))); }
         Inst {
             machine: Instruction::new(0, Encoding::Mimg, 0x0e6, vec![]),
@@ -958,7 +958,7 @@ pub(super) mod tests {
             valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(41), Value(201)), (Reg::V(62), Value(112)), (Reg::S(106), Value(120))], (Reg::V(66), Value(207))),
             valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(42), Value(202)), (Reg::V(63), Value(113)), (Reg::S(106), Value(120))], (Reg::V(67), Value(208))),
         ]);
-        let mut inputs = vec![(Reg::S(10), Value(10))];
+        let mut inputs: Vec<_> = (10..14).map(|r| (Reg::S(r), Value(u32::from(r)))).collect();
         for reg in 1..11u8 { inputs.push((Reg::V(reg), Value(20 + u32::from(reg)))); }
         inputs.extend([(Reg::V(40), Value(130)), (Reg::V(41), Value(130)), (Reg::V(42), Value(131))]);
         Program { wave64: false, vgprs: 80, blocks, inputs }
