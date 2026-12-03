@@ -18,6 +18,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # CI does not need the optional 160+ MiB vendor runtime bundle to compile/test.
+  VICTORY_SKIP_FIDELITYFX_DOWNLOAD: '1'
 
 jobs:
   clippy:

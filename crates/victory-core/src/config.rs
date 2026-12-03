@@ -115,9 +115,12 @@ impl Config {
         let data_dir = env_path("VICTORY_DATA_DIR")
             .or(file.data_dir)
             .unwrap_or_else(|| paths_dir.join("data"));
+        let fidelityfx_dir = env_path("VICTORY_FIDELITYFX_DIR")
+            .or(file.fidelityfx_dir)
+            .or_else(|| Some(paths_dir.join("fidelityfx/signedbin")));
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
-            fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            fidelityfx_dir,
             audio_dir,
             cache_dir,
             data_dir,
@@ -275,18 +278,31 @@ mod tests {
         assert_eq!(cfg.cache_dir, root);
         assert_eq!(cfg.audio_dir, root.join("audio"));
         assert_eq!(cfg.data_dir, root.join("data"));
+        assert_eq!(
+            cfg.fidelityfx_dir,
+            Some(root.join("fidelityfx/signedbin"))
+        );
     }
 
     #[test]
     fn environment_overrides_file() {
         let file = FilePaths {
             game_dir: Some("from-file".into()),
+            fidelityfx_dir: Some("fx-from-file".into()),
             cache_dir: Some("cache-from-file".into()),
             ..Default::default()
         };
-        let env = |k: &str| (k == "VICTORY_GAME_DIR").then(|| OsString::from("from-env"));
+        let env = |k: &str| match k {
+            "VICTORY_GAME_DIR" => Some(OsString::from("from-env")),
+            "VICTORY_FIDELITYFX_DIR" => Some(OsString::from("fx-from-env")),
+            _ => None,
+        };
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
+        assert_eq!(
+            cfg.fidelityfx_dir.unwrap(),
+            PathBuf::from("fx-from-env")
+        );
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
     }
 
@@ -318,6 +334,10 @@ mod tests {
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_none());
         assert_eq!(parsed.paths.audio_dir.as_deref(), Some(Path::new("target/paths/audio")));
+        assert_eq!(
+            parsed.paths.fidelityfx_dir.as_deref(),
+            Some(Path::new("target/paths/fidelityfx/signedbin"))
+        );
     }
 
     #[test]

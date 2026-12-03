@@ -39,10 +39,16 @@ built with that feature, request DRED with
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
-For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
-`VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
-`amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
-`Kits/FidelityFX/signedbin`. [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
+On Windows, compiling `victory` automatically downloads the complete
+AMD FidelityFX SDK v2.4.0 `Kits/FidelityFX/signedbin` directory into
+`target/paths/fidelityfx/signedbin`. Each binary is checked against its
+pinned Git blob hash before it is installed; the SDK license is saved beside
+it at `target/paths/fidelityfx/LICENSE.md`. No SDK binaries are committed
+to the repository. The configured default already points to this folder.
+Override `[paths].fidelityfx_dir` or `VICTORY_FIDELITYFX_DIR` only to use
+another SDK installation. Set `VICTORY_SKIP_FIDELITYFX_DOWNLOAD=1` for an
+offline build (the optional FSR 4K mode then needs an existing SDK folder).
+Source: [AMD FidelityFX SDK v2.4.0 signed binaries](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin).
 
 `scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
 the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270

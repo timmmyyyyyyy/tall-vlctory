@@ -329,6 +329,7 @@ fn show_config() -> Result<()> {
             .map_or("(none)".into(), |p| p.display().to_string())
     );
     println!("game_dir    : {}", status(&cfg.game_dir));
+    println!("fidelityfx  : {}", status(&cfg.fidelityfx_dir));
     println!("audio_dir   : {}", cfg.audio_dir.display());
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());

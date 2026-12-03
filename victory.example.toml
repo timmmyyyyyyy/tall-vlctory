@@ -12,8 +12,10 @@
 # debug, release and diag executables share target/paths/audio.
 audio_dir = 'target/paths/audio'
 
-# PC FSR 4.1.2 upscaler for -Fsr4K.   env: VICTORY_FIDELITYFX_DIR
-# fidelityfx_dir = 'D:\\victory-data\\fidelityfx-4.1.2'
+# AMD FidelityFX SDK v2.4.0 DirectX 12 binaries are fetched here on Windows
+# when victory is compiled. Override only to use another SDK folder.
+# env: VICTORY_FIDELITYFX_DIR
+fidelityfx_dir = 'target/paths/fidelityfx/signedbin'
 
 # Root for translated shaders, native PSO catalogs, pipelines and other caches.
 # Default: target/paths.   env: VICTORY_CACHE_DIR
