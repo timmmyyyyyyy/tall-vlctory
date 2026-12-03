@@ -1617,7 +1617,6 @@ mod tests {
             skip: 0,
             ended: false,
             cached: false,
-            cached_reader: None,
             cache_key: None,
             cache_dir: None,
             cache_channels: 2,
