@@ -1124,23 +1124,15 @@ mod ray_query_hardware_smoke {
             host.device
                 .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 2,
+                    NumDescriptors: 1,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     ..Default::default()
                 })
                 .expect("shader-visible descriptor heap")
         };
-        let increment = unsafe {
-            host.device.GetDescriptorHandleIncrementSize(
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            )
-        };
         let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
         let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
         let rtas_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start.ptr };
-        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu_start.ptr + increment as usize,
-        };
         unsafe {
             host.device.CopyDescriptorsSimple(
                 1,
@@ -1167,23 +1159,6 @@ mod ray_query_hardware_smoke {
                 .expect("RayQuery output UAV");
             made.expect("output resource")
         };
-        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_UAV {
-                    FirstElement: 0,
-                    NumElements: 4,
-                    StructureByteStride: 0,
-                    CounterOffsetInBytes: 0,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                },
-            },
-        };
-        unsafe {
-            host.device
-                .CreateUnorderedAccessView(&output, None, Some(&uav_desc), uav_cpu);
-        }
         let readback = unsafe {
             let mut made = None;
             host.device
@@ -1217,12 +1192,9 @@ mod ray_query_hardware_smoke {
             ).expect("RayQuery command list");
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&root);
-            list.SetComputeRootDescriptorTable(
-                0,
-                D3D12_GPU_DESCRIPTOR_HANDLE {
-                    ptr: gpu_start.ptr + u64::from(increment),
-                },
-            );
+            // Host::compute_pipeline sorts root parameters by (register, kind):
+            // the u0 root UAV is parameter 0, and the t0 RTAS table is parameter 1.
+            list.SetComputeRootUnorderedAccessView(0, output.GetGPUVirtualAddress());
             list.SetComputeRootDescriptorTable(1, gpu_start);
             list.Dispatch(1, 1, 1);
             let barrier = transition(
