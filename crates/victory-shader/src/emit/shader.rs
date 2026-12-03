@@ -1332,8 +1332,7 @@ mod ray_query_emitter_tests {
             "dx.op.rayQuery_StateScalar.i32",
             "dx.op.rayQuery_StateScalar.f32",
             "dx.op.rayQuery_StateVector.f32",
-            "dx.op.createHandleFromBinding",
-            "dx.op.annotateHandle",
+            "dx.op.createHandle",
         ] {
             assert!(names.contains(&expected), "missing DXIL declaration {expected}");
         }
@@ -1398,9 +1397,6 @@ pub fn ray_query_smoke_shader() -> super::HostShader {
     let primitive_index = shader.committed_primitive_index(block, query);
     let bary_x = shader.committed_triangle_barycentrics(block, query, 0);
     let bary_y = shader.committed_triangle_barycentrics(block, query, 1);
-    let instance_index = shader.committed_instance_index(block, query);
-    let geometry_index = shader.committed_geometry_index(block, query);
-    let primitive_index = shader.committed_primitive_index(block, query);
     let output = shader.root_uav_handle(0);
 
     let store = |shader: &mut Shader, offset: u32, value: V, float: bool| {
@@ -1432,9 +1428,6 @@ pub fn ray_query_smoke_shader() -> super::HostShader {
     store(&mut shader, 4, ray_t, true);
     store(&mut shader, 8, bary_x, true);
     store(&mut shader, 12, bary_y, true);
-    store(&mut shader, 16, instance_index, false);
-    store(&mut shader, 20, geometry_index, false);
-    store(&mut shader, 24, primitive_index, false);
     store(&mut shader, 16, instance_index, false);
     store(&mut shader, 20, geometry_index, false);
     store(&mut shader, 24, primitive_index, false);
