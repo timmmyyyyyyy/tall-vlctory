@@ -698,6 +698,12 @@ fn match_first_hit_selection(
     // proves the native committed-status substitution preserves the caller's
     // miss/hit contract instead of guessing from a best-distance value.
     let exit = p.blocks.get(candidate.exit)?;
+    if exit.phis.len() != 1 || exit.insts.iter().flat_map(|inst| &inst.reads).any(|(_, value)| {
+        idx.definitions.get(value).and_then(|definition| definition.block)
+            .is_some_and(|block| candidate.blocks.contains(&block))
+    }) {
+        return None;
+    }
     let hit_pred = exit.preds.iter().position(|&pred| pred == hit_block)?;
     let mut status = None;
     for phi in &exit.phis {
@@ -784,11 +790,10 @@ fn match_hit_selection_phis(
     let mut live_outs = Vec::new();
     for phi in &exit.phis {
         if phi.args.len() != exit.preds.len() { return None; }
-        if let Some(field) = selected.get(&phi.args[exit_pred]).copied() {
-            if live_outs.iter().any(|(v, _)| *v == phi.value)
-                || live_outs.iter().any(|(_, f)| *f == field) { return None; }
-            live_outs.push((phi.value, field));
-        }
+        let field = *selected.get(&phi.args[exit_pred])?;
+        if live_outs.iter().any(|(v, _)| *v == phi.value)
+            || live_outs.iter().any(|(_, f)| *f == field) { return None; }
+        live_outs.push((phi.value, field));
     }
     let ray_t = live_outs.iter()
         .find_map(|(value, field)| (*field == CommittedHitField::RayT).then_some(*value))?;
@@ -808,6 +813,12 @@ fn match_hit_selection_phis(
     if let Some(status) = status {
         if live_outs.iter().any(|(value, _)| *value == status) { return None; }
         live_outs.push((status, CommittedHitField::Status));
+    }
+    if exit.insts.iter().flat_map(|inst| &inst.reads).any(|(_, value)| {
+        idx.definitions.get(value).and_then(|definition| definition.block)
+            .is_some_and(|block| candidate.blocks.contains(&block))
+    }) {
+        return None;
     }
     Some(HitSelection {
         live_outs,
