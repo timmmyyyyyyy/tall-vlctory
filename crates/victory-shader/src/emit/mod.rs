@@ -339,8 +339,6 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
-/// A translated shader and what the host binds for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
 /// Both independently emitted forms of a shader. The software
 /// traversal form is always retained; native RayQuery is optional and is
 /// only populated after the traversal matcher and lowering prove equivalence.
@@ -350,6 +348,8 @@ pub struct HostShaderVariants {
     pub hwrt: Option<HostShader>,
 }
 
+/// A translated shader and what the host binds for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
