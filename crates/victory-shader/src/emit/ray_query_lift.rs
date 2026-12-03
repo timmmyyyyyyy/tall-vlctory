@@ -144,20 +144,32 @@ pub struct RayQueryInputs {
 pub enum CommittedHitField {
     Status,
     RayT,
+    InstanceIndex,
+    GeometryIndex,
+    PrimitiveIndex,
+    /// Both barycentric components as returned by the DXIL RayQuery intrinsic.
+    TriangleBarycentrics,
+    /// Scalar component aliases retained for the software BVH's two dwords.
     BaryU,
     BaryV,
     MissSentinel(u32),
 }
 
-/// A native ray-query loop and the SSA values needed to lift it.
+/// A fully proven software traversal region and its native RayQuery interface.
 ///
-/// This is only a description. Later commits add recognition and lowering.
+/// The committed-field map is populated only after the exit-PHI backward
+/// slicer has proved each value. An empty map is not evidence that a region
+/// is safe to lift.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeRayQueryRegion {
+    pub entry: BlockId,
     pub header: BlockId,
     pub exit: BlockId,
+    pub blocks: Vec<BlockId>,
+    pub bvh_sites: Vec<(BlockId, usize)>,
     pub root_param_slot: u8,
     pub inputs: RayQueryInputs,
+    pub committed_fields: Vec<(Value, CommittedHitField)>,
 }
 
 
