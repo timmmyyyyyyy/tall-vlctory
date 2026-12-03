@@ -419,14 +419,18 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     let mut saw_bvh = false;
     for &block in &candidate.blocks {
         let Some(block) = p.blocks.get(block) else { return false };
-        for inst in &block.insts {
+        for (index, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
             if matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") {
                 saw_bvh = true;
                 continue;
             }
-            // VALU arithmetic/comparisons are register-only. Scalar moves
-            // are accepted for constants and descriptor-independent copies.
+            // The terminator is part of the IR instruction stream. It is
+            // accepted only at the end of a block; all other scalar/control
+            // operations remain outside the supported traversal subset.
+            if index + 1 == block.insts.len() && name.starts_with("s_cbranch_") {
+                continue;
+            }
             if name.starts_with("v_") || matches!(name, "s_mov_b32" | "s_mov_b64") {
                 continue;
             }
@@ -874,6 +878,12 @@ pub(super) mod tests {
             &[(Reg::V(0), Value(20)), (Reg::V(1), Value(21))],
             (Reg::S(140), Value(140)),
         ));
+        p.blocks[0].insts.push(Inst {
+            machine: Instruction::new(0, Encoding::Sopp, 0x007, vec![]),
+            fields: Fields::Sopp { imm: 0 },
+            reads: vec![(Reg::S(106), Value(140))],
+            writes: vec![],
+        });
         p.blocks[2].insts[4] = valu_inst(
             Encoding::Vopc, 0x001,
             &[(Reg::V(61), Value(111)), (Reg::V(1), Value(21))],
@@ -889,6 +899,12 @@ pub(super) mod tests {
             }),
             reads: vec![],
             writes: vec![(Reg::V(70), Value(132))],
+        });
+        p.blocks[2].insts.push(Inst {
+            machine: Instruction::new(0, Encoding::Sopp, 0x007, vec![]),
+            fields: Fields::Sopp { imm: 0 },
+            reads: vec![(Reg::S(106), Value(120))],
+            writes: vec![],
         });
         p.blocks[3].preds = vec![2, 4];
         p.blocks[3].phis = vec![Phi {
