@@ -732,7 +732,6 @@ mod heap_range_tests {
     /// makes them, by slot and from the table they were in. Run with
     /// `--ignored --nocapture`.
     #[test]
-    #[ignore]
     fn spans_of_a_pass() {
         use std::collections::HashMap;
         use std::sync::Arc;
