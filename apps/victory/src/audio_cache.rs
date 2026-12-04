@@ -339,9 +339,8 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
             let path = entry.path();
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
-                Err(error) => {
+                Err(_) => {
                     errors += 1;
-                    
                     continue;
                 }
             };
@@ -393,7 +392,7 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                     if bytes.starts_with(victory_game::rpf9::MAGIC) {
                         let mut cursor = std::io::Cursor::new(&bytes);
                         let mut found = 0usize;
-                        if victory_game::rpf9::streams(&mut cursor, 256 << 20, |offset, stream| {
+                        if victory_game::rpf9::streams(&mut cursor, 256 << 20, |_offset, stream| {
                             match process_stream(stream, &cache, path, false) {
                                 Ok(true) => {
                                     found += 1;
@@ -403,16 +402,15 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                                     errors += 1;
                                 }
                             }
-                        }) {
+                        }).is_err() {
                             errors += 1;
                             
                         }
                         cached += found;
                     }
                 }
-                Err(error) => {
+                Err(_) => {
                     errors += 1;
-                    
                 }
             }
         }
