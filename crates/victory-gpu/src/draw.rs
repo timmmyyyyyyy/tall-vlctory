@@ -159,7 +159,7 @@ fn hwrt_rtases_ready(
 enum Root {
     #[default]
     None,
-    /// A descriptor table's first descriptor (an address in a heap).
+    /// Base address of a descriptor table in a heap.
     Table(u64),
     Constants(Vec<u32>),
     /// A root view's GPU address.
