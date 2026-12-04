@@ -3501,7 +3501,14 @@ impl State {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
-            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_rtases).chain(&stage.root_uavs) {
+            let root_slots = stage
+                .root_cbvs
+                .iter()
+                .chain(&stage.root_srvs)
+                .chain(&stage.root_uavs)
+                .map(|(slot, _)| *slot)
+                .chain(stage.root_rtases.iter().map(|(slot, _, _)| *slot));
+            for slot in root_slots {
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
