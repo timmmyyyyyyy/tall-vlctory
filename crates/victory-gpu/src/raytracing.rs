@@ -760,10 +760,18 @@ pub fn try_build_tlas(
         let flags = instance.Flags.0 as u32;
         let force_opaque = flags & 0x4 != 0;
         let force_non_opaque = flags & 0x8 != 0;
-        let instance_opaque = match (force_opaque, force_non_opaque) {
-            (true, false) => true,
-            (false, true) | (true, true) => false,
-            (false, false) => blas.rayquery_opaque,
+        // This mirror does not build or interpret opacity micromaps; their
+        // instance flags (0x10/0x20) and contradictory opacity overrides are
+        // therefore not safe to forward to the native TLAS.
+        if flags & !0x0f != 0 || (force_opaque && force_non_opaque) {
+            return Err(TriangleBlasFallback::UnsupportedBuild);
+        }
+        let instance_opaque = if force_opaque {
+            true
+        } else if force_non_opaque {
+            false
+        } else {
+            blas.rayquery_opaque
         };
         rayquery_opaque &= instance_opaque;
         instance.AccelerationStructure = blas.host_gpuva;
