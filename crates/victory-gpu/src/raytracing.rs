@@ -26,6 +26,9 @@ pub struct NativeAs {
     pub console_gpuva: u64,
     /// DXR level; RayQuery binding requires a top-level structure.
     pub kind: NativeAsKind,
+    /// True only when every instance/geometry is opaque and can be
+    /// automatically committed by RayQuery::Proceed without any-hit logic.
+    pub rayquery_opaque: bool,
     /// Host-owned opaque DXR acceleration-structure resource.
     pub resource: ID3D12Resource,
     /// Optional scratch resource retained while builds/updates may reference it.
@@ -91,6 +94,7 @@ impl NativeAsRegistry {
         &self,
         console_gpuva: u64,
         kind: NativeAsKind,
+        rayquery_opaque: bool,
         resource: ID3D12Resource,
         scratch: Option<ID3D12Resource>,
         result_owner: Option<Arc<NativeDxrBuffer>>,
@@ -119,6 +123,7 @@ impl NativeAsRegistry {
         let entry = Arc::new(NativeAs {
             console_gpuva,
             kind,
+            rayquery_opaque,
             resource,
             scratch,
             result_owner,
@@ -149,17 +154,17 @@ impl NativeAsRegistry {
     /// generations it was built against, and this check rejects the TLAS
     /// after any of those BLAS destinations is rebuilt, copied, or rehydrated.
     pub fn get_ready(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
-        self.get_ready_kind(console_gpuva, None)
+        self.get_ready_kind(console_gpuva, None, false)
     }
 
     /// Return a current BLAS mapping, suitable for a TLAS instance.
     pub fn get_ready_blas(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
-        self.get_ready_kind(console_gpuva, Some(NativeAsKind::BottomLevel))
+        self.get_ready_kind(console_gpuva, Some(NativeAsKind::BottomLevel), false)
     }
 
     /// Return a current TLAS mapping, suitable for a RayQuery root descriptor.
     pub fn get_ready_tlas(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
-        self.get_ready_kind(console_gpuva, Some(NativeAsKind::TopLevel))
+        self.get_ready_kind(console_gpuva, Some(NativeAsKind::TopLevel), true)
     }
 
     /// Run the root-binding operation while the registry read locks prevent
@@ -178,6 +183,7 @@ impl NativeAsRegistry {
         }
         let native = entries.get(&console_gpuva)?;
         if native.kind != NativeAsKind::TopLevel
+            || !native.rayquery_opaque
             || native.dependencies.iter().any(|dependency| {
                 pending.contains(&dependency.console_gpuva)
                     || !entries
@@ -194,6 +200,7 @@ impl NativeAsRegistry {
         &self,
         console_gpuva: u64,
         expected_kind: Option<NativeAsKind>,
+        require_rayquery_opaque: bool,
     ) -> Option<Arc<NativeAs>> {
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let pending = self.pending.read().unwrap_or_else(|e| e.into_inner());
@@ -202,6 +209,7 @@ impl NativeAsRegistry {
         }
         let native = entries.get(&console_gpuva)?;
         if expected_kind.is_some_and(|kind| native.kind != kind)
+            || (require_rayquery_opaque && !native.rayquery_opaque)
             || native.dependencies.iter().any(|dependency| {
                 pending.contains(&dependency.console_gpuva)
                     || !entries
