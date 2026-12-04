@@ -752,7 +752,13 @@ fn match_first_hit_selection(
     // proves the native committed-status substitution preserves the caller's
     // miss/hit contract instead of guessing from a best-distance value.
     let exit = p.blocks.get(candidate.exit)?;
-    if exit.phis.len() != 1 || exit.preds.len() < 2
+    // The only non-hit predecessor is the pre-loop miss path. A second
+    // predecessor from inside the traversal could be an alpha/any-hit
+    // rejection and cannot be replaced by unconditional DXR acceptance.
+    let non_loop_preds = exit.preds.iter()
+        .filter(|&&pred| !candidate.blocks.contains(&pred))
+        .count();
+    if exit.phis.len() != 1 || exit.preds.len() != 2 || non_loop_preds != 1
         || exit.insts.iter().flat_map(|inst| &inst.reads).any(|(_, value)| {
         idx.definitions.get(value).and_then(|definition| definition.block)
             .is_some_and(|block| candidate.blocks.contains(&block))
