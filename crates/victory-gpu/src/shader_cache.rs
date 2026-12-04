@@ -40,6 +40,19 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 static STALE: AtomicU64 = AtomicU64::new(0);
 static REFRESHED: AtomicU64 = AtomicU64::new(0);
 static CHANGED: AtomicU64 = AtomicU64::new(0);
+static HWRT_HITS: AtomicU64 = AtomicU64::new(0);
+static HWRT_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// A cached result of trying to lift a shader's software BVH traversal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HwrtState {
+    /// The shader has no BVH instruction and needs no native variant.
+    NoBvh,
+    /// It has BVH work, but the complete traversal could not be proven safe.
+    Blocked(String),
+    /// A validated native RayQuery shader.
+    Ready(HostShader),
+}
 
 /// The build of the translator (the BLAKE3 of its sources, `build.rs`).
 const SOURCE: &str = env!("VICTORY_TRANSLATOR");
@@ -156,6 +169,169 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// A separate key for native RayQuery artifacts. SWRT cache entries stay
+/// reusable on every adapter; this namespace is only opened on DXR 1.1 hosts.
+fn hwrt_build() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build());
+    hash.update(b"native-dxr-1.1-ray-query");
+    *hash.finalize().as_bytes()
+}
+
+/// Translate the optional hardware variant. An unliftable BVH shader is a
+/// cached blocked result, not a reason to fail the ordinary software shader.
+fn make_hwrt_state(container: &[u8]) -> HwrtState {
+    match victory_shader::emit::translate_hwrt_variant(container) {
+        Ok(Some(mut shader)) => {
+            if validate_enabled() && let Err(error) = validate_host_dxil(&mut shader) {
+                return HwrtState::Blocked(error);
+            }
+            HwrtState::Ready(shader)
+        }
+        Ok(None) => HwrtState::NoBvh,
+        Err(error) => HwrtState::Blocked(error.to_string()),
+    }
+}
+
+const HWRT_MAGIC: &[u8; 4] = b"VHW1";
+
+fn encode_hwrt(state: &HwrtState, source: &str) -> Vec<u8> {
+    let mut out = HWRT_MAGIC.to_vec();
+    let word = |out: &mut Vec<u8>, value: u32| out.extend(value.to_le_bytes());
+    word(&mut out, source.len() as u32);
+    out.extend(source.as_bytes());
+    match state {
+        HwrtState::NoBvh => out.push(0),
+        HwrtState::Blocked(reason) => {
+            out.push(1);
+            word(&mut out, reason.len() as u32);
+            out.extend(reason.as_bytes());
+        }
+        HwrtState::Ready(shader) => {
+            out.push(2);
+            let encoded = encode(shader, source);
+            word(&mut out, encoded.len() as u32);
+            out.extend(encoded);
+        }
+    }
+    out
+}
+
+fn decode_hwrt(bytes: &[u8]) -> Option<(HwrtState, Vec<u8>)> {
+    let mut at = 0usize;
+    let take = |at: &mut usize, n: usize| {
+        let end = at.checked_add(n)?;
+        let part = bytes.get(*at..end)?;
+        *at = end;
+        Some(part)
+    };
+    let word = |at: &mut usize| {
+        Some(u32::from_le_bytes(take(at, 4)?.try_into().ok()?))
+    };
+    if take(&mut at, 4)? != HWRT_MAGIC {
+        return None;
+    }
+    let source = take(&mut at, word(&mut at)? as usize)?.to_vec();
+    let state = match *take(&mut at, 1)?.first()? {
+        0 => HwrtState::NoBvh,
+        1 => {
+            let reason = String::from_utf8(take(&mut at, word(&mut at)? as usize)?.to_vec()).ok()?;
+            HwrtState::Blocked(reason)
+        }
+        2 => {
+            let encoded = take(&mut at, word(&mut at)? as usize)?;
+            let (shader, _) = decode(encoded)?;
+            HwrtState::Ready(shader)
+        }
+        _ => return None,
+    };
+    (at == bytes.len()).then_some((state, source))
+}
+
+struct TranslateHwrt<'a, F> {
+    translate: F,
+    source: &'a str,
+    ran: AtomicBool,
+}
+
+impl<F: Fn(&[u8]) -> HwrtState + Send + Sync> Converter for TranslateHwrt<'_, F> {
+    fn id(&self) -> &'static str {
+        "shader.hwrt.dxil"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran.store(true, Ordering::Relaxed);
+        Ok(encode_hwrt(&(self.translate)(&input[32..]), self.source))
+    }
+}
+
+fn cached_hwrt(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> HwrtState + Send + Sync,
+    refresh: bool,
+) -> Result<HwrtState, String> {
+    let input = [&build[..], container].concat();
+    let converter = TranslateHwrt {
+        translate,
+        source: SOURCE,
+        ran: AtomicBool::new(false),
+    };
+    for _ in 0..3 {
+        let path = cache
+            .get_or_convert(&converter, &input)
+            .map_err(|error| format!("{error:#}"))?;
+        if let Some((state, made_by)) = std::fs::read(&path).ok().and_then(|bytes| decode_hwrt(&bytes)) {
+            if !converter.ran.load(Ordering::Relaxed)
+                && made_by != SOURCE.as_bytes()
+                && refresh
+            {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if converter.ran.load(Ordering::Relaxed) {
+                HWRT_MISSES.fetch_add(1, Ordering::Relaxed);
+            } else {
+                HWRT_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(state);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    HWRT_MISSES.fetch_add(1, Ordering::Relaxed);
+    Ok(make_hwrt_state(container))
+}
+
+/// The optional native RayQuery shader, and whether an unliftable BVH shader
+/// must prevent a mixed HWRT/SWRT pipeline. Prepared results are loaded from
+/// their own cache namespace so the SWRT cache remains adapter-independent.
+pub(crate) fn hwrt_shader(container: &[u8]) -> (Option<HostShader>, bool) {
+    if !crate::host::host().is_some_and(|host| host.supports_native_dxr_11()) {
+        return (None, false);
+    }
+    let state = match CACHE.get() {
+        Some(cache) => cached_hwrt(cache, &hwrt_build(), container, make_hwrt_state, refresh_in_runs()),
+        None => Ok(make_hwrt_state(container)),
+    }
+    .unwrap_or_else(|error| {
+        tracing::debug!(%error, "native RayQuery cache unavailable; translating it live");
+        make_hwrt_state(container)
+    });
+    match state {
+        HwrtState::NoBvh => (None, false),
+        HwrtState::Blocked(reason) => {
+            tracing::debug!(%reason, "native RayQuery translation unavailable; retaining software traversal");
+            (None, true)
+        }
+        HwrtState::Ready(shader) => (Some(shader), false),
+    }
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
@@ -227,6 +403,9 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
         Some(cache) => { cached(cache, &build(), container, convert, true)?; }
         None => { convert(container)?; }
     }
+    // Warm the optional native form during prepare too. A failed lift is
+    // recorded as blocked and leaves the valid SWRT artifact untouched.
+    let _ = hwrt_shader(container);
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
