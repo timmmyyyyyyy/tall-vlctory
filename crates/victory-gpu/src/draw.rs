@@ -2118,37 +2118,48 @@ impl State {
                     once!(slot, "a RaytracingAccelerationStructure root SRV is unset or its descriptor has no AS address; refusing to bind a null AS");
                     return false;
                 };
-                let Some(native_as) = crate::raytracing::NATIVE_AS.get_ready_tlas(address) else {
-                    once!(slot, "a RaytracingAccelerationStructure has no current native DXR mapping; refusing to bind a null or stale AS");
-                    // The selected HWRT variant was valid when chosen, but
-                    // a concurrent AS rebuild may have invalidated it before
-                    // binding. Fail closed rather than dispatching RayQuery
-                    // against a null or stale AS; the next bind can select SWRT.
-                    return false;
-                };
-                let heap = match self.heaps[0] {
-                    0 => None,
-                    handle => Some(crate::descriptor::heap(handle as This)),
-                };
-                let Some(owner) = heap.and_then(|heap| heap.host_owner()) else {
-                    once!("a RaytracingAccelerationStructure SRV without a bound view heap: the dispatch is dropped");
-                    return false;
-                };
-                let Some(index) = owner.dynamic(1) else {
-                    once!("no dynamic descriptor slot for a RaytracingAccelerationStructure SRV");
-                    return false;
-                };
-                self.dynamic.push((owner.clone(), index, 1));
-                list.keep_owner(native_as.clone());
-                list.keep(&native_as.resource);
-                owner.rtas_at(index, native_as.host_gpuva);
-                let handle = owner.gpu_handle(index);
-                // SAFETY: an open list and a descriptor table in its bound view heap.
-                unsafe {
-                    if compute {
-                        l.SetComputeRootDescriptorTable(param, handle);
-                    } else {
-                        l.SetGraphicsRootDescriptorTable(param, handle);
+                // Keep the registry read locks through descriptor creation and
+                // root-table recording. A concurrent rebuild cannot invalidate
+                // the mapping between validation and this command-list write.
+                let bound = crate::raytracing::NATIVE_AS.with_ready_tlas(address, |native_as| {
+                    let heap = match self.heaps[0] {
+                        0 => None,
+                        handle => Some(crate::descriptor::heap(handle as This)),
+                    };
+                    let Some(owner) = heap.and_then(|heap| heap.host_owner()) else {
+                        return Err(0u8);
+                    };
+                    let Some(index) = owner.dynamic(1) else {
+                        return Err(1u8);
+                    };
+                    self.dynamic.push((owner.clone(), index, 1));
+                    list.keep_owner(native_as.clone());
+                    list.keep(&native_as.resource);
+                    owner.rtas_at(index, native_as.host_gpuva);
+                    let handle = owner.gpu_handle(index);
+                    // SAFETY: an open list and a descriptor table in its bound view heap.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootDescriptorTable(param, handle);
+                        } else {
+                            l.SetGraphicsRootDescriptorTable(param, handle);
+                        }
+                    }
+                    Ok(())
+                });
+                match bound {
+                    Some(Ok(())) => {}
+                    Some(Err(0)) => {
+                        once!("a RaytracingAccelerationStructure SRV without a bound view heap: the dispatch is dropped");
+                        return false;
+                    }
+                    Some(Err(_)) => {
+                        once!("no dynamic descriptor slot for a RaytracingAccelerationStructure SRV");
+                        return false;
+                    }
+                    None => {
+                        once!(slot, "a RaytracingAccelerationStructure has no current native TLAS mapping; refusing to bind a null or stale AS");
+                        return false;
                     }
                 }
             }
