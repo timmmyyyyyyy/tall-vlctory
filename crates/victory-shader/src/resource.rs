@@ -3216,9 +3216,23 @@ pub(crate) mod tests {
         let p = crate::ir::build(&code, false, 256).unwrap();
         let structured = lanes(&p).unwrap();
         let layout = [param(Table, 0, 1)];
+        let tracer = Tracer::new(&p, &layout, HwStage::Cs, Some(&structured)).unwrap();
+        if let Some(load) = p.blocks.iter().enumerate().find_map(|(b, block)| {
+            block.insts.iter().position(|inst| inst.name().contains("load")).map(|i| (b, i))
+        }) {
+            for (b, block) in p.blocks.iter().enumerate().filter(|(_, block)| !block.phis.is_empty()) {
+                let mut known = vec![(structured.reach[load.0], true)];
+                if let Some(guard) = structured.guards[load.0][load.1] {
+                    known.push((guard, true));
+                }
+                let edge = tracer.only_edge(b, &mut known);
+                eprintln!("ROOT-PHI block={b} preds={:?} rpo={} edge={edge:?} reach={:?} guards={:?}", block.preds, tracer.rpo[b], structured.reach, structured.guards);
+            }
+            eprintln!("ROOT-CFG {:#?}", p.blocks);
+        }
         let r = track(
             &p,
-            &[param(Table, 0, 1)],
+            &layout,
             HwStage::Cs,
             Some(&structured),
         ).unwrap();
