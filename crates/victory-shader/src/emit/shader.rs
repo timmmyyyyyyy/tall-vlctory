@@ -1382,7 +1382,10 @@ pub fn ray_query_smoke_shader() -> super::HostShader {
     store(&mut shader, 24, primitive_index, false);
     shader.m.terminate(block, Term::Ret);
 
-    let root_rtases = shader.root_rtases.iter().map(|(slot, _)| *slot).collect();
+    let root_rtases = shader.root_rtases.iter().map(|(slot, _)| super::RootRtAs {
+        slot: *slot,
+        table_offset_dwords: 0,
+    }).collect();
     let root_uavs = shader.root_uavs.iter().map(|(slot, _)| *slot).collect();
     let dxil = shader.finish();
     super::HostShader {
@@ -1408,7 +1411,7 @@ mod ray_query_emitter_tests {
     fn smoke_shader_declares_tlas_and_uav_bindings() {
         let shader = super::ray_query_smoke_shader();
         assert_eq!(shader.stage, super::super::HwStage::Cs);
-        assert_eq!(shader.root_rtases, vec![0]);
+        assert_eq!(shader.root_rtases, vec![super::RootRtAs { slot: 0, table_offset_dwords: 0 }]);
         assert_eq!(shader.root_uavs, vec![0]);
         assert!(!shader.dxil.is_empty());
         #[cfg(windows)]
