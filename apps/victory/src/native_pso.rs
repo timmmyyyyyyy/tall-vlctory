@@ -151,6 +151,8 @@ struct ComputePsoRecord {
 }
 
 const MAX_FSPX_SECTION: usize = 16 << 20;
+const MAX_OFFLINE_COMPUTE_RECORDS: usize = 100_000;
+const MAX_OFFLINE_COMPUTE_BYTES: usize = 512 << 20;
 
 struct PipelineLayout {
     graphics: usize,
@@ -315,6 +317,7 @@ fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
     let mut ambiguous: HashSet<[u8; 32]> = HashSet::new();
     let mut seen_programs = HashSet::new();
     let mut compute = Vec::new();
+    let mut compute_bytes = 0usize;
     let mut compute_rejected = 0usize;
     for index in 0..layout.compute {
         let Some(at) = layout.compute_table.checked_add(index.checked_mul(PIPELINE_COMPUTE_RECORD)?) else {
@@ -361,10 +364,19 @@ fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
             compute_rejected += 1;
             continue;
         };
-        if packet.len() < 0x1c || code.len() % 4 != 0 || metadata.len() < 0x18 {
+        let record_bytes = packet.len()
+            .checked_add(hash.as_ref().map_or(0, Vec::len))
+            .and_then(|size| size.checked_add(code.len()))
+            .and_then(|size| size.checked_add(metadata.len()));
+        if packet.len() < 0x1c || code.len() % 4 != 0 || metadata.len() < 0x18
+            || compute.len() >= MAX_OFFLINE_COMPUTE_RECORDS
+            || record_bytes.is_none_or(|size| size > MAX_OFFLINE_COMPUTE_BYTES.saturating_sub(compute_bytes))
+            || compute.try_reserve(1).is_err()
+        {
             compute_rejected += 1;
             continue;
         }
+        compute_bytes += record_bytes.unwrap_or(0);
         compute.push(ComputePsoRecord { pipeline_id, packet, hash, code, metadata });
     }
     for index in 0..layout.graphics {
