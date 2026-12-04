@@ -907,6 +907,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
   let transform=if g.transform==0{0}else{if g.transform%16!=0{return Err(TriangleBlasFallback::InvalidGeometry)}crate::resource::resolve_console_buffer(title_list,g.transform,48).ok_or(TriangleBlasFallback::UnmappedBuffer)?.gpuva};
   geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC{Type:D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,Flags:D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32),Anonymous:D3D12_RAYTRACING_GEOMETRY_DESC_0{Triangles:D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC{Transform3x4:transform,IndexFormat:ifmt,VertexFormat:DXGI_FORMAT_R32G32B32_FLOAT,IndexCount:g.index_count,VertexCount:g.vertex_count,IndexBuffer:iva,VertexBuffer:D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE{StartAddress:vertex.gpuva,StrideInBytes:g.vertex_stride}}}});
  }
+ let rayquery_opaque=geoms.iter().all(|geometry|geometry.Flags.0 as u32 & 0x1 != 0);
  let inputs=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,Flags:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(native_build_flags(build_flags) as i32),NumDescs:geoms.len() as u32,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{pGeometryDescs:geoms.as_ptr()}};
  let mut info=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
  unsafe{device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&mut info);}
@@ -918,7 +919,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  let (cpu,gpu,srv_slot)=create_native_as_srv(&result.resource).ok_or(TriangleBlasFallback::AllocationFailed)?;
  // A first insertion has no previous mapping; only an invalid GPUVA
  // makes registration fail.
- let _replaced=unsafe{NATIVE_AS.insert(destination,NativeAsKind::BottomLevel,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),Vec::new(),srv_slot,cpu,gpu)}
+ let _replaced=unsafe{NATIVE_AS.insert(destination,NativeAsKind::BottomLevel,rayquery_opaque,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),Vec::new(),srv_slot,cpu,gpu)}
   .map_err(|_|TriangleBlasFallback::AllocationFailed)?;
  Ok(())
 }
