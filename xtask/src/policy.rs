@@ -1,9 +1,8 @@
-//! Rule #1, statically: the repository only ever contains small text files
-//! that we wrote. See docs/asset-policy.md.
+//! Repository content policy. Small real reference datasets are allowed only
+//! beneath tests/fixtures/reference-data; see docs/asset-policy.md.
 //!
-//! This is an allowlist, not a blocklist: a file passes only if its name is
-//! on the list, it is not too big, it is text, and it does not smuggle data
-//! inside text (long hex/base64 runs).
+//! This is a narrow fixture exception, not a general binary-file allowance.
+
 
 use std::io::Write;
 use std::path::Path;
