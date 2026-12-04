@@ -3214,7 +3214,7 @@ pub(crate) mod tests {
         let layout = [param(Table, 0, 1)];
         let tracer = Tracer::new(&p, &layout, HwStage::Cs, Some(&structured)).unwrap();
         let load = p.blocks.iter().enumerate().find_map(|(b, block)| {
-            block.insts.iter().position(|inst| inst.name().starts_with("s_buffer_load")).map(|i| (b, i))
+            block.insts.iter().position(|inst| inst.name().contains("load")).map(|i| (b, i))
         }).unwrap();
         for (b, block) in p.blocks.iter().enumerate().filter(|(_, block)| !block.phis.is_empty()) {
             let mut known = vec![(structured.reach[load.0], true)];
