@@ -1541,6 +1541,13 @@ pub(super) mod tests {
     #[test]
     fn closest_hit_loop_accepts_ieee_div_scale_fmas_sequence() {
         let p = closest_hit_ieee_division_program();
+        #[cfg(test)]
+        {
+            eprintln!("RAYQUERY-IEEE header phis={:?}", p.blocks[1].phis);
+            for (index, inst) in p.blocks[2].insts.iter().enumerate() {
+                eprintln!("RAYQUERY-IEEE inst={index} name={} reads={:?} writes={:?}", inst.name(), inst.reads, inst.writes);
+            }
+        }
         let st = crate::structure::structure(&p).unwrap();
         let idx = SsaDefUseIndex::build(&p);
         let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
