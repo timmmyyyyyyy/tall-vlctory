@@ -757,6 +757,7 @@ fn match_first_hit_selection(
     // comparison on the edge that exits the loop. Extra path conditions are
     // allowed, but alpha/any-hit conditions cannot replace the range proof.
     let mut hit_block = None;
+    let mut hit_compare = None;
     for &block in &candidate.blocks {
         let crate::ir::Exit::Branch { taken, not_taken } = p.blocks.get(block)?.exit else { continue };
         if taken != candidate.exit || !candidate.blocks.contains(&not_taken) { continue; }
@@ -778,9 +779,13 @@ fn match_first_hit_selection(
                 continue;
             }
             if hit_block.replace(block).is_some() { return None; }
+            hit_compare = Some(cmp);
         }
     }
     let hit_block = hit_block?;
+    if !only_recognized_comparisons(p, candidate, &[hit_compare?]) {
+        return None;
+    }
 
     // The exit PHI must be an explicit boolean live-out: one on the early
     // valid-hit edge and zero on every other edge leaving the loop. This
@@ -818,48 +823,57 @@ fn match_first_hit_selection(
     })
 }
 
-fn traversal_branch_is_safe(
-    p: &Program,
+fn traversal_branch_condition<'a>(
+    p: &'a Program,
     idx: &SsaDefUseIndex,
     candidate: &NaturalBvhLoop,
     latch: usize,
     best_condition: Value,
     math: BvhTriangleMath,
     t_max: Value,
-) -> bool {
-    let Some(branch) = p.blocks.get(latch).and_then(|block| block.insts.last()) else {
-        return false;
-    };
+) -> Option<&'a crate::ir::Inst> {
+    let branch = p.blocks.get(latch)?.insts.last()?;
     if !matches!(branch.name(), "s_cbranch_vccnz" | "s_cbranch_vccz") {
-        return false;
+        return None;
     }
-    let Some(branch_condition) = branch.read(Reg::S(VCC)) else {
-        return false;
-    };
+    let branch_condition = branch.read(Reg::S(VCC))?;
     // The closest-hit compare only updates the best distance. It cannot also
     // terminate traversal: doing so would stop at the first non-improving
     // candidate and miss a later, closer hit.
     if branch_condition == best_condition {
-        return false;
+        return None;
     }
-    let Some(definition) = idx.definition(branch_condition) else {
-        return false;
-    };
-    let Some(def_block) = definition.block else { return false };
+    let definition = idx.definition(branch_condition)?;
+    let def_block = definition.block?;
     if !candidate.blocks.contains(&def_block) {
-        return false;
+        return None;
     }
-    let SsaDefSource::Inst { index } = definition.source else { return false };
-    let Some(producer) = p.blocks.get(def_block).and_then(|block| block.insts.get(index)) else {
-        return false;
-    };
+    let SsaDefSource::Inst { index } = definition.source else { return None };
+    let producer = p.blocks.get(def_block)?.insts.get(index)?;
     if producer.name().starts_with("image_bvh") {
-        return true;
+        return Some(producer);
     }
-    producer.name().starts_with("v_cmp_")
+    (producer.name().starts_with("v_cmp_")
         && !producer.reads.iter().any(|(_, value)| {
             [math.t, math.u, math.v, t_max].contains(value)
+        }))
+    .then_some(producer)
+}
+
+fn only_recognized_comparisons(
+    p: &Program,
+    candidate: &NaturalBvhLoop,
+    allowed: &[&crate::ir::Inst],
+) -> bool {
+    candidate.blocks.iter().all(|&block| {
+        p.blocks[block].insts.iter().all(|inst| {
+            !inst.name().starts_with("v_cmp_")
+                || !inst.writes.iter().any(|(reg, _)| {
+                    matches!(reg, Reg::S(r) if *r == VCC || *r == VCC + 1)
+                })
+                || allowed.iter().any(|known| std::ptr::eq(*known, inst))
         })
+    })
 }
 
 fn match_hit_selection_phis(
@@ -918,7 +932,15 @@ fn match_hit_selection_phis(
         }
     }
     let (best_t, selected_t, condition) = best?;
-    if !traversal_branch_is_safe(p, idx, candidate, latch, condition, math, t_max) {
+    let branch_compare =
+        traversal_branch_condition(p, idx, candidate, latch, condition, math, t_max)?;
+    let condition_definition = idx.definition(condition)?;
+    let condition_block = condition_definition.block?;
+    let SsaDefSource::Inst { index: condition_index } = condition_definition.source else {
+        return None;
+    };
+    let best_compare = p.blocks.get(condition_block)?.insts.get(condition_index)?;
+    if !only_recognized_comparisons(p, candidate, &[best_compare, branch_compare]) {
         return None;
     }
     let mut selected = HashMap::from([(selected_t, CommittedHitField::RayT)]);
