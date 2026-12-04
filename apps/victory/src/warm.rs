@@ -135,7 +135,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let provenance_file = dir.join("offline-compute-provenance.txt");
     let provenance = read_state_file(&provenance_file)?;
     let offline: HashSet<String> = provenance.lines()
-        .filter_map(|line| line.split('\\t').nth(1))
+        .filter_map(|line| line.split('\t').nth(1))
         .filter(|key| key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(str::to_owned)
         .collect();
