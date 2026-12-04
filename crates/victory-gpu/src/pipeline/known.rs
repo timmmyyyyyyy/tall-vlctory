@@ -118,10 +118,10 @@ pub fn import_offline_compute(
         key.copy_from_slice(&key_digest.as_bytes()[..16]);
         let key_hex = key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let hash_hex = content_hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        let provenance = format!("{:016x}\\t{}\\t{}", record.pipeline_id, key_hex, hash_hex);
+        let provenance = format!("{:016x}\t{}\t{}", record.pipeline_id, key_hex, hash_hex);
         if provenance_seen.insert(provenance.clone()) {
             provenance_new.extend_from_slice(provenance.as_bytes());
-            provenance_new.push(b'\\n');
+            provenance_new.push(b'\n');
         }
         if pipeline_keys.contains(&key) {
             continue;
