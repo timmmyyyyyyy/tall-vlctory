@@ -149,7 +149,7 @@ enum Command {
         /// Retry pipelines already made or listed in `warm-bad.txt` too.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
+        /// Only pipelines earlier runs drew with, plus imported offline compute PSOs.
         #[arg(long)]
         used: bool,
         /// (What the processes it starts are given.)
