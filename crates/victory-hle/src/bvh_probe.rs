@@ -316,7 +316,6 @@ type RehydrateFn = extern "system" fn(usize, usize, u32, *const BuildDesc, *cons
 fn native_mirrorable(description: &BatchedDesc2) -> bool {
     description.postbuild_count == 0
         && description.extra_size == 0
-        && description.extra == 0
         && description.desc.inputs.flags & !0x3f == 0
 }
 
