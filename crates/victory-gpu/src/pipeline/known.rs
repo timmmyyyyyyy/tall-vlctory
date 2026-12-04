@@ -862,13 +862,11 @@ mod tests {
         assert_eq!(first.rejected, 0);
         assert_eq!(first.added, 1);
         assert_eq!(count(root.path()), 1);
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("offline-compute-provenance.txt"))
-                .unwrap()
-                .lines()
-                .count(),
-            2
-        );
+        let provenance = std::fs::read_to_string(
+            root.path().join("offline-compute-provenance.txt"),
+        ).unwrap();
+        assert_eq!(provenance.lines().next(), Some("# offline-compute-provenance 1"));
+        assert_eq!(provenance.lines().count(), 3);
 
         let container = super::super::compute_fspx_container_parts(
             &packet, None, &code, &metadata,
