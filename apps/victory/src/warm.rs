@@ -21,6 +21,10 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+static WORKER_TRANSLATED: AtomicUsize = AtomicUsize::new(0);
+static WORKER_COMPILED: AtomicUsize = AtomicUsize::new(0);
+static WORKER_REUSED: AtomicUsize = AtomicUsize::new(0);
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     cfg.cache_subdir("pipelines")
@@ -73,6 +77,7 @@ fn select_pipelines(
     done: &HashSet<&str>,
     bad: &HashSet<String>,
     early: &HashSet<&str>,
+    offline: &HashSet<String>,
     again: bool,
     used: bool,
     limit: Option<usize>,
@@ -81,7 +86,7 @@ fn select_pipelines(
         let key = keys[n].as_str();
         (again || !done.contains(key))
             && (again || !bad.contains(key))
-            && (!used || early.contains(key))
+            && (!used || early.contains(key) || offline.contains(key))
     };
     let count = (0..keys.len()).filter(|&n| selected(n)).count();
     let mut all = Vec::new();
@@ -89,7 +94,11 @@ fn select_pipelines(
         .context("allocating the selected pipeline list")?;
     // Those earlier runs drew with first, the others in no order (by key).
     all.extend((0..keys.len()).filter(|&n| selected(n)));
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.sort_by_key(|&n| (
+        !early.contains(keys[n].as_str()),
+        !offline.contains(keys[n].as_str()),
+        &keys[n],
+    ));
     all.truncate(limit.unwrap_or(usize::MAX));
     Ok(all)
 }
@@ -123,6 +132,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let early_file = dir.join("early-pipelines.txt");
     let early = read_state_file(&early_file)?;
     let early: HashSet<&str> = early.lines().collect();
+    let provenance_file = dir.join("offline-compute-provenance.txt");
+    let provenance = read_state_file(&provenance_file)?;
+    let offline: HashSet<String> = provenance.lines()
+        .filter_map(|line| line.split('\\t').nth(1))
+        .filter(|key| key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    let offline_known = offline.iter().filter(|key| keys.iter().any(|known| known == *key)).count();
     let known_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
     let completed_known = done.intersection(&known_keys).count();
     let completed_orphaned = done.len().saturating_sub(completed_known);
@@ -130,18 +147,20 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad_orphaned = bad.len().saturating_sub(bad_known);
     let early_known = early.intersection(&known_keys).count();
     let early_orphaned = early.len().saturating_sub(early_known);
-    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit)?;
+    let all = select_pipelines(&keys, &done, &bad, &early, &offline, again, used, limit)?;
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines recorded, {} previously attempted ({} orphaned), {} quarantined ({} orphaned), {} marked early-use ({} orphaned); {} to attempt, {jobs} processes; fingerprint {fingerprint}",
+        "{} pipelines recorded ({} offline compute), {} previously attempted ({} orphaned), {} quarantined ({} orphaned), {} marked early-use ({} orphaned); {} warm-done skips; {} to attempt, {jobs} processes; fingerprint {fingerprint}",
         keys.len(),
+        offline_known,
         completed_known,
         completed_orphaned,
         bad_known,
         bad_orphaned,
         early_known,
         early_orphaned,
+        keys.len().saturating_sub(all.len()),
         all.len()
     );
     if used && !keys.is_empty() && early_known == 0 {
@@ -164,6 +183,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             detail
         );
     }
+    WORKER_TRANSLATED.store(0, Ordering::Relaxed);
+    WORKER_COMPILED.store(0, Ordering::Relaxed);
+    WORKER_REUSED.store(0, Ordering::Relaxed);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -209,6 +231,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
+    println!(
+        "warm results: translated {}, compiled {} (CreateCompute/GraphicsPipelineState), reused {} (loaded from host-pipelines.bin); {} skipped by warm-done.txt",
+        WORKER_TRANSLATED.load(Ordering::Relaxed),
+        WORKER_COMPILED.load(Ordering::Relaxed),
+        WORKER_REUSED.load(Ordering::Relaxed),
+        keys.len().saturating_sub(all.len())
+    );
     println!(
         "{} attempts completed in {:.0} s ({refused} produced no host pipeline, {crashed} worker processes ended abnormally); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
         times.len(),
@@ -331,6 +360,14 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
                     active = None;
                     each(n, ms, there == "1");
                 }
+                Some("stats") => {
+                    let translated = words.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    let compiled = words.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    let reused = words.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    WORKER_TRANSLATED.fetch_add(translated, Ordering::Relaxed);
+                    WORKER_COMPILED.fetch_add(compiled, Ordering::Relaxed);
+                    WORKER_REUSED.fetch_add(reused, Ordering::Relaxed);
+                }
                 _ => {}
             }
         }
@@ -364,6 +401,8 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
+    let (loaded_before, made_before) = known::host_pipeline_counts();
+    let translated_before = known::translated_count();
     if let Err(error) = known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
@@ -380,6 +419,15 @@ fn make(dir: &Path, these: &str) -> Result<()> {
         eprintln!("warm worker input error: {error:#}");
         std::process::exit(2);
     }
+    let (loaded_after, made_after) = known::host_pipeline_counts();
+    let translated_after = known::translated_count();
+    let _ = writeln!(
+        out,
+        "stats {} {} {}",
+        translated_after.saturating_sub(translated_before),
+        made_after.saturating_sub(made_before),
+        loaded_after.saturating_sub(loaded_before)
+    );
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
