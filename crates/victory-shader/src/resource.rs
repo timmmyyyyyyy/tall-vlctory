@@ -3206,7 +3206,7 @@ pub(crate) mod tests {
             0x0000_0040,
             0xBE84_03FF, // s_mov_b32 s4, 0x80
             0x0000_0080,
-            0xBF06_8001,
+            0xBF06_8007, // s_cmp_eq_u32 s7, 0 (branch selector, not root pointer)
             0xBF85_0002,
             0xBE86_0302,
             0xBF82_0001,
