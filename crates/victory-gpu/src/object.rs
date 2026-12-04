@@ -557,7 +557,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "synthetic release benchmark; run with --release --ignored --nocapture"]
     fn benchmark_private_data_release() {
         use std::hint::black_box;
         use std::time::Instant;
