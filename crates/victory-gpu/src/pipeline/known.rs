@@ -650,7 +650,7 @@ pub fn make(
                 ),
             ));
         };
-        let translated = shaders.iter().all(|shader| shader.translated().is_some());
+        let translated = !shaders.is_empty() && shaders.iter().all(|shader| shader.translated().is_some());
         if translated {
             WARM_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
