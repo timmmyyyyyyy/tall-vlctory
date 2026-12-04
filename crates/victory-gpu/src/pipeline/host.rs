@@ -779,6 +779,9 @@ fn hwrt_root_bindings_compatible(stages: &[(Arc<Shader>, Stage)]) -> bool {
         ordinary_slots.extend(selected.root_cbvs.iter().copied());
         ordinary_slots.extend(selected.root_srvs.iter().copied());
         ordinary_slots.extend(selected.root_uavs.iter().copied());
+        ordinary_slots.extend(
+            selected.root_indexed_views.iter().map(|view| view.table_slot),
+        );
         if let Some(hwrt) = &translated.variants.hwrt {
             if hwrt.root_rtases.is_empty() {
                 return false;
