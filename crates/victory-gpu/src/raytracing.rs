@@ -13,10 +13,19 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 
+/// Whether a native acceleration structure is a bottom- or top-level DXR AS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeAsKind {
+    BottomLevel,
+    TopLevel,
+}
+
 /// A native host acceleration structure corresponding to one Xbox GPUVA.
 pub struct NativeAs {
     /// The Xbox destination address used as the stable lookup key.
     pub console_gpuva: u64,
+    /// DXR level; RayQuery binding requires a top-level structure.
+    pub kind: NativeAsKind,
     /// Host-owned opaque DXR acceleration-structure resource.
     pub resource: ID3D12Resource,
     /// Optional scratch resource retained while builds/updates may reference it.
@@ -79,6 +88,7 @@ impl NativeAsRegistry {
     pub unsafe fn insert(
         &self,
         console_gpuva: u64,
+        kind: NativeAsKind,
         resource: ID3D12Resource,
         scratch: Option<ID3D12Resource>,
         result_owner: Option<Arc<NativeDxrBuffer>>,
@@ -106,6 +116,7 @@ impl NativeAsRegistry {
         let generation = entries.get(&console_gpuva).map_or(1, |old| old.generation + 1);
         let entry = Arc::new(NativeAs {
             console_gpuva,
+            kind,
             resource,
             scratch,
             result_owner,
@@ -136,18 +147,38 @@ impl NativeAsRegistry {
     /// generations it was built against, and this check rejects the TLAS
     /// after any of those BLAS destinations is rebuilt, copied, or rehydrated.
     pub fn get_ready(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
+        self.get_ready_kind(console_gpuva, None)
+    }
+
+    /// Return a current BLAS mapping, suitable for a TLAS instance.
+    pub fn get_ready_blas(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
+        self.get_ready_kind(console_gpuva, Some(NativeAsKind::BottomLevel))
+    }
+
+    /// Return a current TLAS mapping, suitable for a RayQuery root descriptor.
+    pub fn get_ready_tlas(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
+        self.get_ready_kind(console_gpuva, Some(NativeAsKind::TopLevel))
+    }
+
+    fn get_ready_kind(
+        &self,
+        console_gpuva: u64,
+        expected_kind: Option<NativeAsKind>,
+    ) -> Option<Arc<NativeAs>> {
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let pending = self.pending.read().unwrap_or_else(|e| e.into_inner());
         if pending.contains(&console_gpuva) {
             return None;
         }
         let native = entries.get(&console_gpuva)?;
-        if native.dependencies.iter().any(|dependency| {
-            pending.contains(&dependency.console_gpuva)
-                || !entries
-                    .get(&dependency.console_gpuva)
-                    .is_some_and(|current| Arc::ptr_eq(current, dependency))
-        }) {
+        if expected_kind.is_some_and(|kind| native.kind != kind)
+            || native.dependencies.iter().any(|dependency| {
+                pending.contains(&dependency.console_gpuva)
+                    || !entries
+                        .get(&dependency.console_gpuva)
+                        .is_some_and(|current| Arc::ptr_eq(current, dependency))
+            })
+        {
             return None;
         }
         Some(native.clone())
