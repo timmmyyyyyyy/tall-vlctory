@@ -41,7 +41,11 @@ fn read_records(file: &mut std::fs::File) -> Result<Vec<Vec<u8>>, Error> {
     while at < len {
         file.seek(SeekFrom::Start(at))?;
         let mut size = [0u8; 4];
-        if file.read_exact(&mut size).is_err() { break; }
+        match file.read_exact(&mut size) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
+        }
         let size = u32::from_le_bytes(size) as usize;
         if !(51..=MAX_RECORD).contains(&size) {
             if at + 4 < len {
@@ -50,9 +54,17 @@ fn read_records(file: &mut std::fs::File) -> Result<Vec<Vec<u8>>, Error> {
             break;
         }
         let mut digest = [0u8; 32];
-        if file.read_exact(&mut digest).is_err() { break; }
+        match file.read_exact(&mut digest) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
+        }
         let mut recipe = vec![0; size];
-        if file.read_exact(&mut recipe).is_err() { break; }
+        match file.read_exact(&mut recipe) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
+        }
         if blake3::hash(&recipe).as_bytes() != &digest {
             return Err(Error::new(ErrorKind::InvalidData, "PSO recipe record digest mismatch"));
         }
@@ -89,19 +101,19 @@ pub(super) fn record(dir: &Path, recipe: &[u8]) -> Result<(), Error> {
     let path = file_path(dir)?;
     std::fs::create_dir_all(path.parent().expect("recipe path parent"))?;
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
-    let original = file.metadata()?.len();
     let keys = load_index(&mut file)?;
     if keys.contains(&key) { return Ok(()); }
-    if original == 0 {
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(MAGIC)?;
-        file.write_all(&1u32.to_le_bytes())?;
-        file.write_all(&0u32.to_le_bytes())?;
-    } else {
-        file.seek(SeekFrom::End(0))?;
-    }
+    let original = file.metadata()?.len();
     let digest = *blake3::hash(recipe).as_bytes();
     let result = (|| {
+        if original == 0 {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(MAGIC)?;
+            file.write_all(&1u32.to_le_bytes())?;
+            file.write_all(&0u32.to_le_bytes())?;
+        } else {
+            file.seek(SeekFrom::End(0))?;
+        }
         file.write_all(&(recipe.len() as u32).to_le_bytes())?;
         file.write_all(&digest)?;
         file.write_all(recipe)?;
@@ -146,6 +158,13 @@ pub(super) fn entries(dir: &Path) -> Result<Vec<Vec<u8>>, Error> {
     std::fs::create_dir_all(path.parent().expect("recipe path parent"))?;
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
     let mut records = read_records(&mut file)?;
+    if file.metadata()?.len() == 0 {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(MAGIC)?;
+        file.write_all(&1u32.to_le_bytes())?;
+        file.write_all(&0u32.to_le_bytes())?;
+        file.sync_all()?;
+    }
     let mut keys = HashSet::new();
     for entry in &records {
         keys.insert(<[u8; 16]>::try_from(&entry[..16]).expect("recipe key"));
