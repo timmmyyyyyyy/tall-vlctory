@@ -1899,6 +1899,25 @@ mod tests {
         }
     }
 
+    /// Materializes the shipped BCPack tables in the workspace-local path cache.
+    /// The source copy remains the compile-time/runtime authority; this cached
+    /// copy is available to local diagnostics and reference tooling.
+    #[test]
+    fn builtin_tables_are_saved_under_target_paths() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/paths/bcpack");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bcpack-tables.bin");
+        let shipped = include_bytes!("bcpack-tables.bin");
+        if std::fs::read(&path).ok().as_deref() != Some(shipped.as_slice()) {
+            std::fs::write(&path, shipped).unwrap();
+        }
+        let cached = std::fs::read(path).unwrap();
+        assert_eq!(cached, shipped);
+        Tables::parse(&cached).unwrap();
+    }
+
     /// Compares with reference outputs made outside the repository:
     /// `VICTORY_BCPACK_CASES`, a directory of `<name>.bc<n>` packed chunks
     /// with `<name>.out` beside them. The format tables are shipped with
