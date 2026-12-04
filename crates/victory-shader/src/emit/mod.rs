@@ -348,6 +348,16 @@ pub struct HostShaderVariants {
     pub hwrt: Option<HostShader>,
 }
 
+/// A native RayQuery acceleration-structure descriptor in the title's
+/// root descriptor table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootRtAs {
+    /// Root parameter index in the title's root signature.
+    pub slot: u8,
+    /// Dword offset of this descriptor within that root table.
+    pub table_offset_dwords: u32,
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -367,8 +377,8 @@ pub struct HostShader {
     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_srvs: Vec<u8>,
-    /// RaytracingAccelerationStructure SRVs (`t<index>`), always descriptor-table bindings.
-    pub root_rtases: Vec<u8>,
+    /// RaytracingAccelerationStructure SRVs, with the root-table offset to bind.
+    pub root_rtases: Vec<RootRtAs>,
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
