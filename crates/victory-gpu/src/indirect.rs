@@ -1231,6 +1231,7 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
     /// descriptor anew ask its size and read its last texel: size and texel
     /// of two textures are one descriptor half written. (Both lie in one heap
     /// that is there as a whole: a read past the small one finds memory.)
+    #[ignore = "good: opt-in GPU descriptor-race measurement benchmark; run manually with VICTORY_BENCH_S"]
     #[test]
     fn descriptors_written_under_readers() {
         let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
