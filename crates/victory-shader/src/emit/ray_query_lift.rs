@@ -715,7 +715,7 @@ fn division_result(
             && inst.reads[0].1 == corrected[0]
             && inst.reads[1].1 == denominator
             && inst.reads[2].1 == numerator)
-            .then_some(inst.writes[0].1)
+            .then(|| inst.writes[0].1)
     }).collect();
     if fixups.len() > 1 { return None; }
     Some(fixups.first().copied().unwrap_or(corrected[0]))
