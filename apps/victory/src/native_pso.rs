@@ -675,7 +675,7 @@ fn import_offline_compute_from_archives(
         let Some(library) = find_pipeline_library(mapped.bytes()) else {
             continue;
         };
-        let Some(index) = parse_pipeline_library(library) else {
+        let Some(index) = parse_pipeline_library(&library) else {
             malformed_libraries += 1;
             continue;
         };
