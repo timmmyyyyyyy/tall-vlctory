@@ -455,8 +455,6 @@ struct Tracer<'a> {
     /// What the conditions asked of `lanes` so far came down to: the proofs
     /// of one program ask about the same blocks and masks again and again.
     meets: std::cell::RefCell<Meets>,
-    /// Reverse-postorder index per block.
-    rpo: Vec<usize>,
     /// The block of the access being traced ([`Self::live`]).
     at: std::cell::Cell<Option<Site>>,
 }
@@ -505,10 +503,6 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
-        let mut rpo = vec![usize::MAX; p.blocks.len()];
-        for (n, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
-            rpo[b] = n;
-        }
         let mut t = Tracer {
             p,
             layout,
@@ -521,7 +515,6 @@ impl<'a> Tracer<'a> {
             lanes,
             read_first_lane: Default::default(),
             meets: Default::default(),
-            rpo,
             at: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
@@ -1991,7 +1984,7 @@ impl<'a> Tracer<'a> {
         if joins.len() >= MAX_JOINS {
             return Err("a descriptor joined too often");
         }
-        if preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
+        if preds.iter().any(|&q| self.reaches(block, q)) {
             // A per-lane descriptor PHI at a loop header may carry values
             // from prior iterations. A single currently reachable edge is
             // not enough to prove the loop-carried value equivalent.
@@ -3212,19 +3205,6 @@ pub(crate) mod tests {
         let p = crate::ir::build(&code, false, 256).unwrap();
         let structured = lanes(&p).unwrap();
         let layout = [param(Table, 0, 1)];
-        let tracer = Tracer::new(&p, &layout, HwStage::Cs, Some(&structured)).unwrap();
-        if let Some(load) = p.blocks.iter().enumerate().find_map(|(b, block)| {
-            block.insts.iter().position(|inst| inst.name().contains("load")).map(|i| (b, i))
-        }) {
-            for (b, block) in p.blocks.iter().enumerate().filter(|(_, block)| !block.phis.is_empty()) {
-                let mut known = vec![(structured.reach[load.0], true)];
-                if let Some(guard) = structured.guards[load.0][load.1] {
-                    known.push((guard, true));
-                }
-                eprintln!("ROOT-PHI block={b} preds={:?} rpo={} exits={:?} reach={:?} only_edge={:?}", block.preds, tracer.rpo[b], structured.exits, structured.reach, tracer.only_edge(b, &mut known));
-            }
-            eprintln!("ROOT-CFG {:#?}", p.blocks);
-        }
         let r = track(
             &p,
             &[param(Table, 0, 1)],
