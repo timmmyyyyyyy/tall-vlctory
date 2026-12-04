@@ -466,7 +466,7 @@ pub(crate) struct Stage {
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// RaytracingAccelerationStructure SRV descriptor-table parameters.
-    pub(crate) root_rtases: Vec<(u8, u32)>,
+    pub(crate) root_rtases: Vec<(u8, u32, u32)>,
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
@@ -600,7 +600,9 @@ fn build_variant_pipeline(
                 });
             }
         }
-        for &slot in &t.root_rtases {
+        for rtas in &t.root_rtases {
+            let slot = rtas.slot;
+            let table_offset_dwords = rtas.table_offset_dwords;
             ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                 RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                 NumDescriptors: 1,
@@ -611,7 +613,7 @@ fn build_variant_pipeline(
                 OffsetInDescriptorsFromTableStart: 0,
             }));
             let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
-            stage.root_rtases.push((slot, params.len() as u32));
+            stage.root_rtases.push((slot, table_offset_dwords, params.len() as u32));
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
