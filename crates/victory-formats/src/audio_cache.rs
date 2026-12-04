@@ -137,7 +137,7 @@ fn update_manifest(
     let existing = fs::read_to_string(&manifest).unwrap_or_default();
     let name = path.file_name().context("cache filename missing")?.to_string_lossy();
     if let Some(source) = provenance {
-        let archive = source.archive_path.replace('\t', " ").replace('\r', " ").replace('\n', " ");
+        let archive = source.archive_path.replace(['\t', '\r', '\n'], " ");
         let row = format!(
             "{archive}\t0x{:x}\t0x{:08x}\t{}\t0x{:08x}\t{}\t{channels}\t{rate}\t{hash}\t{name}",
             source.archive_offset, source.bank_flags, source.stream_index, source.stream_hash, source.codec
