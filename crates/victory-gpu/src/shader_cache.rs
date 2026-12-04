@@ -790,6 +790,53 @@ mod tests {
     }
 
     #[test]
+    fn hwrt_entries_round_trip_all_states_and_reject_damage() {
+        for state in [
+            HwrtState::NoBvh,
+            HwrtState::Blocked("the loop is not proven".into()),
+            HwrtState::Ready(shader()),
+        ] {
+            let bytes = encode_hwrt(&state, "made by");
+            assert_eq!(decode_hwrt(&bytes), Some((state, b"made by".to_vec())));
+            assert_eq!(decode_hwrt(&bytes[..bytes.len() - 1]), None);
+            assert_eq!(decode_hwrt(&[bytes.as_slice(), &[0]].concat()), None);
+        }
+        assert_eq!(decode_hwrt(b"VHW0"), None);
+    }
+
+    #[test]
+    fn native_ray_query_cache_reuses_ready_and_blocked_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [0x6bu8; 32];
+        let container = b"a shader with a BVH traversal".as_slice();
+        let runs = AtomicU64::new(0);
+        let convert = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            HwrtState::Ready(shader())
+        };
+        assert_eq!(
+            cached_hwrt(&cache, &build, container, convert, false),
+            Ok(HwrtState::Ready(shader()))
+        );
+        assert_eq!(
+            cached_hwrt(&cache, &build, container, convert, false),
+            Ok(HwrtState::Ready(shader()))
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        let blocked = |_: &[u8]| HwrtState::Blocked("unproven".into());
+        assert_eq!(
+            cached_hwrt(&cache, &build, b"another shader", blocked, false),
+            Ok(HwrtState::Blocked("unproven".into()))
+        );
+        assert_eq!(
+            cached_hwrt(&cache, &build, b"another shader", |_| HwrtState::NoBvh, false),
+            Ok(HwrtState::Blocked("unproven".into()))
+        );
+    }
+
+    #[test]
     fn entries_round_trip_and_reject_damage() {
         let bytes = encode(&shader(), "made by");
         assert_eq!(decode(&bytes), Some((shader(), b"made by".to_vec())));
