@@ -1420,6 +1420,7 @@ mod tests {
             dxil: b"native ray query shader".to_vec(),
             ..host_shader.clone()
         };
+        let expected_shader_bytes = host_shader.dxil.len() + b"native ray query shader".len();
         assert!(
             unused.translated.set(Some(Translated {
                 host: host_shader,
@@ -1433,7 +1434,6 @@ mod tests {
                 picks: std::sync::atomic::AtomicU8::new(0),
             })).is_ok()
         );
-        let expected_shader_bytes = host_shader.dxil.len() + b"native ray query shader".len();
         let unused_key = unused.content_hash;
         let live_key = live.content_hash;
         let unused_weak = Arc::downgrade(&unused);
