@@ -830,10 +830,10 @@ fn cached_audio(
         let skip = context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES * channels;
         let remove = skip.min(samples.len());
         samples.drain(..remove);
-        tracing::debug!(%hash, samples = samples.len() / channels, "XMA PCM cache hit");
+        tracing::debug!(compressed_hash = %hash, channels, sample_rate = rate, samples = samples.len() / channels, "XMA PCM cache hit");
         return (Some(dir), Some(hash), VecDeque::from(samples), true);
     }
-    tracing::debug!(%hash, "XMA PCM cache miss; enabling live decoder fallback");
+    tracing::debug!(compressed_hash = %hash, channels, sample_rate = rate, "XMA PCM cache miss; enabling live decoder fallback");
     (Some(dir), Some(hash), VecDeque::new(), false)
 }
 
