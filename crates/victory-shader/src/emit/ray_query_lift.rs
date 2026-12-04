@@ -710,13 +710,18 @@ fn division_result(
     // GCN's IEEE macro commonly follows DIV_FMAS with DIV_FIXUP for IEEE
     // exceptional values. Accept that final correction only when it consumes
     // the exact DIV_FMAS result and the original numerator/denominator.
-    let fixups: Vec<_> = instructions.iter().filter_map(|inst| {
-        (inst.name() == "v_div_fixup_f32" && inst.writes.len() == 1 && inst.reads.len() >= 3
-            && inst.reads[0].1 == corrected[0]
-            && inst.reads[1].1 == denominator
-            && inst.reads[2].1 == numerator)
-            .then(|| inst.writes[0].1)
-    }).collect();
+    let fixups: Vec<_> = instructions
+        .iter()
+        .filter(|inst| {
+            inst.name() == "v_div_fixup_f32"
+                && inst.writes.len() == 1
+                && inst.reads.len() >= 3
+                && inst.reads[0].1 == corrected[0]
+                && inst.reads[1].1 == denominator
+                && inst.reads[2].1 == numerator
+        })
+        .map(|inst| inst.writes[0].1)
+        .collect();
     if fixups.len() > 1 { return None; }
     Some(fixups.first().copied().unwrap_or(corrected[0]))
 }
