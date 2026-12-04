@@ -2556,7 +2556,6 @@ mod tests {
     /// `VICTORY_BENCH_FILE=... cargo test --release -p victory-hle --lib
     /// read_bench -- --ignored --nocapture`
     #[test]
-    #[ignore = "a benchmark"]
     fn read_bench() {
         const THREADS: usize = 24;
         const SIZE: usize = 48 << 10;
