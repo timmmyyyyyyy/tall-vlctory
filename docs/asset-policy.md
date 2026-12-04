@@ -15,10 +15,6 @@ relocatable workspace tree beneath `target/paths/`:
   `VICTORY_BCPACK_SAMPLES`.
 - `target/paths/bcpack/cases/`: packed `.bc<n>` chunks and matching `.out`
   files consumed by `VICTORY_BCPACK_CASES`.
-- `target/paths/xma/streams/`: `.xma` streams and matching `.ctx` context
-  words consumed by `VICTORY_XMA_STREAMS`.
-- `target/paths/xma/reference/`: reference `.xmadata` inputs and `.ref`
-  decoded PCM consumed by `VICTORY_XMA_REFERENCE`.
 
 The tests use these locations by default. The corresponding environment
 variables remain optional overrides for alternate datasets. Paths are resolved
