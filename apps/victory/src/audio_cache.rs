@@ -267,6 +267,7 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
         stats.banks += 1;
 
         for (stream_index, chunks) in bank.streams.iter().enumerate() {
+            eprint!("\rAudio cache: scanning archive | {} ADAT banks | {} streams cached | {} failed", stats.banks, stats.cached, stats.errors);
             let format = chunks.iter().find(|c| ADAT_FORMAT_CHUNKS.contains(&c.kind) && c.size >= 0x1E);
             let data = chunks.iter().find(|c| c.kind == ADAT_DATA_CHUNK && c.size > 0);
             let (Some(format), Some(data)) = (format, data) else { continue };
@@ -301,9 +302,8 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
             {
                 Ok(true) => stats.cached += 1,
                 Ok(false) => stats.unsupported_xma_layouts += 1,
-                Err(error) => {
+                Err(_) => {
                     stats.errors += 1;
-                    eprintln!("{error:#}");
                 }
             }
         }
@@ -330,9 +330,8 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
         for entry in WalkDir::new(&root).follow_links(false) {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(error) => {
+                Err(_) => {
                     errors += 1;
-                    eprintln!("audio scan walk error: {error}");
                     continue;
                 }
             };
@@ -340,19 +339,19 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
             let path = entry.path();
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
-                Err(error) => {
+                Err(_) => {
                     errors += 1;
-                    eprintln!("{}: {error}", path.display());
                     continue;
                 }
             };
             scanned += 1;
+            eprint!("\rAudio cache: scanned {scanned} files | {cached} cached | {errors} failed");
 
             let is_audio_archive = path.extension().is_some_and(|extension| {
                 extension.eq_ignore_ascii_case("rpf") || extension.eq_ignore_ascii_case("awc")
             });
             if is_audio_archive {
-                match scan_adat_file(path, &cache, true) {
+                match scan_adat_file(path, &cache, false) {
                     Ok(stats) => {
                         adat_banks += stats.banks;
                         xma2_streams += stats.xma2_streams;
@@ -360,9 +359,8 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                         unsupported_xma_layouts += stats.unsupported_xma_layouts;
                         errors += stats.errors;
                     }
-                    Err(error) => {
+                    Err(_) => {
                         errors += 1;
-                        eprintln!("{}: ADAT scan failed: {error:#}", path.display());
                     }
                 }
             }
@@ -376,52 +374,47 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
             }
             let mut file = match File::open(path) {
                 Ok(file) => file,
-                Err(error) => {
+                Err(_) => {
                     errors += 1;
-                    eprintln!("{}: {error}", path.display());
                     continue;
                 }
             };
             let mut bytes = Vec::with_capacity(metadata.len() as usize);
-            if let Err(error) = file.read_to_end(&mut bytes) {
+            if file.read_to_end(&mut bytes).is_err() {
                 errors += 1;
-                eprintln!("{}: reading failed: {error}", path.display());
                 continue;
             }
-            match process_stream(&bytes, &cache, path, true) {
+            match process_stream(&bytes, &cache, path, false) {
                 Ok(true) => cached += 1,
                 Ok(false) => {
                     if bytes.starts_with(victory_game::rpf9::MAGIC) {
                         let mut cursor = std::io::Cursor::new(&bytes);
                         let mut found = 0usize;
-                        if let Err(error) = victory_game::rpf9::streams(&mut cursor, 256 << 20, |offset, stream| {
-                            match process_stream(stream, &cache, path, true) {
+                        if victory_game::rpf9::streams(&mut cursor, 256 << 20, |_offset, stream| {
+                            match process_stream(stream, &cache, path, false) {
                                 Ok(true) => {
                                     found += 1;
-                                    println!("{} @ {offset:#x}: cached embedded XMA2", path.display());
                                 }
                                 Ok(false) => {}
-                                Err(error) => {
+                                Err(_) => {
                                     errors += 1;
-                                    eprintln!("{} @ {offset:#x}: {error:#}", path.display());
                                 }
                             }
-                        }) {
+                        }).is_err() {
                             errors += 1;
-                            eprintln!("{}: {error}", path.display());
                         }
                         cached += found;
                     }
                 }
-                Err(error) => {
+                Err(_) => {
                     errors += 1;
-                    eprintln!("{error:#}");
                 }
             }
         }
     }
+    eprintln!();
     println!(
-        "audio scan: {scanned} files, {adat_banks} ADAT banks, {xma2_streams} ADAT XMA2 streams, {cached} cached, {unsupported_xma_layouts} unsupported XMA2 layouts, {errors} errors"
+        "audio scan: {scanned} files, {adat_banks} ADAT banks, {xma2_streams} ADAT XMA2 streams, {cached} cached, {unsupported_xma_layouts} unsupported XMA2 layouts, {errors} failures"
     );
     if oversized_legacy_files > 0 {
         println!(
@@ -429,7 +422,6 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
             LEGACY_MAX_FILE_BYTES / (1024 * 1024)
         );
     }
-    println!("cache: {}", cache.display());
     Ok(())
 }
 
