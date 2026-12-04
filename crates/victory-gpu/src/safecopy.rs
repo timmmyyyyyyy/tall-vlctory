@@ -735,7 +735,6 @@ mod tests {
     /// What the copies cost (ignored: a measurement): 64 KiB pieces of
     /// scattered memory into a buffer the card reads, by the kernel and here.
     #[test]
-    #[ignore]
     fn copy_costs() {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
