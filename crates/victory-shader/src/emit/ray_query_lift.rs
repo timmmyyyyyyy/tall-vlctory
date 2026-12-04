@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use super::RootRtAs;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Program, Reg, Value, VCC};
 use crate::native::{NativeProgram, ResourceType, RootType};
@@ -182,7 +183,7 @@ pub struct NativeRayQueryRegion {
     pub blocks: Vec<BlockId>,
     /// Proven exit live-outs and their committed-hit meanings.
     pub committed_fields: Vec<(Value, CommittedHitField)>,
-    pub root_param_slot: u8,
+    pub root_param: RootRtAs,
     pub inputs: RayQueryInputs,
 }
 
@@ -305,7 +306,7 @@ fn loop_invariant(value: Value, blocks: &HashSet<BlockId>, idx: &SsaDefUseIndex)
 pub fn extract_ray_query_inputs(
     p: &Program, idx: &SsaDefUseIndex, native: &NativeProgram, resources: &Resources,
     candidate: &NaturalBvhLoop, policy: RayQueryPolicy,
-) -> Option<(RayQueryInputs, u8)> {
+) -> Option<(RayQueryInputs, RootRtAs)> {
     if candidate.bvh_sites.len() != 1 { return None; }
     let blocks: HashSet<_> = candidate.blocks.iter().copied().collect();
     let (b, i) = candidate.bvh_sites[0];
@@ -353,7 +354,7 @@ pub fn resolve_bvh_root_param(
     p: &Program,
     native: &NativeProgram,
     resources: &Resources,
-) -> Option<u8> {
+) -> Option<RootRtAs> {
     fn trace(
         value: Value,
         ssa: &SsaDefUseIndex,
@@ -409,7 +410,10 @@ pub fn resolve_bvh_root_param(
             && used.user_data == layout.user_data
             && used.table_offset_dwords == layout.table_offset_dwords
     });
-    matching.then_some(layout.slot)
+    matching.then_some(RootRtAs {
+        slot: layout.slot,
+        table_offset_dwords: layout.table_offset_dwords,
+    })
 }
 
 
@@ -897,7 +901,7 @@ pub fn analyze_native_ray_queries(
     Some(NativeRayQueryRegion {
         entry: candidate.entry, header: candidate.header, exit: candidate.exit,
         blocks: candidate.blocks.clone(), committed_fields: hit.live_outs,
-        root_param_slot, inputs,
+        root_param, inputs,
     })
 }
 
@@ -1084,7 +1088,7 @@ pub(super) mod tests {
         let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
         let region = analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).unwrap();
         assert_eq!((region.entry, region.header, region.exit), (0, 1, 3));
-        assert_eq!(region.root_param_slot, 3);
+        assert_eq!(region.root_param, RootRtAs { slot: 3, table_offset_dwords: 4 });
         assert_eq!(region.inputs.t_min, RayQueryOperand::ConstU32(0));
         assert_eq!(region.inputs.instance_mask, RayQueryOperand::ConstU32(0xff));
         assert_eq!(region.inputs.ray_flags, RayQueryOperand::ConstU32(0));
