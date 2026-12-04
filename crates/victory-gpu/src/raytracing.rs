@@ -87,8 +87,10 @@ impl NativeAsRegistry {
     /// # Safety
     /// resource must be a live D3D12 acceleration-structure resource of
     /// `kind` in the D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
-    /// state. For a top-level structure, dependencies must be the exact live
-    /// bottom-level structures whose host GPUVAs were written into its instances.
+    /// state. `rayquery_opaque` must reflect the opacity of all active
+    /// instances and geometries. For a top-level structure, dependencies must be
+    /// the exact live bottom-level structures whose host GPUVAs were written into
+    /// its instances.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn insert(
         &self,
@@ -162,13 +164,14 @@ impl NativeAsRegistry {
         self.get_ready_kind(console_gpuva, Some(NativeAsKind::BottomLevel), false)
     }
 
-    /// Return a current TLAS mapping, suitable for a RayQuery root descriptor.
+    /// Return a current opaque TLAS mapping suitable for this emitter's RayQuery path.
+    /// Non-opaque candidates require CommitNonOpaqueTriangleHit, which it does not emit.
     pub fn get_ready_tlas(&self, console_gpuva: u64) -> Option<Arc<NativeAs>> {
         self.get_ready_kind(console_gpuva, Some(NativeAsKind::TopLevel), true)
     }
 
     /// Run the root-binding operation while the registry read locks prevent
-    /// this TLAS or any of its BLAS dependencies from being invalidated.
+    /// this opaque TLAS or any of its BLAS dependencies from being invalidated.
     /// The closure must only record bindings; it must not call back into this
     /// registry or attempt to build/remove acceleration structures.
     pub fn with_ready_tlas<R>(
