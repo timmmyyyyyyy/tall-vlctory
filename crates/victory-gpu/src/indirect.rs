@@ -1008,6 +1008,7 @@ void main() {
     /// (ignored: a measurement): rounds of a few passes of some pieces and a
     /// wait, as a frame has them. `VICTORY_BENCH_CS=<file>` times another
     /// source of the shader.
+    #[ignore = "good: opt-in GPU measurement; run manually with VICTORY_BENCH_CS"]
     #[test]
     fn card_compare_costs() {
         let Some(mut gpu) = WarpHarness::on(false) else {
@@ -1062,6 +1063,7 @@ void main() {
     /// end (ignored: a measurement of the card). A buffer view of 4 KiB in a
     /// buffer of 1 MiB whose every dword says where it lies: zeros past the
     /// view, or the bytes there (whatever the card has in that place).
+    #[ignore = "good: opt-in GPU out-of-view load measurement"]
     #[test]
     fn raw_loads_past_views() {
         let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
@@ -1474,6 +1476,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// read as an array, a volume and a cube, and a small volume read as 2D,
     /// far out. The texture lies at the start of a heap whose other megabytes
     /// hold other bytes: a texel of those is a read past the texture.
+    #[ignore = "good: opt-in GPU out-of-view texture measurement; may remove the device"]
     #[test]
     fn textures_read_in_another_dimension() {
         let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
@@ -1635,6 +1638,7 @@ void main(uint3 t : SV_DispatchThreadID) {
     /// ends of 32 bits, uniform and per lane, and samples at coordinates,
     /// levels and gradients that are no numbers. Each way is a submission of
     /// its own.
+    #[ignore = "good: opt-in destructive GPU out-of-view load probe; may remove the device"]
     #[test]
     fn loads_far_outside_views() {
         let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
@@ -1806,6 +1810,7 @@ void main(uint3 t : SV_DispatchThreadID) {
     /// each, 3). Threads (`VICTORY_BENCH_THREADS`, 4) make blocks of 64 MiB, a texture in each and its
     /// view, and copies the view into a slot; long dispatches that read all
     /// the slots are always on the card.
+    #[ignore = "good: opt-in GPU residency measurement; runs destructive cases in child processes"]
     #[test]
     fn new_blocks_under_readers() {
         if let Ok(way) = std::env::var("VICTORY_BLOCK_WAY") {
@@ -3320,6 +3325,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// What clamps of a frame cost on the card one by one and in batches
     /// (ignored: a measurement): 2,355 executions of an empty dispatch, in
     /// 49 lists' worth of runs, as in the captured frame.
+    #[ignore = "good: opt-in GPU command-cost measurement benchmark"]
     #[test]
     fn batch_costs() {
         let Some(mut gpu) = WarpHarness::on(false) else {
