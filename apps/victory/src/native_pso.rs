@@ -578,7 +578,7 @@ fn archive_stamp(archives: &[PathBuf]) -> Result<String> {
     Ok(stamp)
 }
 
-const OFFLINE_COMPUTE_IMPORT_VERSION: u32 = 1;
+const OFFLINE_COMPUTE_IMPORT_VERSION: u32 = 2;
 
 fn offline_compute_cache_signature(directory: &Path) -> Result<String> {
     let mut signature = String::new();
@@ -586,6 +586,7 @@ fn offline_compute_cache_signature(directory: &Path) -> Result<String> {
         "known-shaders.bin",
         "known-pipelines.bin",
         "offline-compute-provenance.txt",
+        "offline-compute-stats.txt",
     ] {
         match fs::metadata(directory.join(name)) {
             Ok(metadata) => signature.push_str(&format!(
@@ -637,7 +638,30 @@ fn import_offline_compute_from_archives(
     source_stamp: &str,
 ) -> Result<()> {
     if offline_compute_import_stamp_valid(pipeline_cache, source_stamp)? {
-        tracing::debug!("offline compute PSO import cache is current");
+        let stats = fs::read_to_string(pipeline_cache.join("offline-compute-stats.txt"))?;
+        let mut values = [0usize; 5];
+        for line in stats.lines() {
+            if let Some((name, value)) = line.split_once('=')
+                && let Ok(value) = value.parse::<usize>()
+            {
+                match name {
+                    "discovered" => values[0] = value,
+                    "validated" => values[1] = value,
+                    "rejected" => values[2] = value,
+                    "added" => values[3] = value,
+                    "malformed_libraries" => values[4] = value,
+                    _ => {}
+                }
+            }
+        }
+        tracing::info!(
+            discovered = values[0],
+            validated = values[1],
+            rejected = values[2],
+            added = values[3],
+            malformed_libraries = values[4],
+            "offline compute PSO import cache is current"
+        );
         return Ok(());
     }
 
@@ -687,14 +711,21 @@ fn import_offline_compute_from_archives(
         pipeline_cache,
         &import_records,
     ).context("persisting offline compute PSOs from cached native shader archives")?;
+    let rejected = rejected + imported.rejected;
     tracing::info!(
         discovered,
         validated = imported.validated,
-        rejected = rejected + imported.rejected,
+        rejected,
         added = imported.added,
         malformed_libraries,
         "offline compute PSO extraction and provenance import complete"
     );
+    let stats = format!(
+        "discovered={discovered}\\nvalidated={}\\nrejected={rejected}\\nadded={}\\nmalformed_libraries={malformed_libraries}\\n",
+        imported.validated,
+        imported.added,
+    );
+    write_atomic(&pipeline_cache.join("offline-compute-stats.txt"), stats.as_bytes())?;
     write_offline_compute_import_stamp(pipeline_cache, source_stamp)?;
     Ok(())
 }
