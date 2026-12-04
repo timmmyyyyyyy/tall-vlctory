@@ -25,6 +25,9 @@ use std::collections::BTreeMap;
 
 use crate::ShaderError;
 
+/// AMD GFX10 scalar end-of-program instruction encoding.
+pub const S_ENDPGM: u32 = 0xBF81_0000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
     Sop2,
