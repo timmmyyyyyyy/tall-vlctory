@@ -1860,7 +1860,6 @@ mod tests {
     /// Decode throughput on synthetic streams (no game data):
     /// `cargo test --release -p victory-formats bcpack_throughput -- --ignored --nocapture`.
     #[test]
-    #[ignore = "benchmark"]
     fn bcpack_throughput() {
         let t = Tables::parse(&tables()).unwrap();
         let cases: [(u8, &[u8], usize, usize); 3] = [
@@ -1893,7 +1892,6 @@ mod tests {
     /// `VICTORY_BCPACK_TABLES` (the table file) and `VICTORY_BCPACK_CASES`, a
     /// directory of `<name>.bc<n>` packed chunks with `<name>.out` beside them.
     #[test]
-    #[ignore = "needs the format tables and reference chunks"]
     fn reference_chunks() {
         let tables = std::env::var_os("VICTORY_BCPACK_TABLES").expect("VICTORY_BCPACK_TABLES");
         let cases = std::env::var_os("VICTORY_BCPACK_CASES").expect("VICTORY_BCPACK_CASES");
@@ -2025,7 +2023,6 @@ mod tests {
     /// makes, on both lane paths; then each is timed on one thread:
     /// `cargo test --release -p victory-formats real_samples -- --ignored --nocapture`.
     #[test]
-    #[ignore = "needs samples of the title's BCPack streams"]
     fn real_samples_decode_as_the_first_decoder_did() {
         let dir = std::env::var_os("VICTORY_BCPACK_SAMPLES").expect("VICTORY_BCPACK_SAMPLES");
         let (t, old) = (
