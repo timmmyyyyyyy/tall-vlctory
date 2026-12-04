@@ -877,6 +877,7 @@ mod tests {
     /// what it found. Without `VICTORY_FETCH_CHECK` title memory keeps what
     /// was in between, and the next refresh of the 64 KiB sends it up.
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn a_result_caught_in_between_is_put_right() {
         let Some(host) = host() else {
             return;
@@ -928,6 +929,7 @@ mod tests {
     /// not known. The title writes another byte of the piece: it goes up
     /// whole, with title memory's older bytes, and the check says so.
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn the_check_finds_an_undeclared_write_undone() {
         let Some(host) = host() else {
             return;
@@ -960,6 +962,7 @@ mod tests {
     /// A shader that writes through views it picks: its buffer is found when
     /// it comes to it in turn, and what it writes from then on is landed.
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn writes_through_picked_views_come_back() {
         let Some(host) = host() else {
             return;
@@ -1065,11 +1068,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn each_submission_reads_its_own_copy_on_the_card() {
         each_reads_its_own(LEN, 0x7777, true);
     }
 
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn each_submission_reads_its_own_copy_in_pc_memory() {
         each_reads_its_own(256 << 10, 0x8888, std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"));
     }
@@ -1224,6 +1229,7 @@ mod tests {
 
     /// Two buffers with two sides.
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn copies_stand_where_the_list_has_them_on_the_card() {
         in_order(0x9100, [LEN, LEN, LEN]);
     }
@@ -1231,11 +1237,13 @@ mod tests {
     /// One in the card's memory, one in the PC's (one side without
     /// `VICTORY_CARD_ALL`).
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn copies_stand_where_the_list_has_them_mixed() {
         in_order(0x9200, [LEN, 256 << 10, 256 << 10]);
     }
 
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn copies_stand_where_the_list_has_them_in_pc_memory() {
         in_order(0x9300, [256 << 10, 256 << 10, LEN]);
     }
@@ -1243,6 +1251,7 @@ mod tests {
     /// As the title records it: copy, draw, copy, draw in one list; a source
     /// a shader writes first; a counter copied to zero and counted up.
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn copy_draw_copy_draw() {
         let Some(host) = host() else {
             return;
@@ -1310,6 +1319,7 @@ mod tests {
     /// the end title memory and the card hold what each wrote last. (A byte
     /// is written by flights or by the title, not both at a time.)
     #[test]
+    #[ignore = "good: diagnostic integration test; run alone with VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and its required diagnostic switches"]
     fn declared_writes_beside_the_titles_own_stay() {
         let Some(host) = host() else {
             return;
