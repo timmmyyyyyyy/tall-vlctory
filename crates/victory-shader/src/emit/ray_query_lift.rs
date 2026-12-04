@@ -716,8 +716,18 @@ fn match_first_hit_selection(
     let bvh = p.blocks.get(bvh_block)?.insts.get(bvh_inst)?;
     let Fields::Image { addr, .. } = &bvh.fields else { return None };
     let Operand::Vector { reg, dwords } = *addr.first()? else { return None };
-    if dwords < 2 { return None; }
-    let t_max = bvh.read(Reg::V(reg + 1))?;
+    let wide = match bvh.name() {
+        "image_bvh_intersect_ray" => false,
+        "image_bvh64_intersect_ray" => true,
+        _ => return None,
+    };
+    let base = 1 + u8::from(wide);
+    if dwords < base + 1 { return None; }
+    // The wide instruction has an additional leading ray operand. Do not
+    // accidentally treat that operand as t_min/t_max.
+    let t_min = bvh.read(Reg::V(reg + base))?;
+    if constant_u32(t_min, p, idx)? != 0 { return None; }
+    let t_max = bvh.read(Reg::V(reg + base + 1))?;
 
     // The structured branch predicate must imply the exact candidate-hit
     // comparison on the edge that exits the loop. Extra path conditions are
@@ -734,10 +744,11 @@ fn match_first_hit_selection(
         let branch_vcc_hi = branch.read(Reg::S(VCC + 1));
         for cmp in &p.blocks[block].insts[..p.blocks[block].insts.len() - 1] {
             if cmp.reads.len() < 2 { continue; }
-            let valid_compare = (cmp.name() == "v_cmp_lt_f32"
-                && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_max)
-                || (cmp.name() == "v_cmp_ge_f32"
-                    && cmp.reads[0].1 == math.t && constant_u32(cmp.reads[1].1, p, idx) == Some(0));
+            // The exit edge must be guarded by the strict upper-bound
+            // test. A non-negative-t test alone does not prove t < t_max,
+            // and RayQuery applies the exact [t_min, t_max] interval itself.
+            let valid_compare = cmp.name() == "v_cmp_lt_f32"
+                && cmp.reads[0].1 == math.t && cmp.reads[1].1 == t_max;
             if !valid_compare || cmp.write(Reg::S(VCC)) != Some(branch_vcc)
                 || cmp.write(Reg::S(VCC + 1)) != branch_vcc_hi {
                 continue;
@@ -797,10 +808,16 @@ fn match_hit_selection_phis(
     let bvh = &p.blocks[candidate.bvh_sites[0].0].insts[candidate.bvh_sites[0].1];
     let Fields::Image { addr, .. } = &bvh.fields else { return None };
     let Operand::Vector { reg, dwords } = *addr.first()? else { return None };
-    if dwords < 2 { return None; }
-    let t_min_value = bvh.read(Reg::V(reg))?;
+    let wide = match bvh.name() {
+        "image_bvh_intersect_ray" => false,
+        "image_bvh64_intersect_ray" => true,
+        _ => return None,
+    };
+    let base = 1 + u8::from(wide);
+    if dwords < base + 1 { return None; }
+    let t_min_value = bvh.read(Reg::V(reg + base))?;
     if constant_u32(t_min_value, p, idx)? != 0 { return None; }
-    let t_max = bvh.read(Reg::V(reg + 1))?;
+    let t_max = bvh.read(Reg::V(reg + base + 1))?;
 
     let mut best = None;
     for phi in &header.phis {
