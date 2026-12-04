@@ -803,17 +803,22 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  }else{return Err(TriangleBlasFallback::UnsupportedBuild)}
  let mut geoms=Vec::with_capacity(raw.len());
  for g in raw{
-  if g.kind!=0||g.vertex_count==0||g.vertex_stride<12||g.vertex_stride>u32::MAX as u64||g.vertex_format!=DXGI_FORMAT_R32G32B32_FLOAT.0 as u32{return Err(TriangleBlasFallback::UnsupportedFormat)}
+  if g.kind!=0 || g.vertex_count<3 || g.vertex_stride<12
+      || g.vertex_stride>u32::MAX as u64 || g.vertex_stride%4!=0
+      || g.vertex_start%4!=0 || g.flags&!0x3!=0
+      || g.vertex_format!=DXGI_FORMAT_R32G32B32_FLOAT.0 as u32 {
+   return Err(TriangleBlasFallback::UnsupportedFormat)
+  }
   let vlen=g.vertex_stride.checked_mul(u64::from(g.vertex_count-1)).and_then(|n|n.checked_add(12)).ok_or(TriangleBlasFallback::InvalidGeometry)?;
   let vertex=crate::resource::resolve_console_buffer(title_list,g.vertex_start,vlen).ok_or(TriangleBlasFallback::UnmappedBuffer)?;
   let (ifmt,iva)=if g.index_format==DXGI_FORMAT_UNKNOWN.0 as u32{if g.index_buffer!=0||g.index_count!=0||g.vertex_count%3!=0{return Err(TriangleBlasFallback::InvalidGeometry)}(DXGI_FORMAT_UNKNOWN,0)}else{
    let w=match g.index_format{x if x==DXGI_FORMAT_R16_UINT.0 as u32=>2u64,x if x==DXGI_FORMAT_R32_UINT.0 as u32=>4u64,_=>return Err(TriangleBlasFallback::UnsupportedFormat)};
-   if g.index_buffer==0||g.index_count==0||g.index_count%3!=0{return Err(TriangleBlasFallback::InvalidGeometry)}
+   if g.index_buffer==0||g.index_count==0||g.index_count%3!=0||g.index_buffer%w!=0{return Err(TriangleBlasFallback::InvalidGeometry)}
    let n=u64::from(g.index_count).checked_mul(w).ok_or(TriangleBlasFallback::InvalidGeometry)?;
    let i=crate::resource::resolve_console_buffer(title_list,g.index_buffer,n).ok_or(TriangleBlasFallback::UnmappedBuffer)?;
    (if w==2{DXGI_FORMAT_R16_UINT}else{DXGI_FORMAT_R32_UINT},i.gpuva)
   };
-  let transform=if g.transform==0{0}else{crate::resource::resolve_console_buffer(title_list,g.transform,48).ok_or(TriangleBlasFallback::UnmappedBuffer)?.gpuva};
+  let transform=if g.transform==0{0}else{if g.transform%16!=0{return Err(TriangleBlasFallback::InvalidGeometry)}crate::resource::resolve_console_buffer(title_list,g.transform,48).ok_or(TriangleBlasFallback::UnmappedBuffer)?.gpuva};
   geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC{Type:D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,Flags:D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32),Anonymous:D3D12_RAYTRACING_GEOMETRY_DESC_0{Triangles:D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC{Transform3x4:transform,IndexFormat:ifmt,VertexFormat:DXGI_FORMAT_R32G32B32_FLOAT,IndexCount:g.index_count,VertexCount:g.vertex_count,IndexBuffer:iva,VertexBuffer:D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE{StartAddress:vertex.gpuva,StrideInBytes:g.vertex_stride}}}});
  }
  let inputs=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,Flags:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(native_build_flags(build_flags) as i32),NumDescs:geoms.len() as u32,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{pGeometryDescs:geoms.as_ptr()}};
