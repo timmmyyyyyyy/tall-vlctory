@@ -804,11 +804,12 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  }else{return Err(TriangleBlasFallback::UnsupportedBuild)}
  let mut geoms=Vec::with_capacity(raw.len());
  for g in raw{
-  if g.kind!=0 || g.vertex_count<3 || g.vertex_stride<12
-      || g.vertex_stride>u32::MAX as u64 || g.vertex_stride%4!=0
-      || g.vertex_start%4!=0 || g.flags&!0x3!=0
-      || g.vertex_format!=DXGI_FORMAT_R32G32B32_FLOAT.0 as u32 {
+  if g.kind!=0 || g.vertex_format!=DXGI_FORMAT_R32G32B32_FLOAT.0 as u32 {
    return Err(TriangleBlasFallback::UnsupportedFormat)
+  }
+  if g.vertex_count<3 || g.vertex_stride<12 || g.vertex_stride>u32::MAX as u64
+      || g.vertex_stride%4!=0 || g.vertex_start%4!=0 || g.flags&!0x3!=0 {
+   return Err(TriangleBlasFallback::InvalidGeometry)
   }
   let vlen=g.vertex_stride.checked_mul(u64::from(g.vertex_count-1)).and_then(|n|n.checked_add(12)).ok_or(TriangleBlasFallback::InvalidGeometry)?;
   let vertex=crate::resource::resolve_console_buffer(title_list,g.vertex_start,vlen).ok_or(TriangleBlasFallback::UnmappedBuffer)?;
