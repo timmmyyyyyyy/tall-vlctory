@@ -104,7 +104,7 @@ pub fn run(root: &Path) -> Result<()> {
 
     if unclassified != 0 {
         bail!(
-            "{unclassified} ignored test(s) have no good:/bad: classification;              add an explicit category to each #[ignore = "..."] reason"
+            "{unclassified} ignored test(s) have no good:/bad: classification; add an explicit category to each ignore reason"
         );
     }
 
