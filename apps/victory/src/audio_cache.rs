@@ -302,9 +302,8 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
             {
                 Ok(true) => stats.cached += 1,
                 Ok(false) => stats.unsupported_xma_layouts += 1,
-                Err(error) => {
+                Err(_) => {
                     stats.errors += 1;
-                    
                 }
             }
         }
@@ -331,9 +330,8 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
         for entry in WalkDir::new(&root).follow_links(false) {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(error) => {
+                Err(_) => {
                     errors += 1;
-                    
                     continue;
                 }
             };
@@ -362,9 +360,8 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                         unsupported_xma_layouts += stats.unsupported_xma_layouts;
                         errors += stats.errors;
                     }
-                    Err(error) => {
+                    Err(_) => {
                         errors += 1;
-                        
                     }
                 }
             }
@@ -385,7 +382,7 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                 }
             };
             let mut bytes = Vec::with_capacity(metadata.len() as usize);
-            if let Err(error) = file.read_to_end(&mut bytes) {
+            if file.read_to_end(&mut bytes).is_err() {
                 errors += 1;
                 
                 continue;
@@ -396,15 +393,14 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                     if bytes.starts_with(victory_game::rpf9::MAGIC) {
                         let mut cursor = std::io::Cursor::new(&bytes);
                         let mut found = 0usize;
-                        if let Err(error) = victory_game::rpf9::streams(&mut cursor, 256 << 20, |offset, stream| {
+                        if victory_game::rpf9::streams(&mut cursor, 256 << 20, |offset, stream| {
                             match process_stream(stream, &cache, path, false) {
                                 Ok(true) => {
                                     found += 1;
                                 }
                                 Ok(false) => {}
-                                Err(error) => {
+                                Err(_) => {
                                     errors += 1;
-                                    
                                 }
                             }
                         }) {
