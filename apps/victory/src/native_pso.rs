@@ -578,6 +578,112 @@ fn archive_stamp(archives: &[PathBuf]) -> Result<String> {
     Ok(stamp)
 }
 
+const OFFLINE_COMPUTE_IMPORT_VERSION: u32 = 1;
+
+fn offline_compute_cache_signature(directory: &Path) -> Result<String> {
+    let mut signature = String::new();
+    for name in [
+        "known-shaders.bin",
+        "known-pipelines.bin",
+        "offline-compute-provenance.txt",
+    ] {
+        match fs::metadata(directory.join(name)) {
+            Ok(metadata) => signature.push_str(&format!(
+                "{name}\t{}\t{}\n",
+                metadata.len(),
+                modified_ns(&metadata)
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                signature.push_str(&format!("{name}\tmissing\n"));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(blake3::hash(signature.as_bytes()).to_hex().to_string())
+}
+
+fn offline_compute_import_stamp(source_stamp: &str, cache_signature: &str) -> String {
+    format!(
+        "version={OFFLINE_COMPUTE_IMPORT_VERSION}\nsource={}\ncache={cache_signature}\n",
+        blake3::hash(source_stamp.as_bytes()).to_hex()
+    )
+}
+
+fn offline_compute_import_stamp_valid(
+    directory: &Path,
+    source_stamp: &str,
+) -> Result<bool> {
+    let signature = offline_compute_cache_signature(directory)?;
+    let expected = offline_compute_import_stamp(source_stamp, &signature);
+    Ok(fs::read_to_string(directory.join("offline-compute-import.stamp"))
+        .ok()
+        .as_deref()
+        == Some(expected.as_str()))
+}
+
+fn write_offline_compute_import_stamp(
+    directory: &Path,
+    source_stamp: &str,
+) -> Result<()> {
+    let signature = offline_compute_cache_signature(directory)?;
+    let stamp = offline_compute_import_stamp(source_stamp, &signature);
+    write_atomic(&directory.join("offline-compute-import.stamp"), stamp.as_bytes())?;
+    Ok(())
+}
+
+fn import_offline_compute_from_archives(
+    archives: &[PathBuf],
+    pipeline_cache: &Path,
+    source_stamp: &str,
+) -> Result<()> {
+    if offline_compute_import_stamp_valid(pipeline_cache, source_stamp)? {
+        tracing::debug!("offline compute PSO import cache is current");
+        return Ok(());
+    }
+
+    let mut records = Vec::<ComputePsoRecord>::new();
+    let mut discovered = 0usize;
+    let mut rejected = 0usize;
+    let mut malformed_libraries = 0usize;
+    for archive in archives {
+        let mapped = MappedFile::open(archive)?;
+        let Some(library) = find_pipeline_library(mapped.bytes()) else {
+            continue;
+        };
+        let Some(index) = parse_pipeline_library(library) else {
+            malformed_libraries += 1;
+            continue;
+        };
+        discovered += index.compute_discovered;
+        rejected += index.compute_rejected;
+        records.extend(index.compute);
+    }
+
+    let import_records: Vec<_> = records.iter().map(|record| {
+        victory_hle::known_pipelines::OfflineComputeRecord {
+            pipeline_id: record.pipeline_id,
+            packet: &record.packet,
+            hash: record.hash.as_deref(),
+            code: &record.code,
+            metadata: &record.metadata,
+        }
+    }).collect();
+    let imported = victory_hle::known_pipelines::import_offline_compute(
+        pipeline_cache,
+        &import_records,
+    ).context("persisting offline compute PSOs from cached native shader archives")?;
+    tracing::info!(
+        discovered,
+        validated = imported.validated,
+        rejected = rejected + imported.rejected,
+        added = imported.added,
+        malformed_libraries,
+        "offline compute PSO extraction and provenance import complete"
+    );
+    write_offline_compute_import_stamp(pipeline_cache, source_stamp)?;
+    Ok(())
+}
+
 fn cached_index_valid(directory: &Path, expected_stamp: &str) -> bool {
     if fs::read_to_string(directory.join("source-stamp.txt")).ok().as_deref()
         != Some(expected_stamp)
@@ -930,6 +1036,8 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     let stamp = archive_stamp(&archives)?;
     let stamp_file = directory.join("source-stamp.txt");
     if cached_index_valid(&directory, &stamp) {
+        let pipeline_cache = cfg.cache_subdir("pipelines")?;
+        import_offline_compute_from_archives(&archives, &pipeline_cache, &stamp)?;
         let index = directory.join("native_hashes.txt");
         tracing::info!(
             entries = fs::read_to_string(&index)
@@ -1036,6 +1144,7 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
         added = imported.added,
         "offline compute PSO extraction and provenance import complete"
     );
+    write_offline_compute_import_stamp(&pipeline_cache, &stamp)?;
 
     if entries.is_empty() {
         tracing::warn!(

@@ -139,8 +139,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         .filter(|key| key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(str::to_owned)
         .collect();
-    let offline_known = offline.iter().filter(|key| keys.iter().any(|known| known == *key)).count();
     let known_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let offline_known = offline.iter().filter(|key| known_keys.contains(key.as_str())).count();
     let completed_known = done.intersection(&known_keys).count();
     let completed_orphaned = done.len().saturating_sub(completed_known);
     let bad_known = bad.iter().filter(|key| known_keys.contains(key.as_str())).count();
