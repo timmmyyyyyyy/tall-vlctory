@@ -1474,7 +1474,6 @@ void look() {
 
     /// On the software adapter unless `VICTORY_TILES_TEST_CARD=1`.
     #[test]
-    #[ignore = "on the card: run it by name with --ignored --nocapture"]
     fn levels_on_demand_on_the_card() {
         let Some(mut rig) = Rig::new() else {
             eprintln!("no adapter with tiled resources of tier 2, or no debug layer for a run on the card; skipped");
