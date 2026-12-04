@@ -10,16 +10,22 @@ use super::host::{Dispatch, Host, Root, View};
 use crate::native::{HwStage, RootType};
 
 #[test]
-#[ignore = "a tool: VICTORY_PROBE=<folder>"]
+#[ignore = "good: manual D3D12 probe; requires VICTORY_PROBE=<folder> containing .dxil files and a compatible GPU"]
 fn probe() {
-    let Some(folder) = std::env::var_os("VICTORY_PROBE") else { return };
-    let host = Host::new(false).expect("a card");
+    let folder = std::env::var_os("VICTORY_PROBE")
+        .expect("set VICTORY_PROBE=<folder> when running this ignored GPU probe");
+    let host = Host::new(false).expect("a compatible D3D12 GPU");
     let mut files: Vec<_> = std::fs::read_dir(folder)
         .expect("the folder")
         .filter_map(|e| Some(e.ok()?.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
         .collect();
     files.sort();
+    assert!(
+        !files.is_empty(),
+        "VICTORY_PROBE={} contains no .dxil fixtures",
+        std::path::Path::new(&folder).display(),
+    );
     for file in files {
         let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let shader = HostShader {
