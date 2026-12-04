@@ -46,8 +46,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Classify intentionally and problematically ignored tests
         run: cargo run -p xtask --locked -- ignored-tests
+      # The host D3D12 device, queue, and resource caches are process-wide.
+      # GPU-backed tests must not race one another on the shared device.
+      # Keep the default suite serialized just like the diagnostics suite.
       # Includes xtask's repository_passes_policy, the asset-policy check.
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked -- --test-threads=1
 
   test-diagnostics:
     name: Diagnostics tests
