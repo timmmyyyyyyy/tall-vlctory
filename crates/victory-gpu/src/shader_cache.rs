@@ -40,8 +40,6 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 static STALE: AtomicU64 = AtomicU64::new(0);
 static REFRESHED: AtomicU64 = AtomicU64::new(0);
 static CHANGED: AtomicU64 = AtomicU64::new(0);
-static HWRT_HITS: AtomicU64 = AtomicU64::new(0);
-static HWRT_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// A cached result of trying to lift a shader's software BVH traversal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,7 +218,7 @@ fn encode_hwrt(state: &HwrtState, source: &str) -> Vec<u8> {
 fn decode_hwrt(bytes: &[u8]) -> Option<(HwrtState, Vec<u8>)> {
     let mut at = 0usize;
     let take = |at: &mut usize, n: usize| {
-        let end = at.checked_add(n)?;
+        let end = (*at).checked_add(n)?;
         let part = bytes.get(*at..end)?;
         *at = end;
         Some(part)
@@ -297,16 +295,10 @@ fn cached_hwrt(
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            if converter.ran.load(Ordering::Relaxed) {
-                HWRT_MISSES.fetch_add(1, Ordering::Relaxed);
-            } else {
-                HWRT_HITS.fetch_add(1, Ordering::Relaxed);
-            }
             return Ok(state);
         }
         let _ = std::fs::remove_file(&path);
     }
-    HWRT_MISSES.fetch_add(1, Ordering::Relaxed);
     Ok(make_hwrt_state(container))
 }
 
@@ -853,6 +845,14 @@ mod tests {
             cached_hwrt(&cache, &build, b"another shader", |_| HwrtState::NoBvh, false),
             Ok(HwrtState::Blocked("unproven".into()))
         );
+    }
+
+    #[test]
+    fn legacy_software_cache_entries_with_no_rtases_remain_compatible() {
+        let mut swrt = shader();
+        swrt.root_rtases.clear();
+        let bytes = encode(&swrt, "older translator");
+        assert_eq!(decode(&bytes), Some((swrt, b"older translator".to_vec())));
     }
 
     #[test]
