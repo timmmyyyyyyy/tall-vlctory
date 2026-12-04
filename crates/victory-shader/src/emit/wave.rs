@@ -2524,12 +2524,19 @@ mod tests {
             sop1(EXEC, 0x03, 0),
         ];
         let p = build(&w, false);
-        let insts = &p.blocks[0].insts;
-        let v2_val = insts.iter().find_map(|inst| inst.write(Reg::V(2))).unwrap();
-        let v3_val = insts.iter().find_map(|inst| inst.write(Reg::V(3))).unwrap();
-        let sec = &sections(&p, 0)[&0];
-        assert_eq!(sec.shapes.get(&v2_val), Some(&Shape::K(7)));
-        assert_eq!(sec.shapes.get(&v3_val), Some(&Shape::K(7)));
+        let locate = |reg| {
+            p.blocks.iter().enumerate().find_map(|(block, body)| {
+                body.insts.iter().find_map(|inst| inst.write(reg).map(|value| (block, value)))
+            }).unwrap_or_else(|| panic!("missing write to {reg:?}: {:#?}", p.blocks))
+        };
+        let (v2_block, v2_val) = locate(Reg::V(2));
+        let (v3_block, v3_val) = locate(Reg::V(3));
+        let v2_sections = sections(&p, v2_block);
+        let v3_sections = sections(&p, v3_block);
+        let sec2 = v2_sections.get(&0).unwrap_or_else(|| panic!("no EXEC section for v2 in block {v2_block}: {:#?}", p.blocks[v2_block]));
+        let sec3 = v3_sections.get(&0).unwrap_or_else(|| panic!("no EXEC section for v3 in block {v3_block}: {:#?}", p.blocks[v3_block]));
+        assert_eq!(sec2.shapes.get(&v2_val), Some(&Shape::K(7)));
+        assert_eq!(sec3.shapes.get(&v3_val), Some(&Shape::K(7)));
     }
 
     #[test]
