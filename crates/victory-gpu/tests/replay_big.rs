@@ -328,6 +328,7 @@ impl Big {
 }
 
 #[test]
+#[ignore = "good: opt-in full-title GPU recorder stress test; requires substantial GPU memory"]
 fn a_frame_of_a_titles_size() {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain creation.
