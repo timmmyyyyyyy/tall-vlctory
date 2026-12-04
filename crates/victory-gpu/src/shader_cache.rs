@@ -605,10 +605,17 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, v);
         }
     }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_rtases, &s.root_uavs] {
+    for slots in [&s.root_cbvs, &s.root_srvs] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
+    word(&mut out, s.root_rtases.len() as u32);
+    for rtas in &s.root_rtases {
+        word(&mut out, u32::from(rtas.slot));
+        word(&mut out, rtas.table_offset_dwords);
+    }
+    word(&mut out, s.root_uavs.len() as u32);
+    out.extend(&s.root_uavs);
     word(&mut out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
         for value in [
@@ -679,7 +686,14 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     }
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
-    let root_rtases = r.list()?;
+    let n = r.word()? as usize;
+    let mut root_rtases = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        root_rtases.push(RootRtAs {
+            slot: u8::try_from(r.word()?).ok()?,
+            table_offset_dwords: r.word()?,
+        });
+    }
     let root_uavs = r.list()?;
     let n = r.word()? as usize;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
@@ -732,7 +746,7 @@ mod tests {
             ])],
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
-            root_rtases: vec![4],
+            root_rtases: vec![RootRtAs { slot: 4, table_offset_dwords: 16 }],
             root_uavs: vec![1],
             root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
