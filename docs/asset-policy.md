@@ -1,10 +1,9 @@
 # Asset and test-data policy
 
-VIctory needs real, representative input data to validate format decoders and
-compare their output with independent reference implementations. Synthetic
-tests alone are not enough. Multiple small files may be required for one test
-suite; BCPack samples and reference tables, XMA stream samples, and matching
-reference PCM outputs are examples of legitimate test inputs.
+VIctory has self-contained decoder tests plus optional real-stream and
+independent-reference checks. The latter require locally supplied data and
+are deliberately manual (`#[ignore]`), so a clean checkout's normal test run
+does not fail merely because private game samples are absent.
 
 ## Generated reference test data
 
