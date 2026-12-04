@@ -238,7 +238,7 @@ fn trim_unused_shader_entries(
         released[1] = released[1].saturating_add(shader.container.len() as u64);
         if let Some(translated) = shader.translated.get().and_then(Option::as_ref) {
             released[2] += 1;
-            let hwrt_bytes = translated.variants.hwrt.as_ref().map_or(0, |shader| shader.dxil.len());
+            let hwrt_bytes = translated.hwrt.as_ref().map_or(0, |shader| shader.dxil.len());
             released[3] = released[3]
                 .saturating_add(translated.host.dxil.len() as u64)
                 .saturating_add(hwrt_bytes as u64);
@@ -324,9 +324,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
-    /// Both emitted forms; the host field remains the SWRT compatibility view.
-    pub(crate) variants: victory_shader::emit::HostShaderVariants,
+    /// The cached software-compatible translation.
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Optional native RayQuery translation, cached independently.
+    pub(crate) hwrt: Option<victory_shader::emit::HostShader>,
     /// A RayQuery-bearing program could not be safely translated to HWRT.
     /// Such a stage must prevent a mixed HWRT/SWRT pipeline from being made.
     pub(crate) hwrt_blocked: bool,
@@ -375,14 +376,14 @@ impl Shader {
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
-                        if let Some(hwrt) = &t.variants.hwrt {
+                        if let Some(hwrt) = &t.hwrt {
                             let _ = std::fs::write(dir.join(format!("{stem}.hwrt.dxil")), &hwrt.dxil);
                         }
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let hwrt_bytes = t.variants.hwrt.as_ref().map_or(0, |shader| shader.dxil.len());
+                    let hwrt_bytes = t.hwrt.as_ref().map_or(0, |shader| shader.dxil.len());
                     KEPT[3].fetch_add(
                         (t.host.dxil.len() + hwrt_bytes) as u64,
                         std::sync::atomic::Ordering::Relaxed,
@@ -440,10 +441,6 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     // an optional native RayQuery variant when this adapter can execute DXR 1.1.
     let host = crate::shader_cache::host_shader(container)?;
     let (hwrt, hwrt_blocked) = crate::shader_cache::hwrt_shader(container);
-    let variants = victory_shader::emit::HostShaderVariants {
-        swrt: host.clone(),
-        hwrt,
-    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -462,8 +459,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
-        variants,
         host,
+        hwrt,
         hwrt_blocked,
         threads,
         used,
@@ -1423,14 +1420,10 @@ mod tests {
             dxil: b"native ray query shader".to_vec(),
             ..host_shader.clone()
         };
-        let variants = victory_shader::emit::HostShaderVariants {
-            swrt: host_shader.clone(),
-            hwrt: Some(hwrt_shader),
-        };
         assert!(
             unused.translated.set(Some(Translated {
-                variants,
-                host: host_shader.clone(),
+                host: host_shader,
+                hwrt: Some(hwrt_shader),
                 hwrt_blocked: false,
                 threads: None,
                 used: Vec::new(),
