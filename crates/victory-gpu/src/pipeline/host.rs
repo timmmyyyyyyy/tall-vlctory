@@ -774,7 +774,15 @@ fn hwrt_root_bindings_compatible(stages: &[(Arc<Shader>, Stage)]) -> bool {
             if hwrt.root_rtases.is_empty() {
                 return false;
             }
-            bindings.extend(hwrt.root_rtases.iter());
+            for binding in &hwrt.root_rtases {
+                if hwrt.root_cbvs.contains(&binding.slot)
+                    || hwrt.root_srvs.contains(&binding.slot)
+                    || hwrt.root_uavs.contains(&binding.slot)
+                {
+                    return false;
+                }
+                bindings.push(binding);
+            }
         }
     }
     root_rtases_compatible(bindings)
