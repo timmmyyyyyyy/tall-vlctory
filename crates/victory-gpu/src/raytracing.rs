@@ -160,6 +160,34 @@ impl NativeAsRegistry {
         self.get_ready_kind(console_gpuva, Some(NativeAsKind::TopLevel))
     }
 
+    /// Run the root-binding operation while the registry read locks prevent
+    /// this TLAS or any of its BLAS dependencies from being invalidated.
+    /// The closure must only record bindings; it must not call back into this
+    /// registry or attempt to build/remove acceleration structures.
+    pub fn with_ready_tlas<R>(
+        &self,
+        console_gpuva: u64,
+        bind: impl FnOnce(&Arc<NativeAs>) -> R,
+    ) -> Option<R> {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let pending = self.pending.read().unwrap_or_else(|e| e.into_inner());
+        if pending.contains(&console_gpuva) {
+            return None;
+        }
+        let native = entries.get(&console_gpuva)?;
+        if native.kind != NativeAsKind::TopLevel
+            || native.dependencies.iter().any(|dependency| {
+                pending.contains(&dependency.console_gpuva)
+                    || !entries
+                        .get(&dependency.console_gpuva)
+                        .is_some_and(|current| Arc::ptr_eq(current, dependency))
+            })
+        {
+            return None;
+        }
+        Some(bind(native))
+    }
+
     fn get_ready_kind(
         &self,
         console_gpuva: u64,
