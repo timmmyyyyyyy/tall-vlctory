@@ -2793,6 +2793,12 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    // These Windows stress tests exercise one process-wide virtual-address
+    // space, physical-page table, and GPU mapping lock. Running several of
+    // them concurrently adds contention between tests rather than coverage
+    // of the mapping race (which each test creates internally).
+    static XMEM_STRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
         let mut info: BasicInformation = unsafe { std::mem::zeroed() };
@@ -2899,6 +2905,7 @@ mod tests {
 
     #[test]
     fn alloc_honours_alignment_and_frees() {
+        let _test = XMEM_STRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (field, align) in [(0, 16), (4, 16), (0xc, 4096), (0x10, 64 * 1024)] {
             let attributes = field << ALIGNMENT_SHIFT | 1 << 29; // a graphics type
             let p = XMemAlloc(100, attributes);
@@ -3189,6 +3196,7 @@ mod tests {
     /// runs 71 and 74).
     #[test]
     fn a_read_in_place_never_meets_the_gap_of_a_remapping() {
+        let _test = XMEM_STRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::{AtomicBool, Ordering};
         let mut pages = [0usize; 3];
         let mut n = 3;
@@ -3213,12 +3221,20 @@ mod tests {
                 // (Once at least: the mapping thread may be done before this
                 // one's first turn.)
                 while reads == 0 || !stop.load(Ordering::Relaxed) {
-                    let _reading = victory_gpu::title_memory_reading();
-                    // SAFETY: the page is mapped whenever no change of
-                    // mapping is under way, and none is while `_reading`
-                    // is held.
-                    assert_eq!(unsafe { (first as *const u8).read_volatile() }, 1);
-                    reads += 1;
+                    // Do not immediately block/reacquire a read lock while a
+                    // remapper is queued. A hot reader loop can otherwise
+                    // starve the writer on platforms whose RwLock permits
+                    // reader barging, making this test (and other tests
+                    // waiting behind the mapping lock) run indefinitely.
+                    if let Some(_reading) = victory_gpu::title_memory_reading_now() {
+                        // SAFETY: the page is mapped whenever no change of
+                        // mapping is under way, and none is while the guard
+                        // is held.
+                        assert_eq!(unsafe { (first as *const u8).read_volatile() }, 1);
+                        reads += 1;
+                    } else {
+                        std::thread::yield_now();
+                    }
                 }
                 reads
             })
@@ -3239,6 +3255,7 @@ mod tests {
     /// it: the page was never given up.
     #[test]
     fn a_title_thread_goes_on_using_the_rest_of_a_view() {
+        let _test = XMEM_STRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::{AtomicBool, Ordering};
         let pages = allocate(4);
         for _ in 0..200 {
@@ -3271,7 +3288,9 @@ mod tests {
                     n
                 });
                 // SAFETY: as above.
-                while !title.is_finished() && unsafe { (first as *const u64).read_volatile() } < 100 {}
+                while !title.is_finished() && unsafe { (first as *const u64).read_volatile() } < 100 {
+                    std::thread::yield_now();
+                }
                 for page in [3, 2, 1] {
                     let at = a.wrapping_byte_add(page * PAGE);
                     assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
@@ -3289,6 +3308,7 @@ mod tests {
     /// given twice in one list, copied by the GPU's mappings and unmapped.
     #[test]
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
+        let _test = XMEM_STRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const N: usize = 200;
         let pages = allocate(N);
         let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
