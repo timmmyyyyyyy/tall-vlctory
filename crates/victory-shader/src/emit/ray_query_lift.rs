@@ -1251,8 +1251,18 @@ pub(super) mod tests {
             Block { offset: 12, preds: vec![2], phis: vec![], insts: vec![], exit: Exit::End },
         ];
         if varying { blocks[2].phis.push(Phi { reg: Reg::V(2), value: Value(22), args: vec![Value(99)] }); }
+        blocks[0].insts.extend([
+            valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(5), Value(25))], (Reg::V(8), Value(180))),
+            valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(6), Value(26))], (Reg::V(9), Value(181))),
+            valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(7), Value(27))], (Reg::V(10), Value(182))),
+        ]);
+        for (reg, value) in [(8, 180), (9, 181), (10, 182)] {
+            let read = blocks[2].insts[0].reads.iter_mut()
+                .find(|(register, _)| *register == Reg::V(reg)).unwrap();
+            read.1 = Value(value);
+        }
         let mut inputs: Vec<_> = (10..14).map(|r| (Reg::S(r), Value(u32::from(r)))).collect();
-        for r in 0..11u8 { if !varying || r != 2 { inputs.push((Reg::V(r), Value(20+u32::from(r)))); } }
+        for r in 0..8u8 { if !varying || r != 2 { inputs.push((Reg::V(r), Value(20+u32::from(r)))); } }
         if varying { inputs.push((Reg::V(31), Value(99))); }
         inputs.extend([(Reg::S(20), Value(40)), (Reg::S(21), Value(41)), (Reg::S(22), Value(42))]);
         Program { wave64: false, vgprs: 32, blocks, inputs }
@@ -1640,6 +1650,26 @@ pub(super) mod tests {
         let st = crate::structure::structure(&bad).unwrap();
         assert!(find_natural_bvh_loops(&bad, &st, &SsaDefUseIndex::build(&bad)).is_empty());
     }
+    #[test]
+    fn extraction_rejects_inverse_direction_not_derived_from_direction() {
+        let mut p = program(false);
+        let rcp = p.blocks[0].insts.iter_mut()
+            .find(|inst| inst.write(Reg::V(8)).is_some()).unwrap();
+        rcp.reads[0].1 = Value(26);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        assert!(extract_ray_query_inputs(
+            &p, &idx, &native(), &resources, &candidate,
+            RayQueryPolicy {
+                t_min: RayQueryOperand::ConstU32(0),
+                instance_mask: RayQueryOperand::ConstU32(0xff),
+                ray_flags: RayQueryOperand::ConstU32(0),
+            },
+        ).is_none());
+    }
+
     #[test]
     fn extraction_accepts_invariant_inputs_and_rejects_loop_local_origin() {
         let p = program(false); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
