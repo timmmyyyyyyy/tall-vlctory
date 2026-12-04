@@ -3203,29 +3203,43 @@ pub(crate) mod tests {
 
     #[test]
     fn root_address_phi_is_resolved_on_the_only_reaching_edge() {
-        let r = track_words(
-            &[
-                0x8002_FF00,
-                0x0000_0040,
-                0x8004_FF00,
-                0x0000_0080,
-                0xBF06_8001,
-                0xBF85_0003,
-                0xBE86_0304,
-                0xBF82_0003,
-                0xBF80_0000,
-                0xBE86_0302,
-                0xBF84_0005,
-                0x8008_FF06,
-                0x0000_0010,
-                0xBE89_0380,
-                0xF400_0803,
-                0xFA00_0000,
-                S_ENDPGM,
-            ],
+        let words = [
+            0x8002_FF00,
+            0x0000_0040,
+            0x8004_FF00,
+            0x0000_0080,
+            0xBF06_8001,
+            0xBF85_0003,
+            0xBE86_0304,
+            0xBF82_0003,
+            0xBF80_0000,
+            0xBE86_0302,
+            0xBF84_0005,
+            0x8008_FF06,
+            0x0000_0010,
+            0xBE89_0380,
+            0xF400_0803,
+            0xFA00_0000,
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let structured = lanes(&p).unwrap();
+        let tracer = Tracer::new(&p, &[param(Table, 0, 1)], HwStage::Cs, Some(&structured)).unwrap();
+        let load = p.blocks.iter().enumerate().find_map(|(b, block)| {
+            block.insts.iter().position(|inst| inst.name().starts_with("s_buffer_load")).map(|i| (b, i))
+        }).unwrap();
+        for (b, block) in p.blocks.iter().enumerate().filter(|(_, block)| !block.phis.is_empty()) {
+            let mut known = vec![(structured.reach[load.0], true)];
+            eprintln!("ROOT-PHI block={b} preds={:?} rpo={} exits={:?} reach={:?} only_edge={:?}", block.preds, tracer.rpo[b], structured.exits, structured.reach, tracer.only_edge(b, &mut known));
+        }
+        eprintln!("ROOT-CFG {:#?}", p.blocks);
+        let r = track(
+            &p,
             &[param(Table, 0, 1)],
             HwStage::Cs,
-        );
+            Some(&structured),
+        ).unwrap();
         assert_eq!(r.scalar.len(), 1);
         let address = r.scalar[0].1;
         assert_eq!(address.param, 0, "{address:?}");
