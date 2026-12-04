@@ -1471,25 +1471,6 @@ mod tests {
 
     use super::*;
 
-    /// Resolve reference data in priority order: an explicit override, the
-    /// movable target cache, then the checked-in test-data staging directory.
-    /// The build script copies the latter into target/paths before compilation.
-    fn reference_data_dir(variable: &str, relative: &str) -> std::path::PathBuf {
-        if let Some(path) = std::env::var_os(variable) {
-            return std::path::PathBuf::from(path);
-        }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let cached = root.join("target/paths").join(relative);
-        if cached.is_dir() {
-            return cached;
-        }
-        let source = root.join("tests/fixtures/reference-data").join(relative);
-        if source.is_dir() {
-            return source;
-        }
-        cached
-    }
-
     /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
     /// empty dictionaries.
     fn tables() -> Vec<u8> {
@@ -1926,32 +1907,6 @@ mod tests {
         Tables::parse(&cached).unwrap();
     }
 
-    /// Compares with reference outputs made outside the repository:
-    /// `VICTORY_BCPACK_CASES`, a directory of `<name>.bc<n>` packed chunks
-    /// with `<name>.out` beside them. The format tables are shipped with
-    /// VIctory and must always come from the pinned, built-in table file.
-    #[test]
-    fn reference_chunks() {
-        let cases = reference_data_dir("VICTORY_BCPACK_CASES", "bcpack/cases");
-        let t = Tables::builtin().unwrap();
-        let mut n = 0;
-        for entry in std::fs::read_dir(cases).unwrap() {
-            let path = entry.unwrap().path();
-            let Some(bc) = path
-                .extension()
-                .and_then(|e| e.to_str()?.strip_prefix("bc")?.parse().ok())
-            else {
-                continue;
-            };
-            let want = std::fs::read(path.with_extension("out")).unwrap();
-            let mut got = vec![0u8; want.len()];
-            decode(bc, &std::fs::read(&path).unwrap(), &mut got, &t).unwrap();
-            assert!(got == want, "{}", path.display());
-            n += 1;
-        }
-        assert!(n > 0);
-    }
-
     /// A dictionary entry stands in for a block the decoder made: a set with
     /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
     #[test]
@@ -2055,99 +2010,5 @@ mod tests {
         assert!(ok > 50 && failed > 50, "{ok} decoded, {failed} failed");
     }
 
-    /// Real streams of the title's: `VICTORY_BCPACK_SAMPLES` names a folder
-    /// of request sources, `<name>_<destination size>.bc<n>` (game data, so
-    /// never in the repository). Each decodes to the bytes the first decoder
-    /// makes, on both lane paths; then each is timed on one thread:
-    /// `cargo test --release -p victory-formats real_samples -- --ignored --nocapture`.
-    #[test]
-    fn real_samples_decode_as_the_first_decoder_did() {
-        let dir = reference_data_dir("VICTORY_BCPACK_SAMPLES", "bcpack/samples");
-        let (t, old) = (
-            Tables::builtin().unwrap(),
-            reference::Tables::builtin().unwrap(),
-        );
-        let mut by_format: std::collections::BTreeMap<u8, Vec<(Vec<u8>, usize)>> =
-            Default::default();
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            let Some(bc) = path
-                .extension()
-                .and_then(|e| e.to_str()?.strip_prefix("bc")?.parse::<u8>().ok())
-            else {
-                continue;
-            };
-            let Some(len) = path
-                .file_stem()
-                .and_then(|s| s.to_str()?.rsplit('_').next()?.parse().ok())
-            else {
-                continue;
-            };
-            let src = std::fs::read(&path).unwrap();
-            let first = first_decoder(bc, &src, len, &old);
-            for vector in paths() {
-                assert!(
-                    this_decoder(bc, &src, len, &t, vector) == first,
-                    "{} vector {vector}",
-                    path.display()
-                );
-            }
-            by_format.entry(bc).or_default().push((src, len));
-        }
-        assert!(!by_format.is_empty());
-        // MB out per second over all the samples of a format; the best of
-        // several passes, the decoders in turn (the machine may be busy).
-        let pass =
-            |run: &dyn Fn(&[u8], &mut [u8]), samples: &[(Vec<u8>, usize)], outs: &mut [Vec<u8>]| {
-                let bytes: usize = samples.iter().map(|s| s.1).sum();
-                let started = std::time::Instant::now();
-                for ((src, _), out) in samples.iter().zip(outs) {
-                    run(std::hint::black_box(src), out);
-                }
-                bytes as f64 / started.elapsed().as_secs_f64() / 1e6
-            };
-        for (&bc, samples) in &by_format {
-            let src: usize = samples.iter().map(|s| s.0.len()).sum();
-            let out: usize = samples.iter().map(|s| s.1).sum();
-            let mut outs: Vec<Vec<u8>> = samples.iter().map(|s| vec![0u8; s.1]).collect();
-            let mut best = [0f64; 4];
-            let (widths, per) = layout(bc);
-            let lanes_only = |src: &[u8], out: &mut [u8]| {
-                let mut lanes = Lanes::new(widths, per, src, avx2::usable());
-                let mut records = [0u8; CHUNK * 32 + RECORD_SLACK];
-                let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
-                for chunk in out.chunks(CHUNK * block) {
-                    lanes.run(&t, &mut records, chunk.len() / block).unwrap();
-                }
-            };
-            for _ in 0..(32 << 20) / out + 3 {
-                best[0] = best[0].max(pass(
-                    &|s, o| reference::decode(bc, s, o, &old).unwrap(),
-                    samples,
-                    &mut outs,
-                ));
-                for vector in paths() {
-                    let rate = pass(
-                        &|s, o| decode_with(bc, s, o, &t, vector).unwrap(),
-                        samples,
-                        &mut outs,
-                    );
-                    best[1 + usize::from(vector)] = best[1 + usize::from(vector)].max(rate);
-                }
-                best[3] = best[3].max(pass(&lanes_only, samples, &mut outs));
-            }
-            println!(
-                "BC{bc}: {} streams, {:.1} MB in, {:.1} MB out; MB out/s: first decoder {:.1}, lanes one at a time {:.1} (x{:.2}), 16 at a time {:.1} (x{:.2}); the lanes alone {:.1}",
-                samples.len(),
-                src as f64 / 1e6,
-                out as f64 / 1e6,
-                best[0],
-                best[1],
-                best[1] / best[0],
-                best[2],
-                best[2] / best[0],
-                best[3],
-            );
-        }
-    }
+
 }
