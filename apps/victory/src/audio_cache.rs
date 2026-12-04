@@ -399,7 +399,6 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                             match process_stream(stream, &cache, path, false) {
                                 Ok(true) => {
                                     found += 1;
-                                    println!("{} @ {offset:#x}: cached embedded XMA2", path.display());
                                 }
                                 Ok(false) => {}
                                 Err(error) => {
@@ -431,7 +430,6 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
             LEGACY_MAX_FILE_BYTES / (1024 * 1024)
         );
     }
-    println!("cache: {}", cache.display());
     Ok(())
 }
 
