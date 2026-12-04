@@ -646,15 +646,19 @@ mod tests {
         let bad = known::parse_bad_keys(&bad_text, "1111111111111111");
         assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad]));
 
+        let offline = HashSet::new();
+        let select = |again, used, bad: &HashSet<String>| {
+            select_pipelines(
+                &keys,
+                &PipelineSelection { done: &done, bad, early: &early, offline: &offline, again, used, limit: None },
+            )
+        };
         // Early non-done/non-bad first (k_fresh = 4), then stale-fingerprint k_bad_old (2).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, &HashSet::new(), false, false, None).unwrap(), vec![4, 2]);
+        assert_eq!(select(false, false, &bad).unwrap(), vec![4, 2]);
         // --again retries done and bad pipelines (early indices 1, 4 first, then 0, 2, 3).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, &HashSet::new(), true, false, None).unwrap(), vec![1, 4, 0, 2, 3]);
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, &HashSet::new(), true, true, None).unwrap(), vec![1, 4]);
+        assert_eq!(select(true, false, &bad).unwrap(), vec![1, 4, 0, 2, 3]);
+        assert_eq!(select(true, true, &bad).unwrap(), vec![1, 4]);
         // Simulating VICTORY_WARM_BAD=0 clears bad while still honoring done.
-        assert_eq!(
-            select_pipelines(&keys, &done, &HashSet::new(), &early, &HashSet::new(), false, false, None).unwrap(),
-            vec![1, 4, 2, 3]
-        );
+        assert_eq!(select(false, false, &HashSet::new()).unwrap(), vec![1, 4, 2, 3]);
     }
 }
