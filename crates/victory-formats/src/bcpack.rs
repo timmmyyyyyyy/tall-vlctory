@@ -1471,15 +1471,23 @@ mod tests {
 
     use super::*;
 
-    /// Resolve real-input fixtures from an explicit override or the relocatable
-    /// workspace cache. Moving target/ preserves this relative dataset layout.
+    /// Resolve reference data in priority order: an explicit override, the
+    /// movable target cache, then the checked-in test-data staging directory.
+    /// The build script copies the latter into target/paths before compilation.
     fn reference_data_dir(variable: &str, relative: &str) -> std::path::PathBuf {
-        std::env::var_os(variable).map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join("target/paths")
-                .join(relative)
-        })
+        if let Some(path) = std::env::var_os(variable) {
+            return std::path::PathBuf::from(path);
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cached = root.join("target/paths").join(relative);
+        if cached.is_dir() {
+            return cached;
+        }
+        let source = root.join("tests/fixtures/reference-data").join(relative);
+        if source.is_dir() {
+            return source;
+        }
+        cached
     }
 
     /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
