@@ -831,6 +831,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn offline_compute_import_deduplicates_and_matches_runtime_pipeline_key() {
+        let root = tempfile::tempdir().unwrap();
+        let packet = vec![0x11; 0x1c];
+        let code = vec![0x22; 4];
+        let metadata = vec![0x33; 0x18];
+        let records = [
+            OfflineComputeRecord {
+                pipeline_id: 0x1234,
+                packet: &packet,
+                hash: None,
+                code: &code,
+                metadata: &metadata,
+            },
+            OfflineComputeRecord {
+                pipeline_id: 0x5678,
+                packet: &packet,
+                hash: None,
+                code: &code,
+                metadata: &metadata,
+            },
+        ];
+
+        let first = import_offline_compute(root.path(), &records).unwrap();
+        assert_eq!(first.discovered, 2);
+        assert_eq!(first.validated, 2);
+        assert_eq!(first.rejected, 0);
+        assert_eq!(first.added, 1);
+        assert_eq!(count(root.path()), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("offline-compute-provenance.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+
+        let container = super::super::compute_fspx_container_parts(
+            &packet, None, &code, &metadata,
+        ).unwrap();
+        let content_hash = *blake3::hash(&container).as_bytes();
+        let hash = content_hash[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let shader = std::sync::Arc::new(super::super::Shader {
+            stage: "compute",
+            hash,
+            content_hash,
+            container,
+            #[cfg(windows)]
+            ambient: None,
+            #[cfg(windows)]
+            probe: None,
+            #[cfg(windows)]
+            translated: std::sync::OnceLock::new(),
+        });
+        let runtime = super::super::make::Pending::new(vec![shader], None);
+        assert_eq!(keys(root.path()), vec![runtime.key().to_owned()]);
+
+        let second = import_offline_compute(root.path(), &records).unwrap();
+        assert_eq!(second.validated, 2);
+        assert_eq!(second.added, 0);
+        assert_eq!(count(root.path()), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("offline-compute-provenance.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn failed_open_retries_before_later_records() {
         for blocked in [SHADERS, PIPELINES] {
             let tmp = tempfile::tempdir().unwrap();
