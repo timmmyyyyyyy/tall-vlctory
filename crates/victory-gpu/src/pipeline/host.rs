@@ -771,6 +771,9 @@ fn hwrt_root_bindings_compatible(stages: &[(Arc<Shader>, Stage)]) -> bool {
             continue;
         };
         if let Some(hwrt) = &translated.variants.hwrt {
+            if hwrt.root_rtases.is_empty() {
+                return false;
+            }
             bindings.extend(hwrt.root_rtases.iter());
         }
     }
