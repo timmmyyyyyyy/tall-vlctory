@@ -454,7 +454,9 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             // The terminator is part of the IR instruction stream. It is
             // accepted only at the end of a block; all other scalar/control
             // operations remain outside the supported traversal subset.
-            if index + 1 == block.insts.len() && name.starts_with("s_cbranch_") {
+            if index + 1 == block.insts.len()
+                && matches!(name, "s_cbranch_vccnz" | "s_cbranch_vccz")
+            {
                 continue;
             }
             if supported_ray_query_math(name) || matches!(name, "s_mov_b32" | "s_mov_b64") {
