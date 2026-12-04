@@ -2009,6 +2009,4 @@ mod tests {
         }
         assert!(ok > 50 && failed > 50, "{ok} decoded, {failed} failed");
     }
-
-
 }
