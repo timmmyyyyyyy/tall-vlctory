@@ -103,19 +103,22 @@ Command-line options are available through `victory --help` and each
 
 ## Tests and ignored-test classification
 
-Run the workspace test suite with `cargo test --workspace --locked`. CI also runs
-`cargo run -p xtask --locked -- ignored-tests`, which separates intentional
-skips from tests blocked by missing setup or unresolved behavior:
+Tests run by default. An individual test is skipped only when that test has an
+explicit Rust `#[ignore]` attribute; there is no workspace-wide ignored state.
 
-- `#[ignore = "good: ..."]` is for deliberate opt-outs such as manual GPU tools
-  and benchmarks.
-- `#[ignore = "bad: ..."]` is for tests that remain skipped because setup,
-  hardware, or implementation work is still outstanding.
+CI runs `cargo run -p xtask --locked -- ignored-tests` to audit only those
+explicit `#[ignore]` attributes:
 
-The report prints separate good-ignored and bad-ignored counts and lists each
-test with its reason. An ignore without one of those explicit categories is
-reported as unclassified and fails the check, so new skips cannot silently
-disappear inside Cargo's generic ignored count.
+- `#[ignore = "good: ..."]` is reserved for deliberate opt-outs, such as the
+  manual D3D12 probe and performance benchmark.
+- Every other `#[ignore]` is counted as a bad ignore. Bad ignores fail this
+  check because they prevent a test from running in the normal suite.
+- An unclassified ignore is also bad. Remove the attribute to restore the test,
+  or add a `good:` reason only when the test is intentionally excluded.
+
+The report counts good ignored, bad ignored, and total ignored tests. Tests
+without `#[ignore]` are not counted as ignored: they remain ordinary tests and
+must run and pass under the normal workspace test commands.
 
 ## Why this is a shim
 
