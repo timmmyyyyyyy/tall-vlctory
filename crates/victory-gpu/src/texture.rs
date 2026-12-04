@@ -2559,7 +2559,6 @@ mod allocation_costs {
     /// What a look at how much of a texture is there costs: by questions to
     /// the host, and by the runtime's record of its views.
     #[test]
-    #[ignore = "a measurement, not a check"]
     fn look_costs() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const BLOCK: usize = 64 << 10;
@@ -2626,7 +2625,6 @@ mod allocation_costs {
     /// title's bytes, so reading and hashing them stay; `VICTORY_BENCH_FILE`
     /// is a big file to read past the system's cache).
     #[test]
-    #[ignore = "a measurement, not a check"]
     fn cold_texture_costs() {
         let Some(host) = crate::host::host() else { return };
         let desc = [3u32, 0, 0, 0, 1024, 0, 1024, 0xb_0001, 98, 1, 0, 0x105, 0, 0];
@@ -2683,7 +2681,6 @@ mod allocation_costs {
     }
 
     #[test]
-    #[ignore = "a measurement, not a check"]
     fn allocation_costs() {
         let Some(host) = crate::host::host() else { return };
         let device = &host.device;
