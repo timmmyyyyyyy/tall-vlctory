@@ -27,9 +27,11 @@ invoking tests from another directory does not change the default. Keep all
 required files inside the appropriate directory so the complete `target/
 tree can be moved without breaking the dataset layout.
 
-BCPack's format tables are not a separate fixture: the decoder loads the
+BCPack's format tables are not an external fixture: the decoder loads the
 pinned built-in tables from `crates/victory-formats/src/bcpack-tables.bin`.
-There is no `VICTORY_BCPACK_TABLES` runtime input in the current test code.
+The normal BCPack test suite also materializes and verifies a copy at
+`target/paths/bcpack/bcpack-tables.bin` for local diagnostics and reference
+tooling. There is no `VICTORY_BCPACK_TABLES` runtime input.
 
 These files must not be committed. `/target/` is ignored, and the repository
 policy rejects force-added files beneath any `target/` directory. No binary
