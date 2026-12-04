@@ -1161,11 +1161,22 @@ impl<'a> Tracer<'a> {
         // A scalar offset is part of the address, so resolve a PHI against
         // the access site before classifying it as a dynamic offset. This is
         // what lets a load use the one incoming edge that can actually reach it.
-        let mut extra = self.sum_address(
-            self.term(inst, soffset)
-                .ok_or("an unknown offset operand")?,
-        );
+        let offset_term = self
+            .term(inst, soffset)
+            .ok_or("an unknown offset operand")?;
+        let mut extra = self.sum_address(offset_term);
         if extra.base.is_some() {
+            #[cfg(test)]
+            eprintln!(
+                "RESOURCE-ROOT-OFFSET site={:?} soffset={soffset:?} raw={offset_term:?} live={:?} extra={:?} phi={:?}",
+                self.at.get(),
+                self.live(offset_term),
+                extra,
+                match offset_term {
+                    Term::Value(value) => self.phis[value.0 as usize],
+                    Term::Const(_) => None,
+                },
+            );
             return Err("an offset from a root parameter");
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
