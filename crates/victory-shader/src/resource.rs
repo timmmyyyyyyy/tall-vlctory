@@ -1392,6 +1392,17 @@ impl<'a> Tracer<'a> {
         if words.iter().filter_map(phi_of).any(|(b, _)| b != block) {
             return Err("a descriptor joined in several blocks");
         }
+        if self.p.blocks[block]
+            .preds
+            .iter()
+            .any(|&pred| self.reaches(block, pred))
+        {
+            // A first-lane descriptor selected from a loop-header PHI can
+            // refer to a value carried from an earlier traversal iteration.
+            // Edge reachability at the current access cannot prove that
+            // historical value is the same descriptor.
+            return Err("a descriptor read from the first lane of a phi at a loop header");
+        }
         if joins.contains(&block) {
             return Err("a descriptor that changes in a loop");
         }
