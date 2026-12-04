@@ -15505,6 +15505,8 @@ mod tests {
         }
     }
 
+    /// Strict liveness must propagate through both joins: a value that is
+    /// missing at the first join cannot become a synthetic zero at the second.
     #[test]
     fn a_missing_value_stays_missing_through_two_live_joins() {
         let mut words = [
