@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn parses_legacy_five_column_manifest_rows() {
-        let row = parse_manifest_row("abc123\\tabc123.wav\\t2\\t48000\\t4096").unwrap();
+        let row = parse_manifest_row("abc123\tabc123.wav\t2\t48000\t4096").unwrap();
         assert_eq!(row.compressed_hash, "abc123");
         assert_eq!(row.wav_filename, "abc123.wav");
         assert_eq!((row.channels, row.sample_rate), (2, 48_000));
