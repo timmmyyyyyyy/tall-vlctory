@@ -12,8 +12,10 @@ use crate::native::{HwStage, RootType};
 #[test]
 #[ignore = "good: manual D3D12 probe; requires VICTORY_PROBE=<folder> containing .dxil files and a compatible GPU"]
 fn probe() {
-    let folder = std::env::var_os("VICTORY_PROBE")
-        .expect("set VICTORY_PROBE=<folder> when running this ignored GPU probe");
+    let folder = std::path::PathBuf::from(
+        std::env::var_os("VICTORY_PROBE")
+            .expect("set VICTORY_PROBE=<folder> when running this ignored GPU probe"),
+    );
     let host = Host::new(false).expect("a compatible D3D12 GPU");
     let mut files: Vec<_> = std::fs::read_dir(&folder)
         .expect("the folder")
@@ -24,7 +26,7 @@ fn probe() {
     assert!(
         !files.is_empty(),
         "VICTORY_PROBE={} contains no .dxil fixtures",
-        std::path::Path::new(&folder).display(),
+        folder.display(),
     );
     for file in files {
         let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
