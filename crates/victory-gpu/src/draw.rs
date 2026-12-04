@@ -123,7 +123,7 @@ fn root_rtas_address(root: Option<&Root>, table_offset_dwords: u32) -> Option<u6
     match root? {
         Root::View(address) if table_offset_dwords == 0 => Some(*address),
         Root::Table(table) => root_rtas_descriptor_handle(*table, table_offset_dwords)
-            .and_then(|handle| crate::descriptor::view(handle))
+            .and_then(crate::descriptor::view)
             .and_then(|view| crate::descriptor::host::view_address(&view)),
         _ => None,
     }
