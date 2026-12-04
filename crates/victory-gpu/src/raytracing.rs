@@ -548,7 +548,7 @@ pub fn lookup(console_gpuva: u64) -> Option<Arc<NativeAs>> {
 
 #[cfg(test)]
 mod tests {
-    use super::NativeAsRegistry;
+    use super::{native_build_flags, NativeAsRegistry};
 
     #[test]
     fn destinations_are_pending_until_a_native_structure_is_installed_or_removed() {
