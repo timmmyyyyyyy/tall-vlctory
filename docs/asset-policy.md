@@ -35,6 +35,18 @@ The normal BCPack test suite also materializes and verifies
 `target/paths/bcpack/bcpack-tables.bin` for local diagnostics and reference
 tooling. There is no `VICTORY_BCPACK_TABLES` runtime input.
 
+## Portable pipeline recipes
+
+`tests/fixtures/pso/pso_recipes.bin` is the empty, versioned schema seed for
+the runtime recipe database at `target/paths/pso/pso_recipes.bin`. Runtime
+recording appends pipeline keys, shader-stage/hash references, and portable
+graphics state; it never writes shader containers or driver-compiled PSOs into
+this database. Shader containers remain in the existing
+`target/paths/pipelines/known-shaders.bin` sidecar. On first use, existing
+`known-pipelines.bin` records are migrated into the recipe database without
+deleting or replacing either legacy sidecar. Preparation reads the recipe
+database and resolves shader hashes through the shader sidecar.
+
 The staged table file is not a separate or modified dataset: asset policy
 allows only this exact binary at these two paths, pinned to the same Git blob
 hash. One additional binary is permitted at
