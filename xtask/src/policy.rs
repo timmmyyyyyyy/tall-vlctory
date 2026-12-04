@@ -1,8 +1,5 @@
-//! Repository content policy. Small real reference datasets are allowed only
-//! beneath tests/fixtures/reference-data; see docs/asset-policy.md.
-//!
-//! This is a narrow fixture exception, not a general binary-file allowance.
-
+//! Repository content policy. Generated reference datasets live under the
+//! ignored, relocatable target/paths tree and are not repository content.
 
 use std::io::Write;
 use std::path::Path;
@@ -12,10 +9,6 @@ use anyhow::{Context, Result, bail};
 
 // Keep the normal source-file ceiling strict. The lowering module is our own translator source and needs a narrowly scoped allowance.
 const MAX_FILE_SIZE: usize = 640 * 1024;
-const REFERENCE_DATA_PREFIX: &str = "tests/fixtures/reference-data/";
-const REFERENCE_DATA_MAX_FILE_SIZE: usize = 8 * 1024 * 1024;
-const REFERENCE_DATA_EXTENSIONS: &[&str] =
-    &["bc", "bcpack", "xma", "ref", "bin", "dat", "pcm"];
 const LOWERING_SOURCE: &str = "crates/victory-shader/src/emit/lower.rs";
 const LOWERING_MAX_FILE_SIZE: usize = 704 * 1024;
 
@@ -193,22 +186,6 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     if path.split('/').any(|component| component == "target") {
         problems.push("Cargo/build output under target/ must never be committed".to_owned());
-        return problems;
-    }
-    if let Some(name) = path.strip_prefix(REFERENCE_DATA_PREFIX) {
-        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-        if name.is_empty() || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-            problems.push("invalid reference-data path".to_owned());
-        }
-        if !ext.as_deref().is_some_and(|e| REFERENCE_DATA_EXTENSIONS.contains(&e)) {
-            problems.push("reference-data file extension not on the fixture allowlist".to_owned());
-        }
-        if content.len() > REFERENCE_DATA_MAX_FILE_SIZE {
-            problems.push(format!(
-                "{} bytes exceeds the {REFERENCE_DATA_MAX_FILE_SIZE}-byte reference-data limit",
-                content.len()
-            ));
-        }
         return problems;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -458,27 +435,6 @@ mod tests {
     fn rejects_target_build_output_even_when_it_is_small_text() {
         let problems = check("target/paths/shaders/catalog.txt", b"0123456789abcdef\\n");
         assert!(problems.iter().any(|p| p.contains("target/")));
-    }
-
-    #[test]
-    fn accepts_small_reference_fixture_data() {
-        assert!(check("tests/fixtures/reference-data/bcpack/sample.bcpack", b"\\x01\\x02\\x03").is_empty());
-        assert!(check("tests/fixtures/reference-data/xma/clip.xma", b"RIFF\\x00\\x00\\x00\\x00").is_empty());
-        assert!(check("tests/fixtures/reference-data/xma/clip.ref", b"\\x00\\x01").is_empty());
-    }
-
-    #[test]
-    fn rejects_major_game_archives_from_reference_fixture_data() {
-        assert!(!check("tests/fixtures/reference-data/shaders.rpf", b"RPF7").is_empty());
-        assert!(!check("tests/fixtures/reference-data/game.exe", b"MZ").is_empty());
-    }
-
-    #[test]
-    fn rejects_oversized_reference_fixture_data() {
-        assert!(!check(
-            "tests/fixtures/reference-data/large.xma",
-            &vec![0u8; 8 * 1024 * 1024 + 1]
-        ).is_empty());
     }
 
     #[test]
