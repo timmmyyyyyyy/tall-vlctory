@@ -359,3 +359,51 @@ footage comparison, and tree fade correlation should remain labelled as
 reported observations. The first-world-frame pipeline backlog, long compile
 times, wait-budget behavior, and dropped screen passes are already documented
 in the implementation source.
+
+### Hardware boundary for the unprepared live-translation workload
+
+The project's current working expectation, based on the reported gameplay
+comparisons, is that **leaving the large shader and pipeline workload to be
+translated live is only plausibly tolerable on an exceptionally high-end
+workstation/server-class system**. The reference class identified by the
+project's testing observations is approximately:
+
+- an NVIDIA RTX 6000 PRO-class GPU;
+- 256 GB of DDR5 system memory; and
+- a CPU platform exposing more than 80 hardware threads.
+
+This is a reference-class description of the reported high-end footage and
+hardware, not a validated minimum specification, a guarantee of smooth
+performance, or a claim that those three component specifications alone cause
+the result. In particular, system-memory capacity is not a substitute for CPU
+throughput, and hardware-thread count is not the same thing as physical-core
+count or sustained per-core performance.
+
+**For consumer systems below that reference class, the project should treat
+unprepared, high-volume live shader translation and first-use pipeline creation
+as an unsuitable operating mode.** The reported lower-thread-count consumer
+systems exhibit severe latency/thread saturation when new shaders and
+pipelines are encountered. The engineering assumption should therefore be
+that such systems need a substantially warmed/prepared cache before gameplay;
+they should not be expected to absorb the entire cold translation workload
+while also running the game smoothly.
+
+This is deliberately a statement about the *live-translation mode*, not a
+claim that VIctory itself can never run on consumer hardware. The purpose of
+offline preparation is precisely to make consumer-class systems viable by
+paying deterministic translation and conversion costs ahead of time, then
+reusing the results. A prepared consumer run and a cold run that translates
+everything live are different operating conditions and must not be conflated.
+
+The current observations do **not** establish a universal hard cutoff at 80
+threads, nor prove that every machine below the reference class will fail.
+The repository has not yet published a controlled hardware matrix that holds
+the title build, VIctory build, GPU driver, game route, settings, cache state,
+and capture method constant. Until that exists, document this as the project's
+reported operating expectation and validate it with repeatable cold-cache and
+warm-cache tests across workstation and consumer CPUs.
+
+The acceptance target is consequently not "buy a server CPU to run VIctory."
+It is: **a consumer system should not need server-grade thread count to run a
+prepared title**, because the expensive deterministic compatibility work
+should already be translated, validated, cached, and ready before launch.
