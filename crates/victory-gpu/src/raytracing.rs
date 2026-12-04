@@ -559,11 +559,25 @@ mod tests {
         assert!(registry.remove(0x1234).is_none());
         assert!(!registry.is_pending(0x1234));
     }
+
+    #[test]
+    fn console_refit_requests_are_rebuilt_as_fresh_native_structures() {
+        assert_eq!(native_build_flags(0x20 | 0x05), 0x05);
+        assert_eq!(native_build_flags(0x20 | 0x1f), 0x1f);
+    }
 }
 
 #[cfg(windows)]
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum TriangleBlasFallback { UnsupportedBuild,InvalidGeometry,UnsupportedFormat,UnmappedBuffer,AllocationFailed,DxrUnavailable }
+
+/// Xbox's PERFORM_UPDATE bit selects an update operation; the native mirror
+/// rebuilds from the complete geometry/instance descriptions supplied with
+/// that call. Only the five D3D12 build flags are forwarded to DXR.
+#[cfg(windows)]
+const fn native_build_flags(console_flags: u32) -> u32 {
+    console_flags & 0x1f
+}
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
@@ -590,7 +604,6 @@ pub fn try_build_tlas(
     if title_list == 0
         || destination == 0
         || instance_count > MAX_INSTANCES
-        || build_flags & 0x20 != 0
         || (instance_count != 0 && instance_descriptions == 0)
     {
         return Err(TriangleBlasFallback::UnsupportedBuild);
@@ -698,7 +711,7 @@ pub fn try_build_tlas(
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
-            (build_flags & 0x1f) as i32,
+            native_build_flags(build_flags) as i32,
         ),
         NumDescs: instance_count,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -774,7 +787,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  use std::mem::ManuallyDrop;
  use windows::Win32::Graphics::Direct3D12::*;
  use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT,DXGI_FORMAT_R32G32B32_FLOAT,DXGI_FORMAT_R32_UINT,DXGI_FORMAT_UNKNOWN};
- if title_list==0||destination==0||geometry_descriptions==0||geometry_count==0||geometry_count>65536||build_flags&0x20!=0{return Err(TriangleBlasFallback::UnsupportedBuild)}
+ if title_list==0||destination==0||geometry_descriptions==0||geometry_count==0||geometry_count>65536{return Err(TriangleBlasFallback::UnsupportedBuild)}
  let host=crate::host::host().ok_or(TriangleBlasFallback::DxrUnavailable)?;
  let device=host.dxr_device.as_ref().filter(|_|host.native_dxr_11).ok_or(TriangleBlasFallback::DxrUnavailable)?;
  let list=crate::list::native_command_list4(title_list).ok_or(TriangleBlasFallback::DxrUnavailable)?;
@@ -803,7 +816,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
   let transform=if g.transform==0{0}else{crate::resource::resolve_console_buffer(title_list,g.transform,48).ok_or(TriangleBlasFallback::UnmappedBuffer)?.gpuva};
   geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC{Type:D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,Flags:D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32),Anonymous:D3D12_RAYTRACING_GEOMETRY_DESC_0{Triangles:D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC{Transform3x4:transform,IndexFormat:ifmt,VertexFormat:DXGI_FORMAT_R32G32B32_FLOAT,IndexCount:g.index_count,VertexCount:g.vertex_count,IndexBuffer:iva,VertexBuffer:D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE{StartAddress:vertex.gpuva,StrideInBytes:g.vertex_stride}}}});
  }
- let inputs=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,Flags:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS((build_flags&0x1f) as i32),NumDescs:geoms.len() as u32,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{pGeometryDescs:geoms.as_ptr()}};
+ let inputs=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,Flags:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(native_build_flags(build_flags) as i32),NumDescs:geoms.len() as u32,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{pGeometryDescs:geoms.as_ptr()}};
  let mut info=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
  unsafe{device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&mut info);}
  if info.ResultDataMaxSizeInBytes==0||info.ScratchDataSizeInBytes==0{return Err(TriangleBlasFallback::AllocationFailed)}
