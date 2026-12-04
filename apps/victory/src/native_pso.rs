@@ -1053,9 +1053,6 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     let mut code_map = HashMap::new();
     let mut ambiguous_codes = HashSet::new();
     let mut total = CarveStats::default();
-    let mut offline_compute = Vec::<ComputePsoRecord>::new();
-    let mut total_compute_discovered = 0usize;
-    let mut total_compute_rejected = 0usize;
 
     for archive in &archives {
         let mapped = MappedFile::open(archive)?;
@@ -1087,9 +1084,6 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
         if let Some(library) = find_pipeline_library(mapped.bytes()) {
             if let Some(index) = parse_pipeline_library(&library) {
                 total.pipeline_programs += index.programs;
-                total_compute_discovered += index.compute_discovered;
-                total_compute_rejected += index.compute_rejected;
-                offline_compute.extend(index.compute.into_iter());
                 let mut linked = 0usize;
                 for (code_hash, reference) in index.codes {
                     if entries.get(&reference.digest).is_some_and(|entry| entry.stage == reference.stage) {
@@ -1126,25 +1120,7 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     }
 
     let pipeline_cache = cfg.cache_subdir("pipelines")?;
-    let import_records: Vec<_> = offline_compute.iter().map(|record| {
-        victory_hle::known_pipelines::OfflineComputeRecord {
-            pipeline_id: record.pipeline_id,
-            packet: &record.packet,
-            hash: record.hash.as_deref(),
-            code: &record.code,
-            metadata: &record.metadata,
-        }
-    }).collect();
-    let imported = victory_hle::known_pipelines::import_offline_compute(&pipeline_cache, &import_records)
-        .context("persisting validated offline compute PSOs")?;
-    tracing::info!(
-        discovered = total_compute_discovered,
-        validated = imported.validated,
-        rejected = total_compute_rejected + imported.rejected,
-        added = imported.added,
-        "offline compute PSO extraction and provenance import complete"
-    );
-    write_offline_compute_import_stamp(&pipeline_cache, &stamp)?;
+    import_offline_compute_from_archives(&archives, &pipeline_cache, &stamp)?;
 
     if entries.is_empty() {
         tracing::warn!(
