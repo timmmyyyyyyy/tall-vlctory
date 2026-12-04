@@ -12,10 +12,20 @@ Small, purpose-specific reference datasets may be committed under
 `tests/fixtures/reference-data/`. This includes binary samples and reference
 outputs that tests consume through environment variables, including:
 
-- BCPack compressed sample streams, test cases, and reference tables;
-- XMA stream samples and matching `.ref` decoded-PCM reference files;
+- BCPack compressed sample streams in the directory named by
+  `VICTORY_BCPACK_SAMPLES`, plus the table file named by
+  `VICTORY_BCPACK_TABLES` and case data named by `VICTORY_BCPACK_CASES`;
+- XMA `.xma` stream samples in the directory named by
+  `VICTORY_XMA_STREAMS`, plus matching `.ref` decoded-PCM reference files
+  in the directory named by `VICTORY_XMA_REFERENCE`;
 - other small, independently prepared format samples needed to exercise a
   decoder against real input.
+
+The environment variables may point into this repository's
+`tests/fixtures/reference-data/` directory. These are separate datasets:
+one suite may need multiple sample files, reference tables, test-case data,
+and expected decoder output. They are not interchangeable with the built-in
+format constants or synthetic test inputs.
 
 Keep these files limited to what the tests need. The repository policy checker
 allows files in this directory up to 8 MiB each and only permits the specific
