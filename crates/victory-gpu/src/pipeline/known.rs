@@ -110,6 +110,9 @@ pub fn import_offline_compute(
     };
     let mut provenance_seen: HashSet<String> = old_provenance.lines().map(str::to_owned).collect();
     let mut provenance_new = Vec::new();
+    if old_provenance.is_empty() {
+        provenance_new.extend_from_slice(b"# offline-compute-provenance 1\\n");
+    }
     let mut new_shaders = Vec::new();
     let mut new_pipelines = Vec::new();
     let mut result = OfflineComputeImport { discovered: records.len(), ..Default::default() };
