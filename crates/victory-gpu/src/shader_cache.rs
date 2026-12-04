@@ -16,8 +16,11 @@
 //! same in a run; `VICTORY_SHADER_KEY=source` keys by the translator's
 //! source as before (a separate set for each build).
 //!
-//! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
+//! The entry is our own encoding of [`HostShader`]: every field must be
+//! encoded and decoded. Change [`FORMAT`] when old entries cannot be decoded
+//! without ambiguity. The RTAS offset list keeps old SWRT entries compatible:
+//! those entries always had an empty RTAS list, whose zero-length encoding is
+//! unchanged. Native variants use their own cache namespace below.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
