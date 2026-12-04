@@ -1524,11 +1524,9 @@ pub(super) mod tests {
         );
         // The splice above replaces the fixture's original tail, so restore
         // the independent traversal-continuation predicate and terminator.
-        p.blocks[2].insts.push(valu_inst(
-            Encoding::Vopc, 0x001,
-            &[(Reg::V(70), Value(170)), (Reg::V(71), Value(171))],
-            (Reg::S(106), Value(140)),
-        ));
+        // The original fixture's traversal comparison remains after the
+        // terminator is removed above; reuse it rather than defining the
+        // same VCC SSA value a second time.
         p.blocks[2].insts.push(Inst {
             machine: Instruction::new(0, Encoding::Sopp, 0x007, vec![]),
             fields: Fields::Sopp { imm: 0 },
@@ -1541,13 +1539,6 @@ pub(super) mod tests {
     #[test]
     fn closest_hit_loop_accepts_ieee_div_scale_fmas_sequence() {
         let p = closest_hit_ieee_division_program();
-        #[cfg(test)]
-        {
-            eprintln!("RAYQUERY-IEEE header phis={:?}", p.blocks[1].phis);
-            for (index, inst) in p.blocks[2].insts.iter().enumerate() {
-                eprintln!("RAYQUERY-IEEE inst={index} name={} reads={:?} writes={:?}", inst.name(), inst.reads, inst.writes);
-            }
-        }
         let st = crate::structure::structure(&p).unwrap();
         let idx = SsaDefUseIndex::build(&p);
         let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
