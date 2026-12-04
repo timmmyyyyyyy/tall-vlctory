@@ -13047,7 +13047,6 @@ mod refresh_tests {
     /// pages written since. Run with `--ignored --nocapture`, and with
     /// `VICTORY_LIGHT_REFRESH=0` for the way it was.
     #[test]
-    #[ignore]
     fn bytes_under_overlapping_ranges() {
         const BIG: usize = 174 << 20;
         let big = title(BIG, true);
@@ -13166,7 +13165,6 @@ mod refresh_tests {
     /// thread lands what shaders wrote. Run with `--ignored --nocapture`,
     /// and with `VICTORY_LIGHT_REFRESH=0` for the way it was.
     #[test]
-    #[ignore]
     fn frame_of_refreshes() {
         let mut random = Random(0x9876_5432_1234_5671);
         const EACH: usize = 224 << 10;
@@ -13404,7 +13402,6 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     /// each checked once (after). Run with
     /// `cargo test --release -p victory-gpu -- --ignored --nocapture texture_checks`.
     #[test]
-    #[ignore = "benchmark"]
     fn texture_checks_per_submission() {
         const TEXTURES: usize = 48;
         const SIZE: usize = 4 << 20;
