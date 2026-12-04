@@ -130,9 +130,22 @@ pub(super) fn lower_ray_query(parts: &Parts, region: &NativeRayQueryRegion) -> R
 }
 
 fn lower_counted_ray_query(parts: &Parts, counted: bool, ray_query: Option<&NativeRayQueryRegion>) -> Result<Lowered, ShaderError> {
+    let strict_joins = std::env::var_os("VICTORY_STRICT_JOINS").is_some();
+    lower_counted_ray_query_with_strict_joins(parts, counted, ray_query, strict_joins)
+}
+
+/// Lower with an explicit join-propagation policy. Tests use this entry point
+/// to exercise strict propagation without setting a process-global variable
+/// that can race with unrelated tests.
+fn lower_counted_ray_query_with_strict_joins(
+    parts: &Parts,
+    counted: bool,
+    ray_query: Option<&NativeRayQueryRegion>,
+    strict_joins: bool,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad, ray_query).run(counted) {
+        match Lower::new(parts, &bad, ray_query, strict_joins).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -330,6 +343,8 @@ struct Lower<'a> {
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
+    /// Whether a missing value read through a chain of joins must stay missing.
+    strict_joins: bool,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
@@ -1868,7 +1883,12 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, ray_query: Option<&'a NativeRayQueryRegion>) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        ray_query: Option<&'a NativeRayQueryRegion>,
+        strict_joins: bool,
+    ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -2125,6 +2145,7 @@ impl<'a> Lower<'a> {
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
+            strict_joins,
             stale: HashSet::new(),
             coherent: HashSet::new(),
             root_copy: None,
@@ -14521,14 +14542,12 @@ impl<'a> Lower<'a> {
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
         // computation had no value, was zero in every lane that way).
-        // shortcut: only with `VICTORY_STRICT_JOINS` set (the offline pack
-        // listing sets it to count them): 40 programs that translate today
-        // stop by name with it (vehicle paint pixel shaders at "the first
-        // half of an interpolation", foliage mesh shaders); until those are
-        // lowered they keep drawing with that zero.
-        static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
+        // This propagation is opt-in in production because current game
+        // assets include 40 programs whose join chains stop with this stricter
+        // analysis (vehicle paint pixel shaders and foliage mesh shaders).
+        // Keep the policy explicit per lowering invocation so focused tests
+        // can exercise it without mutating process-wide environment state.
+        let mut work: Vec<Value> = if self.strict_joins {
             self.read_phis.iter().copied().collect()
         } else {
             Vec::new()
