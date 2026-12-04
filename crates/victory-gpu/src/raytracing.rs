@@ -604,6 +604,7 @@ pub fn try_build_tlas(
     if title_list == 0
         || destination == 0
         || instance_count > MAX_INSTANCES
+        || build_flags & !0x3f != 0
         || (instance_count != 0 && instance_descriptions == 0)
     {
         return Err(TriangleBlasFallback::UnsupportedBuild);
@@ -787,7 +788,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  use std::mem::ManuallyDrop;
  use windows::Win32::Graphics::Direct3D12::*;
  use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT,DXGI_FORMAT_R32G32B32_FLOAT,DXGI_FORMAT_R32_UINT,DXGI_FORMAT_UNKNOWN};
- if title_list==0||destination==0||geometry_descriptions==0||geometry_count==0||geometry_count>65536{return Err(TriangleBlasFallback::UnsupportedBuild)}
+ if title_list==0||destination==0||geometry_descriptions==0||geometry_count==0||geometry_count>65536||build_flags&!0x3f!=0{return Err(TriangleBlasFallback::UnsupportedBuild)}
  let host=crate::host::host().ok_or(TriangleBlasFallback::DxrUnavailable)?;
  let device=host.dxr_device.as_ref().filter(|_|host.native_dxr_11).ok_or(TriangleBlasFallback::DxrUnavailable)?;
  let list=crate::list::native_command_list4(title_list).ok_or(TriangleBlasFallback::DxrUnavailable)?;
