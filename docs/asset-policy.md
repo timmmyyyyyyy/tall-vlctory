@@ -59,11 +59,14 @@ remain protected.
    beneath a `target/` directory is rejected if force-added, even when it is
    small text. The one binary exception is content-pinned to its reviewed Git
    blob ID; a path entry alone never bypasses scanning.
-3. At runtime, generated output paths use
-   `victory_core::ensure_output_path`: outside repositories they are allowed;
-   inside a VIctory workspace they must resolve beneath its `target/` directory.
-   Game input paths continue to use the stricter
-   `victory_core::ensure_outside_repo` check.
+3. At runtime, `target/` is an explicit workspace-local allowlist boundary:
+   paths beneath it are permitted by both `victory_core::ensure_output_path`
+   and `victory_core::ensure_outside_repo`. This is intentional: runtime
+   assets and generated data can share the workspace's ignored target tree,
+   and callers must not reject `target/paths/images` merely because they
+   reached it through an input-path code path. Paths elsewhere inside a
+   VIctory workspace remain protected. Game inputs outside `target/` must
+   remain outside the repository.
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
 
