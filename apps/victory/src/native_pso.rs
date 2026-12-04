@@ -642,6 +642,7 @@ fn import_offline_compute_from_archives(
     }
 
     let mut records = Vec::<ComputePsoRecord>::new();
+    let mut compute_bytes = 0usize;
     let mut discovered = 0usize;
     let mut rejected = 0usize;
     let mut malformed_libraries = 0usize;
@@ -656,7 +657,21 @@ fn import_offline_compute_from_archives(
         };
         discovered += index.compute_discovered;
         rejected += index.compute_rejected;
-        records.extend(index.compute);
+        for record in index.compute {
+            let size = record.packet.len()
+                .saturating_add(record.hash.as_ref().map_or(0, Vec::len))
+                .saturating_add(record.code.len())
+                .saturating_add(record.metadata.len());
+            if records.len() >= MAX_OFFLINE_COMPUTE_RECORDS
+                || size > MAX_OFFLINE_COMPUTE_BYTES.saturating_sub(compute_bytes)
+                || records.try_reserve(1).is_err()
+            {
+                rejected += 1;
+                continue;
+            }
+            compute_bytes += size;
+            records.push(record);
+        }
     }
 
     let import_records: Vec<_> = records.iter().map(|record| {
