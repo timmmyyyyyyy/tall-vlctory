@@ -947,16 +947,16 @@ pub(super) mod tests {
     }
 
     fn scalar_move(reg: u8, value: Value) -> Inst {
-        Inst {
-            machine: Instruction::new(0, Encoding::Sop1, 0x03, vec![]),
-            fields: Fields::Sop {
-                dst: Some(Operand::Scalar { code: reg, dwords: 1 }),
-                src: vec![Operand::Const(128)],
-                imm: None,
-            },
-            reads: vec![],
-            writes: vec![(Reg::S(reg), value)],
-        }
+        // Decode a real SOP1 move so the fixture exercises the same operand
+        // and destination metadata as the production decoder.
+        let words = [
+            0xBE80_0380 | (u32::from(reg) << 16), // s_mov_b32 s[reg], 0
+            crate::gfx10::S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut inst = crate::ir::build(&code, false, 32).unwrap().blocks[0].insts[0].clone();
+        inst.writes[0].1 = value;
+        inst
     }
 
 
