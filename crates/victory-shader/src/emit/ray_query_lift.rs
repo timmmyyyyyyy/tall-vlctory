@@ -1437,6 +1437,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn closest_hit_loop_rejects_best_distance_as_its_termination_condition() {
+        let mut p = closest_hit_program(false);
+        let branch = p.blocks[2].insts.last_mut().unwrap();
+        branch.reads[0].1 = Value(120);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).is_none());
+    }
+
+    #[test]
+    fn ray_query_loop_rejects_multiple_conditional_blocks() {
+        let p = closest_hit_program(false);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let mut candidate = find_natural_bvh_loops(&p, &st, &idx).pop().unwrap();
+        let mut extra_branch = p.clone();
+        extra_branch.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 3 };
+        assert!(!loop_is_pure_register_math(&extra_branch, &candidate));
+        candidate.blocks.clear();
+        assert!(!loop_is_pure_register_math(&extra_branch, &candidate));
+    }
+
+    #[test]
     fn closest_hit_loop_rejects_a_broken_best_t_compare() {
         let p = closest_hit_program(true);
         let st = crate::structure::structure(&p).unwrap();
