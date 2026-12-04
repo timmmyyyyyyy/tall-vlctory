@@ -236,7 +236,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         WORKER_TRANSLATED.load(Ordering::Relaxed),
         WORKER_COMPILED.load(Ordering::Relaxed),
         WORKER_REUSED.load(Ordering::Relaxed),
-        keys.len().saturating_sub(all.len())
+        completed_known
     );
     println!(
         "{} attempts completed in {:.0} s ({refused} produced no host pipeline, {crashed} worker processes ended abnormally); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
