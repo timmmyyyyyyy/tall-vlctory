@@ -21,12 +21,19 @@ fn main() {
         target_root = target_root.parent().expect("target triple directory has a target root").to_path_buf();
     }
     let paths = target_root.join("paths");
-    for name in ["audio", "shaders", "pipelines", "diagnostics", "temp", "fidelityfx"] {
+    for name in ["audio", "shaders", "pipelines", "pso", "diagnostics", "temp", "fidelityfx"] {
         let directory = paths.join(name);
         fs::create_dir_all(&directory)
             .unwrap_or_else(|error| panic!("cannot create {}: {error}", directory.display()));
     }
     println!("cargo:rustc-env=VICTORY_TARGET_PATHS={}", paths.display());
+    let recipe_fixture = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/pso/pso_recipes.bin");
+    let recipe_runtime = paths.join("pso/pso_recipes.bin");
+    println!("cargo:rerun-if-changed={}", recipe_fixture.display());
+    if !recipe_runtime.exists() {
+        fs::copy(&recipe_fixture, &recipe_runtime).unwrap_or_else(|error| panic!("cannot seed {} from {}: {error}", recipe_runtime.display(), recipe_fixture.display()));
+    }
 
     // The vendor SDK is optional at runtime, but is staged automatically for
     // native Windows builds so FSR 4K works without a manual SDK path.

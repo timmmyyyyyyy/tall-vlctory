@@ -32,6 +32,7 @@ use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
 mod writer;
+pub(crate) mod pso_recipes;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
@@ -336,6 +337,9 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let Some(pipeline_bytes) = entry.len().checked_add(4) else {
         return;
     };
+    if let Err(error) = pso_recipes::record(&book.dir, &entry) {
+        tracing::warn!(error = %error, "could not durably record portable PSO recipe");
+    }
     let pending_bytes = book.new[0].len().saturating_add(book.new[1].len());
     if !book_admits(
         book.keys.len(),
