@@ -9,6 +9,7 @@ use std::sync::Mutex;
 const FILE: &str = "pso_recipes.bin";
 const MAGIC: &[u8; 8] = b"VPSOREC1";
 const HEADER: u64 = 16;
+const MIN_RECORD: usize = 18; // key, zero shader entries, and no graphics state
 const MAX_RECORD: usize = 1 << 20;
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -47,7 +48,7 @@ fn read_records(file: &mut std::fs::File) -> Result<Vec<Vec<u8>>, Error> {
             Err(error) => return Err(error),
         }
         let size = u32::from_le_bytes(size) as usize;
-        if !(51..=MAX_RECORD).contains(&size) {
+        if !(MIN_RECORD..=MAX_RECORD).contains(&size) {
             if at + 4 < len {
                 return Err(Error::new(ErrorKind::InvalidData, "invalid PSO recipe record length"));
             }
@@ -92,7 +93,7 @@ fn load_index(file: &mut std::fs::File) -> Result<HashSet<[u8; 16]>, Error> {
 /// Append one recipe and sync it to stable storage before returning. The
 /// first 16 bytes are the existing pipeline's unique key.
 pub(super) fn record(dir: &Path, recipe: &[u8]) -> Result<(), Error> {
-    if !(51..=MAX_RECORD).contains(&recipe.len()) {
+    if !(MIN_RECORD..=MAX_RECORD).contains(&recipe.len()) {
         return Err(Error::new(ErrorKind::InvalidData, "PSO recipe length outside supported bounds"));
     }
     let mut key = [0; 16];
@@ -139,7 +140,7 @@ fn write_batch(file: &mut std::fs::File, records: &[Vec<u8>]) -> Result<(), Erro
         file.seek(SeekFrom::End(0))?;
     }
     for recipe in records {
-        if !(51..=MAX_RECORD).contains(&recipe.len()) {
+        if !(MIN_RECORD..=MAX_RECORD).contains(&recipe.len()) {
             return Err(Error::new(ErrorKind::InvalidData, "legacy pipeline entry has invalid length"));
         }
         let digest = *blake3::hash(recipe).as_bytes();
@@ -171,7 +172,7 @@ pub(super) fn entries(dir: &Path) -> Result<Vec<Vec<u8>>, Error> {
     }
     let mut missing = Vec::new();
     super::walk_pipelines(dir, |_, entry| {
-        if (51..=MAX_RECORD).contains(&entry.len()) {
+        if (MIN_RECORD..=MAX_RECORD).contains(&entry.len()) {
             let key = <[u8; 16]>::try_from(&entry[..16]).expect("legacy key");
             if keys.insert(key) { missing.push(entry.to_vec()); }
         }
@@ -207,6 +208,33 @@ mod tests {
         bytes[17] = 5;
         bytes[50] = 0;
         bytes
+    }
+
+    fn empty_shader_recipe(key: u8) -> Vec<u8> {
+        let mut bytes = vec![0; MIN_RECORD];
+        bytes[..16].fill(key);
+        bytes
+    }
+
+    #[test]
+    fn empty_shader_pipeline_records_round_trip_and_migrate() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pipelines");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy = empty_shader_recipe(0x44);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(legacy.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&legacy);
+        std::fs::write(dir.join("known-pipelines.bin"), framed).unwrap();
+
+        assert_eq!(entries(&dir).unwrap(), vec![legacy.clone()]);
+        assert_eq!(validate(&dir).unwrap(), 1);
+
+        let appended = empty_shader_recipe(0x55);
+        record(&dir, &appended).unwrap();
+        assert_eq!(entries(&dir).unwrap(), vec![legacy, appended]);
+        assert_eq!(validate(&dir).unwrap(), 2);
     }
 
     #[test]
