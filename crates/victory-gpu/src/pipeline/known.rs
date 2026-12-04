@@ -161,6 +161,13 @@ pub fn import_offline_compute(
         pipeline_keys.insert(key);
         result.added += 1;
     }
+    // Provenance goes first: if a later sidecar append is interrupted, a
+    // subsequent prepare can safely finish the missing shader/pipeline entry.
+    if !provenance_new.is_empty() {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&provenance_path)?;
+        file.write_all(&provenance_new)?;
+        file.sync_data()?;
+    }
     if !new_shaders.is_empty() {
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&shader_path)?;
         file.write_all(&new_shaders)?;
@@ -169,11 +176,6 @@ pub fn import_offline_compute(
     if !new_pipelines.is_empty() {
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&pipeline_path)?;
         file.write_all(&new_pipelines)?;
-        file.sync_data()?;
-    }
-    if !provenance_new.is_empty() {
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&provenance_path)?;
-        file.write_all(&provenance_new)?;
         file.sync_data()?;
     }
     Ok(result)
