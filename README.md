@@ -101,6 +101,22 @@ files are stored in this repository. See
 Command-line options are available through `victory --help` and each
 `VICTORY_...` switch is documented beside the code that reads it.
 
+## Tests and ignored-test classification
+
+Run the workspace test suite with `cargo test --workspace --locked`. CI also runs
+`cargo run -p xtask --locked -- ignored-tests`, which separates intentional
+skips from tests blocked by missing setup or unresolved behavior:
+
+- `#[ignore = "good: ..."]` is for deliberate opt-outs such as manual GPU tools
+  and benchmarks.
+- `#[ignore = "bad: ..."]` is for tests that remain skipped because setup,
+  hardware, or implementation work is still outstanding.
+
+The report prints separate good-ignored and bad-ignored counts and lists each
+test with its reason. An ignore without one of those explicit categories is
+reported as unclassified and fails the check, so new skips cannot silently
+disappear inside Cargo's generic ignored count.
+
 ## Why this is a shim
 
 This project is evolving beyond a conventional compatibility layer that
