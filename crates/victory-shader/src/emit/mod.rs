@@ -1131,14 +1131,38 @@ mod tests {
         let native = super::ray_query_lift::tests::native();
         let p = super::ray_query_lift::tests::closest_hit_program(false);
         let st = crate::structure::structure(&p).unwrap();
-        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
         let bytes = crate::dxbc::build(&[]);
         let container = super::Container::parse(&bytes).unwrap();
 
-        let variants = super::emit_variants(&container, &native, &p, &st, &io, &res).unwrap();
-        assert!(!variants.swrt.dxil.is_empty(), "software traversal variant was lost");
-        let hwrt = variants.hwrt.expect("canonical closest-hit region should lift");
+        // This compact synthetic fixture feeds the root parameter straight
+        // to the BVH instruction. That is the native HWRT table-root shape;
+        // the software path's raw-buffer view is represented by a root SRV.
+        // Keep the two valid binding contracts distinct rather than asking
+        // SWRT to interpret a descriptor-table base as a typed buffer view.
+        let mut swrt_native = native.clone();
+        swrt_native.layout[0].root = crate::native::RootType::Descriptor;
+        swrt_native.used[0].root = crate::native::RootType::Descriptor;
+        let swrt_res = crate::resource::track(
+            &p,
+            &swrt_native.layout,
+            swrt_native.stage,
+            Some(&st),
+        )
+        .unwrap();
+        let swrt = super::emit(&container, &swrt_native, &p, &st, &io, &swrt_res).unwrap();
+        assert!(!swrt.dxil.is_empty(), "software traversal variant was lost");
+
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let index = super::ray_query_lift::SsaDefUseIndex::build(&p);
+        let region = super::ray_query_lift::analyze_native_ray_queries(
+            &p, &st, &index, &native, &res,
+        )
+        .expect("canonical closest-hit region should lift");
+        let (hwrt, _) = super::emit_program_region(
+            &container, &native, &p, &st, &io, &res, Some(&region),
+        )
+        .unwrap();
         assert_eq!(hwrt.root_rtases, vec![RootRtAs { slot: 3, table_offset_dwords: 4 }]);
         assert!(!hwrt.root_cbvs.contains(&3));
         assert!(!hwrt.root_srvs.contains(&3));
