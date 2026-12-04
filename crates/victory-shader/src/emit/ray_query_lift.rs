@@ -912,6 +912,22 @@ pub fn analyze_native_ray_queries(
     native: &NativeProgram,
     resources: &Resources,
 ) -> Option<NativeRayQueryRegion> {
+    let bvh_sites = p
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .filter(|inst| {
+            matches!(
+                inst.name(),
+                "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+            )
+        })
+        .count();
+    if bvh_sites != 1 {
+        #[cfg(test)]
+        eprintln!("RAYQUERY-REJECT bvh sites={bvh_sites}");
+        return None;
+    }
     let candidates = find_natural_bvh_loops(p, st, idx);
     if candidates.len() != 1 {
         #[cfg(test)]
@@ -1329,6 +1345,20 @@ pub(super) mod tests {
         let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
         assert!(!loop_is_pure_register_math(&p, &candidate));
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
+    }
+
+    #[test]
+    fn ray_query_lift_rejects_bvh_sites_outside_the_proven_loop() {
+        let mut p = closest_hit_program(false);
+        let mut extra = bvh_inst();
+        for (index, (reg, value)) in extra.writes.iter_mut().enumerate() {
+            *reg = Reg::V(34 + index as u8);
+            *value = Value(300 + index as u32);
+        }
+        p.blocks[0].insts.push(extra);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
         assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
     }
 
