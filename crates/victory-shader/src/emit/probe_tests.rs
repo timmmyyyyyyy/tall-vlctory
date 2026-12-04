@@ -15,7 +15,7 @@ fn probe() {
     let folder = std::env::var_os("VICTORY_PROBE")
         .expect("set VICTORY_PROBE=<folder> when running this ignored GPU probe");
     let host = Host::new(false).expect("a compatible D3D12 GPU");
-    let mut files: Vec<_> = std::fs::read_dir(folder)
+    let mut files: Vec<_> = std::fs::read_dir(&folder)
         .expect("the folder")
         .filter_map(|e| Some(e.ok()?.path()))
         .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
