@@ -73,6 +73,9 @@ added. Users should not need to remember a separate command for each subsystem.
 The current preparation flow includes:
 
 - translating supported shaders found by the shader/container scanners;
+- on DXR 1.1 hosts, analyzing BVH shaders for safe native RayQuery lifting
+  and storing successful, blocked, and no-BVH outcomes in a separate
+  host-capability cache; this keeps the software shader cache portable;
 - pre-decoding supported XMA2 audio into the audio cache;
 - building the native graphics shader source catalog from the user's game data;
 - warming host graphics pipelines recorded by earlier runs.
@@ -102,6 +105,15 @@ warm-up, but it cannot guarantee that every runtime shader instance will match
 a discovered file. The runtime therefore still has a shader translation path
 when the title creates a pipeline. Successful translations are cached and can
 be reused when the same content is encountered again.
+
+On a DXR 1.1 host, preparation also evaluates the native RayQuery path for each
+shader. A proven HWRT translation is persisted separately from the portable
+SWRT translation; a shader with no BVH work or an unliftable BVH shader gets a
+small cached result too, so gameplay does not repeat the same analysis. At
+runtime, the native variant is selected only when every required root
+acceleration structure resolves to a ready, opaque native TLAS and the
+pipeline's root bindings are compatible. Otherwise the software path remains
+available. Validation mode deliberately bypasses both shader caches.
 
 Pipeline recording also learns from actual gameplay. Recording is enabled by
 default; the title's observed pipelines can then be used by later preparation
