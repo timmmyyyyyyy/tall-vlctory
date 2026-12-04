@@ -160,7 +160,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad_orphaned,
         early_known,
         early_orphaned,
-        completed_known,
+        if again { 0 } else { completed_known },
         all.len()
     );
     if used && !keys.is_empty() && early_known == 0 && offline_known == 0 {
@@ -236,7 +236,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         WORKER_TRANSLATED.load(Ordering::Relaxed),
         WORKER_COMPILED.load(Ordering::Relaxed),
         WORKER_REUSED.load(Ordering::Relaxed),
-        completed_known
+        if again { 0 } else { completed_known }
     );
     println!(
         "{} attempts completed in {:.0} s ({refused} produced no host pipeline, {crashed} worker processes ended abnormally); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
