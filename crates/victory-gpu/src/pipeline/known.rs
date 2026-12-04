@@ -116,7 +116,7 @@ pub fn import_offline_compute(
         };
         result.validated += 1;
         let content_hash = *blake3::hash(&container).as_bytes();
-        let shader_identity = blake3::Hash::from_bytes(content_hash).to_hex()[..16].to_owned();
+        let shader_identity = content_hash[..8].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let mut key_hash = blake3::Hasher::new();
         key_hash.update(b"compute");
         key_hash.update(shader_identity.as_bytes());
