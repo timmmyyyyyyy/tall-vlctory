@@ -1173,7 +1173,11 @@ pub(super) mod tests {
                     _ => unreachable!("fixture destination must be scalar or vector"),
                 }),
                 carry: None,
-                src: vec![],
+                src: reads.iter().map(|(reg, _)| match *reg {
+                    Reg::V(reg) => Operand::Vector { reg, dwords: 1 },
+                    Reg::S(code) => Operand::Scalar { code, dwords: 1 },
+                    _ => unreachable!("fixture source must be a scalar or vector register"),
+                }).collect(),
                 neg: 0,
                 abs: 0,
                 neg_hi: 0,
