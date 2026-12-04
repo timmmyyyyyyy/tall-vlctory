@@ -1763,7 +1763,11 @@ mod tests {
     /// frames the packet headers count, and every frame must decode.
     #[test]
     fn walks_saved_streams() {
-        let dir = std::env::var("VICTORY_XMA_STREAMS").unwrap();
+        let Some(dir) = std::env::var_os("VICTORY_XMA_STREAMS") else {
+            eprintln!("skipping external XMA stream check: VICTORY_XMA_STREAMS is not configured");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
         let mut bad = 0;
         let mut streams = 0;
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -1807,7 +1811,11 @@ mod tests {
     /// outside the repository).
     #[test]
     fn matches_a_reference_decoder() {
-        let dir = std::path::PathBuf::from(std::env::var("VICTORY_XMA_REFERENCE").unwrap());
+        let Some(dir) = std::env::var_os("VICTORY_XMA_REFERENCE") else {
+            eprintln!("skipping external XMA reference check: VICTORY_XMA_REFERENCE is not configured");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
         for (name, channels) in [("mono", 1), ("stereo", 2)] {
             let data = std::fs::read(dir.join(format!("{name}.xmadata"))).unwrap();
             let reference: Vec<i16> = std::fs::read(dir.join(format!("{name}.ref")))
