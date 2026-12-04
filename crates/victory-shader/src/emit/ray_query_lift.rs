@@ -458,7 +458,7 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     let mut conditional_blocks = Vec::new();
     for &block_index in &candidate.blocks {
         let Some(block) = p.blocks.get(block_index) else { return false };
-        if let Exit::Branch { taken, not_taken } = block.exit {
+        if let crate::ir::Exit::Branch { taken, not_taken } = block.exit {
             conditional_blocks.push((block_index, taken, not_taken));
         }
         for (index, inst) in block.insts.iter().enumerate() {
@@ -888,7 +888,7 @@ fn match_hit_selection_phis(
     // Closest-hit traversal continues while the latch says more traversal
     // work remains. The opposite branch direction is accepted only by the
     // separate, explicit first-hit matcher above.
-    let Exit::Branch { taken, not_taken } = p.blocks[latch].exit else { return None };
+    let crate::ir::Exit::Branch { taken, not_taken } = p.blocks[latch].exit else { return None };
     if taken != candidate.header || not_taken != candidate.exit {
         return None;
     }
