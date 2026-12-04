@@ -1172,17 +1172,17 @@ pub(super) mod tests {
             &[(Reg::V(100), Value(124)), (Reg::V(40), Value(200))],
             (Reg::S(106), Value(1200)),
         );
-        p.blocks[2].insts[37] = valu_inst(
+        p.blocks[2].insts[35] = valu_inst(
             Encoding::Vop2, 0x001,
             &[(Reg::V(40), Value(200)), (Reg::V(100), Value(124)), (Reg::S(106), Value(1200))],
             (Reg::V(65), Value(206)),
         );
-        p.blocks[2].insts[35] = valu_inst(
+        p.blocks[2].insts[36] = valu_inst(
             Encoding::Vop2, 0x001,
             &[(Reg::V(41), Value(201)), (Reg::V(101), Value(136)), (Reg::S(106), Value(1200))],
             (Reg::V(66), Value(207)),
         );
-        p.blocks[2].insts[36] = valu_inst(
+        p.blocks[2].insts[37] = valu_inst(
             Encoding::Vop2, 0x001,
             &[(Reg::V(42), Value(202)), (Reg::V(102), Value(148)), (Reg::S(106), Value(1200))],
             (Reg::V(67), Value(208)),
