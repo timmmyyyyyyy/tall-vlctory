@@ -735,9 +735,9 @@ fn match_first_hit_selection(
     if dwords < base + 1 { return None; }
     // The wide instruction has an additional leading ray operand. Do not
     // accidentally treat that operand as t_min/t_max.
-    let t_min = bvh.read(Reg::V(reg + base))?;
+    let t_min = bvh.read(Reg::V(reg + base - 1))?;
     if constant_u32(t_min, p, idx)? != 0 { return None; }
-    let t_max = bvh.read(Reg::V(reg + base + 1))?;
+    let t_max = bvh.read(Reg::V(reg + base))?;
 
     // The structured branch predicate must imply the exact candidate-hit
     // comparison on the edge that exits the loop. Extra path conditions are
@@ -825,9 +825,9 @@ fn match_hit_selection_phis(
     };
     let base = 1 + u8::from(wide);
     if dwords < base + 1 { return None; }
-    let t_min_value = bvh.read(Reg::V(reg + base))?;
+    let t_min_value = bvh.read(Reg::V(reg + base - 1))?;
     if constant_u32(t_min_value, p, idx)? != 0 { return None; }
-    let t_max = bvh.read(Reg::V(reg + base + 1))?;
+    let t_max = bvh.read(Reg::V(reg + base))?;
 
     let mut best = None;
     for phi in &header.phis {
