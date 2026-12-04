@@ -930,6 +930,23 @@ mod ray_query_hardware_smoke {
             1,
         )
         .expect("native triangle BLAS build should be accepted");
+        let first_generation = NATIVE_AS.get_ready(blas_console).unwrap().generation;
+        // Xbox PERFORM_UPDATE is mirrored as a fresh native build from the
+        // supplied geometry. This avoids depending on an opaque console
+        // source-AS allocation or reusing stale native geometry.
+        try_build_triangle_blas(
+            title_list.address(),
+            blas_console,
+            0x20,
+            0,
+            std::ptr::from_ref(&geometry) as u64,
+            1,
+        )
+        .expect("native triangle BLAS refit should rebuild from its geometry");
+        assert!(
+            NATIVE_AS.get_ready(blas_console).unwrap().generation > first_generation,
+            "refit must replace the previous native BLAS generation"
+        );
 
         // D3D12 instance descriptor: identity 3x4 transform, mask 0xff,
         // zero instance contribution/flags, and the console BLAS address.
