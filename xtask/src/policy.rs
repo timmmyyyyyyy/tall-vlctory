@@ -274,7 +274,7 @@ fn check_pso_recipe_database(bytes: &[u8]) -> Vec<String> {
             return invalid("truncated record length");
         };
         let size = u32::from_le_bytes(size_bytes.try_into().unwrap()) as usize;
-        if !(51..=MAX_RECORD).contains(&size) {
+        if !(18..=MAX_RECORD).contains(&size) {
             return invalid("record length is outside supported bounds");
         }
         let Some(record_end) = at.checked_add(36).and_then(|n| n.checked_add(size)) else {
@@ -298,7 +298,7 @@ fn check_pso_recipe_database(bytes: &[u8]) -> Vec<String> {
         let Some(&graphics) = entry.get(stages_end) else {
             return invalid("truncated shader-stage references");
         };
-        if shader_count == 0 || entry[17..stages_end].chunks_exact(33).any(|stage| stage[0] > 7) {
+        if entry[17..stages_end].chunks_exact(33).any(|stage| stage[0] > 7) {
             return invalid("empty shader list or unknown shader stage");
         }
         match graphics {
@@ -543,6 +543,21 @@ mod tests {
         populated.extend_from_slice(digest.as_bytes());
         populated.extend_from_slice(&entry);
         assert!(check("tests/fixtures/pso/pso_recipes.bin", &populated).is_empty());
+
+        // Preserve legacy no-shader sentinel records used by warm's
+        // selection/quarantine bookkeeping; runtime recording never emits them.
+        let mut empty_pipeline = vec![0x66; 18];
+        empty_pipeline[..16].fill(0x66);
+        empty_pipeline[16] = 0;
+        empty_pipeline[17] = 0;
+        let digest = blake3::hash(&empty_pipeline);
+        let mut legacy_compatible = b"VPSOREC1".to_vec();
+        legacy_compatible.extend_from_slice(&1u32.to_le_bytes());
+        legacy_compatible.extend_from_slice(&0u32.to_le_bytes());
+        legacy_compatible.extend_from_slice(&(empty_pipeline.len() as u32).to_le_bytes());
+        legacy_compatible.extend_from_slice(digest.as_bytes());
+        legacy_compatible.extend_from_slice(&empty_pipeline);
+        assert!(check("tests/fixtures/pso/pso_recipes.bin", &legacy_compatible).is_empty());
 
         let mut graphics_entry = vec![0x44; 16 + 1 + 33 + 1 + 490];
         graphics_entry[..16].fill(0x44);
