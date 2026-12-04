@@ -231,15 +231,18 @@ fn decode_hwrt(bytes: &[u8]) -> Option<(HwrtState, Vec<u8>)> {
     if take(&mut at, 4)? != HWRT_MAGIC {
         return None;
     }
-    let source = take(&mut at, word(&mut at)? as usize)?.to_vec();
+    let source_len = word(&mut at)? as usize;
+    let source = take(&mut at, source_len)?.to_vec();
     let state = match *take(&mut at, 1)?.first()? {
         0 => HwrtState::NoBvh,
         1 => {
-            let reason = String::from_utf8(take(&mut at, word(&mut at)? as usize)?.to_vec()).ok()?;
+            let reason_len = word(&mut at)? as usize;
+            let reason = String::from_utf8(take(&mut at, reason_len)?.to_vec()).ok()?;
             HwrtState::Blocked(reason)
         }
         2 => {
-            let encoded = take(&mut at, word(&mut at)? as usize)?;
+            let encoded_len = word(&mut at)? as usize;
+            let encoded = take(&mut at, encoded_len)?;
             let (shader, _) = decode(encoded)?;
             HwrtState::Ready(shader)
         }
@@ -311,11 +314,15 @@ fn cached_hwrt(
 /// must prevent a mixed HWRT/SWRT pipeline. Prepared results are loaded from
 /// their own cache namespace so the SWRT cache remains adapter-independent.
 pub(crate) fn hwrt_shader(container: &[u8]) -> (Option<HostShader>, bool) {
+    hwrt_shader_with_refresh(container, refresh_in_runs())
+}
+
+fn hwrt_shader_with_refresh(container: &[u8], refresh: bool) -> (Option<HostShader>, bool) {
     if !crate::host::host().is_some_and(|host| host.supports_native_dxr_11()) {
         return (None, false);
     }
     let state = match CACHE.get() {
-        Some(cache) => cached_hwrt(cache, &hwrt_build(), container, make_hwrt_state, refresh_in_runs()),
+        Some(cache) => cached_hwrt(cache, &hwrt_build(), container, make_hwrt_state, refresh),
         None => Ok(make_hwrt_state(container)),
     }
     .unwrap_or_else(|error| {
@@ -395,7 +402,9 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     if validate_enabled() {
         translate(container)?;
-        // Validation mode bypasses disk cache by design, so this was not a hit.
+        // Validate the optional native form as well; validation mode bypasses
+        // disk cache by design.
+        let _ = hwrt_shader_with_refresh(container, true);
         return Ok(false);
     }
     let convert = |c: &[u8]| translate(c);
@@ -405,7 +414,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     }
     // Warm the optional native form during prepare too. A failed lift is
     // recorded as blocked and leaves the valid SWRT artifact untouched.
-    let _ = hwrt_shader(container);
+    let _ = hwrt_shader_with_refresh(container, true);
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
