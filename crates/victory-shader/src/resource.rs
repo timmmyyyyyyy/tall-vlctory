@@ -3211,7 +3211,8 @@ pub(crate) mod tests {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = crate::ir::build(&code, false, 256).unwrap();
         let structured = lanes(&p).unwrap();
-        let tracer = Tracer::new(&p, &[param(Table, 0, 1)], HwStage::Cs, Some(&structured)).unwrap();
+        let layout = [param(Table, 0, 1)];
+        let tracer = Tracer::new(&p, &layout, HwStage::Cs, Some(&structured)).unwrap();
         let load = p.blocks.iter().enumerate().find_map(|(b, block)| {
             block.insts.iter().position(|inst| inst.name().starts_with("s_buffer_load")).map(|i| (b, i))
         }).unwrap();
