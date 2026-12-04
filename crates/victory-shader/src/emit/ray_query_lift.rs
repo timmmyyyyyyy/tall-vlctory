@@ -1313,8 +1313,10 @@ pub(super) mod tests {
             inputs: vec![],
         };
         let st = crate::structure::structure(&p).unwrap();
+        let native = native();
+        let resources = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let idx = SsaDefUseIndex::build(&p);
-        assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native, &resources).is_none());
     }
 
     #[test]
