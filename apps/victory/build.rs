@@ -33,17 +33,12 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
         return;
     }
-    if !cfg!(windows) {
-        println!("cargo:warning=FidelityFX SDK download skipped: the build host is not Windows");
+    if !cfg!(windows) || env::var_os(SKIP_ENV).is_some_and(|value| value != "0") {
         return;
     }
 
     let destination = paths.join("fidelityfx/signedbin");
     println!("cargo:rerun-if-changed={}", destination.display());
-    if env::var_os(SKIP_ENV).is_some_and(|value| value != "0") {
-        println!("cargo:warning=FidelityFX SDK download skipped because {SKIP_ENV} is set");
-        return;
-    }
 
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
@@ -53,14 +48,16 @@ fn main() {
         .expect("locating the VIctory workspace root");
     let script = workspace.join("scripts/fetch-fidelityfx.ps1");
     if !script.is_file() {
-        println!("cargo:warning=FidelityFX SDK downloader is missing: {}", script.display());
+        println!(
+            "cargo:warning=FidelityFX SDK installation failed: downloader is missing: {}",
+            script.display()
+        );
         return;
     }
 
-    println!(
-        "cargo:warning=Preparing AMD FidelityFX SDK v2.4.0 in {}",
-        destination.display()
-    );
+    // Capture the downloader's output: a successful SDK install should be
+    // completely silent in Cargo's build log. Preserve its diagnostics only
+    // when installation fails.
     let result = Command::new("powershell.exe")
         .args([
             "-NoLogo",
@@ -73,15 +70,30 @@ fn main() {
         .arg(&script)
         .arg("-Destination")
         .arg(&destination)
-        .status();
+        .output();
 
     match result {
-        Ok(status) if status.success() => {}
-        Ok(status) => println!(
-            "cargo:warning=FidelityFX SDK download failed (PowerShell exit {status}); compilation will continue, but -Fsr4K needs the SDK files"
-        ),
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let details = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let details = [stdout.trim(), details.trim()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            println!(
+                "cargo:warning=FidelityFX SDK installation failed (PowerShell exit {}).{}",
+                output.status,
+                if details.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{details}")
+                }
+            );
+        }
         Err(error) => println!(
-            "cargo:warning=Could not launch the FidelityFX SDK downloader: {error}; compilation will continue, but -Fsr4K needs the SDK files"
+            "cargo:warning=FidelityFX SDK installation failed: could not launch PowerShell: {error}"
         ),
     }
 }
