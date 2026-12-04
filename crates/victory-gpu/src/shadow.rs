@@ -232,9 +232,11 @@ pub(crate) fn cards() -> bool {
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] scaled to the detected
-/// local VRAM budget in bytes. The aggregate copy allowance is exactly 25%
-/// of known local capacity; unknown adapters retain the conservative 512 MiB
-/// fallback. There is no card-size tier or fixed upper MiB ceiling.
+/// local VRAM budget in bytes. The aggregate copy allowance follows the same
+/// 95% discrete-adapter admission watermark as the shared local-VRAM ledger;
+/// the ledger accounts for every admitted local allocation, so a separate
+/// 25% class cap would strand most of the title-buffer budget. Unknown
+/// adapters retain the conservative 512 MiB fallback.
 ///
 /// Every 64 KiB-aligned title buffer is eligible for a device-local copy by
 /// default; the aggregate cap and live allocation accounting still decide
@@ -245,7 +247,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     let Some(budget_bytes) = local_vram_budget else {
         return (0, 512);
     };
-    let scaled_mb = (u128::from(budget_bytes) / 4 / MIB).min(u128::from(u64::MAX)) as u64;
+    let scaled_mb = (u128::from(budget_bytes) * 95 / 100 / MIB).min(u128::from(u64::MAX)) as u64;
     (0, scaled_mb)
 }
 
@@ -7588,12 +7590,12 @@ mod window_tests {
         // Unknown (WARP / query failure) retains the conservative fallback.
         assert_eq!(default_card_limits_mb(None), (0, 512));
 
-        // The default cap is exactly 25% of detected VRAM, without fixed
-        // card-size tiers, a minimum allocation, or an upper MiB ceiling.
+        // The default cap follows the 95% discrete-adapter admission
+        // watermark, without fixed card-size tiers or an upper MiB ceiling.
         for (gib, expected_mb) in [
-            (1, 256), (2, 512), (4, 1024), (6, 1536), (8, 2048),
-            (12, 3072), (16, 4096), (20, 5120), (24, 6144),
-            (32, 8192), (48, 12288), (64, 16384), (80, 20480),
+            (1, 972), (2, 1945), (4, 3891), (6, 5836), (8, 7782),
+            (12, 11673), (16, 15564), (20, 19456), (24, 23347),
+            (32, 31027), (48, 46540), (64, 62075), (80, 77619),
         ] {
             assert_eq!(default_card_limits_mb(Some(gib * GIB)), (0, expected_mb), "{gib} GiB");
         }
