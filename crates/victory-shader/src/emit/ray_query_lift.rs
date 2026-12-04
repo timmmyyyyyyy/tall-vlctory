@@ -425,6 +425,22 @@ struct BvhTriangleMath { t: Value, u: Value, v: Value }
 /// unknown instructions. The first HWRT matcher intentionally supports only
 /// register-local arithmetic around a single BVH query; LDS-backed stacks and
 /// multi-level traversal remain on the software path.
+fn supported_ray_query_math(name: &str) -> bool {
+    matches!(
+        name,
+        "v_mov_b32"
+            | "v_rcp_f32"
+            | "v_mul_f32"
+            | "v_fma_f32"
+            | "v_fmac_f32"
+            | "v_div_scale_f32"
+            | "v_div_fmas_f32"
+            | "v_div_fixup_f32"
+            | "v_min_f32"
+            | "v_cndmask_b32"
+    ) || name.starts_with("v_cmp_")
+}
+
 fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     let mut saw_bvh = false;
     for &block in &candidate.blocks {
@@ -441,7 +457,7 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             if index + 1 == block.insts.len() && name.starts_with("s_cbranch_") {
                 continue;
             }
-            if name.starts_with("v_") || matches!(name, "s_mov_b32" | "s_mov_b64") {
+            if supported_ray_query_math(name) || matches!(name, "s_mov_b32" | "s_mov_b64") {
                 continue;
             }
             return false;
@@ -1298,6 +1314,24 @@ pub(super) mod tests {
         let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
         assert!(!loop_is_pure_register_math(&p, &candidate));
         assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
+    }
+
+    #[test]
+    fn ray_query_loop_rejects_unmodeled_lane_read_operations() {
+        let mut p = closest_hit_program(false);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).pop().unwrap();
+        p.blocks[2].insts.insert(
+            1,
+            valu_inst(
+                Encoding::Vop1,
+                0x002,
+                &[(Reg::V(1), Value(21))],
+                (Reg::S(106), Value(150)),
+            ),
+        );
+        assert!(!loop_is_pure_register_math(&p, &candidate));
     }
 
     #[test]
