@@ -311,6 +311,14 @@ type BuildFn = extern "system" fn(usize, usize, u32, *const BatchedDesc2);
 type CopyFn = extern "system" fn(usize, usize, u64, u64, u32);
 type RehydrateFn = extern "system" fn(usize, usize, u32, *const BuildDesc, *const u64) -> i32;
 
+/// Native mirroring consumes only the standard D3D12 inputs. Xbox postbuild
+/// outputs and extension payloads must stay on the original software path.
+fn native_mirrorable(description: &BatchedDesc2) -> bool {
+    description.postbuild_count == 0
+        && description.extra_size == 0
+        && description.extra == 0
+        && description.desc.inputs.flags & !0x3f == 0
+}
 
 extern "system" fn build(this: usize, list: usize, count: u32, descs: *const BatchedDesc2) {
     if descs.is_null() || count == 0 || count >= 1 << 20 {
@@ -337,7 +345,7 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: *const Bat
     #[cfg(windows)]
     for kind in [BOTTOM, TOP] {
         for description in all.iter().filter(|item| item.desc.inputs.kind == kind) {
-            if description.postbuild_count != 0 {
+            if !native_mirrorable(description) {
                 continue;
             }
             let desc = &description.desc;
@@ -556,6 +564,28 @@ mod tests {
         i.kind = TOP;
         // SAFETY: not read.
         assert!(unsafe { geometries(&i) }.is_empty());
+    }
+
+    #[test]
+    fn native_mirroring_rejects_unhandled_postbuild_and_extension_inputs() {
+        let base = BatchedDesc2 {
+            desc: desc(BOTTOM, ALLOW_UPDATE, 1, 0x100, 0),
+            postbuild_count: 0,
+            postbuild: 0,
+            extra_size: 0,
+            extra: 0,
+        };
+        assert!(native_mirrorable(&base));
+        let mut extended = base;
+        extended.extra_size = 16;
+        extended.extra = 0x200;
+        assert!(!native_mirrorable(&extended));
+        let mut postbuild = base;
+        postbuild.postbuild_count = 1;
+        assert!(!native_mirrorable(&postbuild));
+        let mut unknown_flags = base;
+        unknown_flags.desc.inputs.flags |= 0x40;
+        assert!(!native_mirrorable(&unknown_flags));
     }
 
     #[test]
