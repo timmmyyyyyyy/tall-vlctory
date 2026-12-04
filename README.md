@@ -76,9 +76,11 @@ target\diag\victory.exe prepare
 ```
 
 `prepare` performs the offline work in one pass: translates every supported
-shader into the persistent shader cache, pre-decodes supported XMA2 audio into
-the persistent audio cache, builds the native graphics shader source catalog,
-and warms pipelines recorded by earlier runs. Pass game/title directories
+shader into the persistent shader cache, and on DXR 1.1 hosts also analyzes
+and caches safe native RayQuery variants separately from the portable software
+translations. It pre-decodes supported XMA2 audio into the persistent audio
+cache, builds the native graphics shader source catalog, and warms pipelines
+recorded by earlier runs. Pass game/title directories
 explicitly when they are not set in `victory.toml`; `--jobs N` controls worker
 parallelism. The command is safe to rerun: existing content-addressed
 translations and completed pipeline work are reused. It may take a while on
