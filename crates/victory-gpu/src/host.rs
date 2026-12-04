@@ -12187,7 +12187,14 @@ impl Host {
     ) -> Option<(ID3D12Resource, *mut u8, crate::shadow::LocalVramReservation)> {
         let allocation_bytes = self.mapped_card_allocation_size(size, written)?;
         let memory = self.video_memory();
-        let headroom = crate::shadow::protected_local_vram_headroom();
+        // GPU_UPLOAD buffers are required shader-visible backing for title
+        // memory. Do not subtract the texture queue's speculative future
+        // render-target allowance from their admission budget: that can
+        // strand multiple GiB while the title is actively requesting buffers.
+        // Existing render targets are already reflected in DXGI CurrentUsage;
+        // the live reservation ledger accounts for our allocations until
+        // DXGI catches up, and D3D12 remains the final allocation authority.
+        let headroom = 0;
         let reservation = match crate::shadow::reserve_local_allocation_with_headroom(
             memory,
             allocation_bytes,
