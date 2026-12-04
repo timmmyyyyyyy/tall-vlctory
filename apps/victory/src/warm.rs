@@ -72,21 +72,23 @@ fn remember_state_write_error(
     }
 }
 
-fn select_pipelines(
-    keys: &[String],
-    done: &HashSet<&str>,
-    bad: &HashSet<String>,
-    early: &HashSet<&str>,
-    offline: &HashSet<String>,
+struct PipelineSelection<'a> {
+    done: &'a HashSet<&'a str>,
+    bad: &'a HashSet<String>,
+    early: &'a HashSet<&'a str>,
+    offline: &'a HashSet<String>,
     again: bool,
     used: bool,
     limit: Option<usize>,
-) -> Result<Vec<usize>> {
+}
+
+fn select_pipelines(keys: &[String], selection: &PipelineSelection<'_>) -> Result<Vec<usize>> {
+    let PipelineSelection { done, bad, early, offline, again, used, limit } = selection;
     let selected = |n: usize| {
         let key = keys[n].as_str();
-        (again || !done.contains(key))
-            && (again || !bad.contains(key))
-            && (!used || early.contains(key) || offline.contains(key))
+        (*again || !done.contains(key))
+            && (*again || !bad.contains(key))
+            && (!*used || early.contains(key) || offline.contains(key))
     };
     let count = (0..keys.len()).filter(|&n| selected(n)).count();
     let mut all = Vec::new();
@@ -147,7 +149,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad_orphaned = bad.len().saturating_sub(bad_known);
     let early_known = early.intersection(&known_keys).count();
     let early_orphaned = early.len().saturating_sub(early_known);
-    let all = select_pipelines(&keys, &done, &bad, &early, &offline, again, used, limit)?;
+    let all = select_pipelines(
+        &keys,
+        &PipelineSelection { done: &done, bad: &bad, early: &early, offline: &offline, again, used, limit },
+    )?;
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
