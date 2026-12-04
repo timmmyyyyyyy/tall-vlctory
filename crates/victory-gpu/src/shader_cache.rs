@@ -36,7 +36,7 @@ use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 /// Bump when native RayQuery matching, emission, or cached host metadata changes.
-const HWRT_TRANSLATOR_VERSION: u32 = 1;
+const HWRT_TRANSLATOR_VERSION: u32 = 2;
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made (served as they
