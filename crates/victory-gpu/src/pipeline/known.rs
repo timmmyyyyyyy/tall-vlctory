@@ -12,11 +12,12 @@
 //! a compiler that crashes or hangs ends a child process, costs that pipeline
 //! alone and is named in `warm-bad.txt`.
 //!
-//! Two files beside the library, both only ever added to (a torn end is cut
-//! off): `known-shaders.bin` (stage, hash, length, container) and
-//! `known-pipelines.bin` (length, then the key, the shaders' stages and
-//! hashes, and the graphics state). They hold the title's own code: they stay
-//! in the cache folder.
+//! The shader sidecar `known-shaders.bin` stores each title shader container
+//! by stage and content hash. The legacy `known-pipelines.bin` stores framed
+//! pipeline records. The canonical portable recipe database,
+//! `../pso/pso_recipes.bin`, stores those same pipeline descriptions with
+//! versioning and per-record integrity checks. It contains no shader bytecode
+//! or driver-compiled PSOs; shader containers are resolved from the sidecar.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -629,7 +630,7 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file) and
+/// Makes the host pipelines of those of `which` (indices in the recipe database) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.

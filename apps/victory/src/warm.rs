@@ -175,15 +175,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         );
     }
     if keys.is_empty() {
-        let pipeline_file = dir.join("known-pipelines.bin");
+        let pipeline_file = dir.parent().unwrap_or(&dir).join("pso").join("pso_recipes.bin");
         let detail = match std::fs::metadata(&pipeline_file) {
-            Ok(metadata) if metadata.len() == 0 => "the file exists but is empty",
-            Ok(_) => "the file exists but contains no complete pipeline records",
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "the file does not exist",
-            Err(_) => "the file metadata could not be read",
+            Ok(metadata) if metadata.len() <= 16 => "the database has no complete recipe records",
+            Ok(_) => "the database contains no complete recipe records",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "the database does not exist yet",
+            Err(_) => "the database metadata could not be read",
         };
         eprintln!(
-            "No recorded pipelines: {} ({}). Pipeline recording is on by default; run the title normally to record pipelines, then prepare again. Set VICTORY_PIPELINE_BOOK=0 only to disable recording.",
+            "No recorded pipelines: {} ({}). Existing known-pipelines.bin entries are migrated automatically; pipeline recording is on by default. Run the title normally to record pipelines, then prepare again. Set VICTORY_PIPELINE_BOOK=0 only to disable recording.",
             pipeline_file.display(),
             detail
         );
