@@ -1178,10 +1178,30 @@ mod tests {
         assert!(!hwrt.root_cbvs.contains(&3));
         assert!(!hwrt.root_srvs.contains(&3));
         assert!(!hwrt.root_uavs.contains(&3));
-        assert!(hwrt.dxil.windows(b"allocateRayQuery".len()).any(|w| w == &b"allocateRayQuery"[..]));
-        assert!(hwrt.dxil.windows(b"rayQuery_TraceRayInline".len()).any(|w| w == &b"rayQuery_TraceRayInline"[..]));
-        assert!(hwrt.dxil.windows(b"rayQuery_Proceed".len()).any(|w| w == &b"rayQuery_Proceed"[..]));
-        assert!(hwrt.dxil.windows(b"rayQuery_StateScalar.f32".len()).any(|w| w == &b"rayQuery_StateScalar.f32"[..]));
+        let hwrt_container = super::Container::parse(&hwrt.dxil).unwrap();
+        let features = u64::from_le_bytes(
+            hwrt_container
+                .part(super::FourCC::SFI0)
+                .unwrap()
+                .data
+                .try_into()
+                .unwrap(),
+        );
+        assert_ne!(
+            features & (1 << 20),
+            0,
+            "native variant must declare DXIL 1.5 Raytracing Tier 1.1",
+        );
+        let swrt_container = super::Container::parse(&swrt.dxil).unwrap();
+        let swrt_features = u64::from_le_bytes(
+            swrt_container
+                .part(super::FourCC::SFI0)
+                .unwrap()
+                .data
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(swrt_features & (1 << 20), 0, "software variant must not declare RayQuery");
     }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
