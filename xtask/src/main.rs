@@ -29,7 +29,7 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
-    /// Report intentional (good) and blocked/unresolved (bad) ignored tests.
+    /// Audit explicit #[ignore] attributes; every non-good ignore fails the check.
     IgnoredTests,
 }
 
