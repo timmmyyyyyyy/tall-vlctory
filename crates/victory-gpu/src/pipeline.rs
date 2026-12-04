@@ -1407,6 +1407,40 @@ mod tests {
         let live_bytes = b"shader still referenced by a live pipeline";
         let unused = make_shader(unused_bytes);
         let live = make_shader(live_bytes);
+        let host_shader = victory_shader::emit::HostShader {
+            stage: victory_shader::HwStage::Ps,
+            dxil: b"software shader".to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_rtases: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        };
+        let hwrt_shader = victory_shader::emit::HostShader {
+            dxil: b"native ray query shader".to_vec(),
+            ..host_shader.clone()
+        };
+        let variants = victory_shader::emit::HostShaderVariants {
+            swrt: host_shader.clone(),
+            hwrt: Some(hwrt_shader),
+        };
+        assert!(
+            unused.translated.set(Some(Translated {
+                variants,
+                host: host_shader.clone(),
+                hwrt_blocked: false,
+                threads: None,
+                used: Vec::new(),
+                tables: crate::draw::TablePlan::new(&[], &[]),
+                stores: false,
+                stores_by_address: false,
+                picks: std::sync::atomic::AtomicU8::new(0),
+            })).is_ok()
+        );
+        let expected_shader_bytes = host_shader.dxil.len() + b"native ray query shader".len();
         let unused_key = unused.content_hash;
         let live_key = live.content_hash;
         let unused_weak = Arc::downgrade(&unused);
@@ -1420,6 +1454,7 @@ mod tests {
         let released = trim_unused_shader_entries(&mut cache);
         assert_eq!(released[0], 1);
         assert_eq!(released[1], unused_bytes.len() as u64);
+        assert_eq!(released[3], expected_shader_bytes as u64);
         assert!(unused_weak.upgrade().is_none());
         assert!(live_weak.upgrade().is_some());
         assert!(cache.contains_key(&live_key));
