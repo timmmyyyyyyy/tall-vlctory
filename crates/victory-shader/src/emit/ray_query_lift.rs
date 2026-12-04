@@ -357,6 +357,14 @@ fn extract_ray_query_inputs(
     if regs.len() != if wide { 12 } else { 11 } { return None; }
     let base = 1 + usize::from(wide);
     let read = |n: usize| inst.read(regs[n]);
+    // The first one/two VGPRs are the software BVH node pointer, not t_min.
+    // This matcher supports only the root leaf (offset zero); multi-level
+    // node traversal and non-root subtrees remain on the software path.
+    if constant_u32(read(0)?, p, idx)? != 0
+        || (wide && constant_u32(read(1)?, p, idx)? != 0)
+    {
+        return None;
+    }
     let t_max = read(base)?;
     let origin = [read(base + 1)?, read(base + 2)?, read(base + 3)?];
     let direction = [read(base + 4)?, read(base + 5)?, read(base + 6)?];
@@ -780,8 +788,7 @@ fn match_first_hit_selection(
     };
     let base = 1 + u8::from(wide);
     if dwords < base + 1 { return None; }
-    // The wide instruction has an additional leading ray operand. Do not
-    // accidentally treat that operand as t_min/t_max.
+    // The wide instruction has a two-dword node pointer; t_max follows it.
     let t_max = bvh.read(Reg::V(reg + base))?;
 
     // The structured branch predicate must imply the exact candidate-hit
@@ -1251,6 +1258,12 @@ pub(super) mod tests {
             Block { offset: 12, preds: vec![2], phis: vec![], insts: vec![], exit: Exit::End },
         ];
         if varying { blocks[2].phis.push(Phi { reg: Reg::V(2), value: Value(22), args: vec![Value(99)] }); }
+        blocks[0].insts.push(Inst {
+            machine: Instruction::new(0, Encoding::Vop1, 0x001, vec![]),
+            fields: Fields::Valu(Valu { dst: None, carry: None, src: vec![Operand::Const(128)], neg: 0,
+                abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None }),
+            reads: vec![], writes: vec![(Reg::V(0), Value(20))],
+        });
         blocks[0].insts.extend([
             valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(5), Value(25))], (Reg::V(8), Value(180))),
             valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(6), Value(26))], (Reg::V(9), Value(181))),
@@ -1262,7 +1275,7 @@ pub(super) mod tests {
             read.1 = Value(value);
         }
         let mut inputs: Vec<_> = (10..14).map(|r| (Reg::S(r), Value(u32::from(r)))).collect();
-        for r in 0..8u8 { if !varying || r != 2 { inputs.push((Reg::V(r), Value(20+u32::from(r)))); } }
+        for r in 1..8u8 { if !varying || r != 2 { inputs.push((Reg::V(r), Value(20+u32::from(r)))); } }
         if varying { inputs.push((Reg::V(31), Value(99))); }
         inputs.extend([(Reg::S(20), Value(40)), (Reg::S(21), Value(41)), (Reg::S(22), Value(42))]);
         Program { wave64: false, vgprs: 32, blocks, inputs }
@@ -1331,6 +1344,19 @@ pub(super) mod tests {
         let region = analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).unwrap();
         assert_eq!(region.committed_fields, vec![(Value(304), CommittedHitField::Status)]);
         assert_eq!(region.inputs.ray_flags, RayQueryOperand::ConstU32(0x4));
+    }
+
+    #[test]
+    fn first_hit_ray_query_rejects_non_root_node_pointer() {
+        let mut p = first_hit_shadow_program();
+        let Fields::Valu(valu) = &mut p.blocks[0].insts[0].fields else {
+            panic!("fixture node pointer must be a VALU move");
+        };
+        valu.src[0] = Operand::Const(129);
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &resources).is_none());
     }
 
     #[test]
