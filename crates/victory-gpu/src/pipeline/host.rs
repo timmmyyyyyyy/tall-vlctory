@@ -1042,7 +1042,9 @@ impl HostPipeline {
             // RTAS SRVs are always descriptor-table resources. A root
             // descriptor table is required for a t# acceleration-structure
             // SRV even when ordinary root SRVs use direct GPUVA descriptors.
-            for &slot in &t.root_rtases {
+            for rtas in &t.root_rtases {
+                let slot = rtas.slot;
+                let table_offset_dwords = rtas.table_offset_dwords;
                 ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: 1,
@@ -1053,7 +1055,7 @@ impl HostPipeline {
                     OffsetInDescriptorsFromTableStart: 0,
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                stage.root_rtases.push((slot, params.len() as u32));
+                stage.root_rtases.push((slot, table_offset_dwords, params.len() as u32));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1889,7 +1891,7 @@ mod tests {
         assert_eq!(hwrt.stages[0].host.dxil, hwrt_dxil);
         assert_eq!(pipeline.swrt.stages[0].root_cbvs, vec![(1, 0)]);
         assert!(pipeline.swrt.stages[0].root_rtases.is_empty());
-        assert_eq!(hwrt.stages[0].root_rtases, vec![(2, 0)]);
+        assert_eq!(hwrt.stages[0].root_rtases, vec![(2, 0, 0)]);
         assert!(hwrt.stages[0].root_cbvs.is_empty());
 
         let swrt_only = synthetic_compute_shader(swrt_dxil, None);
