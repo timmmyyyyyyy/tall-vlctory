@@ -1762,7 +1762,6 @@ mod tests {
     /// repository): the frames walked from the first packet must be the
     /// frames the packet headers count, and every frame must decode.
     #[test]
-    #[ignore = "manual real-stream check; requires .xma/.ctx files under target/paths/xma/streams"]
     fn walks_saved_streams() {
         let dir = std::env::var("VICTORY_XMA_STREAMS").unwrap();
         let mut bad = 0;
@@ -1807,7 +1806,6 @@ mod tests {
     /// `mono.xmadata`/`mono.ref` and `stereo.xmadata`/`stereo.ref` (made
     /// outside the repository).
     #[test]
-    #[ignore = "manual reference check; requires mono/stereo reference files under target/paths/xma/reference"]
     fn matches_a_reference_decoder() {
         let dir = std::path::PathBuf::from(std::env::var("VICTORY_XMA_REFERENCE").unwrap());
         for (name, channels) in [("mono", 1), ("stereo", 2)] {
