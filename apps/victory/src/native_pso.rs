@@ -986,6 +986,20 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
 mod tests {
     use super::*;
 
+    #[test]
+    fn atomic_cache_write_replaces_an_existing_file_without_a_gap() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.txt");
+        write_atomic(&path, b"old catalog").unwrap();
+        write_atomic(&path, b"new catalog").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new catalog");
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            1,
+            "temporary files must be cleaned up after replacement"
+        );
+    }
+
     fn rpf_entry(name: &[u8], kind: u8, payload: &[u8]) -> Vec<u8> {
         rpf_entry_with_tail(name, kind, payload, &[])
     }
