@@ -146,6 +146,17 @@ fn xma2_chunks(chunks: &[AdatChunk]) -> Option<(&AdatChunk, &AdatChunk)> {
     Some((format, data))
 }
 
+fn parse_xma2_format(format: &[u8], data: &AdatChunk) -> Option<(usize, u32)> {
+    if format.get(0x1C).copied()? != ADAT_XMA2_CODEC
+        || !(data.size as usize).is_multiple_of(XMA_PACKET_BYTES)
+    {
+        return None;
+    }
+    let channels = format[0x1D] as usize;
+    let rate = u16_at(format, 8)? as u32;
+    ((1..=2).contains(&channels) && rate > 0).then_some((channels, rate))
+}
+
 #[derive(Debug)]
 struct AdatBank {
     size: u64,
@@ -340,12 +351,10 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
                 continue;
             }
             stats.xma2_streams += 1;
-            let channels = format_bytes[0x1D] as usize;
-            let rate = u16_at(&format_bytes, 8).unwrap_or(0) as u32;
-            if !(1..=2).contains(&channels) || rate == 0 || !(data.size as usize).is_multiple_of(XMA_PACKET_BYTES) {
+            let Some((channels, rate)) = parse_xma2_format(&format_bytes, data) else {
                 stats.unsupported_xma_layouts += 1;
                 continue;
-            }
+            };
             let payload = match read_chunk(&mut read_file, bank_at, data) {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -592,8 +601,12 @@ mod tests {
         format_bytes[0x1C] = ADAT_XMA2_CODEC;
         format_bytes[0x1D] = 2;
         format_bytes[8..10].copy_from_slice(&48_000u16.to_le_bytes());
-        assert_eq!(format_bytes[0x1C], ADAT_XMA2_CODEC);
-        assert_eq!(u16_at(&format_bytes, 8), Some(48_000));
+        assert_eq!(parse_xma2_format(&format_bytes, data), Some((2, 48_000)));
+        format_bytes[0x1C] = 0x0B;
+        assert_eq!(parse_xma2_format(&format_bytes, data), None);
+        format_bytes[0x1C] = ADAT_XMA2_CODEC;
+        let unaligned = AdatChunk { kind: ADAT_DATA_CHUNK, offset: 0, size: 2047 };
+        assert_eq!(parse_xma2_format(&format_bytes, &unaligned), None);
     }
 
     #[test]
