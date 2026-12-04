@@ -627,7 +627,7 @@ fn build_variant_pipeline(
                             pDescriptorRanges: range,
                         },
                     },
-                    ShaderVisibility: *visibility,
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
                 });
                 rtas_params.insert(slot, (table_offset_dwords, param));
                 param
@@ -1130,7 +1130,7 @@ impl HostPipeline {
                                 pDescriptorRanges: range,
                             },
                         },
-                        ShaderVisibility: visibility,
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
                     });
                     rtas_params.insert(slot, (table_offset_dwords, param));
                     param
