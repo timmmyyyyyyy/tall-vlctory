@@ -41,6 +41,13 @@ pub const WARM_BAD_FILE: &str = "warm-bad.txt";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
+static WARM_TRANSLATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of warm-worker pipeline records whose shader stages all translated.
+pub fn translated_count() -> u64 {
+    WARM_TRANSLATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A compute pipeline reconstructed from a native PSIN/FSPX record.
 /// The pipeline identifier is retained only in the provenance sidecar.
 pub struct OfflineComputeRecord<'a> {
@@ -632,6 +639,10 @@ pub fn make(
                 ),
             ));
         };
+        let translated = shaders.iter().all(|shader| shader.translated().is_some());
+        if translated {
+            WARM_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut driver_oom = false;
         let made = HostPipeline::new(&shaders, graphics.as_deref(), &mut driver_oom).is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
