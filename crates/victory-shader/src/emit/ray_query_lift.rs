@@ -540,9 +540,6 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             if (*taken == candidate.header && *not_taken == candidate.exit)
                 || (*taken == candidate.exit && *not_taken == candidate.header)
     );
-    #[cfg(test)]
-    if !single_latch_exit {
-    }
     saw_bvh && candidate.bvh_sites.len() == 1 && single_latch_exit
 }
 
