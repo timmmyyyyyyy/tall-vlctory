@@ -3193,23 +3193,24 @@ pub(crate) mod tests {
 
     #[test]
     fn root_address_phi_is_resolved_on_the_only_reaching_edge() {
+        // S6 is a branch-selected byte offset from the actual root-table
+        // pointer in S0:S1. The load is guarded by SCC==0, so only the S2
+        // incoming edge (0x40) reaches it; the instruction adds another 0x10.
         let words = [
+            0x8001_FF00,
+            0x0000_0000,
             0x8002_FF00,
             0x0000_0040,
             0x8004_FF00,
             0x0000_0080,
             0xBF06_8001,
-            0xBF85_0003,
-            0xBE86_0304,
-            0xBF82_0003,
-            0xBF80_0000,
+            0xBF85_0002,
             0xBE86_0302,
-            0xBF84_0005,
-            0x8008_FF06,
-            0x0000_0010,
-            0xBE89_0380,
-            0xF400_0803,
-            0xFA00_0000,
+            0xBF82_0001,
+            0xBE86_0304,
+            0xBF85_0002,
+            0xF400_0800,
+            0x0C00_0010,
             S_ENDPGM,
         ];
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
