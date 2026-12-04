@@ -1380,6 +1380,19 @@ pub(super) mod tests {
             &[(Reg::V(42), Value(202)), (Reg::V(102), Value(148)), (Reg::S(106), Value(1200))],
             (Reg::V(67), Value(208)),
         );
+        // The splice above replaces the fixture's original tail, so restore
+        // the independent traversal-continuation predicate and terminator.
+        p.blocks[2].insts.push(valu_inst(
+            Encoding::Vopc, 0x001,
+            &[(Reg::V(70), Value(170)), (Reg::V(71), Value(171))],
+            (Reg::S(106), Value(140)),
+        ));
+        p.blocks[2].insts.push(Inst {
+            machine: Instruction::new(0, Encoding::Sopp, 0x007, vec![]),
+            fields: Fields::Sopp { imm: 0 },
+            reads: vec![(Reg::S(106), Value(140))],
+            writes: vec![],
+        });
         p
     }
 
