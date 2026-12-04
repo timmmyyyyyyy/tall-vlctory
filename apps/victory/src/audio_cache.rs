@@ -71,17 +71,48 @@ fn process_xma_payload(
     origin: &Path,
     verbose: bool,
 ) -> Result<bool> {
+    process_xma_payload_inner(payload, channels, rate, root, origin, verbose, None)
+}
+
+fn process_adat_xma_payload(
+    payload: &[u8],
+    channels: usize,
+    rate: u32,
+    root: &Path,
+    origin: &Path,
+    verbose: bool,
+    provenance: &audio_cache::AudioProvenance,
+) -> Result<bool> {
+    process_xma_payload_inner(payload, channels, rate, root, origin, verbose, Some(provenance))
+}
+
+fn process_xma_payload_inner(
+    payload: &[u8],
+    channels: usize,
+    rate: u32,
+    root: &Path,
+    origin: &Path,
+    verbose: bool,
+    provenance: Option<&audio_cache::AudioProvenance>,
+) -> Result<bool> {
     if payload.is_empty() || !payload.len().is_multiple_of(XMA_PACKET_BYTES) {
         return Ok(false);
     }
     let hash = audio_cache::stream_hash(payload, channels, rate);
     let output = audio_cache::wav_path(root, &hash);
     if output.is_file() {
+        if let Some(source) = provenance {
+            audio_cache::record_provenance(root, &hash, &output, channels, rate, source)?;
+        }
         return Ok(true);
     }
     let pcm = audio_cache::decode_xma_stream(payload, channels, rate)
         .with_context(|| format!("decoding XMA2 in {}", origin.display()))?;
-    audio_cache::save_wav(root, &hash, channels, rate, &pcm)?;
+    if let Some(source) = provenance {
+        audio_cache::save_wav_with_provenance(root, &hash, channels, rate, &pcm, source)?;
+    } else {
+        audio_cache::save_wav(root, &hash, channels, rate, &pcm)?;
+    }
     if verbose {
         println!(
             "{} -> {} ({} ch, {} Hz, {} frames)",
@@ -104,9 +135,16 @@ struct AdatChunk {
 }
 
 #[derive(Debug)]
+struct AdatStream {
+    id: u32,
+    chunks: Vec<AdatChunk>,
+}
+
+#[derive(Debug)]
 struct AdatBank {
     size: u64,
-    streams: Vec<Vec<AdatChunk>>,
+    flags: u32,
+    streams: Vec<AdatStream>,
 }
 
 /// Parse the ADAT header/table without reading the audio payloads.
@@ -120,7 +158,6 @@ fn parse_adat_header(header: &[u8]) -> Option<AdatBank> {
     let header_len = usize::try_from(u32_at(header, 12)?).ok()?;
     if flags >> 24 != 0xFF
         || flags & 0xFFFF != 1
-        || stream_count == 0
         || stream_count > 20_000
         || !(16..=(4 << 20)).contains(&header_len)
         || header.len() < header_len
@@ -145,6 +182,14 @@ fn parse_adat_header(header: &[u8]) -> Option<AdatBank> {
         at = at.checked_add(stream_count.checked_add(1)?.checked_mul(4)?)?;
     }
 
+    // Retail audio archives contain valid empty AWC banks. Their optional
+    // tables are the entire header: no stream IDs or chunk records follow.
+    if stream_count == 0 {
+        return (at == header_len).then_some(AdatBank {
+            size: header_len as u64, flags, streams: Vec::new(),
+        });
+    }
+
     let entries_end = at.checked_add(stream_count.checked_mul(4)?)?;
     if entries_end > header_len {
         return None;
@@ -155,7 +200,7 @@ fn parse_adat_header(header: &[u8]) -> Option<AdatBank> {
         let entry = u32_at(header, at + 4 * i)?;
         let count = (entry >> 29) as usize;
         total_chunks = total_chunks.checked_add(count)?;
-        entries.push(count);
+        entries.push((entry & 0x1FFF_FFFF, count));
     }
     at = entries_end;
     let records_size = total_chunks.checked_mul(8)?;
@@ -164,7 +209,7 @@ fn parse_adat_header(header: &[u8]) -> Option<AdatBank> {
     }
     if let Some(first) = first_chunks {
         let mut expected = 0usize;
-        for (i, &count) in entries.iter().enumerate() {
+        for (i, &(_, count)) in entries.iter().enumerate() {
             if first[i] != expected {
                 return None;
             }
@@ -174,7 +219,7 @@ fn parse_adat_header(header: &[u8]) -> Option<AdatBank> {
 
     let mut streams = Vec::with_capacity(stream_count);
     let mut bank_size = header_len as u64;
-    for count in entries {
+    for (id, count) in entries {
         let mut chunks = Vec::with_capacity(count);
         for _ in 0..count {
             let record = u64_at(header, at)?;
@@ -189,9 +234,9 @@ fn parse_adat_header(header: &[u8]) -> Option<AdatBank> {
             bank_size = bank_size.max(end);
             chunks.push(AdatChunk { kind, offset, size });
         }
-        streams.push(chunks);
+        streams.push(AdatStream { id, chunks });
     }
-    Some(AdatBank { size: bank_size, streams })
+    Some(AdatBank { size: bank_size, flags, streams })
 }
 
 fn read_chunk(file: &mut File, bank_offset: u64, chunk: &AdatChunk) -> Result<Vec<u8>> {
@@ -252,6 +297,13 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
             continue;
         }
         let Some(bank) = parse_adat_header(&header) else {
+            if verbose {
+                let flags = u32_at(&fixed, 4).unwrap_or(0);
+                eprintln!(
+                    "{} @ {bank_at:#x}: rejected ADAT header (flags={flags:#010x}, streams={}, header_len={header_len:#x})",
+                    path.display(), u32_at(&fixed, 8).unwrap_or(0)
+                );
+            }
             scan_at = bank_at + 4;
             continue;
         };
@@ -266,7 +318,8 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
         }
         stats.banks += 1;
 
-        for (stream_index, chunks) in bank.streams.iter().enumerate() {
+        for (stream_index, stream) in bank.streams.iter().enumerate() {
+            let chunks = &stream.chunks;
             eprint!("\rAudio cache: scanning archive | {} ADAT banks | {} streams cached | {} failed", stats.banks, stats.cached, stats.errors);
             let format = chunks.iter().find(|c| ADAT_FORMAT_CHUNKS.contains(&c.kind) && c.size >= 0x1E);
             let data = chunks.iter().find(|c| c.kind == ADAT_DATA_CHUNK && c.size > 0);
@@ -297,8 +350,16 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
                     continue;
                 }
             };
-            match process_xma_payload(&payload, channels, rate, cache, path, verbose)
-                .with_context(|| format!("ADAT bank {bank_at:#x}, stream {stream_index}"))
+            let provenance = audio_cache::AudioProvenance {
+                archive_path: path.to_string_lossy().into_owned(),
+                archive_offset: bank_at,
+                bank_flags: bank.flags,
+                stream_index,
+                stream_hash: stream.id,
+                codec: ADAT_XMA2_CODEC,
+            };
+            match process_adat_xma_payload(&payload, channels, rate, cache, path, verbose, &provenance)
+                .with_context(|| format!("ADAT bank {bank_at:#x}, stream {stream_index} (id={:#x})", stream.id))
             {
                 Ok(true) => stats.cached += 1,
                 Ok(false) => stats.unsupported_xma_layouts += 1,
@@ -454,9 +515,60 @@ mod tests {
         let bank = parse_adat_header(&header).expect("valid ADAT header");
         assert_eq!(bank.size, (data_offset + XMA_PACKET_BYTES) as u64);
         assert_eq!(bank.streams.len(), 1);
-        assert_eq!(bank.streams[0].len(), 2);
-        assert_eq!(bank.streams[0][0].kind, 0x76);
-        assert_eq!(bank.streams[0][1].kind, ADAT_DATA_CHUNK);
+        assert_eq!(bank.streams[0].id, 0x1234);
+        assert_eq!(bank.streams[0].chunks.len(), 2);
+        assert_eq!(bank.streams[0].chunks[0].kind, 0x76);
+        assert_eq!(bank.streams[0].chunks[1].kind, ADAT_DATA_CHUNK);
+    }
+
+    #[test]
+    fn accepts_retail_zero_stream_adat_bank() {
+        // Two retail banks use flags 0xff210001 and a 20-byte header.
+        let mut header = vec![0u8; 20];
+        header[..4].copy_from_slice(ADAT_MAGIC);
+        put_u32(&mut header, 4, 0xFF21_0001);
+        put_u32(&mut header, 8, 0);
+        put_u32(&mut header, 12, 20);
+        let bank = parse_adat_header(&header).expect("valid empty bank");
+        assert_eq!(bank.flags, 0xFF21_0001);
+        assert_eq!(bank.size, 20);
+        assert!(bank.streams.is_empty());
+        put_u32(&mut header, 12, 21);
+        assert!(parse_adat_header(&header).is_none(), "incomplete optional table");
+    }
+
+    #[test]
+    fn parses_all_known_optional_tables_and_companion_chunk_tags() {
+        // All three flag-selected tables precede two stream records. The
+        // 0x5a/0xd9/0xa3/0x36 companion tags are ordinary chunk records.
+        let count = 2usize;
+        let stream_table = 16 + 4 + count * 2 + (count + 1) * 4;
+        let header_len = stream_table + count * 4 + 6 * 8;
+        let mut header = vec![0u8; header_len];
+        header[..4].copy_from_slice(ADAT_MAGIC);
+        put_u32(&mut header, 4, 0xFF61_0001);
+        put_u32(&mut header, 8, count as u32);
+        put_u32(&mut header, 12, header_len as u32);
+        header[20..22].copy_from_slice(&0u16.to_le_bytes());
+        header[22..24].copy_from_slice(&3u16.to_le_bytes());
+        for (i, value) in [0u32, 3, 6].into_iter().enumerate() {
+            put_u32(&mut header, 24 + i * 4, value);
+        }
+        put_u32(&mut header, stream_table, (3 << 29) | 0x123);
+        put_u32(&mut header, stream_table + 4, (3 << 29) | 0x456);
+        let mut at = stream_table + count * 4;
+        for (i, kind) in [0x76u8, 0x55, 0x5a, 0xd9, 0xa3, 0x36].into_iter().enumerate() {
+            let record = ((kind as u64) << 56) | ((32u64) << 28) | ((header_len + 64 * i) as u64);
+            header[at..at + 8].copy_from_slice(&record.to_le_bytes());
+            at += 8;
+        }
+        let bank = parse_adat_header(&header).expect("multi-flag AWC bank");
+        assert_eq!(bank.streams.len(), 2);
+        assert_eq!(bank.streams[0].id, 0x123);
+        assert_eq!(bank.streams[1].id, 0x456);
+        assert_eq!(bank.streams[0].chunks.len(), 3);
+        assert_eq!(bank.streams[1].chunks.len(), 3);
+        assert_eq!(bank.streams[1].chunks[2].kind, 0x36);
     }
 
     #[test]
