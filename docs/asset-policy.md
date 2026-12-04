@@ -5,35 +5,22 @@ independent-reference checks. The latter require locally supplied data and
 are deliberately manual (`#[ignore]`), so a clean checkout's normal test run
 does not fail merely because private game samples are absent.
 
-## Generated reference test data
+## BCPack tables and test data
 
-Real decoder inputs and independently prepared reference outputs are runtime
-test dependencies, not repository fixtures. Keep them in the ignored,
-relocatable workspace tree beneath `target/paths/`:
-
-- `target/paths/bcpack/samples/`: real BCPack request streams consumed by
-  `VICTORY_BCPACK_SAMPLES`.
-- `target/paths/bcpack/cases/`: packed `.bc<n>` chunks and matching `.out`
-  files consumed by `VICTORY_BCPACK_CASES`.
-
-The tests use these locations by default. The corresponding environment
-variables remain optional overrides for alternate datasets. Paths are resolved
-from the crate's manifest location, not the process working directory, so
-invoking tests from another directory does not change the default. Keep all
-required files inside the appropriate directory so the complete `target/
-tree can be moved without breaking the dataset layout.
-
-BCPack's format tables are the decoder's required data. The decoder
-loads the pinned tables from `crates/victory-formats/src/bcpack-tables.bin`
-at compile time. The same exact, hash-pinned file is also staged at
+BCPack's format tables are the decoder's required data. The decoder loads the
+pinned tables from `crates/victory-formats/src/bcpack-tables.bin` at compile
+time. The same exact, hash-pinned file is also staged at
 `tests/fixtures/reference-data/bcpack/bcpack-tables.bin`. This source-tree
-copy exists so the data is available before Cargo creates `target/` (notably
-during clean CI builds). The `victory-formats` build script copies the staging
-directory into `target/paths/bcpack/`; at runtime the target cache takes
-priority when present, with the source-tree staging path as the fallback.
-The normal BCPack test suite also materializes and verifies
-`target/paths/bcpack/bcpack-tables.bin` for local diagnostics and reference
-tooling. There is no `VICTORY_BCPACK_TABLES` runtime input.
+copy makes the tables available before Cargo creates `target/`, including
+during clean CI builds. The `victory-formats` build script copies the staging
+directory into `target/paths/bcpack/`, and the test suite materializes and
+verifies `target/paths/bcpack/bcpack-tables.bin` for local diagnostics.
+
+BCPack tests use the shipped tables and generated synthetic streams. They do
+not require separate game-stream samples, packed chunk/reference-output
+datasets, or runtime environment-variable overrides. Other formats may still
+have optional, locally supplied real-stream/reference datasets; those belong
+under their format-specific directories in the ignored `target/paths/` tree.
 
 ## Portable pipeline recipes
 
