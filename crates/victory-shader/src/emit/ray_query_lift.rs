@@ -1600,7 +1600,14 @@ pub(super) mod tests {
     #[test]
     fn hwrt_region_rejects_multiple_bvh_sites_and_memory_side_effects() {
         let mut p = program(false);
-        p.blocks[2].insts.push(bvh_inst());
+        let mut second_bvh = bvh_inst();
+        // Keep the fixture SSA-valid: two distinct instructions must not
+        // claim the same result values, even though both target the same
+        // synthetic destination register range.
+        for (index, (_, value)) in second_bvh.writes.iter_mut().enumerate() {
+            *value = Value(104 + index as u32);
+        }
+        p.blocks[2].insts.push(second_bvh);
         let st = crate::structure::structure(&p).unwrap();
         let idx = SsaDefUseIndex::build(&p);
         let loops = find_natural_bvh_loops(&p, &st, &idx);
