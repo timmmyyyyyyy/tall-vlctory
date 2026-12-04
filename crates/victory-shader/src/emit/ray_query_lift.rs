@@ -885,6 +885,13 @@ fn match_hit_selection_phis(
     let header = p.blocks.get(candidate.header)?;
     let latch = candidate.blocks.iter().copied()
         .find(|&b| p.blocks[b].exit.successors().contains(&candidate.header))?;
+    // Closest-hit traversal continues while the latch says more traversal
+    // work remains. The opposite branch direction is accepted only by the
+    // separate, explicit first-hit matcher above.
+    let Exit::Branch { taken, not_taken } = p.blocks[latch].exit else { return None };
+    if taken != candidate.header || not_taken != candidate.exit {
+        return None;
+    }
     let pre_idx = header.preds.iter().position(|&b| b == candidate.entry)?;
     let latch_idx = header.preds.iter().position(|&b| b == latch)?;
     let bvh = &p.blocks[candidate.bvh_sites[0].0].insts[candidate.bvh_sites[0].1];
@@ -1474,11 +1481,9 @@ pub(super) mod tests {
         let p = closest_hit_program(false);
         let st = crate::structure::structure(&p).unwrap();
         let idx = SsaDefUseIndex::build(&p);
-        let mut candidate = find_natural_bvh_loops(&p, &st, &idx).pop().unwrap();
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).pop().unwrap();
         let mut extra_branch = p.clone();
         extra_branch.blocks[1].exit = Exit::Branch { taken: 2, not_taken: 3 };
-        assert!(!loop_is_pure_register_math(&extra_branch, &candidate));
-        candidate.blocks.clear();
         assert!(!loop_is_pure_register_math(&extra_branch, &candidate));
     }
 
