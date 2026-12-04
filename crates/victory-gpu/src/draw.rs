@@ -1950,6 +1950,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &active_variant.pso, &active_variant.root);
         }
+        let mut bound_rtases = std::collections::HashSet::new();
         for stage in &active_variant.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -2113,6 +2114,9 @@ impl State {
                 }
             }
             for &(slot, table_offset_dwords, param) in &stage.root_rtases {
+                if !bound_rtases.insert(param) {
+                    continue;
+                }
                 let address = root_rtas_address(
                     self.roots_ref(compute).get(usize::from(slot)),
                     table_offset_dwords,
