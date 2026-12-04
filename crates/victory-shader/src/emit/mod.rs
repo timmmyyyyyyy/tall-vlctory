@@ -1143,14 +1143,25 @@ mod tests {
         let mut swrt_native = native.clone();
         swrt_native.layout[0].root = crate::native::RootType::Descriptor;
         swrt_native.used[0].root = crate::native::RootType::Descriptor;
+        let mut swrt_program = p.clone();
+        // Root descriptors are 64-bit. In this compact fixture S11 was
+        // originally synthesized as a zero-valued scalar move for the table
+        // descriptor; make it the high-half root input for the SWRT view.
+        swrt_program.blocks[0].insts.retain(|inst| {
+            !inst.writes.iter().any(|(reg, _)| *reg == crate::ir::Reg::S(11))
+        });
+        swrt_program.inputs.push((crate::ir::Reg::S(11), crate::ir::Value(11)));
         let swrt_res = crate::resource::track(
-            &p,
+            &swrt_program,
             &swrt_native.layout,
             swrt_native.stage,
             Some(&st),
         )
         .unwrap();
-        let swrt = super::emit(&container, &swrt_native, &p, &st, &io, &swrt_res).unwrap();
+        let swrt = super::emit(
+            &container, &swrt_native, &swrt_program, &st, &io, &swrt_res,
+        )
+        .unwrap();
         assert!(!swrt.dxil.is_empty(), "software traversal variant was lost");
 
         let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
