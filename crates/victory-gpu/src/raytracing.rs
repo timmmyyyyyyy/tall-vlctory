@@ -1069,6 +1069,7 @@ mod ray_query_hardware_smoke {
         let first_generation = {
             let first_blas = NATIVE_AS.get_ready_blas(blas_console).unwrap();
             assert_eq!(first_blas.kind, NativeAsKind::BottomLevel);
+            assert!(first_blas.rayquery_opaque);
             assert!(NATIVE_AS.get_ready_tlas(blas_console).is_none());
             first_blas.generation
         };
@@ -1125,6 +1126,7 @@ mod ray_query_hardware_smoke {
             .get_ready_tlas(tlas_console)
             .expect("completed TLAS should be ready for RayQuery");
         assert_eq!(native_tlas.kind, NativeAsKind::TopLevel);
+        assert!(native_tlas.rayquery_opaque);
 
         let mut shader = victory_shader::emit::ray_query_smoke_shader();
         assert_eq!(
