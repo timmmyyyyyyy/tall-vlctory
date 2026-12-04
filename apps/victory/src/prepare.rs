@@ -79,7 +79,7 @@ pub(crate) fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     #[cfg(windows)]
     {
         if !roots.is_empty() {
-            with_progress("3/4 preparing native graphics shader catalogs", || {
+            with_progress("3/4 extracting native graphics shaders and compute PSOs", || {
                 for root in &roots {
                     if root.is_dir() {
                         let _ = crate::native_pso::prepare(&cfg, root)?;
@@ -89,7 +89,7 @@ pub(crate) fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             })?;
         }
 
-        with_progress("4/4 warming previously recorded graphics pipelines", || {
+        with_progress("4/4 translating and warming recorded plus offline compute pipelines", || {
             crate::warm::run(jobs, None, false, true, None)
         })?;
     }
