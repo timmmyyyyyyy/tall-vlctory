@@ -9,7 +9,7 @@ use std::sync::Mutex;
 const FILE: &str = "pso_recipes.bin";
 const MAGIC: &[u8; 8] = b"VPSOREC1";
 const HEADER: u64 = 16;
-const MIN_RECORD: usize = 18; // key, zero shader entries, and no graphics state
+const MIN_RECORD: usize = 51; // key, one shader reference, and no graphics state
 const MAX_RECORD: usize = 1 << 20;
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -208,33 +208,6 @@ mod tests {
         bytes[17] = 5;
         bytes[50] = 0;
         bytes
-    }
-
-    fn empty_shader_recipe(key: u8) -> Vec<u8> {
-        let mut bytes = vec![0; MIN_RECORD];
-        bytes[..16].fill(key);
-        bytes
-    }
-
-    #[test]
-    fn empty_shader_pipeline_records_round_trip_and_migrate() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("pipelines");
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let legacy = empty_shader_recipe(0x44);
-        let mut framed = Vec::new();
-        framed.extend_from_slice(&(legacy.len() as u32).to_le_bytes());
-        framed.extend_from_slice(&legacy);
-        std::fs::write(dir.join("known-pipelines.bin"), framed).unwrap();
-
-        assert_eq!(entries(&dir).unwrap(), vec![legacy.clone()]);
-        assert_eq!(validate(&dir).unwrap(), 1);
-
-        let appended = empty_shader_recipe(0x55);
-        record(&dir, &appended).unwrap();
-        assert_eq!(entries(&dir).unwrap(), vec![legacy, appended]);
-        assert_eq!(validate(&dir).unwrap(), 2);
     }
 
     #[test]
