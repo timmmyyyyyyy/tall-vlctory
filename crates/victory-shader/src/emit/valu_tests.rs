@@ -1879,19 +1879,28 @@ fn v_cvt_f32_f64_matches_ieee754() {
         -0.0,
         1.0,
         -1.0,
+        -2.5,
         3.5,
+        std::f64::consts::PI,
+        1.0e-3,
+        123_456_789.123,
         -123456.75,
         // Tie-to-even: even mantissa stays, odd mantissa rounds up.
         f64::from_bits(0x3FF0_0000_1000_0000), // 1.0 + 0.5 ulp(f32) -> 1.0
         f64::from_bits(0x3FF0_0000_3000_0000), // (1.0 + 1 ulp) + 0.5 ulp -> 1.0 + 2 ulp
         f64::from_bits(0x3FF0_0000_1000_0001), // > 0.5 ulp -> rounds up
+        1.0 + f64::from(f32::EPSILON) * 0.75,
         // Largest finite f32 and overflow to +Inf / -Inf.
         f64::from(f32::MAX),
         f64::from(f32::MAX) * 1.000_001,
+        f64::from(f32::MAX) * 1.000_000_1,
         -f64::from(f32::MAX) * 1.000_001,
         1e300,
+        -1e300,
         // Subnormal range (exp64 in [874, 896]), including carry into smallest normal.
         f64::from(f32::MIN_POSITIVE),
+        1.0e-40,
+        -1.0e-300,
         f64::from(f32::MIN_POSITIVE) * 0.5,
         f64::from(f32::MIN_POSITIVE) * 0.75,
         f64::from(f32::from_bits(0x007F_FFFF)),
