@@ -531,12 +531,7 @@ fn packed_fmac_accepts_inline_f16_and_packed_literal_operands() {
     });
 }
 
-// The old FTZ-specific duplicate of this conversion test was removed:
- // v_cvt_f32_f64_matches_ieee754 below covers normal rounding, tie-to-even,
- // overflow, subnormals, underflow, infinities and NaNs. The old expected
- // value flushed 1e-40 to zero, contradicting that active IEEE-754 test.
- 
- /// The lane `v_permlane16_b32` (`cross` false) or `v_permlanex16_b32` reads
+/// The lane `v_permlane16_b32` (`cross` false) or `v_permlanex16_b32` reads
 /// for `lane`, with selector dwords `s1` (lanes 0-7 of a row) and `s2`.
 fn permlane_source(lane: u32, s1: u32, s2: u32, cross: bool) -> u32 {
     let sel = u64::from(s1) | u64::from(s2) << 32;
