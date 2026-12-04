@@ -1411,7 +1411,7 @@ mod ray_query_emitter_tests {
     fn smoke_shader_declares_tlas_and_uav_bindings() {
         let shader = super::ray_query_smoke_shader();
         assert_eq!(shader.stage, super::super::HwStage::Cs);
-        assert_eq!(shader.root_rtases, vec![super::RootRtAs { slot: 0, table_offset_dwords: 0 }]);
+        assert_eq!(shader.root_rtases, vec![super::super::RootRtAs { slot: 0, table_offset_dwords: 0 }]);
         assert_eq!(shader.root_uavs, vec![0]);
         assert!(!shader.dxil.is_empty());
         #[cfg(windows)]
