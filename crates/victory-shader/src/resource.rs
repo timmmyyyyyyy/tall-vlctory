@@ -429,7 +429,6 @@ enum Term {
 
 /// A 32-bit sum: optional root parameter (as its first dword), constant,
 /// optional computed term.
-#[derive(Debug)]
 struct Sum {
     base: Option<Value>,
     offset: u32,
@@ -1167,17 +1166,6 @@ impl<'a> Tracer<'a> {
             .ok_or("an unknown offset operand")?;
         let mut extra = self.sum_address(offset_term);
         if extra.base.is_some() {
-            #[cfg(test)]
-            eprintln!(
-                "RESOURCE-ROOT-OFFSET site={:?} soffset={soffset:?} raw={offset_term:?} live={:?} extra={:?} phi={:?}",
-                self.at.get(),
-                self.live(offset_term),
-                extra,
-                match offset_term {
-                    Term::Value(value) => self.phis[value.0 as usize],
-                    Term::Const(_) => None,
-                },
-            );
             return Err("an offset from a root parameter");
         }
         extra.offset = extra.offset.wrapping_add(offset as u32);
@@ -3212,11 +3200,11 @@ pub(crate) mod tests {
         // pointer in S0:S1. The load is guarded by SCC==0, so only the S2
         // incoming edge (0x40) reaches it; the instruction adds another 0x10.
         let words = [
-            0x8001_FF00,
+            0xBE81_03FF, // s_mov_b32 s1, 0
             0x0000_0000,
-            0x8002_FF00,
+            0xBE82_03FF, // s_mov_b32 s2, 0x40
             0x0000_0040,
-            0x8004_FF00,
+            0xBE84_03FF, // s_mov_b32 s4, 0x80
             0x0000_0080,
             0xBF06_8001,
             0xBF85_0002,
