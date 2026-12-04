@@ -1471,6 +1471,17 @@ mod tests {
 
     use super::*;
 
+    /// Resolve real-input fixtures from an explicit override or the relocatable
+    /// workspace cache. Moving target/ preserves this relative dataset layout.
+    fn reference_data_dir(variable: &str, relative: &str) -> std::path::PathBuf {
+        std::env::var_os(variable).map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join("target/paths")
+                .join(relative)
+        })
+    }
+
     /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
     /// empty dictionaries.
     fn tables() -> Vec<u8> {
@@ -1894,7 +1905,7 @@ mod tests {
     /// VIctory and must always come from the pinned, built-in table file.
     #[test]
     fn reference_chunks() {
-        let cases = std::env::var_os("VICTORY_BCPACK_CASES").expect("VICTORY_BCPACK_CASES");
+        let cases = reference_data_dir("VICTORY_BCPACK_CASES", "bcpack/cases");
         let t = Tables::builtin().unwrap();
         let mut n = 0;
         for entry in std::fs::read_dir(cases).unwrap() {
@@ -2024,7 +2035,7 @@ mod tests {
     /// `cargo test --release -p victory-formats real_samples -- --ignored --nocapture`.
     #[test]
     fn real_samples_decode_as_the_first_decoder_did() {
-        let dir = std::env::var_os("VICTORY_BCPACK_SAMPLES").expect("VICTORY_BCPACK_SAMPLES");
+        let dir = reference_data_dir("VICTORY_BCPACK_SAMPLES", "bcpack/samples");
         let (t, old) = (
             Tables::builtin().unwrap(),
             reference::Tables::builtin().unwrap(),
