@@ -35,6 +35,8 @@ use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// Bump when native RayQuery matching, emission, or cached host metadata changes.
+const HWRT_TRANSLATOR_VERSION: u32 = 1;
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made (served as they
@@ -264,7 +266,7 @@ impl<F: Fn(&[u8]) -> HwrtState + Send + Sync> Converter for TranslateHwrt<'_, F>
     }
 
     fn version(&self) -> u32 {
-        1
+        HWRT_TRANSLATOR_VERSION
     }
 
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {

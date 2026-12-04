@@ -1863,7 +1863,7 @@ mod tests {
         swrt_dxil: Vec<u8>,
         hwrt_dxil: Option<Vec<u8>>,
     ) -> Arc<Shader> {
-        use victory_shader::emit::{HostShader, HostShaderVariants, RootRtAs};
+        use victory_shader::emit::{HostShader, RootRtAs};
         use victory_shader::native::HwStage;
 
         let make_host = |dxil, root_cbvs, root_rtases| HostShader {
