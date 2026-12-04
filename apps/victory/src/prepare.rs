@@ -1,8 +1,43 @@
 //! One-shot preparation of all offline game-derived translations and caches.
 
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+
+/// Run a preparation phase with a heartbeat so long-running scans and driver
+/// work never leave the terminal looking idle.
+fn with_progress<T>(label: &'static str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let heartbeat_stop = stop.clone();
+    println!("{label} — in progress");
+    let heartbeat = std::thread::spawn(move || {
+        while !heartbeat_stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_secs(5));
+            if heartbeat_stop.load(Ordering::Acquire) { break; }
+            let elapsed = started.elapsed().as_secs();
+            eprint!("\rPreparing: {label} — still in progress ({elapsed}s)");
+            let _ = std::io::stderr().flush();
+        }
+    });
+    let result = work();
+    stop.store(true, Ordering::Release);
+    let _ = heartbeat.join();
+    match result {
+        Ok(value) => {
+            eprintln!("\rPreparing: {label} — complete ({:.0}s)                         ", started.elapsed().as_secs_f64());
+            Ok(value)
+        }
+        Err(error) => {
+            eprintln!("\rPreparing: {label} — failed ({:.0}s)                           ", started.elapsed().as_secs_f64());
+            Err(error)
+        }
+    }
+}
 
 /// Build the reusable caches once before launching the title.
 ///
@@ -21,40 +56,41 @@ pub(crate) fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         paths
     };
 
-    let audio_cache = cfg.audio_cache_dir()?;
-    let shader_cache = cfg.cache_subdir("shaders")?;
+    let _audio_cache = cfg.audio_cache_dir()?;
+    let _shader_cache = cfg.cache_subdir("shaders")?;
     victory_core::ensure_output_path(&cfg.data_dir)?;
     std::fs::create_dir_all(&cfg.data_dir)?;
     victory_core::ensure_output_path(&cfg.data_dir)?;
 
     if roots.is_empty() {
         println!("No game directory configured; skipping game-asset scans.");
-        println!("audio cache: {}", audio_cache.display());
-        println!("shader cache: {}", shader_cache.display());
-    } else {
-        println!("shader cache: {}", shader_cache.display());
-        println!("== 1/4: translating shaders into the persistent shader cache ==");
-        crate::translate::precompile(roots.clone(), jobs, None)?;
 
-        println!("== 2/4: pre-decoding XMA2 audio into the persistent audio cache ==");
-        crate::audio_cache::run(roots.clone())?;
+    } else {
+        with_progress("1/4 translating and caching shaders", || {
+            crate::translate::precompile(roots.clone(), jobs, None)
+        })?;
+
+        with_progress("2/4 scanning and caching audio", || {
+            crate::audio_cache::run(roots.clone())
+        })?;
     }
 
     #[cfg(windows)]
     {
         if !roots.is_empty() {
-            println!("== 3/4: preparing native graphics shader catalogs ==");
-            for root in &roots {
-                if root.is_dir()
-                    && let Some(index) = crate::native_pso::prepare(&cfg, root)?
-                {
-                    println!("native shader index: {}", index.display());
+            with_progress("3/4 preparing native graphics shader catalogs", || {
+                for root in &roots {
+                    if root.is_dir() {
+                        let _ = crate::native_pso::prepare(&cfg, root)?;
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
 
-        println!("== 4/4: warming pipelines recorded by earlier runs ==");
-        crate::warm::run(jobs, None, false, true, None)?;
+        with_progress("4/4 warming previously recorded graphics pipelines", || {
+            crate::warm::run(jobs, None, false, true, None)
+        })?;
     }
 
     #[cfg(not(windows))]
