@@ -1333,7 +1333,7 @@ pub(super) mod tests {
         let p = Program { wave64:false,vgprs:0,blocks:vec![Block { offset:0,preds:vec![],phis:vec![],insts:vec![],exit:Exit::End }],inputs:vec![(Reg::S(0),Value(1))] };
         let mut native = native(); let resources = Resources { params:vec![(Value(1),0,0)],..Resources::default() };
         let idx = SsaDefUseIndex::build(&p);
-        assert_eq!(resolve_bvh_root_param(Value(1),&idx,&p,&native,&resources),Some(3));
+        assert_eq!(resolve_bvh_root_param(Value(1),&idx,&p,&native,&resources),Some(RootRtAs { slot: 3, table_offset_dwords: 4 }));
         native.layout[0].root = RootType::Constants;
         assert_eq!(resolve_bvh_root_param(Value(1),&idx,&p,&native,&resources),None);
     }
