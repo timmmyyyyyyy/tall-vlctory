@@ -129,8 +129,9 @@ enum Command {
         list: Option<PathBuf>,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
+    /// (pipeline recording is on by default; set `VICTORY_PIPELINE_BOOK=0` to
+    /// disable it), so that the driver's cache on disk has them before a run
+    /// needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
     ///
     /// Pipelines that crash or hang the compiler are listed in `warm-bad.txt`
