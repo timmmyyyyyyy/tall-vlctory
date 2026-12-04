@@ -84,9 +84,8 @@ in that order of size:
 1. The preparing thread: split what one submission does over two threads in a row; ask
    for the next submission while this one is sent; view the card's own buffers where fills
    copy them now.
-2. The card: small buffers' copies in its own memory (the former configurable
-   `VICTORY_CARD_BUFFERS_MIN_KB` / `VICTORY_CARD_BUFFERS_MIN_MB` thresholds were
-   subsequently retired; see current GPU allocation code), and the passes that run
+2. The card: small buffers' copies in its own memory (the former configurable small-buffer thresholds were subsequently retired;
+   see current GPU allocation code), and the passes that run
    for nothing without rays.
 3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
    pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
