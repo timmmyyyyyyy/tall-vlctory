@@ -511,6 +511,7 @@ fn build_variant_pipeline(
 ) -> windows::core::Result<VariantPipeline> {
     let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
     let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    let mut rtas_params = std::collections::HashMap::<u8, (u32, u32)>::new();
     let mut samplers = Vec::new();
     let mut bound = Vec::with_capacity(stages.len());
 
@@ -603,27 +604,35 @@ fn build_variant_pipeline(
         for rtas in &t.root_rtases {
             let slot = rtas.slot;
             let table_offset_dwords = rtas.table_offset_dwords;
-            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 1,
-                BaseShaderRegister: u32::from(slot),
-                RegisterSpace: ROOT_CBV_SPACE,
-                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
-                OffsetInDescriptorsFromTableStart: 0,
-            }));
-            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
-            stage.root_rtases.push((slot, table_offset_dwords, params.len() as u32));
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                        NumDescriptorRanges: 1,
-                        pDescriptorRanges: range,
+            let param = if let Some(&(previous_offset, param)) = rtas_params.get(&slot) {
+                debug_assert_eq!(previous_offset, table_offset_dwords);
+                param
+            } else {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(slot),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
+                let param = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
                     },
-                },
-                ShaderVisibility: *visibility,
-            });
+                    ShaderVisibility: *visibility,
+                });
+                rtas_params.insert(slot, (table_offset_dwords, param));
+                param
+            };
+            stage.root_rtases.push((slot, table_offset_dwords, param));
         }
         for (n, sampler) in t.static_samplers.iter().enumerate() {
             samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -989,6 +998,7 @@ impl HostPipeline {
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+    let mut rtas_params = std::collections::HashMap::<u8, (u32, u32)>::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
@@ -1097,27 +1107,35 @@ impl HostPipeline {
             for rtas in &t.root_rtases {
                 let slot = rtas.slot;
                 let table_offset_dwords = rtas.table_offset_dwords;
-                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                    NumDescriptors: 1,
-                    BaseShaderRegister: u32::from(slot),
-                    RegisterSpace: ROOT_CBV_SPACE,
-                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
-                    OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                stage.root_rtases.push((slot, table_offset_dwords, params.len() as u32));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                            NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
+                let param = if let Some(&(previous_offset, param)) = rtas_params.get(&slot) {
+                    debug_assert_eq!(previous_offset, table_offset_dwords);
+                    param
+                } else {
+                    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        NumDescriptors: 1,
+                        BaseShaderRegister: u32::from(slot),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    }));
+                    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                    let param = params.len() as u32;
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: range,
+                            },
                         },
-                    },
-                    ShaderVisibility: visibility,
-                });
+                        ShaderVisibility: visibility,
+                    });
+                    rtas_params.insert(slot, (table_offset_dwords, param));
+                    param
+                };
+                stage.root_rtases.push((slot, table_offset_dwords, param));
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
