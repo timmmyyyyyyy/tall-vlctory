@@ -797,7 +797,7 @@ pub fn try_build_tlas(
         // This mirror does not build or interpret opacity micromaps.
         let instance_opaque = rayquery_opaque_for_instance(
             blas.rayquery_opaque,
-            (instance._bitfield2 >> 24) as u32,
+            instance._bitfield2 >> 24,
         )
         .ok_or(TriangleBlasFallback::UnsupportedBuild)?;
         if (instance._bitfield1 >> 24) != 0 {
