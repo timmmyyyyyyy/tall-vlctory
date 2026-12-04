@@ -151,7 +151,7 @@ fn hwrt_rtases_ready(
             stage.root_rtases.iter().map(|(slot, offset, _)| (*slot, *offset))
         }),
         roots,
-        |address| crate::raytracing::NATIVE_AS.get_ready(address).is_some(),
+        |address| crate::raytracing::NATIVE_AS.get_ready_tlas(address).is_some(),
     )
 }
 
@@ -2118,7 +2118,7 @@ impl State {
                     once!(slot, "a RaytracingAccelerationStructure root SRV is unset or its descriptor has no AS address; refusing to bind a null AS");
                     return false;
                 };
-                let Some(native_as) = crate::raytracing::NATIVE_AS.get_ready(address) else {
+                let Some(native_as) = crate::raytracing::NATIVE_AS.get_ready_tlas(address) else {
                     once!(slot, "a RaytracingAccelerationStructure has no current native DXR mapping; refusing to bind a null or stale AS");
                     // The selected HWRT variant was valid when chosen, but
                     // a concurrent AS rebuild may have invalidated it before
