@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -21,9 +21,9 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
-static WORKER_TRANSLATED: AtomicUsize = AtomicUsize::new(0);
-static WORKER_COMPILED: AtomicUsize = AtomicUsize::new(0);
-static WORKER_REUSED: AtomicUsize = AtomicUsize::new(0);
+static WORKER_TRANSLATED: AtomicU64 = AtomicU64::new(0);
+static WORKER_COMPILED: AtomicU64 = AtomicU64::new(0);
+static WORKER_REUSED: AtomicU64 = AtomicU64::new(0);
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -361,9 +361,9 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
                     each(n, ms, there == "1");
                 }
                 Some("stats") => {
-                    let translated = words.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-                    let compiled = words.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-                    let reused = words.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                    let translated = words.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let compiled = words.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let reused = words.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                     WORKER_TRANSLATED.fetch_add(translated, Ordering::Relaxed);
                     WORKER_COMPILED.fetch_add(compiled, Ordering::Relaxed);
                     WORKER_REUSED.fetch_add(reused, Ordering::Relaxed);
@@ -401,12 +401,27 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    let (loaded_before, made_before) = known::host_pipeline_counts();
-    let translated_before = known::translated_count();
+    let (mut reported_loaded, mut reported_made) = known::host_pipeline_counts();
+    let mut reported_translated = known::translated_count();
     if let Err(error) = known::make(dir, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            Some((ms, there)) => {
+                let result = writeln!(out, "made {n} {ms:.2} {}", u8::from(there));
+                let (loaded, made) = known::host_pipeline_counts();
+                let translated = known::translated_count();
+                let stats = writeln!(
+                    out,
+                    "stats {} {} {}",
+                    translated.saturating_sub(reported_translated),
+                    made.saturating_sub(reported_made),
+                    loaded.saturating_sub(reported_loaded)
+                );
+                reported_loaded = loaded;
+                reported_made = made;
+                reported_translated = translated;
+                result.and(stats)
+            }
         };
         if told.and_then(|()| out.flush()).is_err() {
             // Whoever asked is gone.
@@ -419,15 +434,6 @@ fn make(dir: &Path, these: &str) -> Result<()> {
         eprintln!("warm worker input error: {error:#}");
         std::process::exit(2);
     }
-    let (loaded_after, made_after) = known::host_pipeline_counts();
-    let translated_after = known::translated_count();
-    let _ = writeln!(
-        out,
-        "stats {} {} {}",
-        translated_after.saturating_sub(translated_before),
-        made_after.saturating_sub(made_before),
-        loaded_after.saturating_sub(loaded_before)
-    );
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
