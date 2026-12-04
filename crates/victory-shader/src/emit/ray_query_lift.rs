@@ -443,6 +443,16 @@ fn supported_ray_query_math(name: &str) -> bool {
     ) || name.starts_with("v_cmp_")
 }
 
+fn loop_has_only_one_hit_comparison(p: &Program, candidate: &NaturalBvhLoop) -> bool {
+    candidate
+        .blocks
+        .iter()
+        .flat_map(|&block| &p.blocks[block].insts)
+        .filter(|inst| inst.name().starts_with("v_cmp_"))
+        .count()
+        == 1
+}
+
 fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     let mut saw_bvh = false;
     for &block in &candidate.blocks {
@@ -959,9 +969,11 @@ pub fn analyze_native_ray_queries(
         eprintln!("RAYQUERY-REJECT candidates={}", candidates.len());
         return None;
     }
-    if !loop_is_pure_register_math(p, &candidates[0]) {
+    if !loop_is_pure_register_math(p, &candidates[0])
+        || !loop_has_only_one_hit_comparison(p, &candidates[0])
+    {
         #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT loop purity");
+        eprintln!("RAYQUERY-REJECT loop purity or extra candidate comparison");
         return None;
     }
     let Some(math) = match_bvh_triangle_math(p, idx, &candidates[0]) else {
@@ -1393,6 +1405,25 @@ pub(super) mod tests {
         let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
         assert!(!loop_is_pure_register_math(&p, &candidate));
         assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
+    }
+
+    #[test]
+    fn ray_query_lift_rejects_extra_loop_comparisons_that_could_filter_candidates() {
+        let mut p = closest_hit_program(false);
+        p.blocks[2].insts.insert(
+            0,
+            valu_inst(
+                Encoding::Vopc,
+                0x001,
+                &[(Reg::V(30), Value(100)), (Reg::V(31), Value(101))],
+                (Reg::S(107), Value(121)),
+            ),
+        );
+        let st = crate::structure::structure(&p).unwrap();
+        let native = native();
+        let resources = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        assert!(analyze_native_ray_queries(&p, &st, &idx, &native, &resources).is_none());
     }
 
     #[test]
