@@ -339,14 +339,24 @@ fn extract_ray_query_inputs(
     let (b, i) = candidate.bvh_sites[0];
     if !blocks.contains(&b) { return None; }
     let inst = p.blocks.get(b)?.insts.get(i)?;
-    let Fields::Image { addr, rsrc, .. } = &inst.fields else { return None };
+    let Fields::Image {
+        addr, rsrc, dmask, dim, unorm, r128, a16, d16, tfe, lwe, sampler, ..
+    } = &inst.fields else { return None };
+    // AMD's BVH MIMG form has strict descriptor and modifier requirements.
+    // In particular, it returns four dwords from a 128-bit BVH resource and
+    // uses unnormalized 1D coordinates; reject all other encodings.
+    if *dmask != 0xf || *dim != 0 || !*unorm || !*r128 || *a16 || *d16
+        || *tfe || *lwe || sampler.is_some()
+    {
+        return None;
+    }
     let wide = match inst.name() {
         "image_bvh_intersect_ray" => false,
         "image_bvh64_intersect_ray" => true,
         _ => return None,
     };
     let Operand::Scalar { code, dwords } = *rsrc else { return None };
-    if dwords == 0 { return None; }
+    if dwords != 4 { return None; }
     let descriptor = inst.read(Reg::S(code))?;
     let mut regs = Vec::new();
     for operand in addr {
@@ -1152,7 +1162,7 @@ pub(super) mod tests {
                 data: Operand::Vector { reg: 30, dwords: 4 },
                 addr: vec![Operand::Vector { reg: 0, dwords: 11 }],
                 rsrc: Operand::Scalar { code: 10, dwords: 4 }, sampler: None,
-                dmask: 0xf, dim: 0, unorm: false, r128: false, a16: false, d16: false,
+                dmask: 0xf, dim: 0, unorm: true, r128: true, a16: false, d16: false,
                 tfe: false, lwe: false, cache: Default::default(),
             },
             reads, writes: (0..4).map(|k| (Reg::V(30+k), Value(100+u32::from(k)))).collect(),
@@ -1676,6 +1686,27 @@ pub(super) mod tests {
         let st = crate::structure::structure(&bad).unwrap();
         assert!(find_natural_bvh_loops(&bad, &st, &SsaDefUseIndex::build(&bad)).is_empty());
     }
+    #[test]
+    fn extraction_rejects_noncanonical_bvh_mimg_modifiers() {
+        let mut p = program(false);
+        let Fields::Image { unorm, .. } = &mut p.blocks[2].insts[0].fields else {
+            panic!("fixture must be a BVH image instruction");
+        };
+        *unorm = false;
+        let st = crate::structure::structure(&p).unwrap();
+        let idx = SsaDefUseIndex::build(&p);
+        let candidate = find_natural_bvh_loops(&p, &st, &idx).remove(0);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        assert!(extract_ray_query_inputs(
+            &p, &idx, &native(), &resources, &candidate,
+            RayQueryPolicy {
+                t_min: RayQueryOperand::ConstU32(0),
+                instance_mask: RayQueryOperand::ConstU32(0xff),
+                ray_flags: RayQueryOperand::ConstU32(0),
+            },
+        ).is_none());
+    }
+
     #[test]
     fn extraction_rejects_inverse_direction_not_derived_from_direction() {
         let mut p = program(false);
