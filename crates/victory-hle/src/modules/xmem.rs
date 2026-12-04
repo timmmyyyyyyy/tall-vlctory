@@ -3271,24 +3271,26 @@ mod tests {
             assert!(!a.is_null());
             assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
             let (first, stop) = (a as usize, AtomicBool::new(false));
-            // SAFETY: mapped read-write.
-            unsafe { (first as *mut u64).write_volatile(0) };
+            // The mapped page is shared with another thread. Use an
+            // atomic counter: volatile accesses do not make concurrent
+            // non-atomic reads and writes data-race-free in Rust.
+            let counter = first as *mut std::sync::atomic::AtomicU64;
+            // SAFETY: the mapped page is writable and 64 KiB aligned.
+            unsafe { counter.write(std::sync::atomic::AtomicU64::new(0)) };
+            // SAFETY: the atomic remains in the mapped first page until both
+            // threads have stopped and the view is unmapped.
+            let counter = unsafe { &*counter };
             std::thread::scope(|s| {
                 let title = s.spawn(|| {
                     let mut n = 0u64;
-                    // SAFETY (the block): the first page is the title's all
-                    // the time; a fault would end the process.
-                    unsafe {
-                        while !stop.load(Ordering::Relaxed) {
-                            assert_eq!((first as *const u64).read_volatile(), n);
-                            n += 1;
-                            (first as *mut u64).write_volatile(n);
-                        }
+                    while !stop.load(Ordering::Relaxed) {
+                        assert_eq!(counter.load(Ordering::Relaxed), n);
+                        n += 1;
+                        counter.store(n, Ordering::Relaxed);
                     }
                     n
                 });
-                // SAFETY: as above.
-                while !title.is_finished() && unsafe { (first as *const u64).read_volatile() } < 100 {
+                while !title.is_finished() && counter.load(Ordering::Relaxed) < 100 {
                     std::thread::yield_now();
                 }
                 for page in [3, 2, 1] {
