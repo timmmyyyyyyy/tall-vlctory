@@ -305,14 +305,6 @@ fn pipeline_stage_digest(blob: &[u8]) -> Option<[u8; 16]> {
 
 fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
     let layout = pipeline_layout(bytes)?;
-    for index in 0..layout.blobs {
-        let (offset, size) = pipeline_table_entry(bytes, layout.blob_table, index)?;
-        pipeline_section(bytes, layout.blob_data, layout.blob_bytes, offset, size)?;
-    }
-    for index in 0..layout.programs {
-        let (offset, size) = pipeline_table_entry(bytes, layout.program_table, index)?;
-        pipeline_section(bytes, layout.code_data, layout.code_bytes, offset, size)?;
-    }
     let mut codes: HashMap<[u8; 32], PipelineCodeRef> = HashMap::new();
     let mut ambiguous: HashSet<[u8; 32]> = HashSet::new();
     let mut seen_programs = HashSet::new();
@@ -380,32 +372,32 @@ fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
         compute.push(ComputePsoRecord { pipeline_id, packet, hash, code, metadata });
     }
     for index in 0..layout.graphics {
-        let at = PIPELINE_LIBRARY_HEADER.checked_add(index.checked_mul(PIPELINE_GRAPHICS_RECORD)?)?;
-        // Validate the graphics record's state and input-layout references,
-        // even though this indexer only consumes its stage program pairs.
-        let state_blob = next_u32(bytes, at.checked_add(8)?)?;
-        let input_layout_blob = next_u32(bytes, at.checked_add(12)?)?;
+        let Some(at) = index.checked_mul(PIPELINE_GRAPHICS_RECORD)
+            .and_then(|offset| PIPELINE_LIBRARY_HEADER.checked_add(offset)) else { continue; };
+        // Malformed graphics records do not invalidate independent compute records.
+        let Some(state_blob) = next_u32(bytes, at.checked_add(8)?) else { continue; };
+        let Some(input_layout_blob) = next_u32(bytes, at.checked_add(12)?) else { continue; };
         if [state_blob, input_layout_blob]
             .into_iter()
             .any(|blob| blob != PIPELINE_NONE && blob as usize >= layout.blobs)
         {
-            return None;
+            continue;
         }
         for slot in 0..7usize {
-            let pair = at.checked_add(56)?.checked_add(slot.checked_mul(8)?)?;
-            let program = next_u32(bytes, pair)?;
-            let blob = next_u32(bytes, pair.checked_add(4)?)?;
+            let Some(pair) = slot.checked_mul(8).and_then(|offset| at.checked_add(56 + offset)) else { continue; };
+            let Some(program) = next_u32(bytes, pair) else { continue; };
+            let Some(blob) = next_u32(bytes, pair.checked_add(4)?) else { continue; };
             if (program != PIPELINE_NONE && program as usize >= layout.programs)
                 || (blob != PIPELINE_NONE && blob as usize >= layout.blobs) {
-                return None;
+                continue;
             }
             let stage = match slot { 0 => "ps", 1 => "vs", 2 => "ms", _ => continue };
             if program == PIPELINE_NONE || blob == PIPELINE_NONE { continue; }
-            let (blob_offset, blob_size) = pipeline_table_entry(bytes, layout.blob_table, blob as usize)?;
-            let stage_blob = pipeline_section(bytes, layout.blob_data, layout.blob_bytes, blob_offset, blob_size)?;
+            let Some((blob_offset, blob_size)) = pipeline_table_entry(bytes, layout.blob_table, blob as usize) else { continue; };
+            let Some(stage_blob) = pipeline_section(bytes, layout.blob_data, layout.blob_bytes, blob_offset, blob_size) else { continue; };
             let Some(digest) = pipeline_stage_digest(stage_blob) else { continue; };
-            let (code_offset, code_size) = pipeline_table_entry(bytes, layout.program_table, program as usize)?;
-            let code = pipeline_section(bytes, layout.code_data, layout.code_bytes, code_offset, code_size)?;
+            let Some((code_offset, code_size)) = pipeline_table_entry(bytes, layout.program_table, program as usize) else { continue; };
+            let Some(code) = pipeline_section(bytes, layout.code_data, layout.code_bytes, code_offset, code_size) else { continue; };
             if code.len() < 36 || code.len() % 4 != 0 { continue; }
             let hash = *blake3::hash(code).as_bytes();
             seen_programs.insert((program, stage));
