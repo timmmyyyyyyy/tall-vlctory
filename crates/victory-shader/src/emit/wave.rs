@@ -1350,7 +1350,12 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             let Some(k) = scalar_written(inst, EXEC + 1, &uni) else {
                 return (vec, uni);
             };
-            exec = (exec & 0xFFFF_FFFF) | (u64::from(k) << 32);
+            // EXEC_HI is not part of the execution mask on wave32. The
+            // scalar write still has an SSA value, but must not manufacture
+            // lanes 32..63 in the simulator.
+            if wave == 64 {
+                exec = (exec & 0xFFFF_FFFF) | (u64::from(k) << 32);
+            }
             continue;
         }
         if let Fields::Sop { src, .. } = &inst.fields {
