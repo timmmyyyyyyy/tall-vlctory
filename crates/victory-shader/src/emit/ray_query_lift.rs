@@ -494,16 +494,6 @@ fn supported_ray_query_math(name: &str) -> bool {
     ) || name.starts_with("v_cmp_")
 }
 
-fn loop_has_only_one_hit_comparison(p: &Program, candidate: &NaturalBvhLoop) -> bool {
-    candidate
-        .blocks
-        .iter()
-        .flat_map(|&block| &p.blocks[block].insts)
-        .filter(|inst| inst.name().starts_with("v_cmp_"))
-        .count()
-        == 1
-}
-
 fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     let mut saw_bvh = false;
     let mut conditional_blocks = Vec::new();
@@ -1105,11 +1095,9 @@ pub fn analyze_native_ray_queries(
         eprintln!("RAYQUERY-REJECT candidates={}", candidates.len());
         return None;
     }
-    if !loop_is_pure_register_math(p, &candidates[0])
-        || !loop_has_only_one_hit_comparison(p, &candidates[0])
-    {
+    if !loop_is_pure_register_math(p, &candidates[0]) {
         #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT loop purity or extra candidate comparison");
+        eprintln!("RAYQUERY-REJECT loop purity");
         return None;
     }
     let Some(math) = match_bvh_triangle_math(p, idx, &candidates[0]) else {
