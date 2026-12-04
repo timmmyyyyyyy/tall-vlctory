@@ -713,7 +713,7 @@ pub fn try_build_tlas(
             continue;
         }
         let blas = NATIVE_AS
-            .get_ready(instance.AccelerationStructure)
+            .get_ready_blas(instance.AccelerationStructure)
             .ok_or(TriangleBlasFallback::UnmappedBuffer)?;
         instance.AccelerationStructure = blas.host_gpuva;
         list_owner.keep_owner(blas.clone());
@@ -801,6 +801,7 @@ pub fn try_build_tlas(
     let _replaced = unsafe {
         NATIVE_AS.insert(
             destination,
+            NativeAsKind::TopLevel,
             result.resource.clone(),
             Some(scratch.resource.clone()),
             Some(result),
@@ -865,7 +866,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
  let (cpu,gpu,srv_slot)=create_native_as_srv(&result.resource).ok_or(TriangleBlasFallback::AllocationFailed)?;
  // A first insertion has no previous mapping; only an invalid GPUVA
  // makes registration fail.
- let _replaced=unsafe{NATIVE_AS.insert(destination,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),Vec::new(),srv_slot,cpu,gpu)}
+ let _replaced=unsafe{NATIVE_AS.insert(destination,NativeAsKind::BottomLevel,result.resource.clone(),Some(scratch.resource.clone()),Some(result),Some(scratch),Vec::new(),srv_slot,cpu,gpu)}
   .map_err(|_|TriangleBlasFallback::AllocationFailed)?;
  Ok(())
 }
