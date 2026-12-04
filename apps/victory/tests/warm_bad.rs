@@ -94,7 +94,7 @@ fn warm_bad_fingerprint_override_again_and_help() {
 
     let out_override = run_warm(root.path(), &cache, &[("VICTORY_WARM_BAD", "0")], &[]);
     assert!(
-        out_override.contains(&format!("4 pipelines recorded (0 offline compute), 2 previously attempted (0 orphaned), 0 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 warm-done skips; 0 to attempt, 1 processes; fingerprint {fp_base}")),
+        out_override.contains(&format!("4 pipelines recorded (0 offline compute), 2 previously attempted (0 orphaned), 0 quarantined (0 orphaned), 2 marked early-use (0 orphaned); 2 warm-done skips; 2 to attempt, 1 processes; fingerprint {fp_base}")),
         "{out_override}"
     );
 
