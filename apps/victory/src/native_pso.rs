@@ -1055,9 +1055,7 @@ fn write_catalogs(
 /// always wins; otherwise all local shaders.rpf archives are carved into the
 /// configured cache, under `target/paths` by default.
 pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>> {
-    if std::env::var_os("VICTORY_NATIVE_SHADER_INDEX").is_some() {
-        return Ok(None);
-    }
+    let external_index = std::env::var_os("VICTORY_NATIVE_SHADER_INDEX").is_some();
     let mut roots = vec![title_dir.to_owned()];
     if let Some(game_dir) = cfg.game_dir.as_deref() {
         let title_root = title_dir.canonicalize().unwrap_or_else(|_| title_dir.to_owned());
@@ -1073,7 +1071,13 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     archives.sort();
     archives.dedup();
     if archives.is_empty() {
-        tracing::debug!(path = %title_dir.display(), "no shaders.rpf found; native graphics pipeline catalog was not built");
+        tracing::debug!(path = %title_dir.display(), "no shaders.rpf found; native pipeline catalogs were not built");
+        return Ok(None);
+    }
+    if external_index {
+        let pipeline_cache = cfg.cache_subdir("pipelines")?;
+        let stamp = archive_stamp(&archives)?;
+        import_offline_compute_from_archives(&archives, &pipeline_cache, &stamp)?;
         return Ok(None);
     }
 
