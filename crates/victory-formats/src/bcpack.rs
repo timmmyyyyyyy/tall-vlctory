@@ -1923,7 +1923,6 @@ mod tests {
     /// with `<name>.out` beside them. The format tables are shipped with
     /// VIctory and must always come from the pinned, built-in table file.
     #[test]
-    #[ignore = "manual reference-data check; requires files under target/paths/bcpack/cases"]
     fn reference_chunks() {
         let cases = reference_data_dir("VICTORY_BCPACK_CASES", "bcpack/cases");
         let t = Tables::builtin().unwrap();
@@ -2054,7 +2053,6 @@ mod tests {
     /// makes, on both lane paths; then each is timed on one thread:
     /// `cargo test --release -p victory-formats real_samples -- --ignored --nocapture`.
     #[test]
-    #[ignore = "manual real-game check; requires streams under target/paths/bcpack/samples"]
     fn real_samples_decode_as_the_first_decoder_did() {
         let dir = reference_data_dir("VICTORY_BCPACK_SAMPLES", "bcpack/samples");
         let (t, old) = (
