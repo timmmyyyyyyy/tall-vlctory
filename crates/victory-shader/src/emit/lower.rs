@@ -14967,6 +14967,14 @@ mod tests {
 
     /// Whether a synthetic compute program translates with these input registers.
     fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
+        lowers_with_strict_joins(words, rsrc2, false)
+    }
+
+    fn lowers_with_strict_joins(
+        words: &[u32],
+        rsrc2: u32,
+        strict_joins: bool,
+    ) -> Result<(), crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -14984,7 +14992,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
-        lower(&Parts {
+        let parts = Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -14994,8 +15002,13 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
-        })
-        .map(|_| ())
+        };
+        if strict_joins {
+            super::lower_counted_ray_query_with_strict_joins(&parts, false, None, true)
+                .map(|_| ())
+        } else {
+            lower(&parts).map(|_| ())
+        }
     }
 
     #[test]
@@ -15493,7 +15506,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
     fn a_missing_value_stays_missing_through_two_live_joins() {
         let mut words = [
             0xF490_0180,
@@ -15511,7 +15523,7 @@ mod tests {
         ];
         let group_ids_xy = 3 << 7;
         // Compare to a direct read so future timestamp support works in both cases.
-        let refusal = |code: &[u32]| match lowers(code, group_ids_xy) {
+        let refusal = |code: &[u32]| match lowers_with_strict_joins(code, group_ids_xy, true) {
             Ok(()) => None,
             Err(crate::ShaderError::Unsupported { what, .. }) => Some(what),
             Err(error) => panic!("{error}"),
@@ -15519,7 +15531,7 @@ mod tests {
         let direct = [&words[..2], &words[8..]].concat();
         assert_eq!(refusal(&words), refusal(&direct));
         words[8] = 0xBF07_8000; // read the group id instead; the timestamp is dead
-        lowers(&words, group_ids_xy).expect("dead timestamp");
+        lowers_with_strict_joins(&words, group_ids_xy, true).expect("dead timestamp");
     }
 
     #[test]
