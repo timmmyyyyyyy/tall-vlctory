@@ -3526,7 +3526,6 @@ mod tests {
     /// tell of it, as a request does, while one maps.
     /// `cargo test --release -p victory-hle --lib map_bench -- --ignored --nocapture`
     #[test]
-    #[ignore = "a benchmark"]
     fn map_bench() {
         use std::sync::atomic::AtomicU64;
         use std::time::{Duration, Instant};
