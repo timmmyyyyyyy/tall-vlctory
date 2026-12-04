@@ -382,7 +382,6 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
             let mut bytes = Vec::with_capacity(metadata.len() as usize);
             if file.read_to_end(&mut bytes).is_err() {
                 errors += 1;
-                
                 continue;
             }
             match process_stream(&bytes, &cache, path, false) {
@@ -403,7 +402,7 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                             }
                         }).is_err() {
                             errors += 1;
-                                }
+                        }
                         cached += found;
                     }
                 }
