@@ -870,6 +870,8 @@ mod tests {
     #[test]
     fn offline_compute_import_deduplicates_and_matches_runtime_pipeline_key() {
         let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pipelines");
+        std::fs::create_dir_all(&dir).unwrap();
         let packet = vec![0x11; 0x1c];
         let code = vec![0x22; 4];
         let metadata = vec![0x33; 0x18];
@@ -890,14 +892,14 @@ mod tests {
             },
         ];
 
-        let first = import_offline_compute(root.path(), &records).unwrap();
+        let first = import_offline_compute(&dir, &records).unwrap();
         assert_eq!(first.discovered, 2);
         assert_eq!(first.validated, 2);
         assert_eq!(first.rejected, 0);
         assert_eq!(first.added, 1);
-        assert_eq!(count(root.path()), 1);
+        assert_eq!(count(&dir), 1);
         let provenance = std::fs::read_to_string(
-            root.path().join("offline-compute-provenance.txt"),
+            dir.join("offline-compute-provenance.txt"),
         ).unwrap();
         assert_eq!(provenance.lines().next(), Some("# offline-compute-provenance 1"));
         assert_eq!(provenance.lines().count(), 3);
@@ -923,14 +925,14 @@ mod tests {
             translated: std::sync::OnceLock::new(),
         });
         let runtime = super::super::make::Pending::new(vec![shader], None);
-        assert_eq!(keys(root.path()), vec![runtime.key().to_owned()]);
+        assert_eq!(keys(&dir), vec![runtime.key().to_owned()]);
 
-        let second = import_offline_compute(root.path(), &records).unwrap();
+        let second = import_offline_compute(&dir, &records).unwrap();
         assert_eq!(second.validated, 2);
         assert_eq!(second.added, 0);
-        assert_eq!(count(root.path()), 1);
+        assert_eq!(count(&dir), 1);
         assert_eq!(
-            std::fs::read_to_string(root.path().join("offline-compute-provenance.txt"))
+            std::fs::read_to_string(dir.join("offline-compute-provenance.txt"))
                 .unwrap()
                 .lines()
                 .count(),
@@ -984,22 +986,26 @@ mod tests {
     }
 
     #[test]
-    fn warm_worker_requires_both_sidecars() {
+    fn warm_worker_initializes_an_empty_recipe_database_after_opening_shaders() {
         let root = tempfile::tempdir().unwrap();
-        let missing_shaders = make(root.path(), &[], |_, _| {});
+        let dir = root.path().join("pipelines");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing_shaders = make(&dir, &[], |_, _| {});
         assert_eq!(missing_shaders.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 
-        std::fs::write(root.path().join(SHADERS), b"").unwrap();
-        let missing_pipelines = make(root.path(), &[], |_, _| {});
-        assert_eq!(missing_pipelines.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::write(dir.join(SHADERS), b"").unwrap();
+        make(&dir, &[], |_, _| {}).unwrap();
+        assert_eq!(std::fs::metadata(root.path().join("pso").join(pso_recipes::FILE)).unwrap().len(), pso_recipes::HEADER);
     }
 
     #[test]
     fn warm_worker_rejects_a_requested_pipeline_index_that_is_absent() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join(SHADERS), b"").unwrap();
-        std::fs::write(root.path().join(PIPELINES), b"").unwrap();
-        let error = make(root.path(), &[0], |_, _| {}).unwrap_err();
+        let dir = root.path().join("pipelines");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SHADERS), b"").unwrap();
+        let error = make(&dir, &[0], |_, _| {}).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
@@ -1038,17 +1044,19 @@ mod tests {
 
     #[test]
     fn a_torn_end_is_not_read() {
-        let dir = std::env::temp_dir().join(format!("victory-known-{}", std::process::id()));
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pipelines");
         std::fs::create_dir_all(&dir).unwrap();
         let mut bytes = Vec::new();
         for n in 0..3u8 {
-            bytes.extend(20u32.to_le_bytes());
-            bytes.extend([n; 20]);
+            bytes.extend(18u32.to_le_bytes());
+            bytes.extend([n; 16]);
+            bytes.extend([0, 0]);
         }
         std::fs::write(dir.join(PIPELINES), &bytes[..bytes.len() - 5]).unwrap();
         assert_eq!(count(&dir), 2);
         assert_eq!(keys(&dir)[1], "01".repeat(16));
-        assert_eq!(walk_pipelines(&dir, |_, _| ()), 48);
+        assert_eq!(walk_pipelines(&dir, |_, _| ()), 44);
         let mut shader = vec![5u8];
         shader.extend([9; 32]);
         shader.extend(4u32.to_le_bytes());
@@ -1059,7 +1067,6 @@ mod tests {
         let mut seen = Vec::new();
         assert_eq!(walk_shaders(&dir, |stage, hash, at, len| seen.push((stage, hash[0], at, len))), one);
         assert_eq!(seen, [(5, 9, 37, 4)]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
