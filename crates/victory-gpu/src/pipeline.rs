@@ -238,7 +238,10 @@ fn trim_unused_shader_entries(
         released[1] = released[1].saturating_add(shader.container.len() as u64);
         if let Some(translated) = shader.translated.get().and_then(Option::as_ref) {
             released[2] += 1;
-            released[3] = released[3].saturating_add(translated.host.dxil.len() as u64);
+            let hwrt_bytes = translated.variants.hwrt.as_ref().map_or(0, |shader| shader.dxil.len());
+            released[3] = released[3]
+                .saturating_add(translated.host.dxil.len() as u64)
+                .saturating_add(hwrt_bytes as u64);
         }
         false
     });
@@ -372,11 +375,18 @@ impl Shader {
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        if let Some(hwrt) = &t.variants.hwrt {
+                            let _ = std::fs::write(dir.join(format!("{stem}.hwrt.dxil")), &hwrt.dxil);
+                        }
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let hwrt_bytes = t.variants.hwrt.as_ref().map_or(0, |shader| shader.dxil.len());
+                    KEPT[3].fetch_add(
+                        (t.host.dxil.len() + hwrt_bytes) as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 match &done {
                     Ok(t) => tracing::info!(
