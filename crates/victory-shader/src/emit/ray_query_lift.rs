@@ -891,7 +891,7 @@ pub fn analyze_native_ray_queries(
         eprintln!("RAYQUERY-REJECT hit selection");
         return None;
     };
-    let Some((inputs, root_param_slot)) = extract_ray_query_inputs(
+    let Some((inputs, root_param)) = extract_ray_query_inputs(
         p, idx, native, resources, candidate, RayQueryPolicy { t_min: hit.t_min, instance_mask: hit.instance_mask, ray_flags: hit.ray_flags },
     ) else {
         #[cfg(test)]
