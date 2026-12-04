@@ -774,8 +774,10 @@ fn root_rtases_compatible<'a>(
     true
 }
 
-fn hwrt_root_bindings_compatible(stages: &[(Arc<Shader>, Stage)]) -> bool {
-    let mut bindings = Vec::new();
+fn hwrt_root_bindings_compatible(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY)],
+) -> bool {
+    let mut bindings: Vec<&victory_shader::emit::RootRtAs> = Vec::new();
     let mut ordinary_slots = std::collections::HashSet::new();
     for (shader, _) in stages {
         let Some(translated) = shader.translated() else {
