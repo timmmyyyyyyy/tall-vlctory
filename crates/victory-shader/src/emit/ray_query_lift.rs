@@ -1160,8 +1160,24 @@ pub(super) mod tests {
     fn valu_inst(encoding: Encoding, opcode: u16, reads: &[(Reg, Value)], write: (Reg, Value)) -> Inst {
         Inst {
             machine: Instruction::new(0, encoding, opcode, vec![]),
-            fields: Fields::Valu(Valu { dst: None, carry: None, src: vec![], neg: 0, abs: 0,
-                neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None }),
+            fields: Fields::Valu(Valu {
+                dst: Some(match write.0 {
+                    Reg::V(reg) => Operand::Vector { reg, dwords: 1 },
+                    Reg::S(code) => Operand::Scalar { code, dwords: 1 },
+                    _ => unreachable!("fixture destination must be scalar or vector"),
+                }),
+                carry: None,
+                src: vec![],
+                neg: 0,
+                abs: 0,
+                neg_hi: 0,
+                opsel: 0,
+                opsel_hi: 0,
+                clamp: false,
+                omod: 0,
+                sdwa: None,
+                dpp: None,
+            }),
             reads: reads.to_vec(), writes: vec![write],
         }
     }
