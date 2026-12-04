@@ -818,6 +818,50 @@ fn match_first_hit_selection(
     })
 }
 
+fn traversal_branch_is_safe(
+    p: &Program,
+    idx: &SsaDefUseIndex,
+    candidate: &NaturalBvhLoop,
+    latch: usize,
+    best_condition: Value,
+    math: BvhTriangleMath,
+    t_max: Value,
+) -> bool {
+    let Some(branch) = p.blocks.get(latch).and_then(|block| block.insts.last()) else {
+        return false;
+    };
+    if !matches!(branch.name(), "s_cbranch_vccnz" | "s_cbranch_vccz") {
+        return false;
+    }
+    let Some(branch_condition) = branch.read(Reg::S(VCC)) else {
+        return false;
+    };
+    // The closest-hit compare only updates the best distance. It cannot also
+    // terminate traversal: doing so would stop at the first non-improving
+    // candidate and miss a later, closer hit.
+    if branch_condition == best_condition {
+        return false;
+    }
+    let Some(definition) = idx.definition(branch_condition) else {
+        return false;
+    };
+    let Some(def_block) = definition.block else { return false };
+    if !candidate.blocks.contains(&def_block) {
+        return false;
+    }
+    let SsaDefSource::Inst { index } = definition.source else { return false };
+    let Some(producer) = p.blocks.get(def_block).and_then(|block| block.insts.get(index)) else {
+        return false;
+    };
+    if producer.name().starts_with("image_bvh") {
+        return true;
+    }
+    producer.name().starts_with("v_cmp_")
+        && !producer.reads.iter().any(|(_, value)| {
+            [math.t, math.u, math.v, t_max].contains(value)
+        })
+}
+
 fn match_hit_selection_phis(
     p: &Program, st: &Structured, idx: &SsaDefUseIndex, candidate: &NaturalBvhLoop, math: BvhTriangleMath,
 ) -> Option<HitSelection> {
@@ -874,6 +918,9 @@ fn match_hit_selection_phis(
         }
     }
     let (best_t, selected_t, condition) = best?;
+    if !traversal_branch_is_safe(p, idx, candidate, latch, condition, math, t_max) {
+        return None;
+    }
     let mut selected = HashMap::from([(selected_t, CommittedHitField::RayT)]);
     for phi in &header.phis {
         if phi.value == best_t || phi.args.len() != header.preds.len() { continue; }
@@ -1110,9 +1157,21 @@ pub(super) mod tests {
             valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(41), Value(201)), (Reg::V(62), Value(112)), (Reg::S(106), Value(120))], (Reg::V(66), Value(207))),
             valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(42), Value(202)), (Reg::V(63), Value(113)), (Reg::S(106), Value(120))], (Reg::V(67), Value(208))),
         ]);
+        blocks[2].insts.push(valu_inst(
+            Encoding::Vopc, 0x001,
+            &[(Reg::V(70), Value(170)), (Reg::V(71), Value(171))],
+            (Reg::S(106), Value(140)),
+        ));
+        blocks[2].insts.push(Inst {
+            machine: Instruction::new(0, Encoding::Sopp, 0x007, vec![]),
+            fields: Fields::Sopp { imm: 0 },
+            reads: vec![(Reg::S(106), Value(140))],
+            writes: vec![],
+        });
         let mut inputs: Vec<_> = vec![(Reg::S(10), Value(10))];
         for reg in 1..11u8 { inputs.push((Reg::V(reg), Value(20 + u32::from(reg)))); }
         inputs.extend([(Reg::V(40), Value(130)), (Reg::V(41), Value(130)), (Reg::V(42), Value(131))]);
+        inputs.extend([(Reg::V(70), Value(170)), (Reg::V(71), Value(171))]);
         Program { wave64: false, vgprs: 80, blocks, inputs }
     }
 
@@ -1153,6 +1212,10 @@ pub(super) mod tests {
             (Reg::S(106), Value(120)),
         );
         p.blocks[2].exit = Exit::Branch { taken: 3, not_taken: 1 };
+        // Replace the synthetic traversal predicate with the first-hit
+        // distance predicate before appending the committed-hit status.
+        p.blocks[2].insts.pop();
+        p.blocks[2].insts.pop();
         p.blocks[2].insts.push(Inst {
             machine: Instruction::new(0, Encoding::Vop1, 0x001, vec![]),
             fields: Fields::Valu(Valu {
