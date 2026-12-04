@@ -1992,24 +1992,10 @@ impl<'a> Tracer<'a> {
             return Err("a descriptor joined too often");
         }
         if preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
-            // A loop-header PHI may be traced only when the active lanes for
-            // this access are proven to have arrived through one edge.
-            let Some(edge_index) = self.only_edge(block, known) else {
-                return Err("a descriptor read from the first lane of a phi at a loop header");
-            };
-            joins.push(block);
-            let phis = &self.p.blocks[block].phis;
-            let edge: Vec<Term> = words.iter().map(|w| match phi_of(w) {
-                Some((_, i)) => Term::Value(phis[i].args[edge_index]),
-                None => *w,
-            }).collect();
-            let source = self.per_lane(&edge, joins, known);
-            joins.pop();
-            return match source {
-                Ok(source) if self.anywhere(&source) => Ok(Some(source)),
-                Ok(_) => Err("a descriptor on the only reaching loop edge cannot be named"),
-                Err(e) => Err(e),
-            };
+            // A per-lane descriptor PHI at a loop header may carry values
+            // from prior iterations. A single currently reachable edge is
+            // not enough to prove the loop-carried value equivalent.
+            return Err("a descriptor read from the first lane of a phi at a loop header");
         }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
