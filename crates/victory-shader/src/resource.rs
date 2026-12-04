@@ -455,6 +455,8 @@ struct Tracer<'a> {
     /// What the conditions asked of `lanes` so far came down to: the proofs
     /// of one program ask about the same blocks and masks again and again.
     meets: std::cell::RefCell<Meets>,
+    /// Reverse-postorder index per block.
+    rpo: Vec<usize>,
     /// The block of the access being traced ([`Self::live`]).
     at: std::cell::Cell<Option<Site>>,
 }
@@ -503,6 +505,10 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (n, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+            rpo[b] = n;
+        }
         let mut t = Tracer {
             p,
             layout,
@@ -515,6 +521,7 @@ impl<'a> Tracer<'a> {
             lanes,
             read_first_lane: Default::default(),
             meets: Default::default(),
+            rpo,
             at: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
@@ -1962,8 +1969,8 @@ impl<'a> Tracer<'a> {
         if words.iter().filter_map(phi_of).any(|(b, _)| b != block) {
             return Err("a descriptor joined in several blocks");
         }
-        if joins.contains(&block) || self.reaches(block, block) {
-            return Err("a descriptor read from the first lane of a phi at a loop header");
+        if joins.contains(&block) {
+            return Err("a descriptor that changes in a loop");
         }
         let preds = &self.p.blocks[block].preds;
         let Some(lanes) = self.lanes else {
@@ -1983,6 +1990,26 @@ impl<'a> Tracer<'a> {
         }
         if joins.len() >= MAX_JOINS {
             return Err("a descriptor joined too often");
+        }
+        if preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]) {
+            // A loop-header PHI may be traced only when the active lanes for
+            // this access are proven to have arrived through one edge.
+            let Some(edge_index) = self.only_edge(block, known) else {
+                return Err("a descriptor read from the first lane of a phi at a loop header");
+            };
+            joins.push(block);
+            let phis = &self.p.blocks[block].phis;
+            let edge: Vec<Term> = words.iter().map(|w| match phi_of(w) {
+                Some((_, i)) => Term::Value(phis[i].args[edge_index]),
+                None => *w,
+            }).collect();
+            let source = self.per_lane(&edge, joins, known);
+            joins.pop();
+            return match source {
+                Ok(source) if self.anywhere(&source) => Ok(Some(source)),
+                Ok(_) => Err("a descriptor on the only reaching loop edge cannot be named"),
+                Err(e) => Err(e),
+            };
         }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
