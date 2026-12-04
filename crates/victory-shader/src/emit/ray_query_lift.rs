@@ -1159,6 +1159,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn first_hit_ray_query_rejects_nonzero_t_min_and_unproven_lower_bound() {
+        let mut nonzero_min = first_hit_shadow_program();
+        let Fields::Valu(valu) = &mut nonzero_min.blocks[0].insts[0].fields else {
+            panic!("fixture t_min must be a VALU move");
+        };
+        valu.src[0] = Operand::Const(129);
+        let st = crate::structure::structure(&nonzero_min).unwrap();
+        let idx = SsaDefUseIndex::build(&nonzero_min);
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
+        assert!(analyze_native_ray_queries(&nonzero_min, &st, &idx, &native(), &resources).is_none());
+
+        let mut lower_bound_only = first_hit_shadow_program();
+        lower_bound_only.blocks[2].insts[5].machine =
+            Instruction::new(0, Encoding::Vopc, 0x006, vec![]);
+        let st = crate::structure::structure(&lower_bound_only).unwrap();
+        let idx = SsaDefUseIndex::build(&lower_bound_only);
+        assert!(analyze_native_ray_queries(&lower_bound_only, &st, &idx, &native(), &resources).is_none());
+    }
+
+    #[test]
     fn canonical_closest_hit_loop_produces_native_ray_query_region() {
         let p = closest_hit_program(false);
         let st = crate::structure::structure(&p).unwrap();
