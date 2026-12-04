@@ -1808,7 +1808,7 @@ mod tests {
             root_indexed_views: Vec::new(),
         };
         let swrt = make_host(swrt_dxil, vec![1], Vec::new());
-        let hwrt = hwrt_dxil.map(|dxil| make_host(dxil, Vec::new(), vec![RootRtAs { slot: 2, table_offset_dwords: 0 }]));
+        let hwrt = hwrt_dxil.map(|dxil| make_host(dxil, Vec::new(), vec![RootRtAs { slot: 2, table_offset_dwords: 4 }]));
         let translated = Translated {
             variants: HostShaderVariants {
                 swrt: swrt.clone(),
@@ -1891,7 +1891,7 @@ mod tests {
         assert_eq!(hwrt.stages[0].host.dxil, hwrt_dxil);
         assert_eq!(pipeline.swrt.stages[0].root_cbvs, vec![(1, 0)]);
         assert!(pipeline.swrt.stages[0].root_rtases.is_empty());
-        assert_eq!(hwrt.stages[0].root_rtases, vec![(2, 0, 0)]);
+        assert_eq!(hwrt.stages[0].root_rtases, vec![(2, 4, 0)]);
         assert!(hwrt.stages[0].root_cbvs.is_empty());
 
         let swrt_only = synthetic_compute_shader(swrt_dxil, None);
