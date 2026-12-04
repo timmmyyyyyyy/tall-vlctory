@@ -6,38 +6,35 @@ tests alone are not enough. Multiple small files may be required for one test
 suite; BCPack samples and reference tables, XMA stream samples, and matching
 reference PCM outputs are examples of legitimate test inputs.
 
-## Allowed test data
+## Generated reference test data
 
-Small, purpose-specific reference datasets may be committed under
-`tests/fixtures/reference-data/`. This includes binary samples and reference
-outputs that tests consume through environment variables, including:
+Real decoder inputs and independently prepared reference outputs are runtime
+test dependencies, not repository fixtures. Keep them in the ignored,
+relocatable workspace tree beneath `target/paths/`:
 
-- BCPack compressed sample streams in the directory named by
-  `VICTORY_BCPACK_SAMPLES`, plus the table file named by
-  `VICTORY_BCPACK_TABLES` and case data named by `VICTORY_BCPACK_CASES`;
-- XMA `.xma` stream samples in the directory named by
-  `VICTORY_XMA_STREAMS`, plus matching `.ref` decoded-PCM reference files
-  in the directory named by `VICTORY_XMA_REFERENCE`;
-- other small, independently prepared format samples needed to exercise a
-  decoder against real input.
+- `target/paths/bcpack/samples/`: real BCPack request streams consumed by
+  `VICTORY_BCPACK_SAMPLES`.
+- `target/paths/bcpack/cases/`: packed `.bc<n>` chunks and matching `.out`
+  files consumed by `VICTORY_BCPACK_CASES`.
+- `target/paths/xma/streams/`: `.xma` streams and matching `.ctx` context
+  words consumed by `VICTORY_XMA_STREAMS`.
+- `target/paths/xma/reference/`: reference `.xmadata` inputs and `.ref`
+  decoded PCM consumed by `VICTORY_XMA_REFERENCE`.
 
-The environment variables may point into this repository's
-`tests/fixtures/reference-data/` directory. These are separate datasets:
-one suite may need multiple sample files, reference tables, test-case data,
-and expected decoder output. They are not interchangeable with the built-in
-format constants or synthetic test inputs.
+The tests use these locations by default. The corresponding environment
+variables remain optional overrides for alternate datasets. Paths are resolved
+from the crate's manifest location, not the process working directory, so
+invoking tests from another directory does not change the default. Keep all
+required files inside the appropriate directory so the complete `target/
+tree can be moved without breaking the dataset layout.
 
-Keep these files limited to what the tests need. The repository policy checker
-allows files in this directory up to 8 MiB each and only permits the specific
-test-data extensions `.bc`, `.bcpack`, `.xma`, `.ref`, `.bin`, `.dat`,
-and `.pcm`. This is a narrow fixture allowance, not a general binary-file
-allowance. Document each dataset's purpose and the test/environment variable
-that consumes it.
+BCPack's format tables are not a separate fixture: the decoder loads the
+pinned built-in tables from `crates/victory-formats/src/bcpack-tables.bin`.
+There is no `VICTORY_BCPACK_TABLES` runtime input in the current test code.
 
-The built-in BCPack format tables at
-`crates/victory-formats/src/bcpack-tables.bin` remain an allowed runtime
-format dependency. They are format tables required by the decoder, not a
-replacement for real sample streams in the reference tests.
+These files must not be committed. `/target/` is ignored, and the repository
+policy rejects force-added files beneath any `target/` directory. No binary
+fixture allowance exists in the source tree.
 
 ## Not supplied or committed
 
@@ -67,10 +64,8 @@ directory; it must not be committed.
 1. `.gitignore` ignores `/target/`, where workspace-local generated data
    lives.
 2. `cargo xtask policy` (also run by the pre-commit hook) checks tracked and
-   untracked repository files. The reference-data directory is a narrowly
-   scoped exception with an 8 MiB per-file limit and an explicit extension
-   allowlist. Other files remain subject to the normal source-file allowlist,
-   text/binary checks, size limits, and embedded-data checks.
+   untracked repository files. Generated reference datasets belong under the
+   ignored `target/paths/` tree; no binary fixture exception exists in source.
 3. Files beneath any `target/` directory are rejected if force-added.
 4. Tests that consume real reference datasets read their paths from the
    documented environment variables. The data must be supplied for those
