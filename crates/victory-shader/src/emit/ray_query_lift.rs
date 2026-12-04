@@ -1217,7 +1217,7 @@ pub(super) mod tests {
         ];
         blocks[0].insts.push(Inst {
             machine: Instruction::new(0, Encoding::Vop1, 0x001, vec![]),
-            fields: Fields::Valu(Valu { dst: None, carry: None, src: vec![Operand::Const(128)], neg: 0,
+            fields: Fields::Valu(Valu { dst: Some(Operand::Vector { reg: 0, dwords: 1 }), carry: None, src: vec![Operand::Const(128)], neg: 0,
                 abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None }),
             reads: vec![], writes: vec![(Reg::V(0), Value(20))],
         });
@@ -1274,7 +1274,7 @@ pub(super) mod tests {
         if varying { blocks[2].phis.push(Phi { reg: Reg::V(2), value: Value(22), args: vec![Value(99)] }); }
         blocks[0].insts.push(Inst {
             machine: Instruction::new(0, Encoding::Vop1, 0x001, vec![]),
-            fields: Fields::Valu(Valu { dst: None, carry: None, src: vec![Operand::Const(128)], neg: 0,
+            fields: Fields::Valu(Valu { dst: Some(Operand::Vector { reg: 0, dwords: 1 }), carry: None, src: vec![Operand::Const(128)], neg: 0,
                 abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None }),
             reads: vec![], writes: vec![(Reg::V(0), Value(20))],
         });
@@ -1324,7 +1324,7 @@ pub(super) mod tests {
         p.blocks[2].insts.push(Inst {
             machine: Instruction::new(0, Encoding::Vop1, 0x001, vec![]),
             fields: Fields::Valu(Valu {
-                dst: None, carry: None, src: vec![Operand::Const(129)], neg: 0,
+                dst: Some(Operand::Vector { reg: 70, dwords: 1 }), carry: None, src: vec![Operand::Const(129)], neg: 0,
                 abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false,
                 omod: 0, sdwa: None, dpp: None,
             }),
