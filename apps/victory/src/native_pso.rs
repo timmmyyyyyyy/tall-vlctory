@@ -721,7 +721,7 @@ fn import_offline_compute_from_archives(
         "offline compute PSO extraction and provenance import complete"
     );
     let stats = format!(
-        "discovered={discovered}\\nvalidated={}\\nrejected={rejected}\\nadded={}\\nmalformed_libraries={malformed_libraries}\\n",
+        "discovered={discovered}\nvalidated={}\nrejected={rejected}\nadded={}\nmalformed_libraries={malformed_libraries}\n",
         imported.validated,
         imported.added,
     );
