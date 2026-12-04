@@ -1158,7 +1158,10 @@ impl<'a> Tracer<'a> {
         let (Some(lo), Some(hi)) = (word(0), word(1)) else {
             return Err("an address not in SGPRs");
         };
-        let mut extra = self.sum(
+        // A scalar offset is part of the address, so resolve a PHI against
+        // the access site before classifying it as a dynamic offset. This is
+        // what lets a load use the one incoming edge that can actually reach it.
+        let mut extra = self.sum_address(
             self.term(inst, soffset)
                 .ok_or("an unknown offset operand")?,
         );
