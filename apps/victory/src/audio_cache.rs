@@ -267,6 +267,7 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
         stats.banks += 1;
 
         for (stream_index, chunks) in bank.streams.iter().enumerate() {
+            eprint!("\rAudio cache: scanning archive | {} ADAT banks | {} streams cached | {} failed", stats.banks, stats.cached, stats.errors);
             let format = chunks.iter().find(|c| ADAT_FORMAT_CHUNKS.contains(&c.kind) && c.size >= 0x1E);
             let data = chunks.iter().find(|c| c.kind == ADAT_DATA_CHUNK && c.size > 0);
             let (Some(format), Some(data)) = (format, data) else { continue };
