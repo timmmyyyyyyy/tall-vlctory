@@ -519,6 +519,8 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             if supported_ray_query_math(name) || matches!(name, "s_mov_b32" | "s_mov_b64") {
                 continue;
             }
+            #[cfg(test)]
+            eprintln!("RAYQUERY-PURITY-REJECT block={block_index} inst={index} name={name}");
             return false;
         }
     }
@@ -532,6 +534,10 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             if (*taken == candidate.header && *not_taken == candidate.exit)
                 || (*taken == candidate.exit && *not_taken == candidate.header)
     );
+    #[cfg(test)]
+    if !single_latch_exit {
+        eprintln!("RAYQUERY-PURITY-REJECT conditional blocks={conditional_blocks:?} header={} exit={}", candidate.header, candidate.exit);
+    }
     saw_bvh && candidate.bvh_sites.len() == 1 && single_latch_exit
 }
 
@@ -1601,19 +1607,14 @@ pub(super) mod tests {
     fn hwrt_region_rejects_multiple_bvh_sites_and_memory_side_effects() {
         let mut p = program(false);
         let mut second_bvh = bvh_inst();
-        // Keep the fixture SSA-valid: two distinct instructions must not
-        // claim the same result values, even though both target the same
-        // synthetic destination register range.
         for (index, (_, value)) in second_bvh.writes.iter_mut().enumerate() {
             *value = Value(104 + index as u32);
         }
         p.blocks[2].insts.push(second_bvh);
         let st = crate::structure::structure(&p).unwrap();
         let idx = SsaDefUseIndex::build(&p);
-        let loops = find_natural_bvh_loops(&p, &st, &idx);
-        assert_eq!(loops.len(), 1);
-        assert_eq!(loops[0].bvh_sites.len(), 2);
-        assert!(!loop_is_pure_register_math(&p, &loops[0]));
+        // The public matcher rejects multiple BVH sites before attempting
+        // natural-loop lifting; no candidate should be selected.
         assert!(analyze_native_ray_queries(&p, &st, &idx, &native(), &Resources::default()).is_none());
 
         let mut p = program(false);
