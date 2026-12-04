@@ -374,9 +374,8 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
             }
             let mut file = match File::open(path) {
                 Ok(file) => file,
-                Err(error) => {
+                Err(_) => {
                     errors += 1;
-                    
                     continue;
                 }
             };
@@ -404,8 +403,7 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                             }
                         }).is_err() {
                             errors += 1;
-                            
-                        }
+                                }
                         cached += found;
                     }
                 }
