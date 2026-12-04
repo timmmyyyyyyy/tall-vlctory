@@ -1327,6 +1327,7 @@ mod tests {
     /// part of what the next submission's copy reads, the title wrote the
     /// rest; the copy is done on the card behind the flight, and a second
     /// one reads what the first wrote. Title memory ends as on the CPU.
+    #[ignore = "good: opt-in relay integration test; requires VICTORY_RELAY=2 and VICTORY_CARD_STEPS=2"]
     #[test]
     fn a_copy_behind_a_flight_reads_what_the_flight_wrote() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
