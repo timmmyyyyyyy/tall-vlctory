@@ -940,6 +940,20 @@ pub(super) mod tests {
         }
     }
 
+    fn scalar_move(reg: u8, value: Value) -> Inst {
+        Inst {
+            machine: Instruction::new(0, Encoding::Sop1, 0x03, vec![]),
+            fields: Fields::Sop {
+                dst: Some(Operand::Scalar { code: reg, dwords: 1 }),
+                src: vec![Operand::Const(128)],
+                imm: None,
+            },
+            reads: vec![],
+            writes: vec![(Reg::S(reg), value)],
+        }
+    }
+
+
     pub(crate) fn closest_hit_program(broken: bool) -> Program {
         closest_hit_program_with_min(broken, false)
     }
@@ -965,6 +979,7 @@ pub(super) mod tests {
                 abs: 0, neg_hi: 0, opsel: 0, opsel_hi: 0, clamp: false, omod: 0, sdwa: None, dpp: None }),
             reads: vec![], writes: vec![(Reg::V(0), Value(20))],
         });
+        blocks[0].insts.extend((11..14u8).map(|reg| scalar_move(reg, Value(u32::from(reg)))));
         blocks[2].insts.extend([
             valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(31), Value(101))], (Reg::V(60), Value(110))),
             valu_inst(Encoding::Vop2, 0x008, &[(Reg::V(60), Value(110)), (Reg::V(30), Value(100))], (Reg::V(61), Value(111))),
@@ -979,7 +994,7 @@ pub(super) mod tests {
             valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(41), Value(201)), (Reg::V(62), Value(112)), (Reg::S(106), Value(120))], (Reg::V(66), Value(207))),
             valu_inst(Encoding::Vop2, 0x001, &[(Reg::V(42), Value(202)), (Reg::V(63), Value(113)), (Reg::S(106), Value(120))], (Reg::V(67), Value(208))),
         ]);
-        let mut inputs: Vec<_> = (10..14).map(|r| (Reg::S(r), Value(u32::from(r)))).collect();
+        let mut inputs: Vec<_> = vec![(Reg::S(10), Value(10))];
         for reg in 1..11u8 { inputs.push((Reg::V(reg), Value(20 + u32::from(reg)))); }
         inputs.extend([(Reg::V(40), Value(130)), (Reg::V(41), Value(130)), (Reg::V(42), Value(131))]);
         Program { wave64: false, vgprs: 80, blocks, inputs }
