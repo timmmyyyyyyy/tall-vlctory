@@ -1277,9 +1277,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
-    #[cfg(test)]
-    panic!("{text}");
-    #[cfg(not(test))]
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
