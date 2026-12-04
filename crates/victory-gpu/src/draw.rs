@@ -5249,11 +5249,11 @@ mod full_card_admission_tests {
 
 #[cfg(test)]
 mod hwrt_variant_selection_tests {
-    use super::{rtases_ready_with, Root};
+    use super::{root_rtas_descriptor_handle, rtases_ready_with, Root};
 
     #[test]
     fn hwrt_selected_only_when_all_acceleration_structures_are_ready() {
-        let slots = [2, 4];
+        let slots = [(2, 0), (4, 0)];
         let roots = vec![Root::None, Root::None, Root::View(0x1000), Root::None, Root::View(0x2000)];
         assert!(rtases_ready_with(slots, &roots, |address| address == 0x1000 || address == 0x2000));
         assert!(!rtases_ready_with(slots, &roots, |address| address == 0x1000));
@@ -5263,6 +5263,13 @@ mod hwrt_variant_selection_tests {
     #[test]
     fn variant_without_rtas_is_ready_and_missing_root_is_not() {
         assert!(rtases_ready_with([], &[], |_| false));
-        assert!(!rtases_ready_with([3], &[], |_| true));
+        assert!(!rtases_ready_with([(3, 0)], &[], |_| true));
+    }
+
+    #[test]
+    fn rtas_descriptor_uses_the_root_tables_dword_offset() {
+        assert_eq!(root_rtas_descriptor_handle(0x1000, 4), Some(0x1010));
+        assert_eq!(root_rtas_descriptor_handle(u64::MAX - 3, 1), None);
+        assert!(!rtases_ready_with([(0, 4)], &[Root::View(0x1000)], |_| true));
     }
 }
