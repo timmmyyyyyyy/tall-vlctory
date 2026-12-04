@@ -328,7 +328,6 @@ impl Big {
 }
 
 #[test]
-#[ignore = "takes gigabytes of the card's memory and the disk"]
 fn a_frame_of_a_titles_size() {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: plain creation.
