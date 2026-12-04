@@ -1187,17 +1187,6 @@ fn to_i16(v: f32) -> i16 {
 mod tests {
     use super::*;
 
-    /// Resolve real-input fixtures from an explicit override or the relocatable
-    /// workspace cache under target/paths.
-    fn reference_data_dir(variable: &str, relative: &str) -> std::path::PathBuf {
-        std::env::var_os(variable).map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join("target/paths")
-                .join(relative)
-        })
-    }
-
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
         for i in 0..n as usize {
@@ -1775,7 +1764,7 @@ mod tests {
     #[test]
     #[ignore = "manual real-stream check; requires .xma/.ctx files under target/paths/xma/streams"]
     fn walks_saved_streams() {
-        let dir = reference_data_dir("VICTORY_XMA_STREAMS", "xma/streams");
+        let dir = std::env::var("VICTORY_XMA_STREAMS").unwrap();
         let mut bad = 0;
         let mut streams = 0;
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -1820,7 +1809,7 @@ mod tests {
     #[test]
     #[ignore = "manual reference check; requires mono/stereo reference files under target/paths/xma/reference"]
     fn matches_a_reference_decoder() {
-        let dir = reference_data_dir("VICTORY_XMA_REFERENCE", "xma/reference");
+        let dir = std::path::PathBuf::from(std::env::var("VICTORY_XMA_REFERENCE").unwrap());
         for (name, channels) in [("mono", 1), ("stereo", 2)] {
             let data = std::fs::read(dir.join(format!("{name}.xmadata"))).unwrap();
             let reference: Vec<i16> = std::fs::read(dir.join(format!("{name}.ref")))
