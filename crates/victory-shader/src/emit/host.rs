@@ -331,7 +331,7 @@ impl Host {
             .flat_map(|(s, _)| {
                 let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
                 let srvs = s.root_srvs.iter().map(|&r| (r, 1));
-                let rtases = s.root_rtases.iter().map(|&r| (r, 3));
+                let rtases = s.root_rtases.iter().map(|r| (r.slot, 3));
                 cbvs.chain(srvs).chain(rtases).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();
