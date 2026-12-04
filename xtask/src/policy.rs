@@ -1,6 +1,7 @@
 //! Repository content policy. Generated reference datasets live under the
 //! ignored, relocatable target/paths tree and are not repository content.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -24,6 +25,7 @@ const DECIMAL_ARRAY_SOURCE_EXCEPTIONS: &[&str] = &[
     "crates/victory-shader/src/emit/lower.rs",
 ];
 const MAX_ENCODED_RUN: usize = 512;
+const PSO_RECIPE_FIXTURE: &str = "tests/fixtures/pso/pso_recipes.bin";
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
@@ -190,6 +192,9 @@ fn walk_files(root: &Path) -> Result<Vec<String>> {
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
+    if path == PSO_RECIPE_FIXTURE {
+        return check_pso_recipe_database(content);
+    }
     if path.split('/').any(|component| component == "target") {
         problems.push("Cargo/build output under target/ must never be committed".to_owned());
         return problems;
@@ -247,6 +252,96 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Validate the only additional binary fixture: portable PSO recipes.
+/// The schema contains keys, shader stage/hash references and portable
+/// graphics state only, never shader containers or compiled PSOs.
+fn check_pso_recipe_database(bytes: &[u8]) -> Vec<String> {
+    let invalid = |why: &str| vec![format!("invalid portable PSO recipe database: {why}")];
+    if bytes.len() < 16 || &bytes[..8] != b"VPSOREC1" {
+        return invalid("missing VPSOREC1 header");
+    }
+    if u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != 1 || bytes[12..16] != [0; 4] {
+        return invalid("unsupported version or nonzero reserved header");
+    }
+    const MAX_RECORD: usize = 1 << 20;
+    const GRAPHICS_FIXED: usize = 490;
+    let mut keys = HashSet::new();
+    let mut at = 16usize;
+    while at < bytes.len() {
+        let Some(size_bytes) = bytes.get(at..at + 4) else {
+            return invalid("truncated record length");
+        };
+        let size = u32::from_le_bytes(size_bytes.try_into().unwrap()) as usize;
+        if !(51..=MAX_RECORD).contains(&size) {
+            return invalid("record length is outside supported bounds");
+        }
+        let Some(record_end) = at.checked_add(36).and_then(|n| n.checked_add(size)) else {
+            return invalid("record length overflow");
+        };
+        let Some(digest) = bytes.get(at + 4..at + 36) else {
+            return invalid("truncated record digest");
+        };
+        let Some(entry) = bytes.get(at + 36..record_end) else {
+            return invalid("truncated recipe entry");
+        };
+        if blake3::hash(entry).as_bytes() != digest {
+            return invalid("record digest mismatch");
+        }
+        let key: [u8; 16] = entry[..16].try_into().unwrap();
+        if !keys.insert(key) {
+            return invalid("duplicate pipeline key");
+        }
+        let shader_count = usize::from(entry[16]);
+        let stages_end = 17usize.saturating_add(shader_count.saturating_mul(33));
+        let Some(&graphics) = entry.get(stages_end) else {
+            return invalid("truncated shader-stage references");
+        };
+        if shader_count == 0 || entry[17..stages_end].chunks_exact(33).any(|stage| stage[0] > 7) {
+            return invalid("empty shader list or unknown shader stage");
+        }
+        match graphics {
+            0 if entry.len() == stages_end + 1 => {}
+            1 => {
+                let state = &entry[stages_end + 1..];
+                if state.len() < GRAPHICS_FIXED {
+                    return invalid("truncated graphics state");
+                }
+                let mut input_at = GRAPHICS_FIXED - 1;
+                let input_count = usize::from(state[input_at]);
+                input_at += 1;
+                for _ in 0..input_count {
+                    let Some(&name_len) = state.get(input_at) else {
+                        return invalid("truncated input semantic name length");
+                    };
+                    input_at += 1;
+                    let Some(after_name) = input_at.checked_add(usize::from(name_len)) else {
+                        return invalid("input semantic length overflow");
+                    };
+                    let Some(after_element) = after_name.checked_add(24) else {
+                        return invalid("input element length overflow");
+                    };
+                    let Some(name) = state.get(input_at..after_name) else {
+                        return invalid("truncated input semantic name");
+                    };
+                    if name.contains(&0) {
+                        return invalid("input semantic contains a NUL byte");
+                    }
+                    if state.get(after_name..after_element).is_none() {
+                        return invalid("truncated input element");
+                    }
+                    input_at = after_element;
+                }
+                if input_at != state.len() {
+                    return invalid("trailing bytes after graphics state");
+                }
+            }
+            _ => return invalid("invalid graphics-state marker"),
+        }
+        at = record_end;
+    }
+    Vec::new()
 }
 
 /// Git's object ID for the exact bytes (including the canonical blob header).
@@ -428,6 +523,42 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn accepts_empty_and_structurally_valid_portable_pso_recipe_databases() {
+        let mut empty = b"VPSOREC1".to_vec();
+        empty.extend_from_slice(&1u32.to_le_bytes());
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert!(check("tests/fixtures/pso/pso_recipes.bin", &empty).is_empty());
+
+        let mut entry = vec![0x5a; 51];
+        entry[..16].fill(0x33);
+        entry[16] = 1;
+        entry[17] = 5;
+        entry[50] = 0;
+        let digest = blake3::hash(&entry);
+        let mut populated = empty;
+        populated.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        populated.extend_from_slice(digest.as_bytes());
+        populated.extend_from_slice(&entry);
+        assert!(check("tests/fixtures/pso/pso_recipes.bin", &populated).is_empty());
+
+        let mut graphics_entry = vec![0x44; 16 + 1 + 33 + 1 + 490];
+        graphics_entry[..16].fill(0x44);
+        graphics_entry[16] = 1;
+        graphics_entry[17] = 0;
+        graphics_entry[50] = 1;
+        graphics_entry[51 + 489] = 0;
+        let digest = blake3::hash(&graphics_entry);
+        let mut graphics_db = b"VPSOREC1".to_vec();
+        graphics_db.extend_from_slice(&1u32.to_le_bytes());
+        graphics_db.extend_from_slice(&0u32.to_le_bytes());
+        graphics_db.extend_from_slice(&(graphics_entry.len() as u32).to_le_bytes());
+        graphics_db.extend_from_slice(digest.as_bytes());
+        graphics_db.extend_from_slice(&graphics_entry);
+        assert!(check("tests/fixtures/pso/pso_recipes.bin", &graphics_db).is_empty());
+        assert!(!check("tests/fixtures/pso/pso_recipes.bin", b"arbitrary binary data").is_empty());
     }
 
     #[test]

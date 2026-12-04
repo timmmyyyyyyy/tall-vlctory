@@ -37,7 +37,13 @@ tooling. There is no `VICTORY_BCPACK_TABLES` runtime input.
 
 The staged table file is not a separate or modified dataset: asset policy
 allows only this exact binary at these two paths, pinned to the same Git blob
-hash. Other binary fixtures remain disallowed. Files generated beneath
+hash. One additional binary is permitted at
+`tests/fixtures/pso/pso_recipes.bin`, but only when it passes the strict
+versioned recipe-schema validator. Its records contain pipeline keys, shader
+stage/hash references, and portable graphics state; they contain no shader
+containers, translated bytecode, driver cache, or game assets. The runtime
+cache is seeded from this fixture only when no populated database already
+exists. Other binary fixtures remain disallowed. Files generated beneath
 `/target/` remain ignored and may never be committed.
 
 ## Not supplied or committed
