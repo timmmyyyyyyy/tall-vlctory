@@ -1491,6 +1491,12 @@ pub(super) mod tests {
         // Keep the BVH instruction at index zero; replace only the four
         // fast-math division instructions that follow it.
         p.blocks[2].insts.splice(1..5, division);
+        // The splice preserves the fixture's original branch instruction.
+        // Remove it before appending the updated traversal predicate below,
+        // otherwise this synthetic block contains two terminators.
+        p.blocks[2].insts.retain(|inst| {
+            !matches!(inst.name(), "s_cbranch_vccnz" | "s_cbranch_vccz")
+        });
         p.blocks[2].insts[34] = valu_inst(
             Encoding::Vopc, 0x001,
             &[(Reg::V(100), Value(124)), (Reg::V(40), Value(200))],
