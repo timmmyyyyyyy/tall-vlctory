@@ -337,9 +337,6 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let Some(pipeline_bytes) = entry.len().checked_add(4) else {
         return;
     };
-    if let Err(error) = pso_recipes::record(&book.dir, &entry) {
-        tracing::warn!(error = %error, "could not durably record portable PSO recipe");
-    }
     let pending_bytes = book.new[0].len().saturating_add(book.new[1].len());
     if !book_admits(
         book.keys.len(),
@@ -397,6 +394,19 @@ fn flush_book(book: &Mutex<Book>) {
         }
         (book.dir.clone(), std::mem::take(&mut book.new), std::mem::take(&mut book.added))
     };
+    let recipes = {
+        let bytes = &new[1];
+        let mut at = 0usize;
+        let mut recipes = Vec::new();
+        while let Some(head) = bytes.get(at..at.saturating_add(4)) {
+            let size = u32::from_le_bytes(head.try_into().expect("four-byte pipeline record length")) as usize;
+            let Some(end) = at.checked_add(4).and_then(|n| n.checked_add(size)) else { break };
+            let Some(entry) = bytes.get(at + 4..end) else { break };
+            recipes.push(entry.to_vec());
+            at = end;
+        }
+        recipes
+    };
     for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
         if bytes.is_empty() {
             continue;
@@ -418,6 +428,13 @@ fn flush_book(book: &Mutex<Book>) {
             drop(book);
             tracing::warn!(error = %e, file, "keeping unwritten title pipelines for retry");
             return;
+        }
+    }
+    // Publish recipes only after the shader and pipeline sidecars were
+    // appended successfully, so every referenced shader is already durable.
+    for recipe in recipes {
+        if let Err(error) = pso_recipes::record(&dir, &recipe) {
+            tracing::warn!(error = %error, "could not durably record portable PSO recipe");
         }
     }
     tracing::info!(pipelines = added, "title pipelines written down");
@@ -495,18 +512,31 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
 
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
-    let mut n = 0;
-    walk_pipelines(dir, |_, _| n += 1);
-    n
+    match pso_recipes::entries(dir) {
+        Ok(entries) => entries.len(),
+        Err(error) => {
+            tracing::warn!(error = %error, "could not read portable PSO recipes; falling back to legacy pipeline sidecar");
+            let mut n = 0;
+            walk_pipelines(dir, |_, _| n += 1);
+            n
+        }
+    }
 }
 
-/// The key of each pipeline known in `dir`, as the early list has it.
+/// The key of each portable pipeline recipe, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
-    let mut all = Vec::new();
-    walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
-    });
-    all
+    let entries = match pso_recipes::entries(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(error = %error, "could not read portable PSO recipes; falling back to legacy pipeline sidecar");
+            let mut all = Vec::new();
+            walk_pipelines(dir, |_, e| all.push(e.to_vec()));
+            all
+        }
+    };
+    entries.iter().map(|e| {
+        e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect()
+    }).collect()
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
@@ -608,27 +638,26 @@ pub fn make(
     which: &[usize],
     mut each: impl FnMut(usize, Option<(f64, bool)>),
 ) -> std::io::Result<()> {
-    // Fail the worker instead of exiting successfully with an empty result
-    // when either required sidecar is missing or unreadable.
-    for name in [SHADERS, PIPELINES] {
-        let path = dir.join(name);
-        std::fs::File::open(&path).map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("opening pipeline warm-up sidecar {}: {error}", path.display()),
-            )
-        })?;
-    }
+    // Shader containers remain in known-shaders.bin. Portable pipeline
+    // descriptions come from pso_recipes.bin; older installations are
+    // migrated from known-pipelines.bin on first read.
+    let shader_path = dir.join(SHADERS);
+    std::fs::File::open(&shader_path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("opening pipeline shader sidecar {}: {error}", shader_path.display()),
+        )
+    })?;
+    let recipes = pso_recipes::entries(dir)?;
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let mut file = std::fs::File::open(dir.join(SHADERS))?;
-    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let mut file = std::fs::File::open(&shader_path)?;
     let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
-            entries.insert(n, bytes.to_vec());
+    for n in which {
+        if let Some(entry) = recipes.get(*n) {
+            entries.insert(*n, entry.clone());
         }
-    });
+    }
     let mut read = |hash: &[u8; 32]| {
         let &(_, at, len) = places.get(hash)?;
         let mut bytes = vec![0; len as usize];
