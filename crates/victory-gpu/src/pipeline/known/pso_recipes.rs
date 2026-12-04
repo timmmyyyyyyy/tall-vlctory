@@ -193,6 +193,12 @@ pub(super) fn entries(dir: &Path) -> Result<Vec<Vec<u8>>, Error> {
         write_batch(&mut file, &missing)?;
         records.extend(missing);
     }
+    let mut index = HashSet::new();
+    for entry in &records {
+        index.insert(<[u8; 16]>::try_from(&entry[..16]).expect("recipe key"));
+    }
+    *INDEX.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((path, index));
     Ok(records)
 }
 
@@ -261,6 +267,28 @@ mod tests {
         record(&dir, &first_recipe).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), first);
         assert_eq!(validate(&dir).unwrap(), 1);
+    }
+
+    #[test]
+    fn legacy_migration_updates_the_append_deduplication_index() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("pipelines");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = recipe(0x11);
+        record(&dir, &first).unwrap();
+
+        let legacy = recipe(0x22);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(legacy.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&legacy);
+        std::fs::write(dir.join("known-pipelines.bin"), framed).unwrap();
+
+        assert_eq!(entries(&dir).unwrap(), vec![first, legacy.clone()]);
+        let path = root.path().join("pso").join(FILE);
+        let migrated = std::fs::read(&path).unwrap();
+        record(&dir, &legacy).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), migrated);
     }
 
     #[test]
