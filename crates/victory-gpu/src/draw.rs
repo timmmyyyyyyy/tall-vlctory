@@ -115,19 +115,30 @@ impl TableGroup {
 /// A root argument as the title set it.
 /// Check every RTAS required by a candidate HWRT variant before binding
 /// its root signature or PSO. The callback keeps this predicate unit-testable.
+fn root_rtas_descriptor_handle(table: u64, table_offset_dwords: u32) -> Option<u64> {
+    table.checked_add(u64::from(table_offset_dwords).checked_mul(4)?)
+}
+
+fn root_rtas_address(root: Option<&Root>, table_offset_dwords: u32) -> Option<u64> {
+    match root? {
+        Root::View(address) if table_offset_dwords == 0 => Some(*address),
+        Root::Table(table) => root_rtas_descriptor_handle(*table, table_offset_dwords)
+            .and_then(crate::descriptor::view)
+            .and_then(|view| crate::descriptor::host::view_address(&view)),
+        _ => None,
+    }
+}
+
+/// Check every RTAS required by a candidate HWRT variant before binding
+/// its root signature or PSO. The callback keeps this predicate unit-testable.
 fn rtases_ready_with(
-    slots: impl IntoIterator<Item = u8>,
+    slots: impl IntoIterator<Item = (u8, u32)>,
     roots: &[Root],
     mut ready: impl FnMut(u64) -> bool,
 ) -> bool {
-    slots.into_iter().all(|slot| {
-        let address = match roots.get(usize::from(slot)) {
-            Some(Root::View(address)) => Some(*address),
-            Some(Root::Table(table)) => crate::descriptor::view(*table)
-                .and_then(|view| crate::descriptor::host::view_address(&view)),
-            _ => None,
-        };
-        address.is_some_and(&mut ready)
+    slots.into_iter().all(|(slot, table_offset_dwords)| {
+        root_rtas_address(roots.get(usize::from(slot)), table_offset_dwords)
+            .is_some_and(&mut ready)
     })
 }
 
@@ -135,9 +146,13 @@ fn hwrt_rtases_ready(
     stages: &[crate::pipeline::host::Stage],
     roots: &[Root],
 ) -> bool {
-    rtases_ready_with(stages.iter().flat_map(|stage| stage.root_rtases.iter().map(|(slot, _)| *slot)), roots, |address| {
-        crate::raytracing::NATIVE_AS.get_ready(address).is_some()
-    })
+    rtases_ready_with(
+        stages.iter().flat_map(|stage| {
+            stage.root_rtases.iter().map(|(slot, offset, _)| (*slot, *offset))
+        }),
+        roots,
+        |address| crate::raytracing::NATIVE_AS.get_ready(address).is_some(),
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2094,13 +2109,11 @@ impl State {
                     }
                 }
             }
-            for &(slot, param) in &stage.root_rtases {
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::View(address)) => Some(address),
-                    Some(&Root::Table(table)) => crate::descriptor::view(table)
-                        .and_then(|view| crate::descriptor::host::view_address(&view)),
-                    _ => None,
-                };
+            for &(slot, table_offset_dwords, param) in &stage.root_rtases {
+                let address = root_rtas_address(
+                    self.roots_ref(compute).get(usize::from(slot)),
+                    table_offset_dwords,
+                );
                 let Some(address) = address else {
                     once!(slot, "a RaytracingAccelerationStructure root SRV is unset or its descriptor has no AS address; refusing to bind a null AS");
                     return false;
