@@ -2107,8 +2107,10 @@ impl State {
                 };
                 let Some(native_as) = crate::raytracing::NATIVE_AS.get_ready(address) else {
                     once!(slot, "a RaytracingAccelerationStructure has no current native DXR mapping; refusing to bind a null or stale AS");
-                    // Until a dual HWRT/SWRT pipeline variant is available, fail
-                    // closed rather than dispatching RayQuery against a null AS.
+                    // The selected HWRT variant was valid when chosen, but
+                    // a concurrent AS rebuild may have invalidated it before
+                    // binding. Fail closed rather than dispatching RayQuery
+                    // against a null or stale AS; the next bind can select SWRT.
                     return false;
                 };
                 let heap = match self.heaps[0] {
