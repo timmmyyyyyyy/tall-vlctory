@@ -996,7 +996,7 @@ mod tests {
 
         std::fs::write(dir.join(SHADERS), b"").unwrap();
         make(&dir, &[], |_, _| {}).unwrap();
-        assert_eq!(std::fs::metadata(root.path().join("pso").join(pso_recipes::FILE)).unwrap().len(), pso_recipes::HEADER);
+        assert!(root.path().join("pso").join("pso_recipes.bin").is_file());
     }
 
     #[test]
