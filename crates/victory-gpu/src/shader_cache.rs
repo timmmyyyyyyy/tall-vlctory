@@ -321,14 +321,18 @@ fn hwrt_shader_with_refresh(container: &[u8], refresh: bool) -> (Option<HostShad
     if !crate::host::host().is_some_and(|host| host.supports_native_dxr_11()) {
         return (None, false);
     }
-    let state = match CACHE.get() {
-        Some(cache) => cached_hwrt(cache, &hwrt_build(), container, make_hwrt_state, refresh),
-        None => Ok(make_hwrt_state(container)),
-    }
-    .unwrap_or_else(|error| {
-        tracing::debug!(%error, "native RayQuery cache unavailable; translating it live");
+    let state = if validate_enabled() {
         make_hwrt_state(container)
-    });
+    } else {
+        match CACHE.get() {
+            Some(cache) => cached_hwrt(cache, &hwrt_build(), container, make_hwrt_state, refresh),
+            None => Ok(make_hwrt_state(container)),
+        }
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "native RayQuery cache unavailable; translating it live");
+            make_hwrt_state(container)
+        })
+    };
     match state {
         HwrtState::NoBvh => (None, false),
         HwrtState::Blocked(reason) => {
@@ -338,6 +342,7 @@ fn hwrt_shader_with_refresh(container: &[u8], refresh: bool) -> (Option<HostShad
         HwrtState::Ready(shader) => (Some(shader), false),
     }
 }
+
 
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
