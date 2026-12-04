@@ -1162,8 +1162,10 @@ pub(super) mod tests {
             ));
         }
         p.vgprs = 104;
-        p.blocks[2].insts.splice(0..4, division);
-        p.blocks[2].insts[33] = valu_inst(
+        // Keep the BVH instruction at index zero; replace only the four
+        // fast-math division instructions that follow it.
+        p.blocks[2].insts.splice(1..5, division);
+        p.blocks[2].insts[37] = valu_inst(
             Encoding::Vopc, 0x001,
             &[(Reg::V(100), Value(124)), (Reg::V(40), Value(200))],
             (Reg::S(106), Value(1200)),
