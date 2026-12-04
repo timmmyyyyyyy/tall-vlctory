@@ -80,10 +80,12 @@ pub(crate) fn run(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     {
         if !roots.is_empty() {
             with_progress("3/4 extracting native graphics shaders and compute PSOs", || {
-                for root in &roots {
-                    if root.is_dir() {
-                        let _ = crate::native_pso::prepare(&cfg, root)?;
-                    }
+                let existing_roots: Vec<_> = roots.iter()
+                    .filter(|root| root.is_dir())
+                    .cloned()
+                    .collect();
+                if !existing_roots.is_empty() {
+                    let _ = crate::native_pso::prepare_many(&cfg, &existing_roots)?;
                 }
                 Ok(())
             })?;

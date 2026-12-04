@@ -1055,15 +1055,28 @@ fn write_catalogs(
 /// always wins; otherwise all local shaders.rpf archives are carved into the
 /// configured cache, under `target/paths` by default.
 pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>> {
+    prepare_many(cfg, std::slice::from_ref(&title_dir.to_owned()))
+}
+
+/// Build one native catalog and one offline-compute import stamp for all roots
+/// participating in a preparation run. Keeping the archive set together avoids
+/// cache-stamp thrashing when callers prepare more than one title directory.
+pub(crate) fn prepare_many(
+    cfg: &Config,
+    title_dirs: &[PathBuf],
+) -> Result<Option<PathBuf>> {
     let external_index = std::env::var_os("VICTORY_NATIVE_SHADER_INDEX").is_some();
-    let mut roots = vec![title_dir.to_owned()];
+    let mut roots: Vec<PathBuf> = title_dirs.iter()
+        .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
+        .collect();
     if let Some(game_dir) = cfg.game_dir.as_deref() {
-        let title_root = title_dir.canonicalize().unwrap_or_else(|_| title_dir.to_owned());
         let game_root = game_dir.canonicalize().unwrap_or_else(|_| game_dir.to_owned());
-        if title_root != game_root {
-            roots.push(game_dir.to_owned());
+        if !roots.contains(&game_root) {
+            roots.push(game_root);
         }
     }
+    roots.sort();
+    roots.dedup();
     let mut archives = Vec::new();
     for root in roots {
         archives.extend(find_shader_archives(&root)?);
@@ -1071,7 +1084,7 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     archives.sort();
     archives.dedup();
     if archives.is_empty() {
-        tracing::debug!(path = %title_dir.display(), "no shaders.rpf found; native pipeline catalogs were not built");
+        tracing::debug!(roots = ?title_dirs, "no shaders.rpf found; native pipeline catalogs were not built");
         return Ok(None);
     }
     if external_index {
