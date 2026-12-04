@@ -1107,18 +1107,12 @@ pub fn analyze_native_ray_queries(
     if !loop_is_pure_register_math(p, &candidates[0]) {
         return None;
     }
-    let Some(math) = match_bvh_triangle_math(p, idx, &candidates[0]) else {
-        return None;
-    };
+    let math = match_bvh_triangle_math(p, idx, &candidates[0])?;
     let candidate = &candidates[0];
-    let Some(hit) = match_hit_selection_phis(p, st, idx, candidate, math) else {
-        return None;
-    };
-    let Some((inputs, root_param)) = extract_ray_query_inputs(
+    let hit = match_hit_selection_phis(p, st, idx, candidate, math)?;
+    let (inputs, root_param) = extract_ray_query_inputs(
         p, idx, native, resources, candidate, RayQueryPolicy { t_min: hit.t_min, instance_mask: hit.instance_mask, ray_flags: hit.ray_flags },
-    ) else {
-        return None;
-    };
+    )?;
     Some(NativeRayQueryRegion {
         entry: candidate.entry, header: candidate.header, exit: candidate.exit,
         blocks: candidate.blocks.clone(), committed_fields: hit.live_outs,
