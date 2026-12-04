@@ -86,37 +86,42 @@ fn align_fspx(value: usize) -> Option<usize> {
 
 /// Wraps the console's four FSPX sections as an ACCC shader container.
 fn compute_fspx_container(desc: &DeserializeComputeHead) -> Result<Vec<u8>, HRESULT> {
-    let section = |kind: u32, data: *const u8, size: usize, required: bool| {
+    let section = |data: *const u8, size: usize, required: bool| {
         if data.is_null() {
-            return if size == 0 && !required {
-                Ok(None)
-            } else {
-                Err(E_INVALIDARG)
-            };
+            return if size == 0 && !required { Ok(None) } else { Err(E_INVALIDARG) };
         }
-        if size == 0 || size > FSPX_MAX_SECTION {
-            return Err(E_INVALIDARG);
-        }
+        if size == 0 || size > FSPX_MAX_SECTION { return Err(E_INVALIDARG); }
         // SAFETY: the title provides each section pointer and byte count.
-        Ok(Some((kind, unsafe { std::slice::from_raw_parts(data, size) })))
+        Ok(Some(unsafe { std::slice::from_raw_parts(data, size) }))
     };
+    let packet = section(desc.packet, desc.packet_size, true)?.ok_or(E_INVALIDARG)?;
+    let hash = section(desc.hash, desc.hash_size, false)?;
+    let code = section(desc.code, desc.code_size, true)?.ok_or(E_INVALIDARG)?;
+    let metadata = section(desc.metadata, desc.metadata_size, true)?.ok_or(E_INVALIDARG)?;
+    compute_fspx_container_parts(packet, hash, code, metadata)
+}
 
-    let packet = section(0, desc.packet, desc.packet_size, true)?;
-    let hash = section(1, desc.hash, desc.hash_size, false)?;
-    let code = section(6, desc.code, desc.code_size, true)?;
-    let metadata = section(7, desc.metadata, desc.metadata_size, true)?;
-    let packet = packet.ok_or(E_INVALIDARG)?;
-    let code = code.ok_or(E_INVALIDARG)?;
-    let metadata = metadata.ok_or(E_INVALIDARG)?;
-    if packet.1.len() < 0x1c || code.1.is_empty() || code.1.len() % 4 != 0 || metadata.1.len() < 0x18 {
+/// Build the same ACCC/FSPX container for offline records and live
+/// deserialization. Section contents are copied byte-for-byte; Kind 1 may
+/// be absent, while Kinds 0, 6 and 7 are mandatory.
+pub(crate) fn compute_fspx_container_parts(
+    packet: &[u8],
+    hash: Option<&[u8]>,
+    code: &[u8],
+    metadata: &[u8],
+) -> Result<Vec<u8>, HRESULT> {
+    if [packet.len(), code.len(), metadata.len()]
+        .into_iter().any(|size| size == 0 || size > FSPX_MAX_SECTION)
+        || hash.is_some_and(|bytes| bytes.is_empty() || bytes.len() > FSPX_MAX_SECTION)
+        || packet.len() < 0x1c || code.len() % 4 != 0 || metadata.len() < 0x18
+    {
         return Err(E_INVALIDARG);
     }
-
     let mut sections = [None; 4];
-    sections[0] = Some(packet);
-    sections[1] = hash;
-    sections[2] = Some(code);
-    sections[3] = Some(metadata);
+    sections[0] = Some((0, packet));
+    sections[1] = hash.map(|bytes| (1, bytes));
+    sections[2] = Some((6, code));
+    sections[3] = Some((7, metadata));
     let count = sections.iter().filter(|section| section.is_some()).count();
     let table_end = FSPX_HEADER
         .checked_add(count.checked_mul(FSPX_ENTRY).ok_or(E_INVALIDARG)?)
@@ -127,7 +132,6 @@ fn compute_fspx_container(desc: &DeserializeComputeHead) -> Result<Vec<u8>, HRES
         total = total.checked_add(data.len()).ok_or(E_INVALIDARG)?;
     }
     let total_u32 = u32::try_from(total).map_err(|_| E_INVALIDARG)?;
-
     let mut fspx = Vec::new();
     fspx.try_reserve_exact(total).map_err(|_| E_INVALIDARG)?;
     fspx.resize(table_end, 0);
@@ -135,22 +139,20 @@ fn compute_fspx_container(desc: &DeserializeComputeHead) -> Result<Vec<u8>, HRES
     fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
     fspx[8..12].copy_from_slice(&(count as u32).to_le_bytes());
     fspx[12..16].copy_from_slice(&total_u32.to_le_bytes());
-
     for (index, (kind, data)) in sections.into_iter().flatten().enumerate() {
         let offset = align_fspx(fspx.len()).ok_or(E_INVALIDARG)?;
         fspx.resize(offset, 0);
         let entry = FSPX_HEADER + index * FSPX_ENTRY;
-        let offset_u32 = u32::try_from(offset).map_err(|_| E_INVALIDARG)?;
-        let size_u32 = u32::try_from(data.len()).map_err(|_| E_INVALIDARG)?;
         fspx[entry..entry + 4].copy_from_slice(&kind.to_le_bytes());
-        fspx[entry + 4..entry + 8].copy_from_slice(&offset_u32.to_le_bytes());
-        fspx[entry + 8..entry + 12].copy_from_slice(&size_u32.to_le_bytes());
+        fspx[entry + 4..entry + 8]
+            .copy_from_slice(&u32::try_from(offset).map_err(|_| E_INVALIDARG)?.to_le_bytes());
+        fspx[entry + 8..entry + 12]
+            .copy_from_slice(&u32::try_from(data.len()).map_err(|_| E_INVALIDARG)?.to_le_bytes());
         fspx.extend_from_slice(data);
     }
     debug_assert_eq!(fspx.len(), total);
-    let container = victory_shader::dxbc::build_checked(&[(victory_shader::FourCC::ACCC, &fspx)])
-        .map_err(|_| E_INVALIDARG)?;
-    Ok(container)
+    victory_shader::dxbc::build_checked(&[(victory_shader::FourCC::ACCC, &fspx)])
+        .map_err(|_| E_INVALIDARG)
 }
 
 /// A shader container a title passed, shared by every pipeline with the
