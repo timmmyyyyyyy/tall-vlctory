@@ -864,14 +864,34 @@ pub fn analyze_native_ray_queries(
     resources: &Resources,
 ) -> Option<NativeRayQueryRegion> {
     let candidates = find_natural_bvh_loops(p, st, idx);
-    if candidates.len() != 1 { return None; }
-    if !loop_is_pure_register_math(p, &candidates[0]) { return None; }
-    let math = match_bvh_triangle_math(p, idx, &candidates[0])?;
+    if candidates.len() != 1 {
+        #[cfg(test)]
+        eprintln!("RAYQUERY-REJECT candidates={}", candidates.len());
+        return None;
+    }
+    if !loop_is_pure_register_math(p, &candidates[0]) {
+        #[cfg(test)]
+        eprintln!("RAYQUERY-REJECT loop purity");
+        return None;
+    }
+    let Some(math) = match_bvh_triangle_math(p, idx, &candidates[0]) else {
+        #[cfg(test)]
+        eprintln!("RAYQUERY-REJECT triangle math");
+        return None;
+    };
     let candidate = &candidates[0];
-    let hit = match_hit_selection_phis(p, st, idx, candidate, math)?;
-    let (inputs, root_param_slot) = extract_ray_query_inputs(
+    let Some(hit) = match_hit_selection_phis(p, st, idx, candidate, math) else {
+        #[cfg(test)]
+        eprintln!("RAYQUERY-REJECT hit selection");
+        return None;
+    };
+    let Some((inputs, root_param_slot)) = extract_ray_query_inputs(
         p, idx, native, resources, candidate, RayQueryPolicy { t_min: hit.t_min, instance_mask: hit.instance_mask, ray_flags: hit.ray_flags },
-    )?;
+    ) else {
+        #[cfg(test)]
+        eprintln!("RAYQUERY-REJECT root inputs");
+        return None;
+    };
     Some(NativeRayQueryRegion {
         entry: candidate.entry, header: candidate.header, exit: candidate.exit,
         blocks: candidate.blocks.clone(), committed_fields: hit.live_outs,
