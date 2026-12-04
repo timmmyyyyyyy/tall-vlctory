@@ -114,10 +114,18 @@ fn process_xma_payload_inner(
         audio_cache::save_wav(root, &hash, channels, rate, &pcm)?;
     }
     if verbose {
-        println!(
-            "{} -> {} ({} ch, {} Hz, {} frames)",
-            origin.display(), output.display(), channels, rate, pcm.len() / channels
-        );
+        if let Some(source) = provenance {
+            println!(
+                "{} @ {:#x} flags={:#010x} stream[{}]={:#x} hash={} -> {} ({} ch, {} Hz, {} frames)",
+                source.archive_path, source.archive_offset, source.bank_flags, source.stream_index,
+                source.stream_hash, hash, output.display(), channels, rate, pcm.len() / channels
+            );
+        } else {
+            println!(
+                "{} -> {} ({} ch, {} Hz, {} frames)",
+                origin.display(), output.display(), channels, rate, pcm.len() / channels
+            );
+        }
     }
     Ok(true)
 }
@@ -353,6 +361,11 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
             stats.xma2_streams += 1;
             let Some((channels, rate)) = parse_xma2_format(&format_bytes, data) else {
                 stats.unsupported_xma_layouts += 1;
+                eprintln!(
+                    "{} @ {bank_at:#x} stream {stream_index} id={:#x}: rejected codec-5 layout (flags={:#010x}, format={:#x}+{:#x}, data={:#x}+{:#x}, codec={}, channels={}, rate={})",
+                    path.display(), stream.id, bank.flags, format.offset, format.size, data.offset, data.size,
+                    format_bytes[0x1C], format_bytes[0x1D], u16_at(&format_bytes, 8).unwrap_or(0)
+                );
                 continue;
             };
             let payload = match read_chunk(&mut read_file, bank_at, data) {
