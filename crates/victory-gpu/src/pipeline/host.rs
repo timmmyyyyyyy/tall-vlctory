@@ -654,8 +654,9 @@ fn build_variant_pipeline(
         bound.push(stage);
     }
 
-    let has_rtases = bound.iter().any(|stage| !stage.root_rtases.is_empty());
-    let (root, root_blob) = root_signature_with_indexing(device, &params, &samplers, config.compute, !has_rtases)?;
+    // RTAS descriptor tables are ordinary SRV ranges; they do not preclude
+    // the directly-indexed heaps required by shaders using ResourceDescriptorHeap.
+    let (root, root_blob) = root_signature_with_indexing(device, &params, &samplers, config.compute, true)?;
     let bytecode = |index: usize| -> D3D12_SHADER_BYTECODE {
         let Some(stage) = bound.get(index) else { return D3D12_SHADER_BYTECODE::default() };
         D3D12_SHADER_BYTECODE {
@@ -1156,13 +1157,14 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let has_rtases = bound.iter().any(|stage| !stage.root_rtases.is_empty());
+        // RTAS descriptor tables are SRV ranges and can coexist with
+        // directly-indexed heaps. Keep the flags enabled for every variant.
         let (root, root_blob) = match root_signature_with_indexing(
             &host.device,
             &params,
             &samplers,
             compute.is_some(),
-            !has_rtases,
+            true,
         ) {
             Ok(root) => root,
             Err(e) => {
