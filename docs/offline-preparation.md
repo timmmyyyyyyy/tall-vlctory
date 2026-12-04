@@ -42,6 +42,16 @@ pre-launch preparation function:
    behavior, and the preparation integration so the new stage cannot
    accidentally be omitted.
 
+### Native RayQuery preparation
+
+The shader preparation stage must also warm the optional native RayQuery
+translation on DXR 1.1 hosts. Keep those artifacts in a separate cache
+namespace from portable SWRT shader entries. Cache all three outcomes:
+translated HWRT, no BVH work, and BVH work that cannot be proven safe to lift.
+The runtime must still fall back to SWRT for a cache miss, unsupported host,
+unready/non-opaque TLAS, incompatible root bindings, or a blocked translation.
+Validation mode must bypass cached DXIL and validate both available forms.
+
 ## Central command contract
 
 The user-facing pre-launch workflow should remain:
