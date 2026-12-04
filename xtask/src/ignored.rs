@@ -165,7 +165,7 @@ fn following_test_name(lines: &[&str], attribute_line: usize) -> String {
         }
         if let Some(declaration) = line.strip_prefix("fn ") {
             return declaration
-                .split(['(', '<', ' ', '\\t'])
+                .split(['(', '<', ' ', '\t'])
                 .next()
                 .unwrap_or("<unknown>")
                 .to_owned();
