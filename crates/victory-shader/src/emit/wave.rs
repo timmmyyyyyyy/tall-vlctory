@@ -1346,15 +1346,19 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
             }
             continue;
         }
-        if inst.write(Reg::S(EXEC + 1)).is_some() {
-            let Some(k) = scalar_written(inst, EXEC + 1, &uni) else {
-                return (vec, uni);
-            };
-            // EXEC_HI is not part of the execution mask on wave32. The
-            // scalar write still has an SSA value, but must not manufacture
-            // lanes 32..63 in the simulator.
+        if let Some(value) = inst.write(Reg::S(EXEC + 1)) {
+            // EXEC_HI is not part of the execution mask on wave32. Preserve
+            // a known scalar result when possible, but an unknown write to
+            // this inactive half must not stop simulation of the low lanes.
             if wave == 64 {
+                let Some(k) = scalar_written(inst, EXEC + 1, &uni) else {
+                    return (vec, uni);
+                };
                 exec = (exec & 0xFFFF_FFFF) | (u64::from(k) << 32);
+            } else if let Some(k) = scalar_written(inst, EXEC + 1, &uni) {
+                uni.insert(value, Sym::K(k));
+            } else {
+                uni.insert(value, Sym::Unknown);
             }
             continue;
         }
