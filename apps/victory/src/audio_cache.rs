@@ -140,6 +140,12 @@ struct AdatStream {
     chunks: Vec<AdatChunk>,
 }
 
+fn xma2_chunks(chunks: &[AdatChunk]) -> Option<(&AdatChunk, &AdatChunk)> {
+    let format = chunks.iter().find(|chunk| ADAT_FORMAT_CHUNKS.contains(&chunk.kind) && chunk.size >= 0x1E)?;
+    let data = chunks.iter().find(|chunk| chunk.kind == ADAT_DATA_CHUNK && chunk.size > 0)?;
+    Some((format, data))
+}
+
 #[derive(Debug)]
 struct AdatBank {
     size: u64,
@@ -297,10 +303,10 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
             continue;
         }
         let Some(bank) = parse_adat_header(&header) else {
-            if verbose {
-                let flags = u32_at(&fixed, 4).unwrap_or(0);
+            let flags = u32_at(&fixed, 4).unwrap_or(0);
+            if flags >> 24 == 0xFF && flags & 0xFFFF == 1 {
                 eprintln!(
-                    "{} @ {bank_at:#x}: rejected ADAT header (flags={flags:#010x}, streams={}, header_len={header_len:#x})",
+                    "{} @ {bank_at:#x}: rejected AWC header flags={flags:#010x}, streams={}, header_len={header_len:#x}",
                     path.display(), u32_at(&fixed, 8).unwrap_or(0)
                 );
             }
@@ -321,9 +327,7 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
         for (stream_index, stream) in bank.streams.iter().enumerate() {
             let chunks = &stream.chunks;
             eprint!("\rAudio cache: scanning archive | {} ADAT banks | {} streams cached | {} failed", stats.banks, stats.cached, stats.errors);
-            let format = chunks.iter().find(|c| ADAT_FORMAT_CHUNKS.contains(&c.kind) && c.size >= 0x1E);
-            let data = chunks.iter().find(|c| c.kind == ADAT_DATA_CHUNK && c.size > 0);
-            let (Some(format), Some(data)) = (format, data) else { continue };
+            let Some((format, data)) = xma2_chunks(chunks) else { continue };
             let format_bytes = match read_chunk(&mut read_file, bank_at, format) {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -569,6 +573,27 @@ mod tests {
         assert_eq!(bank.streams[0].chunks.len(), 3);
         assert_eq!(bank.streams[1].chunks.len(), 3);
         assert_eq!(bank.streams[1].chunks[2].kind, 0x36);
+    }
+
+    #[test]
+    fn selects_codec_five_format_and_data_chunks_without_confusing_companions() {
+        let chunks = [
+            AdatChunk { kind: 0x5a, offset: 0x100, size: 20 },
+            AdatChunk { kind: 0x76, offset: 0x200, size: 32 },
+            AdatChunk { kind: 0xd9, offset: 0x300, size: 8 },
+            AdatChunk { kind: 0x55, offset: 0x400, size: (2 * XMA_PACKET_BYTES) as u32 },
+            AdatChunk { kind: 0xa3, offset: 0x500, size: 16 },
+        ];
+        let (format, data) = xma2_chunks(&chunks).unwrap();
+        assert_eq!(format.kind, 0x76);
+        assert_eq!(data.kind, ADAT_DATA_CHUNK);
+        assert!(data.size as usize % XMA_PACKET_BYTES == 0);
+        let mut format_bytes = vec![0u8; 32];
+        format_bytes[0x1C] = ADAT_XMA2_CODEC;
+        format_bytes[0x1D] = 2;
+        format_bytes[8..10].copy_from_slice(&48_000u16.to_le_bytes());
+        assert_eq!(format_bytes[0x1C], ADAT_XMA2_CODEC);
+        assert_eq!(u16_at(&format_bytes, 8), Some(48_000));
     }
 
     #[test]
