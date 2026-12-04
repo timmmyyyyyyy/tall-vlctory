@@ -1035,7 +1035,9 @@ pub(super) mod tests {
             reads: vec![(Reg::S(106), Value(140))],
             writes: vec![],
         });
-        p.blocks[2].insts[4] = valu_inst(
+        // Block 2 starts with the BVH instruction; the best-distance
+        // comparison is therefore instruction 5, after RCP and three products.
+        p.blocks[2].insts[5] = valu_inst(
             Encoding::Vopc, 0x001,
             &[(Reg::V(61), Value(111)), (Reg::V(1), Value(21))],
             (Reg::S(106), Value(120)),
