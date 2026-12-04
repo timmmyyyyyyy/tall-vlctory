@@ -766,24 +766,28 @@ fn root_rtases_compatible<'a>(
 
 fn hwrt_root_bindings_compatible(stages: &[(Arc<Shader>, Stage)]) -> bool {
     let mut bindings = Vec::new();
+    let mut ordinary_slots = std::collections::HashSet::new();
     for (shader, _) in stages {
         let Some(translated) = shader.translated() else {
             continue;
         };
+        let selected = translated
+            .variants
+            .hwrt
+            .as_ref()
+            .unwrap_or(&translated.variants.swrt);
+        ordinary_slots.extend(selected.root_cbvs.iter().copied());
+        ordinary_slots.extend(selected.root_srvs.iter().copied());
+        ordinary_slots.extend(selected.root_uavs.iter().copied());
         if let Some(hwrt) = &translated.variants.hwrt {
             if hwrt.root_rtases.is_empty() {
                 return false;
             }
-            for binding in &hwrt.root_rtases {
-                if hwrt.root_cbvs.contains(&binding.slot)
-                    || hwrt.root_srvs.contains(&binding.slot)
-                    || hwrt.root_uavs.contains(&binding.slot)
-                {
-                    return false;
-                }
-                bindings.push(binding);
-            }
+            bindings.extend(hwrt.root_rtases.iter());
         }
+    }
+    if bindings.iter().any(|binding| ordinary_slots.contains(&binding.slot)) {
+        return false;
     }
     root_rtases_compatible(bindings)
 }
