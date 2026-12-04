@@ -407,3 +407,55 @@ The acceptance target is consequently not "buy a server CPU to run VIctory."
 It is: **a consumer system should not need server-grade thread count to run a
 prepared title**, because the expensive deterministic compatibility work
 should already be translated, validated, cached, and ready before launch.
+
+### Compatibility-fork live-translation limitation on consumer hardware
+
+This project makes a specific distinction between a compatibility fork that
+relies on discovering and translating large amounts of shader and pipeline
+work during gameplay, and an offline-first shim that prepares and retains that
+work before launch.
+
+**Project position:** conventional forks that leave the title's large
+first-use shader translation and host-pipeline compilation workload on the
+gameplay path are not a practical solution for lower-end or lower-thread-count
+consumer hardware at this workload scale. They may launch, render some content,
+or run acceptably on unusually powerful workstation/server systems, but that
+does not demonstrate that the same cold live-translation design is viable on
+ordinary consumer machines. As new shaders and pipelines are encountered,
+the translation/compilation backlog competes with the game for limited CPU
+capacity and can manifest as thread saturation, severe latency, delayed
+rendering, or missing/unstable world detail.
+
+This is a statement about the conventional **live-translation architecture**
+and the observed workload, not a claim that every fork, every title, or every
+consumer PC is mathematically guaranteed never to run. Different forks may
+have different implementations, cache coverage, translation costs, and
+hardware requirements. A universal "never works" claim would require a
+controlled comparison across those implementations and systems.
+
+People reviewing or questioning this conclusion can request the project's
+supporting evidence. **The developer can provide proof material**, including
+the relevant VIctory logs, source locations describing first-use pipeline
+costs and backlog behavior, gameplay captures showing the reported symptoms,
+and hardware/run details. The documented source evidence already includes
+the first-world-frame pipeline backlog, long host compilation times, wait
+budget, and dropped screen passes described above. User-reported consumer
+versus workstation footage and the approximately 86,000-shader workload are
+identified separately as observations pending a controlled benchmark matrix.
+
+### Memory footprint is a separate advantage to measure
+
+The project also reports unusually low system-RAM usage for its current
+runtime workload. This matters because it is evidence that the shim does not
+need to keep the entire title, all translated data, or every prepared artifact
+resident in system memory at once. Durable preparation caches can live on
+storage; runtime should load and retain the working set it actually needs.
+
+Low RAM use does not, by itself, prove low CPU cost or good frame times. It
+must be reported separately from translation throughput, pipeline queue
+depth, CPU utilization, and frame latency. To make the memory claim
+reproducible, captures should record VIctory process working set/private bytes,
+commit size, peak RAM, and system available memory during the same cold and
+prepared runs. Do not confuse a small resident working set with a small
+persistent on-disk cache, or with total system memory use by the game and
+other processes.
