@@ -74,19 +74,18 @@ pub fn run(root: &Path) -> Result<()> {
 
     ignored.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
     let good = ignored.iter().filter(|test| test.class == Class::Good).count();
-    let bad = ignored.iter().filter(|test| test.class == Class::Bad).count();
-    let unclassified = ignored
-        .iter()
-        .filter(|test| test.class == Class::Unclassified)
-        .count();
+    // Every explicit #[ignore] that is not a documented good opt-out is bad:
+    // it prevents a test from running in the normal suite. Unclassified
+    // attributes are included in bad, not silently treated as acceptable.
+    let bad = ignored.len() - good;
 
     println!(
-        "IGNORED TESTS: {good} good ignored; {bad} bad ignored; {unclassified} unclassified; {} total",
+        "IGNORED TESTS: {good} good ignored; {bad} bad ignored; {} total",
         ignored.len()
     );
-    println!("  good ignored = deliberately skipped tools, benchmarks, or documented opt-outs");
-    println!("  bad ignored  = blocked tests or unresolved behavior requiring follow-up");
-    println!("  unclassified = existing ignore attributes whose reason has not yet been reviewed");
+    println!("  good ignored = explicitly marked, deliberate opt-outs such as manual tools or benchmarks");
+    println!("  bad ignored  = every other explicitly ignored test; it is not running and must be restored");
+    println!("  tests without #[ignore] are normal tests and run with the suite");
 
     for test in ignored.iter().filter(|test| test.class == Class::Good) {
         println!(
@@ -97,18 +96,10 @@ pub fn run(root: &Path) -> Result<()> {
             test.reason
         );
     }
-    for test in ignored.iter().filter(|test| test.class == Class::Bad) {
+    for test in ignored.iter().filter(|test| test.class != Class::Good) {
+        let kind = if test.class == Class::Bad { "BAD" } else { "BAD (unclassified)" };
         println!(
-            "  BAD  {}:{} {} — {}",
-            test.path.display(),
-            test.line,
-            test.name,
-            test.reason
-        );
-    }
-    for test in ignored.iter().filter(|test| test.class == Class::Unclassified) {
-        println!(
-            "  UNCLASSIFIED  {}:{} {} — {}",
+            "  {kind}  {}:{} {} — {}",
             test.path.display(),
             test.line,
             test.name,
@@ -116,9 +107,9 @@ pub fn run(root: &Path) -> Result<()> {
         );
     }
 
-    if unclassified != 0 {
+    if bad != 0 {
         bail!(
-            "{unclassified} ignored test(s) remain unclassified; review each existing ignore reason and assign good: or bad:"
+            "{bad} ignored test(s) are not explicitly documented good opt-outs; remove #[ignore] so required tests run, or justify a deliberate opt-out with good:"
         );
     }
 
