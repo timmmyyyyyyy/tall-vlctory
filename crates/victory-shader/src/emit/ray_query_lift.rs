@@ -516,8 +516,6 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             // only when that block actually has a conditional CFG exit.
             if matches!(name, "s_cbranch_vccnz" | "s_cbranch_vccz") {
                 if !has_branch_exit || saw_branch_instruction {
-                    #[cfg(test)]
-                    eprintln!("RAYQUERY-PURITY-REJECT branch instruction block={block_index} cfg_branch={has_branch_exit} duplicate={saw_branch_instruction}");
                     return false;
                 }
                 saw_branch_instruction = true;
@@ -526,13 +524,9 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             if supported_ray_query_math(name) || matches!(name, "s_mov_b32" | "s_mov_b64") {
                 continue;
             }
-            #[cfg(test)]
-            eprintln!("RAYQUERY-PURITY-REJECT block={block_index} inst={inst:?} name={name}");
             return false;
         }
         if has_branch_exit != saw_branch_instruction {
-            #[cfg(test)]
-            eprintln!("RAYQUERY-PURITY-REJECT branch mismatch block={block_index} cfg_branch={has_branch_exit} decoded_branch={saw_branch_instruction}");
             return false;
         }
     }
@@ -548,7 +542,6 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     );
     #[cfg(test)]
     if !single_latch_exit {
-        eprintln!("RAYQUERY-PURITY-REJECT conditional blocks={conditional_blocks:?} header={} exit={}", candidate.header, candidate.exit);
     }
     saw_bvh && candidate.bvh_sites.len() == 1 && single_latch_exit
 }
@@ -1108,37 +1101,25 @@ pub fn analyze_native_ray_queries(
             "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
         )
     {
-        #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT bvh sites={}", bvh_sites.len());
         return None;
     }
     let candidates = find_natural_bvh_loops(p, st, idx);
     if candidates.len() != 1 {
-        #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT candidates={}", candidates.len());
         return None;
     }
     if !loop_is_pure_register_math(p, &candidates[0]) {
-        #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT loop purity");
         return None;
     }
     let Some(math) = match_bvh_triangle_math(p, idx, &candidates[0]) else {
-        #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT triangle math");
         return None;
     };
     let candidate = &candidates[0];
     let Some(hit) = match_hit_selection_phis(p, st, idx, candidate, math) else {
-        #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT hit selection");
         return None;
     };
     let Some((inputs, root_param)) = extract_ray_query_inputs(
         p, idx, native, resources, candidate, RayQueryPolicy { t_min: hit.t_min, instance_mask: hit.instance_mask, ray_flags: hit.ray_flags },
     ) else {
-        #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT root inputs");
         return None;
     };
     Some(NativeRayQueryRegion {
