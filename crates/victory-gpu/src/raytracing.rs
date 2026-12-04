@@ -743,14 +743,21 @@ pub fn try_build_tlas(
 
     // Resolve every non-null console BLAS before allocating or registering a
     // TLAS. Holding these Arcs also prevents their result buffers being reused.
+    // A null BLAS can never produce a hit. Omit it only when the instance
+    // mask is zero; an active instance with no BLAS is not mirrorable.
+    if instances
+        .iter()
+        .any(|instance| instance.AccelerationStructure == 0 && instance.InstanceMask != 0)
+    {
+        return Err(TriangleBlasFallback::UnmappedBuffer);
+    }
+    instances.retain(|instance| instance.AccelerationStructure != 0);
+
     let list_owner = crate::list::host_list(title_list as crate::object::This)
         .ok_or(TriangleBlasFallback::DxrUnavailable)?;
     let mut blas_owners = Vec::new();
     let mut rayquery_opaque = true;
     for instance in &mut instances {
-        if instance.AccelerationStructure == 0 {
-            continue;
-        }
         let blas = NATIVE_AS
             .get_ready_blas(instance.AccelerationStructure)
             .ok_or(TriangleBlasFallback::UnmappedBuffer)?;
@@ -773,7 +780,9 @@ pub fn try_build_tlas(
         } else {
             blas.rayquery_opaque
         };
-        rayquery_opaque &= instance_opaque;
+        if instance.InstanceMask != 0 {
+            rayquery_opaque &= instance_opaque;
+        }
         instance.AccelerationStructure = blas.host_gpuva;
         list_owner.keep_owner(blas.clone());
         list_owner.keep(&blas.resource);
@@ -804,7 +813,7 @@ pub fn try_build_tlas(
         Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
             native_build_flags(build_flags) as i32,
         ),
-        NumDescs: instance_count,
+        NumDescs: instances.len() as u32,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
             InstanceDescs: upload.gpuva,
