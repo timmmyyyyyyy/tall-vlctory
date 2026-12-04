@@ -269,7 +269,9 @@ pub fn find_natural_bvh_loops(p: &Program, st: &Structured, idx: &SsaDefUseIndex
     let mut result = Vec::new();
     for (header, body) in bodies {
         let entries: Vec<_> = pred[header].iter().copied().filter(|x| !body.contains(x)).collect();
+        let latches = body.iter().filter(|&&source| succ[source].contains(&header)).count();
         if entries.len() != 1
+            || latches != 1
             || (matches!(p.blocks[header].exit, crate::ir::Exit::Branch { .. })
                 && succ[header].iter().any(|to| !body.contains(to)))
             || body.iter().any(|&b| b != header && pred[b].iter().any(|x| !body.contains(x)))
