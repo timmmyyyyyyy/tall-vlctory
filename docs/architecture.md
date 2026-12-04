@@ -104,3 +104,9 @@ the lanes take, from structurisation), and accessed with a non-uniform heap
 index in one pass. `victory translate`
 runs every shader it finds (containers, SGD5 files) through these and
 lists what they cannot handle yet.
+
+## Offline-first shim model
+
+The intended prepare/cache/lazy-fallback lifecycle, current coverage, and the
+reason for moving reusable work out of the gameplay critical path are described
+in [The VIctory shim: prepare once, reuse continuously](shim-model.md).
