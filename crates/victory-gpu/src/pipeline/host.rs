@@ -465,7 +465,7 @@ pub(crate) struct Stage {
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
-    /// RaytracingAccelerationStructure SRV descriptor-table parameters.
+    /// RTAS bindings: (title root parameter, dword offset in its table, ours).
     pub(crate) root_rtases: Vec<(u8, u32, u32)>,
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
