@@ -777,7 +777,7 @@ pub fn try_build_tlas(
     // mask is zero; an active instance with no BLAS is not mirrorable.
     if instances
         .iter()
-        .any(|instance| instance.AccelerationStructure == 0 && instance.InstanceMask != 0)
+        .any(|instance| instance.AccelerationStructure == 0 && (instance._bitfield1 >> 24) != 0)
     {
         return Err(TriangleBlasFallback::UnmappedBuffer);
     }
@@ -797,10 +797,10 @@ pub fn try_build_tlas(
         // This mirror does not build or interpret opacity micromaps.
         let instance_opaque = rayquery_opaque_for_instance(
             blas.rayquery_opaque,
-            instance.Flags.0 as u32,
+            (instance._bitfield2 >> 24) as u32,
         )
         .ok_or(TriangleBlasFallback::UnsupportedBuild)?;
-        if instance.InstanceMask != 0 {
+        if (instance._bitfield1 >> 24) != 0 {
             rayquery_opaque &= instance_opaque;
         }
         instance.AccelerationStructure = blas.host_gpuva;
