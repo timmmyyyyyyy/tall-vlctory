@@ -1792,7 +1792,7 @@ mod tests {
         swrt_dxil: Vec<u8>,
         hwrt_dxil: Option<Vec<u8>>,
     ) -> Arc<Shader> {
-        use victory_shader::emit::{HostShader, HostShaderVariants};
+        use victory_shader::emit::{HostShader, HostShaderVariants, RootRtAs};
         use victory_shader::native::HwStage;
 
         let make_host = |dxil, root_cbvs, root_rtases| HostShader {
@@ -1808,7 +1808,7 @@ mod tests {
             root_indexed_views: Vec::new(),
         };
         let swrt = make_host(swrt_dxil, vec![1], Vec::new());
-        let hwrt = hwrt_dxil.map(|dxil| make_host(dxil, Vec::new(), vec![2]));
+        let hwrt = hwrt_dxil.map(|dxil| make_host(dxil, Vec::new(), vec![RootRtAs { slot: 2, table_offset_dwords: 0 }]));
         let translated = Translated {
             variants: HostShaderVariants {
                 swrt: swrt.clone(),
