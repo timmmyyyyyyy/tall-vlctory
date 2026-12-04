@@ -44,6 +44,13 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)
     {
+        // target/ is an explicitly trusted workspace-local data area. Paths
+        // there are permitted even when a caller uses the input-path guard:
+        // some generated/runtime assets (for example images) enter through
+        // APIs that historically used ensure_outside_repo.
+        if is_workspace_target(&resolved, &root) {
+            return Ok(());
+        }
         return Err(PolicyError::InsideRepo {
             path: path.to_path_buf(),
             root,
@@ -52,6 +59,9 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
 
     for ancestor in resolved.ancestors() {
         if ancestor.join(ROOT_MARKER).is_file() {
+            if is_workspace_target(&resolved, ancestor) {
+                return Ok(());
+            }
             return Err(PolicyError::InsideRepo {
                 path: path.to_path_buf(),
                 root: ancestor.to_path_buf(),
@@ -59,6 +69,11 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
         }
     }
     Ok(())
+}
+
+/// Whether a resolved path is beneath the repository's explicitly allowed target/ tree.
+fn is_workspace_target(path: &Path, root: &Path) -> bool {
+    path.starts_with(root.join("target"))
 }
 
 /// Checks a destination for generated data.
@@ -156,6 +171,18 @@ mod tests {
         ));
         let sneaky = std::env::temp_dir().join("..").join("x"); // sanity: no panic
         let _ = ensure_outside_repo(&sneaky);
+    }
+
+    #[test]
+    fn allows_paths_under_target_even_through_the_input_guard() {
+        let root = compiled_workspace_root();
+        for path in [
+            root.join("target/paths/images"),
+            root.join("target/paths/audio"),
+            root.join("target/diag/generated/input-like-assets"),
+        ] {
+            ensure_outside_repo(&path).unwrap();
+        }
     }
 
     #[test]
