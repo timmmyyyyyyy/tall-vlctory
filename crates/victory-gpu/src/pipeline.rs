@@ -117,7 +117,7 @@ pub(crate) fn compute_fspx_container_parts(
     {
         return Err(E_INVALIDARG);
     }
-    let mut sections = [None; 4];
+    let mut sections: [Option<(u32, &[u8])>; 4] = [None; 4];
     sections[0] = Some((0, packet));
     sections[1] = hash.map(|bytes| (1, bytes));
     sections[2] = Some((6, code));
