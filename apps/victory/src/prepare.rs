@@ -17,7 +17,7 @@ fn with_progress<T>(label: &'static str, work: impl FnOnce() -> Result<T>) -> Re
     println!("{label} — in progress");
     let heartbeat = std::thread::spawn(move || {
         while !heartbeat_stop.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::park_timeout(Duration::from_secs(5));
             if heartbeat_stop.load(Ordering::Acquire) { break; }
             let elapsed = started.elapsed().as_secs();
             eprint!("\rPreparing: {label} — still in progress ({elapsed}s)");
@@ -26,6 +26,7 @@ fn with_progress<T>(label: &'static str, work: impl FnOnce() -> Result<T>) -> Re
     });
     let result = work();
     stop.store(true, Ordering::Release);
+    heartbeat.thread().unpark();
     let _ = heartbeat.join();
     match result {
         Ok(value) => {
