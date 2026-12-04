@@ -455,8 +455,12 @@ fn loop_has_only_one_hit_comparison(p: &Program, candidate: &NaturalBvhLoop) -> 
 
 fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     let mut saw_bvh = false;
-    for &block in &candidate.blocks {
-        let Some(block) = p.blocks.get(block) else { return false };
+    let mut conditional_blocks = Vec::new();
+    for &block_index in &candidate.blocks {
+        let Some(block) = p.blocks.get(block_index) else { return false };
+        if let Exit::Branch { taken, not_taken } = block.exit {
+            conditional_blocks.push((block_index, taken, not_taken));
+        }
         for (index, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
             if matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") {
@@ -477,7 +481,17 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             return false;
         }
     }
-    saw_bvh && candidate.bvh_sites.len() == 1
+    // A single natural traversal loop may branch only at its latch:
+    // either continue to the header or leave through its unique exit. Extra
+    // conditional blocks can encode alpha tests, culling, or other candidate
+    // rejection logic that RayQuery would otherwise commit unconditionally.
+    let single_latch_exit = matches!(
+        conditional_blocks.as_slice(),
+        [(_, taken, not_taken)]
+            if (*taken == candidate.header && *not_taken == candidate.exit)
+                || (*taken == candidate.exit && *not_taken == candidate.header)
+    );
+    saw_bvh && candidate.bvh_sites.len() == 1 && single_latch_exit
 }
 
 
