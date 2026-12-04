@@ -1140,6 +1140,9 @@ mod tests {
         assert!(!variants.swrt.dxil.is_empty(), "software traversal variant was lost");
         let hwrt = variants.hwrt.expect("canonical closest-hit region should lift");
         assert_eq!(hwrt.root_rtases, vec![RootRtAs { slot: 3, table_offset_dwords: 4 }]);
+        assert!(!hwrt.root_cbvs.contains(&3));
+        assert!(!hwrt.root_srvs.contains(&3));
+        assert!(!hwrt.root_uavs.contains(&3));
         assert!(hwrt.dxil.windows(b"allocateRayQuery".len()).any(|w| w == &b"allocateRayQuery"[..]));
         assert!(hwrt.dxil.windows(b"rayQuery_TraceRayInline".len()).any(|w| w == &b"rayQuery_TraceRayInline"[..]));
         assert!(hwrt.dxil.windows(b"rayQuery_Proceed".len()).any(|w| w == &b"rayQuery_Proceed"[..]));
