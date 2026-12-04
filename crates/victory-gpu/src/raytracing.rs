@@ -82,8 +82,10 @@ impl NativeAsRegistry {
     /// `Option` is `None` on the first mapping for this destination.
     ///
     /// # Safety
-    /// resource must be a live D3D12 acceleration-structure resource in the
-    /// D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE state.
+    /// resource must be a live D3D12 acceleration-structure resource of
+    /// `kind` in the D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+    /// state. For a top-level structure, dependencies must be the exact live
+    /// bottom-level structures whose host GPUVAs were written into its instances.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn insert(
         &self,
