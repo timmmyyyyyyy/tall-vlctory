@@ -838,7 +838,11 @@ fn match_hit_selection_phis(
                                 && ((select.reads[0].1 == phi.value && select.reads[1].1 == math.t)
                                     || (select.reads[1].1 == phi.value && select.reads[0].1 == math.t))))
                             && select.writes.len() == 1 && select.writes[0].1 == latch_value {
-                            best = Some((phi.value, latch_value, condition));
+                            let candidate = (phi.value, latch_value, condition);
+                            if best.is_some_and(|previous| previous != candidate) {
+                                return None;
+                            }
+                            best = Some(candidate);
                         }
                     }
                 }
@@ -858,7 +862,11 @@ fn match_hit_selection_phis(
                 let field = if inst.reads[1].1 == math.u { Some(CommittedHitField::BaryU) }
                     else if inst.reads[1].1 == math.v { Some(CommittedHitField::BaryV) }
                     else { selected.get(&inst.reads[1].1).copied() };
-                if let Some(field) = field { selected.insert(phi.value, field); }
+                if let Some(field) = field
+                    && selected.insert(phi.value, field).is_some_and(|previous| previous != field)
+                {
+                    return None;
+                }
             }
         }
     }
