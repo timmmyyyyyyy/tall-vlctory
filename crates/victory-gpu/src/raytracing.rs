@@ -650,6 +650,33 @@ pub enum TriangleBlasFallback { UnsupportedBuild,InvalidGeometry,UnsupportedForm
 const fn native_build_flags(console_flags: u32) -> u32 {
     console_flags & 0x1f
 }
+
+/// Whether every geometry in a BLAS is automatically committable by RayQuery.
+#[cfg(windows)]
+fn rayquery_opaque_for_geometries(flags: impl IntoIterator<Item = u32>) -> bool {
+    flags.into_iter().all(|flags| flags & 0x1 != 0)
+}
+
+/// Resolve per-instance opacity overrides. None means the flags are not
+/// supported by this DXR 1.1 mirror or are mutually contradictory.
+#[cfg(windows)]
+fn rayquery_opaque_for_instance(blas_opaque: bool, flags: u32) -> Option<bool> {
+    if flags & !0x0f != 0 {
+        return None;
+    }
+    let force_opaque = flags & 0x4 != 0;
+    let force_non_opaque = flags & 0x8 != 0;
+    if force_opaque && force_non_opaque {
+        return None;
+    }
+    Some(if force_opaque {
+        true
+    } else if force_non_opaque {
+        false
+    } else {
+        blas_opaque
+    })
+}
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
@@ -767,22 +794,12 @@ pub fn try_build_tlas(
         // D3D12 instance flags: FORCE_OPAQUE=0x4, FORCE_NON_OPAQUE=0x8.
         // RayQuery::Proceed auto-commits only opaque triangles; without an
         // any-hit candidate handler, every reachable instance must be opaque.
-        let flags = instance.Flags.0 as u32;
-        let force_opaque = flags & 0x4 != 0;
-        let force_non_opaque = flags & 0x8 != 0;
-        // This mirror does not build or interpret opacity micromaps; their
-        // instance flags (0x10/0x20) and contradictory opacity overrides are
-        // therefore not safe to forward to the native TLAS.
-        if flags & !0x0f != 0 || (force_opaque && force_non_opaque) {
-            return Err(TriangleBlasFallback::UnsupportedBuild);
-        }
-        let instance_opaque = if force_opaque {
-            true
-        } else if force_non_opaque {
-            false
-        } else {
-            blas.rayquery_opaque
-        };
+        // This mirror does not build or interpret opacity micromaps.
+        let instance_opaque = rayquery_opaque_for_instance(
+            blas.rayquery_opaque,
+            instance.Flags.0 as u32,
+        )
+        .ok_or(TriangleBlasFallback::UnsupportedBuild)?;
         if instance.InstanceMask != 0 {
             rayquery_opaque &= instance_opaque;
         }
@@ -927,7 +944,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
   let transform=if g.transform==0{0}else{if g.transform%16!=0{return Err(TriangleBlasFallback::InvalidGeometry)}crate::resource::resolve_console_buffer(title_list,g.transform,48).ok_or(TriangleBlasFallback::UnmappedBuffer)?.gpuva};
   geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC{Type:D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,Flags:D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32),Anonymous:D3D12_RAYTRACING_GEOMETRY_DESC_0{Triangles:D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC{Transform3x4:transform,IndexFormat:ifmt,VertexFormat:DXGI_FORMAT_R32G32B32_FLOAT,IndexCount:g.index_count,VertexCount:g.vertex_count,IndexBuffer:iva,VertexBuffer:D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE{StartAddress:vertex.gpuva,StrideInBytes:g.vertex_stride}}}});
  }
- let rayquery_opaque=geoms.iter().all(|geometry|geometry.Flags.0 as u32 & 0x1 != 0);
+ let rayquery_opaque=rayquery_opaque_for_geometries(geoms.iter().map(|geometry|geometry.Flags.0 as u32));
  let inputs=D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS{Type:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,Flags:D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(native_build_flags(build_flags) as i32),NumDescs:geoms.len() as u32,DescsLayout:D3D12_ELEMENTS_LAYOUT_ARRAY,Anonymous:D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0{pGeometryDescs:geoms.as_ptr()}};
  let mut info=D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
  unsafe{device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs,&mut info);}
@@ -986,6 +1003,18 @@ mod ray_query_hardware_smoke {
                 }),
             },
         }
+    }
+
+    #[test]
+    fn rayquery_opacity_gate_respects_geometry_and_instance_overrides() {
+        assert!(super::rayquery_opaque_for_geometries([0x1, 0x3]));
+        assert!(!super::rayquery_opaque_for_geometries([0x1, 0x0]));
+        assert_eq!(super::rayquery_opaque_for_instance(true, 0), Some(true));
+        assert_eq!(super::rayquery_opaque_for_instance(false, 0x4), Some(true));
+        assert_eq!(super::rayquery_opaque_for_instance(true, 0x8), Some(false));
+        assert_eq!(super::rayquery_opaque_for_instance(false, 0), Some(false));
+        assert_eq!(super::rayquery_opaque_for_instance(true, 0x10), None);
+        assert_eq!(super::rayquery_opaque_for_instance(true, 0x0c), None);
     }
 
     #[test]
