@@ -33,7 +33,16 @@ pub fn run(root: &Path) -> Result<()> {
         if !base.exists() {
             continue;
         }
-        for entry in WalkDir::new(&base) {
+        for entry in WalkDir::new(&base)
+            .into_iter()
+            .filter_entry(|entry| {
+                !entry.file_type().is_dir()
+                    || !matches!(
+                        entry.file_name().to_str(),
+                        Some("target" | ".git" | "node_modules")
+                    )
+            })
+        {
             let entry = entry.with_context(|| format!("walking {}", base.display()))?;
             if entry.file_type().is_file()
                 && entry.path().extension() == Some(OsStr::new("rs"))
