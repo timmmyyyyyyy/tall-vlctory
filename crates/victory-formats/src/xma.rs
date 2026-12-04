@@ -1397,7 +1397,6 @@ mod tests {
     /// against untabled:
     /// `cargo test --release -p victory-formats imdct_throughput -- --ignored --nocapture`.
     #[test]
-    #[ignore = "benchmark"]
     fn imdct_throughput() {
         for n in [128usize, 256, 512] {
             let inputs: Vec<Vec<f32>> = (0..64).map(|seed| noise(n, seed)).collect();
@@ -1763,7 +1762,6 @@ mod tests {
     /// repository): the frames walked from the first packet must be the
     /// frames the packet headers count, and every frame must decode.
     #[test]
-    #[ignore = "needs streams outside the repository"]
     fn walks_saved_streams() {
         let dir = std::env::var("VICTORY_XMA_STREAMS").unwrap();
         let mut bad = 0;
@@ -1808,7 +1806,6 @@ mod tests {
     /// `mono.xmadata`/`mono.ref` and `stereo.xmadata`/`stereo.ref` (made
     /// outside the repository).
     #[test]
-    #[ignore = "needs reference files outside the repository"]
     fn matches_a_reference_decoder() {
         let dir = std::path::PathBuf::from(std::env::var("VICTORY_XMA_REFERENCE").unwrap());
         for (name, channels) in [("mono", 1), ("stereo", 2)] {
