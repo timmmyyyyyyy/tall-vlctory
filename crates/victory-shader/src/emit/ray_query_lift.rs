@@ -499,28 +499,34 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
     let mut conditional_blocks = Vec::new();
     for &block_index in &candidate.blocks {
         let Some(block) = p.blocks.get(block_index) else { return false };
+        let has_branch_exit = matches!(block.exit, crate::ir::Exit::Branch { .. });
         if let crate::ir::Exit::Branch { taken, not_taken } = block.exit {
             conditional_blocks.push((block_index, taken, not_taken));
         }
-        for (index, inst) in block.insts.iter().enumerate() {
+        let mut saw_branch_instruction = false;
+        for inst in &block.insts {
             let name = inst.name();
             if matches!(name, "image_bvh_intersect_ray" | "image_bvh64_intersect_ray") {
                 saw_bvh = true;
                 continue;
             }
-            // The terminator is part of the IR instruction stream. It is
-            // accepted only at the end of a block; all other scalar/control
-            // operations remain outside the supported traversal subset.
-            if index + 1 == block.insts.len()
-                && matches!(name, "s_cbranch_vccnz" | "s_cbranch_vccz")
-            {
+            // Some decoded programs retain bookkeeping instructions after
+            // the branch in the instruction vector. The CFG exit is the
+            // authoritative terminator; accept one decoded conditional branch
+            // only when that block actually has a conditional CFG exit.
+            if matches!(name, "s_cbranch_vccnz" | "s_cbranch_vccz") {
+                if !has_branch_exit || saw_branch_instruction {
+                    return false;
+                }
+                saw_branch_instruction = true;
                 continue;
             }
             if supported_ray_query_math(name) || matches!(name, "s_mov_b32" | "s_mov_b64") {
                 continue;
             }
-            #[cfg(test)]
-            eprintln!("RAYQUERY-PURITY-REJECT block={block_index} inst={index} name={name}");
+            return false;
+        }
+        if has_branch_exit != saw_branch_instruction {
             return false;
         }
     }
@@ -534,10 +540,6 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             if (*taken == candidate.header && *not_taken == candidate.exit)
                 || (*taken == candidate.exit && *not_taken == candidate.header)
     );
-    #[cfg(test)]
-    if !single_latch_exit {
-        eprintln!("RAYQUERY-PURITY-REJECT conditional blocks={conditional_blocks:?} header={} exit={}", candidate.header, candidate.exit);
-    }
     saw_bvh && candidate.bvh_sites.len() == 1 && single_latch_exit
 }
 
