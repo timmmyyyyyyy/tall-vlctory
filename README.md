@@ -88,8 +88,9 @@ commands one by one.
 `prepare` cannot pre-translate assets the current scanners or translators do
 not recognize, nor pipelines the title has never recorded. Those remain
 available through the runtime's lazy fallback paths. Run the title once with
-pipeline recording enabled before expecting `warm --used` to have a list of
-pipelines to prebuild. The native graphics source catalog is generated from
+pipeline recording is on by default, so a normal title run records
+pipelines automatically. Set `VICTORY_PIPELINE_BOOK=0` only if you want to
+disable recording. The native graphics source catalog is generated from
 your own `shaders.rpf` under the configured cache directory; no game shader
 files are stored in this repository. See
 [docs/graphics-pso-native.md](docs/graphics/graphics-pso-native.md). An explicit
