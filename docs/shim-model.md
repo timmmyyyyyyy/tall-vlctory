@@ -75,7 +75,7 @@ The current preparation flow includes:
 - translating supported shaders found by the shader/container scanners;
 - on DXR 1.1 hosts, analyzing BVH shaders for safe native RayQuery lifting
   and storing successful, blocked, and no-BVH outcomes in a separate
-  host-capability cache; this keeps the software shader cache portable;
+  separate optional HWRT cache namespace; this keeps the software shader cache portable;
 - pre-decoding supported XMA2 audio into the audio cache;
 - building the native graphics shader source catalog from the user's game data;
 - warming host graphics pipelines recorded by earlier runs.
