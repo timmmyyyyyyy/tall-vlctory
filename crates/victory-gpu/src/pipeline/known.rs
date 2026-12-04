@@ -139,9 +139,6 @@ pub fn import_offline_compute(
             provenance_new.extend_from_slice(provenance.as_bytes());
             provenance_new.push(b'\n');
         }
-        if pipeline_keys.contains(&key) {
-            continue;
-        }
         if !shader_hashes.contains(&content_hash) {
             let size = u32::try_from(container.len())
                 .map_err(|_| Error::new(ErrorKind::InvalidData, "offline compute container exceeds u32"))?;
@@ -150,6 +147,9 @@ pub fn import_offline_compute(
             new_shaders.extend_from_slice(&size.to_le_bytes());
             new_shaders.extend_from_slice(&container);
             shader_hashes.insert(content_hash);
+        }
+        if pipeline_keys.contains(&key) {
+            continue;
         }
         let mut entry = Vec::with_capacity(16 + 1 + 1 + 32 + 1);
         entry.extend_from_slice(&key);
