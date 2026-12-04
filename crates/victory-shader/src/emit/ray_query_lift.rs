@@ -1735,7 +1735,7 @@ pub(super) mod tests {
         let (inputs, slot) = extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryPolicy { t_min: RayQueryOperand::Value(Value(40)), instance_mask: RayQueryOperand::Value(Value(41)), ray_flags: RayQueryOperand::Value(Value(42)) }).unwrap();
         assert_eq!(inputs.origin,[Value(22),Value(23),Value(24)]);
         assert_eq!(inputs.direction,[Value(25),Value(26),Value(27)]);
-        assert_eq!(inputs.t_max,Value(21)); assert_eq!(slot,3);
+        assert_eq!(inputs.t_max,Value(21)); assert_eq!(slot.slot,3);
         let p = program(true); let st = crate::structure::structure(&p).unwrap(); let idx = SsaDefUseIndex::build(&p);
         let candidate = find_natural_bvh_loops(&p,&st,&idx).remove(0);
         assert!(extract_ray_query_inputs(&p,&idx,&native(),&resources,&candidate, RayQueryPolicy { t_min: RayQueryOperand::Value(Value(40)), instance_mask: RayQueryOperand::Value(Value(41)), ray_flags: RayQueryOperand::Value(Value(42)) }).is_none());
