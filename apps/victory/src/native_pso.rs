@@ -336,7 +336,11 @@ fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
         let section = |table: usize, data: usize, total: usize, item: u32| -> Option<Vec<u8>> {
             let (offset, size) = pipeline_table_entry(bytes, table, item as usize)?;
             if size == 0 || size > MAX_FSPX_SECTION { return None; }
-            Some(pipeline_section(bytes, data, total, offset, size)?.to_vec())
+            let source = pipeline_section(bytes, data, total, offset, size)?;
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(size).ok()?;
+            copy.extend_from_slice(source);
+            Some(copy)
         };
         let Some(packet) = section(layout.blob_table, layout.blob_data, layout.blob_bytes, state) else {
             compute_rejected += 1;
