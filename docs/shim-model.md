@@ -213,3 +213,149 @@ overall model.
 - [GPU memory placement](gpu-memory-placement.md)
 - [Pipeline replay and recording](replay.md)
 - [Asset and cache path policy](asset-policy.md)
+
+## Evidence: why runtime work must move out of gameplay
+
+This section separates measured implementation evidence from observed gameplay
+symptoms and architectural conclusions. It is not a claim that every reported
+symptom has already been isolated with a controlled benchmark.
+
+### Direct implementation evidence: first-use pipeline stalls
+
+The current host-pipeline builder documents a concrete failure mode in
+`crates/victory-gpu/src/pipeline/make.rs`:
+
+- Translating a shader and compiling its host pipeline can take milliseconds
+  to seconds. The source records approximately 0.4 seconds for structurising
+  the largest compute programs and up to 3.4 seconds for some driver compiles.
+- The title's first world frame was observed to request more than 1,200 new
+  pipelines.
+- Building those pipelines on the title's recording threads made that frame
+  take more than 30 seconds, after which the GPU watchdog ended the run.
+- The implementation was changed to queue pipeline construction on workers,
+  with a per-frame wait budget. The documented default budget is half a
+  second; work still not ready after the budget can cause its draw or dispatch
+  to be dropped.
+- The source also records that first-world-frame screen passes used to be
+  dropped behind the pipeline backlog, leaving the world without lamps and
+  diffuse light for the rest of that run.
+
+This is direct source-level evidence that first-use shader/PSO work was capable
+of overwhelming gameplay-time execution. Moving construction to workers
+prevents the title's recording threads from doing all of that work inline, but
+it does not make the work disappear. A worker queue can still saturate the
+available CPU, and a wait budget can turn a long compile into a missing draw
+rather than a long stall.
+
+### Reported workload and visible symptoms
+
+The following are user-reported observations from testing and gameplay footage;
+they are retained here as investigation evidence, not presented as independently
+reproduced benchmark results:
+
+- A workload of roughly 86,000 shaders is being encountered by the title.
+  When those shaders are first translated during gameplay, translation and
+  subsequent host-driver compilation compete with the game for CPU time.
+- Thread saturation and high latency are reported on lower-thread-count
+  consumer systems, while footage from much higher-thread-count/server-grade
+  systems appears to run substantially more smoothly. This comparison is
+  suggestive, but footage alone does not isolate CPU thread count from GPU,
+  memory, clocks, settings, cache state, build, or capture conditions.
+- New pipeline encounters correlate with visible world-detail instability,
+  including trees fading in and out. The pipeline builder's documented
+  late-pipeline draw dropping is a plausible mechanism for missing or
+  temporarily absent rendering, but the exact tree symptom still needs a
+  captured pipeline key, readiness timeline, draw-drop record, and frame
+  comparison before it can be called proven.
+- The reported ray-tracing path performs software BVH traversal/intersection
+  through translated shader work on ordinary GPU execution resources when
+  dedicated hardware ray tracing is not being used. That can add GPU work and
+  must be measured separately from CPU shader translation and PSO creation.
+
+### What the source proves about the ray path
+
+The current ray-tracing implementation is not evidence of a complete native
+DXR replacement. The audited path translates the title's BVH builder and
+traversal programs and lowers its ray-intersection instruction into host DXIL.
+The source audit explicitly distinguishes this from a full DXR ray-generation,
+miss, hit, and acceleration-structure pipeline. It also records measured GPU
+costs for the title's ray-tracing dispatches in a captured run.
+
+Therefore, the engineering target is not to claim that every ray workload can
+be converted to DXR automatically. It is to:
+1. identify which title ray workloads can be represented correctly by native
+   DXR/RayQuery and use hardware acceleration where the host and workload
+   support it;
+2. retain the software path for unsupported or incompatible cases;
+3. benchmark both paths on the same scene, frame, GPU, and settings; and
+4. keep shader translation and PSO construction out of the gameplay critical
+   path regardless of which ray path is selected.
+
+### Why a worker pool is not the final solution
+
+Asynchronous construction is an important safety improvement, but it is not
+the end state. If a title discovers tens of thousands of shaders and pipelines
+only while playing, workers merely move the backlog away from the title thread.
+On a CPU with fewer available cores, that backlog can still consume the
+capacity needed by game logic, streaming, command recording, audio, and the
+operating system. A wait budget can also expose incomplete work as dropped
+draws or delayed visual content.
+
+The required progression is:
+
+```text
+scan title data and recorded observations
+                |
+                v
+translate shaders before launch
+                |
+                v
+build / warm known host pipelines before launch
+                |
+                v
+persist validated, versioned cache entries
+                |
+                v
+load and reuse during gameplay
+                |
+                v
+lazy live translation / PSO creation only on a true miss
+                |
+                v
+record the miss and feed it into the next prepare pass
+```
+
+The target is not to remove all runtime threads or to promise identical
+performance on every CPU. It is to stop spending gameplay-time CPU capacity
+repeating deterministic compatibility work that could have been prepared and
+cached. The remaining runtime workers should service genuinely dynamic work,
+unseen content, and host API requirements.
+
+### How to turn the reported symptoms into reproducible proof
+
+A useful evidence capture must correlate these measurements on the same run:
+
+- total shader requests, unique shader hashes, translation cache hits/misses,
+  translation duration, and live translations per frame;
+- pipeline requests, unique pipeline keys, cache hits, worker queue depth,
+  compile duration, wait-budget expirations, and dropped draws/dispatches;
+- CPU utilization per logical processor, runnable/ready time, worker count,
+  and game-thread/recording-thread waits;
+- frame-time percentiles and the exact frames where new shaders or pipelines
+  appear;
+- ray dispatch counts, GPU timestamps, and whether the native DXR or software
+  path executed;
+- visual captures around the first appearance of affected trees or other
+  streamed world detail.
+
+Compare a cold run, a fully prepared warm run, and a run with the relevant
+pipeline cache removed. Keep game build, VIctory build, driver, GPU, CPU,
+memory configuration, resolution, settings, and route identical. This will
+show whether preparation reduces live work and whether the reductions remove
+the observed latency and visual instability.
+
+Until that controlled capture exists, the 86,000-shader count, consumer/server
+footage comparison, and tree fade correlation should remain labelled as
+reported observations. The first-world-frame pipeline backlog, long compile
+times, wait-budget behavior, and dropped screen passes are already documented
+in the implementation source.
