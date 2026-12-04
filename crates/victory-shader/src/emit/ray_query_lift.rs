@@ -516,6 +516,8 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             // only when that block actually has a conditional CFG exit.
             if matches!(name, "s_cbranch_vccnz" | "s_cbranch_vccz") {
                 if !has_branch_exit || saw_branch_instruction {
+                    #[cfg(test)]
+                    eprintln!("RAYQUERY-PURITY-REJECT branch instruction block={block_index} cfg_branch={has_branch_exit} duplicate={saw_branch_instruction}");
                     return false;
                 }
                 saw_branch_instruction = true;
@@ -524,9 +526,13 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             if supported_ray_query_math(name) || matches!(name, "s_mov_b32" | "s_mov_b64") {
                 continue;
             }
+            #[cfg(test)]
+            eprintln!("RAYQUERY-PURITY-REJECT block={block_index} inst={inst:?} name={name}");
             return false;
         }
         if has_branch_exit != saw_branch_instruction {
+            #[cfg(test)]
+            eprintln!("RAYQUERY-PURITY-REJECT branch mismatch block={block_index} cfg_branch={has_branch_exit} decoded_branch={saw_branch_instruction}");
             return false;
         }
     }
@@ -540,6 +546,10 @@ fn loop_is_pure_register_math(p: &Program, candidate: &NaturalBvhLoop) -> bool {
             if (*taken == candidate.header && *not_taken == candidate.exit)
                 || (*taken == candidate.exit && *not_taken == candidate.header)
     );
+    #[cfg(test)]
+    if !single_latch_exit {
+        eprintln!("RAYQUERY-PURITY-REJECT conditional blocks={conditional_blocks:?} header={} exit={}", candidate.header, candidate.exit);
+    }
     saw_bvh && candidate.bvh_sites.len() == 1 && single_latch_exit
 }
 
