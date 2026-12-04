@@ -518,9 +518,9 @@ fn build_variant_pipeline(
     for (shader, visibility) in stages {
         let translated = shader.translated().expect("translated stages checked before variant build");
         let selected = if config.hwrt {
-            translated.variants.hwrt.as_ref().unwrap_or(&translated.variants.swrt)
+            translated.hwrt.as_ref().unwrap_or(&translated.host)
         } else {
-            &translated.variants.swrt
+            &translated.host
         };
         let mut stage = Stage {
             shader: (*shader).clone(),
@@ -782,17 +782,16 @@ fn hwrt_root_bindings_compatible(stages: &[(Arc<Shader>, Stage)]) -> bool {
             continue;
         };
         let selected = translated
-            .variants
             .hwrt
             .as_ref()
-            .unwrap_or(&translated.variants.swrt);
+            .unwrap_or(&translated.host);
         ordinary_slots.extend(selected.root_cbvs.iter().copied());
         ordinary_slots.extend(selected.root_srvs.iter().copied());
         ordinary_slots.extend(selected.root_uavs.iter().copied());
         ordinary_slots.extend(
             selected.root_indexed_views.iter().map(|view| view.table_slot),
         );
-        if let Some(hwrt) = &translated.variants.hwrt {
+        if let Some(hwrt) = &translated.hwrt {
             if hwrt.root_rtases.is_empty() {
                 return false;
             }
@@ -944,7 +943,7 @@ impl HostPipeline {
             let has_hwrt = stages.iter().any(|(shader, _)| {
                 shader
                     .translated()
-                    .is_some_and(|translated| translated.variants.hwrt.is_some())
+                    .is_some_and(|translated| translated.hwrt.is_some())
             });
             let blocked_hwrt = stages.iter().any(|(shader, _)| {
                 shader
@@ -1005,7 +1004,7 @@ impl HostPipeline {
         for &(shader, visibility) in &stages {
             let mut stage = Stage {
                 shader: shader.clone(),
-                host: shader.translated()?.variants.swrt.clone(),
+                host: shader.translated()?.host.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -1882,11 +1881,8 @@ mod tests {
         let swrt = make_host(swrt_dxil, vec![1], Vec::new());
         let hwrt = hwrt_dxil.map(|dxil| make_host(dxil, Vec::new(), vec![RootRtAs { slot: 2, table_offset_dwords: 4 }]));
         let translated = Translated {
-            variants: HostShaderVariants {
-                swrt: swrt.clone(),
-                hwrt,
-            },
             host: swrt,
+            hwrt,
             hwrt_blocked: false,
             threads: None,
             used: Vec::new(),
