@@ -937,20 +937,20 @@ pub fn analyze_native_ray_queries(
     native: &NativeProgram,
     resources: &Resources,
 ) -> Option<NativeRayQueryRegion> {
-    let bvh_sites = p
+    let bvh_sites: Vec<_> = p
         .blocks
         .iter()
         .flat_map(|block| &block.insts)
-        .filter(|inst| {
-            matches!(
-                inst.name(),
-                "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
-            )
-        })
-        .count();
-    if bvh_sites != 1 {
+        .filter(|inst| inst.name().contains("image_bvh"))
+        .collect();
+    if bvh_sites.len() != 1
+        || !matches!(
+            bvh_sites[0].name(),
+            "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+        )
+    {
         #[cfg(test)]
-        eprintln!("RAYQUERY-REJECT bvh sites={bvh_sites}");
+        eprintln!("RAYQUERY-REJECT bvh sites={}", bvh_sites.len());
         return None;
     }
     let candidates = find_natural_bvh_loops(p, st, idx);
