@@ -1278,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
+    #[ignore = "good: performance benchmark; run with cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
     fn bench_write() {
         for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
             let m = synthetic(regs, stages, read);
