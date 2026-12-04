@@ -23,15 +23,22 @@ invoking tests from another directory does not change the default. Keep all
 required files inside the appropriate directory so the complete `target/
 tree can be moved without breaking the dataset layout.
 
-BCPack's format tables are not an external fixture: the decoder loads the
-pinned built-in tables from `crates/victory-formats/src/bcpack-tables.bin`.
-The normal BCPack test suite also materializes and verifies a copy at
+BCPack's format tables are the decoder's required data. The decoder
+loads the pinned tables from `crates/victory-formats/src/bcpack-tables.bin`
+at compile time. The same exact, hash-pinned file is also staged at
+`tests/fixtures/reference-data/bcpack/bcpack-tables.bin`. This source-tree
+copy exists so the data is available before Cargo creates `target/` (notably
+during clean CI builds). The `victory-formats` build script copies the staging
+directory into `target/paths/bcpack/`; at runtime the target cache takes
+priority when present, with the source-tree staging path as the fallback.
+The normal BCPack test suite also materializes and verifies
 `target/paths/bcpack/bcpack-tables.bin` for local diagnostics and reference
 tooling. There is no `VICTORY_BCPACK_TABLES` runtime input.
 
-These files must not be committed. `/target/` is ignored, and the repository
-policy rejects force-added files beneath any `target/` directory. No binary
-fixture allowance exists in the source tree.
+The staged table file is not a separate or modified dataset: asset policy
+allows only this exact binary at these two paths, pinned to the same Git blob
+hash. Other binary fixtures remain disallowed. Files generated beneath
+`/target/` remain ignored and may never be committed.
 
 ## Not supplied or committed
 

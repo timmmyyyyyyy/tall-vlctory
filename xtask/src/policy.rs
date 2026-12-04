@@ -40,10 +40,16 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "1e548501764588b06e2ed47aa7fed263cd797f3b",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "1e548501764588b06e2ed47aa7fed263cd797f3b",
+    ),
+    (
+        "tests/fixtures/reference-data/bcpack/bcpack-tables.bin",
+        "1e548501764588b06e2ed47aa7fed263cd797f3b",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[

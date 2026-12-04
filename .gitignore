@@ -47,8 +47,9 @@
 
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
-# The one exception (docs/asset-policy.md): the BCPack format's constant tables.
+# Exact pinned BCPack format tables, also staged for pre-build test-data resolution.
 !/crates/victory-formats/src/bcpack-tables.bin
+!/tests/fixtures/reference-data/bcpack/bcpack-tables.bin
 *.dat
 *.pak
 *.rpf
