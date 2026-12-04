@@ -3238,7 +3238,21 @@ pub(crate) mod tests {
         ).unwrap();
         assert_eq!(r.scalar.len(), 1);
         let address = r.scalar[0].1;
-        assert_eq!(address.param, 0, "{address:?}");
+        let edge_proofs: Vec<_> = p.blocks.iter().enumerate()
+            .filter(|(_, block)| !block.phis.is_empty())
+            .map(|(b, block)| {
+                let mut known = vec![(structured.reach[load.0], true)];
+                if let Some(guard) = structured.guards[load.0][load.1] {
+                    known.push((guard, true));
+                }
+                (b, block.preds.clone(), tracer.only_edge(b, &mut known))
+            })
+            .collect();
+        assert_eq!(
+            address.param, 0,
+            "{address:?}; CFG={:#?}; inputs={:?}; reach={:?}; exits={:?}; guards={:?}; edge_proofs={edge_proofs:?}",
+            p.blocks, p.inputs, structured.reach, structured.exits, structured.guards
+        );
         assert_eq!(address.offset, 0x50, "{address:?}");
     }
 
