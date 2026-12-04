@@ -2937,7 +2937,7 @@ impl<'a> Lower<'a> {
             let entry = self.s.entry;
             let query = self.s.allocate_ray_query(entry, flags);
             let acceleration_structure =
-                self.s.raytracing_acceleration_structure_handle(entry, region.root_param_slot);
+                self.s.raytracing_acceleration_structure_handle(entry, region.root_param.slot);
             self.ray_query_handles = Some((query, acceleration_structure));
         }
         if counted {
