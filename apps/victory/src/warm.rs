@@ -160,10 +160,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad_orphaned,
         early_known,
         early_orphaned,
-        keys.len().saturating_sub(all.len()),
+        completed_known,
         all.len()
     );
-    if used && !keys.is_empty() && early_known == 0 {
+    if used && !keys.is_empty() && early_known == 0 && offline_known == 0 {
         eprintln!(
             "No recorded pipelines are marked for early use: {} has no matching keys. A normal title run must record pipeline use before prepare's used-only warm-up can select anything.",
             early_file.display()
@@ -636,13 +636,13 @@ mod tests {
         assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad]));
 
         // Early non-done/non-bad first (k_fresh = 4), then stale-fingerprint k_bad_old (2).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None).unwrap(), vec![4, 2]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, &HashSet::new(), false, false, None).unwrap(), vec![4, 2]);
         // --again retries done and bad pipelines (early indices 1, 4 first, then 0, 2, 3).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None).unwrap(), vec![1, 4, 0, 2, 3]);
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None).unwrap(), vec![1, 4]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, &HashSet::new(), true, false, None).unwrap(), vec![1, 4, 0, 2, 3]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, &HashSet::new(), true, true, None).unwrap(), vec![1, 4]);
         // Simulating VICTORY_WARM_BAD=0 clears bad while still honoring done.
         assert_eq!(
-            select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None).unwrap(),
+            select_pipelines(&keys, &done, &HashSet::new(), &early, &HashSet::new(), false, false, None).unwrap(),
             vec![1, 4, 2, 3]
         );
     }
