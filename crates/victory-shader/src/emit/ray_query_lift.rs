@@ -850,12 +850,14 @@ fn match_hit_selection_phis(
 /// Attempts to prove that a natural BVH traversal loop is equivalent to a
 /// native inline RayQuery.
 ///
-/// This matcher intentionally fails closed for now: structural loop shape,
-/// invariant ray operands, and a root-table descriptor are necessary but not
-/// sufficient. Until the GCN closest-hit / accept-first-hit update chain is
-/// recognized and every exit live-out is proven, returning a region would
-/// silently change hit selection. No caller may infer HWRT eligibility from
-/// structural recognition alone.
+/// Recognition requires one reducible loop and one supported BVH site, a
+/// proven triangle-intersection division chain, an exact closest-hit or
+/// accept-first-hit update pattern, a root-table AS descriptor, and complete
+/// mappings for every live-out replaced by committed-hit queries. Any
+/// ambiguous control flow, unrecognized math, unsupported descriptor, or
+/// unproven live-out returns `None` so the caller keeps the SWRT path.
+/// This is shader eligibility only; the GPU layer separately requires DXR 1.1
+/// support and a current native TLAS mapping before selecting the HWRT PSO.
 pub fn analyze_native_ray_queries(
     p: &Program,
     st: &Structured,
