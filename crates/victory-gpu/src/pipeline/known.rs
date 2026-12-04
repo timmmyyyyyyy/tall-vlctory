@@ -1,5 +1,5 @@
-//! Every pipeline the title has ever created, kept on disk
-//! (`VICTORY_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
+//! Every pipeline the title has ever created, kept on disk by default
+//! (disable with `VICTORY_PIPELINE_BOOK=0`), and their host pipelines made ahead of a run
 //! (`victory warm`), so that the driver's own cache on disk has them before
 //! a draw asks for one.
 //!
@@ -41,10 +41,10 @@ pub const WARM_BAD_FILE: &str = "warm-bad.txt";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
-/// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
+/// Pipeline recording is on by default; `VICTORY_PIPELINE_BOOK=0` disables it.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "0"))
 }
 
 /// The pipeline book is optional persistent warmup data. Keep its
