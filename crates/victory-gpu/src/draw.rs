@@ -146,13 +146,16 @@ fn hwrt_rtases_ready(
     stages: &[crate::pipeline::host::Stage],
     roots: &[Root],
 ) -> bool {
-    rtases_ready_with(
-        stages.iter().flat_map(|stage| {
+    let required: Vec<_> = stages
+        .iter()
+        .flat_map(|stage| {
             stage.root_rtases.iter().map(|(slot, offset, _)| (*slot, *offset))
-        }),
-        roots,
-        |address| crate::raytracing::NATIVE_AS.get_ready_tlas(address).is_some(),
-    )
+        })
+        .collect();
+    !required.is_empty()
+        && rtases_ready_with(required, roots, |address| {
+            crate::raytracing::NATIVE_AS.get_ready_tlas(address).is_some()
+        })
 }
 
 #[derive(Debug, Clone, Default)]
