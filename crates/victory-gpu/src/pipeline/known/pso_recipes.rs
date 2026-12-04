@@ -88,7 +88,7 @@ pub(super) fn record(dir: &Path, recipe: &[u8]) -> Result<(), Error> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = file_path(dir)?;
     std::fs::create_dir_all(path.parent().expect("recipe path parent"))?;
-    let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path)?;
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
     let original = file.metadata()?.len();
     let keys = load_index(&mut file)?;
     if keys.contains(&key) { return Ok(()); }
@@ -144,7 +144,7 @@ pub(super) fn entries(dir: &Path) -> Result<Vec<Vec<u8>>, Error> {
     let path = file_path(dir)?;
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(path.parent().expect("recipe path parent"))?;
-    let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path)?;
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
     let mut records = read_records(&mut file)?;
     let mut keys = HashSet::new();
     for entry in &records {
@@ -165,7 +165,8 @@ pub(super) fn entries(dir: &Path) -> Result<Vec<Vec<u8>>, Error> {
 }
 
 /// Validate the header and records, recovering a torn final append.
-pub(crate) fn validate(dir: &Path) -> Result<usize, Error> {
+#[cfg(test)]
+fn validate(dir: &Path) -> Result<usize, Error> {
     let path = file_path(dir)?;
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut file = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
