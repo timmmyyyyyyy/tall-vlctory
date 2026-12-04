@@ -455,8 +455,6 @@ struct Tracer<'a> {
     /// What the conditions asked of `lanes` so far came down to: the proofs
     /// of one program ask about the same blocks and masks again and again.
     meets: std::cell::RefCell<Meets>,
-    /// Reverse-postorder index per block.
-    rpo: Vec<usize>,
     /// The block of the access being traced ([`Self::live`]).
     at: std::cell::Cell<Option<Site>>,
 }
@@ -505,13 +503,6 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
-        let mut rpo = vec![usize::MAX; p.blocks.len()];
-        for (n, b) in crate::ir::reverse_postorder(&p.blocks)
-            .into_iter()
-            .enumerate()
-        {
-            rpo[b] = n;
-        }
         let mut t = Tracer {
             p,
             layout,
@@ -524,7 +515,6 @@ impl<'a> Tracer<'a> {
             lanes,
             read_first_lane: Default::default(),
             meets: Default::default(),
-            rpo,
             at: Default::default(),
         };
         t.origin = t.propagate_copies(n)?;
@@ -1972,8 +1962,8 @@ impl<'a> Tracer<'a> {
         if words.iter().filter_map(phi_of).any(|(b, _)| b != block) {
             return Err("a descriptor joined in several blocks");
         }
-        if joins.contains(&block) {
-            return Err("a descriptor that changes in a loop");
+        if joins.contains(&block) || self.reaches(block, block) {
+            return Err("a descriptor read from the first lane of a phi at a loop header");
         }
         let preds = &self.p.blocks[block].preds;
         let Some(lanes) = self.lanes else {
