@@ -1439,3 +1439,28 @@ mod tests {
         assert!(index.ambiguous.contains(&hash));
     }
 }
+
+#[cfg(test)]
+mod offline_compute_import_tests {
+    use super::*;
+
+    #[test]
+    fn offline_import_stamp_tracks_archive_and_all_pipeline_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        fs::write(directory.join("known-shaders.bin"), b"shader cache").unwrap();
+        fs::write(directory.join("known-pipelines.bin"), b"pipeline cache").unwrap();
+        fs::write(directory.join("offline-compute-provenance.txt"), b"provenance").unwrap();
+
+        write_offline_compute_import_stamp(directory, "archive-stamp-a").unwrap();
+        assert!(offline_compute_import_stamp_valid(directory, "archive-stamp-a").unwrap());
+        assert!(!offline_compute_import_stamp_valid(directory, "archive-stamp-b").unwrap());
+
+        fs::write(directory.join("known-pipelines.bin"), b"pipeline cache changed").unwrap();
+        assert!(!offline_compute_import_stamp_valid(directory, "archive-stamp-a").unwrap());
+
+        write_offline_compute_import_stamp(directory, "archive-stamp-a").unwrap();
+        fs::remove_file(directory.join("offline-compute-provenance.txt")).unwrap();
+        assert!(!offline_compute_import_stamp_valid(directory, "archive-stamp-a").unwrap());
+    }
+}
