@@ -77,7 +77,7 @@ pub fn import_offline_compute(
 ) -> std::io::Result<OfflineComputeImport> {
     use std::io::{Error, ErrorKind};
     const PROVENANCE: &str = "offline-compute-provenance.txt";
-    const MAX_IMPORTS: usize = 1_000_000;
+    const MAX_IMPORTS: usize = 100_000;
     const MAX_CONTAINER: usize = 256 << 20;
     if records.len() > MAX_IMPORTS {
         return Err(Error::new(ErrorKind::InvalidData, "too many offline compute PSOs"));
@@ -92,8 +92,14 @@ pub fn import_offline_compute(
         if let Some(key) = entry.first_chunk::<16>() { pipeline_keys.insert(*key); }
     });
     for (path, end) in [(&shader_path, shader_end), (&pipeline_path, pipeline_end)] {
-        if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > end) {
-            std::fs::OpenOptions::new().write(true).open(path)?.set_len(end)?;
+        match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => {
+                if file.metadata()?.len() > end {
+                    file.set_len(end)?;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
     let provenance_path = dir.join(PROVENANCE);
