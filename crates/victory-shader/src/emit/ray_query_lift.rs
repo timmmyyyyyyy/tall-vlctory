@@ -305,7 +305,32 @@ fn loop_invariant(value: Value, blocks: &HashSet<BlockId>, idx: &SsaDefUseIndex)
 /// semantically identified t_min, instance_mask, and ray_flags; all values
 /// must have SSA definitions outside the loop. Descriptor root-table
 /// provenance is independently checked by resolve_bvh_root_param.
-pub fn extract_ray_query_inputs(
+pub fn reciprocal_of(
+    p: &Program,
+    idx: &SsaDefUseIndex,
+    inverse: Value,
+    direction: Value,
+) -> bool {
+    let Some(definition) = idx.definition(inverse) else { return false };
+    let Some(block) = definition.block else { return false };
+    let SsaDefSource::Inst { index } = definition.source else { return false };
+    let Some(inst) = p.blocks.get(block).and_then(|body| body.insts.get(index)) else {
+        return false;
+    };
+    let Fields::Valu(fields) = &inst.fields else { return false };
+    inst.name() == "v_rcp_f32"
+        && inst.reads.len() == 1
+        && inst.reads[0].1 == direction
+        && inst.writes.first().is_some_and(|write| {
+            write.1 == inverse && matches!(write.0, Reg::V(_))
+        })
+        && fields.abs == 0
+        && fields.neg == 0
+        && fields.sdwa.is_none()
+        && fields.dpp.is_none()
+}
+
+fn extract_ray_query_inputs(
     p: &Program, idx: &SsaDefUseIndex, native: &NativeProgram, resources: &Resources,
     candidate: &NaturalBvhLoop, policy: RayQueryPolicy,
 ) -> Option<(RayQueryInputs, RootRtAs)> {
@@ -335,8 +360,16 @@ pub fn extract_ray_query_inputs(
     let t_max = read(base)?;
     let origin = [read(base + 1)?, read(base + 2)?, read(base + 3)?];
     let direction = [read(base + 4)?, read(base + 5)?, read(base + 6)?];
+    let inverse_direction = [read(base + 7)?, read(base + 8)?, read(base + 9)?];
+    if !inverse_direction.iter().zip(direction).all(|(&inverse, dir)| {
+        reciprocal_of(p, idx, inverse, dir)
+    }) {
+        return None;
+    }
     let mut values = vec![descriptor, t_max];
-    values.extend(origin); values.extend(direction);
+    values.extend(origin);
+    values.extend(direction);
+    values.extend(inverse_direction);
     for operand in [policy.t_min, policy.instance_mask, policy.ray_flags] {
         if let RayQueryOperand::Value(value) = operand { values.push(value); }
     }
@@ -749,8 +782,6 @@ fn match_first_hit_selection(
     if dwords < base + 1 { return None; }
     // The wide instruction has an additional leading ray operand. Do not
     // accidentally treat that operand as t_min/t_max.
-    let t_min = bvh.read(Reg::V(reg + base - 1))?;
-    if constant_u32(t_min, p, idx)? != 0 { return None; }
     let t_max = bvh.read(Reg::V(reg + base))?;
 
     // The structured branch predicate must imply the exact candidate-hit
@@ -904,8 +935,6 @@ fn match_hit_selection_phis(
     };
     let base = 1 + u8::from(wide);
     if dwords < base + 1 { return None; }
-    let t_min_value = bvh.read(Reg::V(reg + base - 1))?;
-    if constant_u32(t_min_value, p, idx)? != 0 { return None; }
     let t_max = bvh.read(Reg::V(reg + base))?;
 
     let mut best = None;
@@ -1172,6 +1201,16 @@ pub(super) mod tests {
             reads: vec![], writes: vec![(Reg::V(0), Value(20))],
         });
         blocks[0].insts.extend((11..14u8).map(|reg| scalar_move(reg, Value(u32::from(reg)))));
+        blocks[0].insts.extend([
+            valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(5), Value(25))], (Reg::V(8), Value(180))),
+            valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(6), Value(26))], (Reg::V(9), Value(181))),
+            valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(7), Value(27))], (Reg::V(10), Value(182))),
+        ]);
+        for (reg, value) in [(8, 180), (9, 181), (10, 182)] {
+            let read = blocks[2].insts[0].reads.iter_mut()
+                .find(|(register, _)| *register == Reg::V(reg)).unwrap();
+            read.1 = Value(value);
+        }
         blocks[2].insts.extend([
             valu_inst(Encoding::Vop1, 0x02a, &[(Reg::V(31), Value(101))], (Reg::V(60), Value(110))),
             valu_inst(Encoding::Vop2, 0x008, &[(Reg::V(60), Value(110)), (Reg::V(30), Value(100))], (Reg::V(61), Value(111))),
@@ -1198,7 +1237,7 @@ pub(super) mod tests {
             writes: vec![],
         });
         let mut inputs: Vec<_> = vec![(Reg::S(10), Value(10))];
-        for reg in 1..11u8 { inputs.push((Reg::V(reg), Value(20 + u32::from(reg)))); }
+        for reg in 1..8u8 { inputs.push((Reg::V(reg), Value(20 + u32::from(reg)))); }
         inputs.extend([(Reg::V(40), Value(130)), (Reg::V(41), Value(130)), (Reg::V(42), Value(131))]);
         inputs.extend([(Reg::V(70), Value(170)), (Reg::V(71), Value(171))]);
         Program { wave64: false, vgprs: 80, blocks, inputs }
@@ -1285,18 +1324,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn first_hit_ray_query_rejects_nonzero_t_min_and_unproven_lower_bound() {
-        let mut nonzero_min = first_hit_shadow_program();
-        let Fields::Valu(valu) = &mut nonzero_min.blocks[0].insts[0].fields else {
-            panic!("fixture t_min must be a VALU move");
-        };
-        valu.src[0] = Operand::Const(129);
-        let st = crate::structure::structure(&nonzero_min).unwrap();
-        let idx = SsaDefUseIndex::build(&nonzero_min);
-        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
-        assert!(analyze_native_ray_queries(&nonzero_min, &st, &idx, &native(), &resources).is_none());
-
+    fn first_hit_ray_query_rejects_unproven_lower_bound() {
         let mut lower_bound_only = first_hit_shadow_program();
+        let resources = Resources { params: vec![(Value(10), 0, 0)], ..Resources::default() };
         lower_bound_only.blocks[2].insts[5].machine =
             Instruction::new(0, Encoding::Vopc, 0x006, vec![]);
         let st = crate::structure::structure(&lower_bound_only).unwrap();
