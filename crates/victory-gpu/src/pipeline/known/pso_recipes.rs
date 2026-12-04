@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const FILE: &str = "pso_recipes.bin";
 const MAGIC: &[u8; 8] = b"VPSOREC1";
@@ -12,6 +12,7 @@ const HEADER: u64 = 16;
 const MIN_RECORD: usize = 18; // key, zero shader entries, and no graphics state
 const MAX_RECORD: usize = 1 << 20;
 static LOCK: Mutex<()> = Mutex::new(());
+static INDEX: OnceLock<Mutex<Option<(PathBuf, HashSet<[u8; 16]>)>>> = OnceLock::new();
 
 fn file_path(dir: &Path) -> Result<PathBuf, Error> {
     let parent = dir.parent().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "pipeline cache has no target/paths parent"))?;
@@ -31,13 +32,12 @@ fn read_header(file: &mut std::fs::File) -> Result<(), Error> {
     Ok(())
 }
 
-/// Read complete recipes, checking their digest and truncating only a torn
+/// Visit complete recipes, checking their digest and truncating only a torn
 /// final append. Corruption in a complete record is reported, not discarded.
-fn read_records(file: &mut std::fs::File) -> Result<Vec<Vec<u8>>, Error> {
+fn scan_records(file: &mut std::fs::File, mut each: impl FnMut(&[u8])) -> Result<(), Error> {
     let len = file.metadata()?.len();
-    if len == 0 { return Ok(Vec::new()); }
+    if len == 0 { return Ok(()); }
     read_header(file)?;
-    let mut records = Vec::new();
     let mut at = HEADER;
     while at < len {
         file.seek(SeekFrom::Start(at))?;
@@ -69,7 +69,7 @@ fn read_records(file: &mut std::fs::File) -> Result<Vec<Vec<u8>>, Error> {
         if blake3::hash(&recipe).as_bytes() != &digest {
             return Err(Error::new(ErrorKind::InvalidData, "PSO recipe record digest mismatch"));
         }
-        records.push(recipe);
+        each(&recipe);
         at = at.checked_add(36 + size as u64)
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "PSO recipe offset overflow"))?;
     }
@@ -77,16 +77,22 @@ fn read_records(file: &mut std::fs::File) -> Result<Vec<Vec<u8>>, Error> {
         file.set_len(at)?;
         file.sync_all()?;
     }
+    Ok(())
+}
+
+fn read_records(file: &mut std::fs::File) -> Result<Vec<Vec<u8>>, Error> {
+    let mut records = Vec::new();
+    scan_records(file, |recipe| records.push(recipe.to_vec()))?;
     Ok(records)
 }
 
 fn load_index(file: &mut std::fs::File) -> Result<HashSet<[u8; 16]>, Error> {
     let mut keys = HashSet::new();
-    for recipe in read_records(file)? {
+    scan_records(file, |recipe| {
         let mut key = [0; 16];
         key.copy_from_slice(&recipe[..16]);
         keys.insert(key);
-    }
+    })?;
     Ok(keys)
 }
 
@@ -102,7 +108,12 @@ pub(super) fn record(dir: &Path, recipe: &[u8]) -> Result<(), Error> {
     let path = file_path(dir)?;
     std::fs::create_dir_all(path.parent().expect("recipe path parent"))?;
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
-    let keys = load_index(&mut file)?;
+    let index = INDEX.get_or_init(|| Mutex::new(None));
+    let mut indexed = index.lock().unwrap_or_else(|e| e.into_inner());
+    if indexed.as_ref().is_none_or(|(indexed_path, _)| indexed_path != &path) {
+        *indexed = Some((path.clone(), load_index(&mut file)?));
+    }
+    let (_, keys) = indexed.as_mut().expect("recipe index initialized");
     if keys.contains(&key) { return Ok(()); }
     let original = file.metadata()?.len();
     let digest = *blake3::hash(recipe).as_bytes();
@@ -125,6 +136,7 @@ pub(super) fn record(dir: &Path, recipe: &[u8]) -> Result<(), Error> {
         let _ = file.sync_all();
         return Err(error);
     }
+    keys.insert(key);
     Ok(())
 }
 
