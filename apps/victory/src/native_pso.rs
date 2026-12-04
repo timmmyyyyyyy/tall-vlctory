@@ -16,7 +16,7 @@ use victory_core::Config;
 use victory_shader::{Container, FourCC, HwStage, native_programs};
 use walkdir::WalkDir;
 
-const CACHE_HEADER: &str = "# native_pso_cache 3";
+const CACHE_HEADER: &str = "# native_pso_cache 4";
 const HASH_HEADER: &str = "# native_pso_hashes 1";
 const CODE_HEADER: &str = "# native_codes 2";
 const PIPELINE_LIBRARY_MAGIC: &[u8; 4] = b"PS\0\x09";
@@ -137,7 +137,20 @@ struct PipelineCodeIndex {
     codes: HashMap<[u8; 32], PipelineCodeRef>,
     ambiguous: HashSet<[u8; 32]>,
     programs: usize,
+    compute: Vec<ComputePsoRecord>,
+    compute_discovered: usize,
+    compute_rejected: usize,
 }
+
+struct ComputePsoRecord {
+    pipeline_id: u64,
+    packet: Vec<u8>,
+    hash: Option<Vec<u8>>,
+    code: Vec<u8>,
+    metadata: Vec<u8>,
+}
+
+const MAX_FSPX_SECTION: usize = 16 << 20;
 
 struct PipelineLayout {
     graphics: usize,
@@ -298,21 +311,62 @@ fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
         let (offset, size) = pipeline_table_entry(bytes, layout.program_table, index)?;
         pipeline_section(bytes, layout.code_data, layout.code_bytes, offset, size)?;
     }
-    for index in 0..layout.compute {
-        let at = layout.compute_table.checked_add(index.checked_mul(PIPELINE_COMPUTE_RECORD)?)?;
-        let state = next_u32(bytes, at.checked_add(8)?)?;
-        let blob = next_u32(bytes, at.checked_add(12)?)?;
-        let program = next_u32(bytes, at.checked_add(16)?)?;
-        let layout_blob = next_u32(bytes, at.checked_add(20)?)?;
-        if [state, blob, layout_blob].into_iter().any(|i| i != PIPELINE_NONE && i as usize >= layout.blobs)
-            || (program != PIPELINE_NONE && program as usize >= layout.programs) {
-            return None;
-        }
-    }
-
     let mut codes: HashMap<[u8; 32], PipelineCodeRef> = HashMap::new();
     let mut ambiguous: HashSet<[u8; 32]> = HashSet::new();
     let mut seen_programs = HashSet::new();
+    let mut compute = Vec::new();
+    let mut compute_rejected = 0usize;
+    for index in 0..layout.compute {
+        let Some(at) = layout.compute_table.checked_add(index.checked_mul(PIPELINE_COMPUTE_RECORD)?) else {
+            compute_rejected += 1;
+            continue;
+        };
+        let Some(id_bytes) = bytes.get(at..at + 8) else {
+            compute_rejected += 1;
+            continue;
+        };
+        let pipeline_id = u64::from_le_bytes(id_bytes.try_into().ok()?);
+        let Some(state) = next_u32(bytes, at.checked_add(8)?) else { compute_rejected += 1; continue; };
+        let Some(hash_index) = next_u32(bytes, at.checked_add(12)?) else { compute_rejected += 1; continue; };
+        let Some(program) = next_u32(bytes, at.checked_add(16)?) else { compute_rejected += 1; continue; };
+        let Some(metadata_index) = next_u32(bytes, at.checked_add(20)?) else { compute_rejected += 1; continue; };
+        if state == PIPELINE_NONE || state as usize >= layout.blobs
+            || (hash_index != PIPELINE_NONE && hash_index as usize >= layout.blobs)
+            || program == PIPELINE_NONE || program as usize >= layout.programs
+            || metadata_index == PIPELINE_NONE || metadata_index as usize >= layout.blobs
+        {
+            compute_rejected += 1;
+            continue;
+        }
+        let section = |table: usize, data: usize, total: usize, item: u32| -> Option<Vec<u8>> {
+            let (offset, size) = pipeline_table_entry(bytes, table, item as usize)?;
+            if size == 0 || size > MAX_FSPX_SECTION { return None; }
+            Some(pipeline_section(bytes, data, total, offset, size)?.to_vec())
+        };
+        let Some(packet) = section(layout.blob_table, layout.blob_data, layout.blob_bytes, state) else {
+            compute_rejected += 1;
+            continue;
+        };
+        let hash = if hash_index == PIPELINE_NONE { None } else {
+            match section(layout.blob_table, layout.blob_data, layout.blob_bytes, hash_index) {
+                Some(value) => Some(value),
+                None => { compute_rejected += 1; continue; }
+            }
+        };
+        let Some(code) = section(layout.program_table, layout.code_data, layout.code_bytes, program) else {
+            compute_rejected += 1;
+            continue;
+        };
+        let Some(metadata) = section(layout.blob_table, layout.blob_data, layout.blob_bytes, metadata_index) else {
+            compute_rejected += 1;
+            continue;
+        };
+        if packet.len() < 0x1c || code.len() % 4 != 0 || metadata.len() < 0x18 {
+            compute_rejected += 1;
+            continue;
+        }
+        compute.push(ComputePsoRecord { pipeline_id, packet, hash, code, metadata });
+    }
     for index in 0..layout.graphics {
         let at = PIPELINE_LIBRARY_HEADER.checked_add(index.checked_mul(PIPELINE_GRAPHICS_RECORD)?)?;
         // Validate the graphics record's state and input-layout references,
@@ -356,7 +410,14 @@ fn parse_pipeline_library(bytes: &[u8]) -> Option<PipelineCodeIndex> {
             }
         }
     }
-    Some(PipelineCodeIndex { codes, ambiguous, programs: seen_programs.len() })
+    Some(PipelineCodeIndex {
+        codes,
+        ambiguous,
+        programs: seen_programs.len(),
+        compute_discovered: layout.compute,
+        compute_rejected,
+        compute,
+    })
 }
 
 fn inflate_zlib_block(input: &[u8]) -> Option<(Vec<u8>, usize)> {
@@ -876,6 +937,9 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
     let mut code_map = HashMap::new();
     let mut ambiguous_codes = HashSet::new();
     let mut total = CarveStats::default();
+    let mut offline_compute = Vec::<ComputePsoRecord>::new();
+    let mut total_compute_discovered = 0usize;
+    let mut total_compute_rejected = 0usize;
 
     for archive in &archives {
         let mapped = MappedFile::open(archive)?;
@@ -907,6 +971,9 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
         if let Some(library) = find_pipeline_library(mapped.bytes()) {
             if let Some(index) = parse_pipeline_library(&library) {
                 total.pipeline_programs += index.programs;
+                total_compute_discovered += index.compute_discovered;
+                total_compute_rejected += index.compute_rejected;
+                offline_compute.extend(index.compute.into_iter());
                 let mut linked = 0usize;
                 for (code_hash, reference) in index.codes {
                     if entries.get(&reference.digest).is_some_and(|entry| entry.stage == reference.stage) {
@@ -941,6 +1008,26 @@ pub(crate) fn prepare(cfg: &Config, title_dir: &Path) -> Result<Option<PathBuf>>
             );
         }
     }
+
+    let pipeline_cache = cfg.cache_subdir("pipelines")?;
+    let import_records: Vec<_> = offline_compute.iter().map(|record| {
+        victory_hle::known_pipelines::OfflineComputeRecord {
+            pipeline_id: record.pipeline_id,
+            packet: &record.packet,
+            hash: record.hash.as_deref(),
+            code: &record.code,
+            metadata: &record.metadata,
+        }
+    }).collect();
+    let imported = victory_hle::known_pipelines::import_offline_compute(&pipeline_cache, &import_records)
+        .context("persisting validated offline compute PSOs")?;
+    tracing::info!(
+        discovered = total_compute_discovered,
+        validated = imported.validated,
+        rejected = total_compute_rejected + imported.rejected,
+        added = imported.added,
+        "offline compute PSO extraction and provenance import complete"
+    );
 
     if entries.is_empty() {
         tracing::warn!(
