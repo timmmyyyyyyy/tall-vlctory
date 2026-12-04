@@ -41,6 +41,139 @@ pub const WARM_BAD_FILE: &str = "warm-bad.txt";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
+/// A compute pipeline reconstructed from a native PSIN/FSPX record.
+/// The pipeline identifier is retained only in the provenance sidecar.
+pub struct OfflineComputeRecord<'a> {
+    pub pipeline_id: u64,
+    pub packet: &'a [u8],
+    pub hash: Option<&'a [u8]>,
+    pub code: &'a [u8],
+    pub metadata: &'a [u8],
+}
+
+/// Counts for the offline import; live pipeline recording remains independent.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OfflineComputeImport {
+    pub discovered: usize,
+    pub validated: usize,
+    pub rejected: usize,
+    pub added: usize,
+}
+
+/// Import native compute records into the existing warm-worker sidecars while
+/// keeping their source identity in a separate provenance file. The pipeline
+/// key exactly matches Pending::new: BLAKE3("compute" || first-16-hex-char
+/// shader identity), truncated to the first 128 bits.
+pub fn import_offline_compute(
+    dir: &Path,
+    records: &[OfflineComputeRecord<'_>],
+) -> std::io::Result<OfflineComputeImport> {
+    use std::io::{Error, ErrorKind};
+    const PROVENANCE: &str = "offline-compute-provenance.txt";
+    const MAX_IMPORTS: usize = 1_000_000;
+    const MAX_CONTAINER: usize = 256 << 20;
+    if records.len() > MAX_IMPORTS {
+        return Err(Error::new(ErrorKind::InvalidData, "too many offline compute PSOs"));
+    }
+    std::fs::create_dir_all(dir)?;
+    let shader_path = dir.join(SHADERS);
+    let pipeline_path = dir.join(PIPELINES);
+    let mut shader_hashes = HashSet::new();
+    let shader_end = walk_shaders(dir, |_, hash, _, _| { shader_hashes.insert(hash); });
+    let mut pipeline_keys = HashSet::new();
+    let pipeline_end = walk_pipelines(dir, |_, entry| {
+        if let Some(key) = entry.first_chunk::<16>() { pipeline_keys.insert(*key); }
+    });
+    for (path, end) in [(&shader_path, shader_end), (&pipeline_path, pipeline_end)] {
+        if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > end) {
+            std::fs::OpenOptions::new().write(true).open(path)?.set_len(end)?;
+        }
+    }
+    let provenance_path = dir.join(PROVENANCE);
+    let old_provenance = match std::fs::read_to_string(&provenance_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut provenance_seen: HashSet<String> = old_provenance.lines().map(str::to_owned).collect();
+    let mut provenance_new = Vec::new();
+    let mut new_shaders = Vec::new();
+    let mut new_pipelines = Vec::new();
+    let mut result = OfflineComputeImport { discovered: records.len(), ..Default::default() };
+    for record in records {
+        let container = match super::compute_fspx_container_parts(
+            record.packet, record.hash, record.code, record.metadata,
+        ) {
+            Ok(container) if container.len() <= MAX_CONTAINER => container,
+            _ => { result.rejected += 1; continue; }
+        };
+        result.validated += 1;
+        let content_hash = *blake3::hash(&container).as_bytes();
+        let shader_identity = blake3::Hash::from_bytes(content_hash).to_hex()[..16].to_owned();
+        let mut key_hash = blake3::Hasher::new();
+        key_hash.update(b"compute");
+        key_hash.update(shader_identity.as_bytes());
+        let key_digest = key_hash.finalize();
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&key_digest.as_bytes()[..16]);
+        let key_hex = key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let hash_hex = content_hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let provenance = format!("{:016x}\\t{}\\t{}", record.pipeline_id, key_hex, hash_hex);
+        if provenance_seen.insert(provenance.clone()) {
+            provenance_new.extend_from_slice(provenance.as_bytes());
+            provenance_new.push(b'\\n');
+        }
+        if pipeline_keys.contains(&key) {
+            continue;
+        }
+        if !shader_hashes.contains(&content_hash) {
+            let size = u32::try_from(container.len())
+                .map_err(|_| Error::new(ErrorKind::InvalidData, "offline compute container exceeds u32"))?;
+            new_shaders.push(5u8);
+            new_shaders.extend_from_slice(&content_hash);
+            new_shaders.extend_from_slice(&size.to_le_bytes());
+            new_shaders.extend_from_slice(&container);
+            shader_hashes.insert(content_hash);
+        }
+        let mut entry = Vec::with_capacity(16 + 1 + 1 + 32 + 1);
+        entry.extend_from_slice(&key);
+        entry.push(1); // one compute shader
+        entry.push(5); // STAGES[5] = compute
+        entry.extend_from_slice(&content_hash);
+        entry.push(0); // no graphics state
+        let size = u32::try_from(entry.len())
+            .map_err(|_| Error::new(ErrorKind::InvalidData, "offline pipeline entry exceeds u32"))?;
+        new_pipelines.extend_from_slice(&size.to_le_bytes());
+        new_pipelines.extend_from_slice(&entry);
+        pipeline_keys.insert(key);
+        result.added += 1;
+    }
+    if !new_shaders.is_empty() {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&shader_path)?;
+        file.write_all(&new_shaders)?;
+        file.sync_data()?;
+    }
+    if !new_pipelines.is_empty() {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&pipeline_path)?;
+        file.write_all(&new_pipelines)?;
+        file.sync_data()?;
+    }
+    if !provenance_new.is_empty() {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&provenance_path)?;
+        file.write_all(&provenance_new)?;
+        file.sync_data()?;
+    }
+    Ok(result)
+}
+
+/// Snapshot of actual D3D12 pipeline-library hits and driver PSO creations.
+pub fn host_pipeline_counts() -> (u64, u64) {
+    (
+        super::library::LOADED.load(std::sync::atomic::Ordering::Relaxed),
+        super::library::MADE.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Pipeline recording is on by default; `VICTORY_PIPELINE_BOOK=0` disables it.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
