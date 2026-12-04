@@ -746,6 +746,7 @@ pub fn try_build_tlas(
     let list_owner = crate::list::host_list(title_list as crate::object::This)
         .ok_or(TriangleBlasFallback::DxrUnavailable)?;
     let mut blas_owners = Vec::new();
+    let mut rayquery_opaque = true;
     for instance in &mut instances {
         if instance.AccelerationStructure == 0 {
             continue;
@@ -753,6 +754,18 @@ pub fn try_build_tlas(
         let blas = NATIVE_AS
             .get_ready_blas(instance.AccelerationStructure)
             .ok_or(TriangleBlasFallback::UnmappedBuffer)?;
+        // D3D12 instance flags: FORCE_OPAQUE=0x4, FORCE_NON_OPAQUE=0x8.
+        // RayQuery::Proceed auto-commits only opaque triangles; without an
+        // any-hit candidate handler, every reachable instance must be opaque.
+        let flags = instance.Flags.0 as u32;
+        let force_opaque = flags & 0x4 != 0;
+        let force_non_opaque = flags & 0x8 != 0;
+        let instance_opaque = match (force_opaque, force_non_opaque) {
+            (true, false) => true,
+            (false, true) | (true, true) => false,
+            (false, false) => blas.rayquery_opaque,
+        };
+        rayquery_opaque &= instance_opaque;
         instance.AccelerationStructure = blas.host_gpuva;
         list_owner.keep_owner(blas.clone());
         list_owner.keep(&blas.resource);
@@ -840,6 +853,7 @@ pub fn try_build_tlas(
         NATIVE_AS.insert(
             destination,
             NativeAsKind::TopLevel,
+            rayquery_opaque,
             result.resource.clone(),
             Some(scratch.resource.clone()),
             Some(result),
