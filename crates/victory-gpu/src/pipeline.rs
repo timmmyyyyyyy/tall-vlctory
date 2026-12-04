@@ -113,7 +113,7 @@ pub(crate) fn compute_fspx_container_parts(
     if [packet.len(), code.len(), metadata.len()]
         .into_iter().any(|size| size == 0 || size > FSPX_MAX_SECTION)
         || hash.is_some_and(|bytes| bytes.is_empty() || bytes.len() > FSPX_MAX_SECTION)
-        || packet.len() < 0x1c || code.len() % 4 != 0 || metadata.len() < 0x18
+        || packet.len() < 0x1c || !code.len().is_multiple_of(4) || metadata.len() < 0x18
     {
         return Err(E_INVALIDARG);
     }
