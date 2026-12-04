@@ -874,7 +874,7 @@ pub fn try_build_triangle_blas(title_list:usize,destination:u64,build_flags:u32,
 
 #[cfg(all(test, windows))]
 mod ray_query_hardware_smoke {
-    use super::{ConsoleTriangleGeometry, NATIVE_AS, try_build_tlas, try_build_triangle_blas};
+    use super::{ConsoleTriangleGeometry, NativeAsKind, NATIVE_AS, try_build_tlas, try_build_triangle_blas};
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -964,7 +964,12 @@ mod ray_query_hardware_smoke {
             1,
         )
         .expect("native triangle BLAS build should be accepted");
-        let first_generation = NATIVE_AS.get_ready(blas_console).unwrap().generation;
+        let first_generation = {
+            let first_blas = NATIVE_AS.get_ready_blas(blas_console).unwrap();
+            assert_eq!(first_blas.kind, NativeAsKind::BottomLevel);
+            assert!(NATIVE_AS.get_ready_tlas(blas_console).is_none());
+            first_blas.generation
+        };
         // Xbox PERFORM_UPDATE is mirrored as a fresh native build from the
         // supplied geometry. This avoids depending on an opaque console
         // source-AS allocation or reusing stale native geometry.
@@ -978,7 +983,7 @@ mod ray_query_hardware_smoke {
         )
         .expect("native triangle BLAS refit should rebuild from its geometry");
         assert!(
-            NATIVE_AS.get_ready(blas_console).unwrap().generation > first_generation,
+            NATIVE_AS.get_ready_blas(blas_console).unwrap().generation > first_generation,
             "refit must replace the previous native BLAS generation"
         );
 
@@ -1015,11 +1020,15 @@ mod ray_query_hardware_smoke {
         title_list.host().close();
         host.execute(&[title_list.host()]);
         let native_tlas = NATIVE_AS
-            .get(tlas_console)
-            .expect("completed TLAS should be in the native AS registry");
+            .get_ready_tlas(tlas_console)
+            .expect("completed TLAS should be ready for RayQuery");
+        assert_eq!(native_tlas.kind, NativeAsKind::TopLevel);
 
         let mut shader = victory_shader::emit::ray_query_smoke_shader();
-        assert_eq!(shader.root_rtases, [0]);
+        assert_eq!(
+            shader.root_rtases,
+            [victory_shader::emit::RootRtAs { slot: 0, table_offset_dwords: 0 }]
+        );
         assert_eq!(shader.root_uavs, [0]);
         // Validation signs the DXIL container in place. Use the validated
         // bytes for PSO creation rather than validating and discarding a copy.
