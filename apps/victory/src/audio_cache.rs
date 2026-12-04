@@ -303,7 +303,7 @@ fn scan_adat_file(path: &Path, cache: &Path, verbose: bool) -> Result<AdatStats>
                 Ok(false) => stats.unsupported_xma_layouts += 1,
                 Err(error) => {
                     stats.errors += 1;
-                    eprintln!("{error:#}");
+                    
                 }
             }
         }
@@ -332,7 +332,7 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                 Ok(entry) => entry,
                 Err(error) => {
                     errors += 1;
-                    eprintln!("audio scan walk error: {error}");
+                    
                     continue;
                 }
             };
@@ -342,17 +342,18 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     errors += 1;
-                    eprintln!("{}: {error}", path.display());
+                    
                     continue;
                 }
             };
             scanned += 1;
+            eprint!("\rAudio cache: scanned {scanned} files | {cached} cached | {errors} failed");
 
             let is_audio_archive = path.extension().is_some_and(|extension| {
                 extension.eq_ignore_ascii_case("rpf") || extension.eq_ignore_ascii_case("awc")
             });
             if is_audio_archive {
-                match scan_adat_file(path, &cache, true) {
+                match scan_adat_file(path, &cache, false) {
                     Ok(stats) => {
                         adat_banks += stats.banks;
                         xma2_streams += stats.xma2_streams;
@@ -362,7 +363,7 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                     }
                     Err(error) => {
                         errors += 1;
-                        eprintln!("{}: ADAT scan failed: {error:#}", path.display());
+                        
                     }
                 }
             }
@@ -378,24 +379,24 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                 Ok(file) => file,
                 Err(error) => {
                     errors += 1;
-                    eprintln!("{}: {error}", path.display());
+                    
                     continue;
                 }
             };
             let mut bytes = Vec::with_capacity(metadata.len() as usize);
             if let Err(error) = file.read_to_end(&mut bytes) {
                 errors += 1;
-                eprintln!("{}: reading failed: {error}", path.display());
+                
                 continue;
             }
-            match process_stream(&bytes, &cache, path, true) {
+            match process_stream(&bytes, &cache, path, false) {
                 Ok(true) => cached += 1,
                 Ok(false) => {
                     if bytes.starts_with(victory_game::rpf9::MAGIC) {
                         let mut cursor = std::io::Cursor::new(&bytes);
                         let mut found = 0usize;
                         if let Err(error) = victory_game::rpf9::streams(&mut cursor, 256 << 20, |offset, stream| {
-                            match process_stream(stream, &cache, path, true) {
+                            match process_stream(stream, &cache, path, false) {
                                 Ok(true) => {
                                     found += 1;
                                     println!("{} @ {offset:#x}: cached embedded XMA2", path.display());
@@ -403,25 +404,26 @@ pub(crate) fn run(paths: Vec<PathBuf>) -> Result<()> {
                                 Ok(false) => {}
                                 Err(error) => {
                                     errors += 1;
-                                    eprintln!("{} @ {offset:#x}: {error:#}", path.display());
+                                    
                                 }
                             }
                         }) {
                             errors += 1;
-                            eprintln!("{}: {error}", path.display());
+                            
                         }
                         cached += found;
                     }
                 }
                 Err(error) => {
                     errors += 1;
-                    eprintln!("{error:#}");
+                    
                 }
             }
         }
     }
+    eprintln!();
     println!(
-        "audio scan: {scanned} files, {adat_banks} ADAT banks, {xma2_streams} ADAT XMA2 streams, {cached} cached, {unsupported_xma_layouts} unsupported XMA2 layouts, {errors} errors"
+        "audio scan: {scanned} files, {adat_banks} ADAT banks, {xma2_streams} ADAT XMA2 streams, {cached} cached, {unsupported_xma_layouts} unsupported XMA2 layouts, {errors} failures"
     );
     if oversized_legacy_files > 0 {
         println!(
