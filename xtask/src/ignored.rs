@@ -74,18 +74,19 @@ pub fn run(root: &Path) -> Result<()> {
 
     ignored.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
     let good = ignored.iter().filter(|test| test.class == Class::Good).count();
-    let bad = ignored.iter().filter(|test| test.class != Class::Good).count();
+    let bad = ignored.iter().filter(|test| test.class == Class::Bad).count();
     let unclassified = ignored
         .iter()
         .filter(|test| test.class == Class::Unclassified)
         .count();
 
     println!(
-        "IGNORED TESTS: {good} good ignored; {bad} bad ignored; {} total",
+        "IGNORED TESTS: {good} good ignored; {bad} bad ignored; {unclassified} unclassified; {} total",
         ignored.len()
     );
     println!("  good ignored = deliberately skipped tools, benchmarks, or documented opt-outs");
-    println!("  bad ignored  = blocked tests, unresolved behavior, or missing classification");
+    println!("  bad ignored  = blocked tests or unresolved behavior requiring follow-up");
+    println!("  unclassified = existing ignore attributes whose reason has not yet been reviewed");
 
     for test in ignored.iter().filter(|test| test.class == Class::Good) {
         println!(
@@ -96,14 +97,18 @@ pub fn run(root: &Path) -> Result<()> {
             test.reason
         );
     }
-    for test in ignored.iter().filter(|test| test.class != Class::Good) {
-        let label = if test.class == Class::Bad {
-            "BAD"
-        } else {
-            "UNCLASSIFIED"
-        };
+    for test in ignored.iter().filter(|test| test.class == Class::Bad) {
         println!(
-            "  {label}  {}:{} {} — {}",
+            "  BAD  {}:{} {} — {}",
+            test.path.display(),
+            test.line,
+            test.name,
+            test.reason
+        );
+    }
+    for test in ignored.iter().filter(|test| test.class == Class::Unclassified) {
+        println!(
+            "  UNCLASSIFIED  {}:{} {} — {}",
             test.path.display(),
             test.line,
             test.name,
@@ -113,7 +118,7 @@ pub fn run(root: &Path) -> Result<()> {
 
     if unclassified != 0 {
         bail!(
-            "{unclassified} ignored test(s) have no good:/bad: classification; add an explicit category to each ignore reason"
+            "{unclassified} ignored test(s) remain unclassified; review each existing ignore reason and assign good: or bad:"
         );
     }
 
