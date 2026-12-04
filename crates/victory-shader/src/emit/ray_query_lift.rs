@@ -841,7 +841,7 @@ fn match_hit_selection_phis(
     // Closest-hit live-outs are carried only by the loop latch. Multiple
     // predecessors need a separately proven miss/early-exit contract (the
     // accept-first-hit matcher handles its explicit status-only form).
-    if exit.preds.as_slice() != [latch] {
+    if exit.preds.len() != 1 || exit.preds[0] != latch {
         return None;
     }
     let exit_pred = 0;
