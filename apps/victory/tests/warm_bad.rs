@@ -57,16 +57,25 @@ fn warm_bad_fingerprint_override_again_and_help() {
 
     let ids = [0x11u8, 0x22, 0x33, 0x44];
     let [k_fp_bad, k_legacy_bad, k_fresh, k_other] = ids.map(|id| format!("{id:02x}").repeat(16));
+    // A structurally valid compute recipe with an empty shader container.
+    // Translation fails cleanly on the deliberately unavailable host adapter.
+    let shader_hash = *blake3::hash(&[]).as_bytes();
     let mut book = Vec::new();
     for id in ids {
-        // A valid empty pipeline entry: key, zero shaders, no graphics state.
-        // The worker can parse it and safely reports that no host pipeline was made.
-        book.extend(18u32.to_le_bytes());
-        book.extend([id; 16]);
-        book.extend([0, 0]);
+        let mut entry = Vec::with_capacity(51);
+        entry.extend([id; 16]);
+        entry.push(1);
+        entry.push(5);
+        entry.extend(shader_hash);
+        entry.push(0);
+        book.extend((entry.len() as u32).to_le_bytes());
+        book.extend(entry);
     }
     fs::write(pipelines.join("known-pipelines.bin"), book).unwrap();
-    fs::write(pipelines.join("known-shaders.bin"), b"").unwrap();
+    let mut shaders = vec![5];
+    shaders.extend(shader_hash);
+    shaders.extend(0u32.to_le_bytes());
+    fs::write(pipelines.join("known-shaders.bin"), shaders).unwrap();
     fs::write(pipelines.join("early-pipelines.txt"), format!("{k_fp_bad}\n{k_fresh}\n")).unwrap();
 
     let probe = run_warm(root.path(), &cache, &[], &["--limit", "0"]);
