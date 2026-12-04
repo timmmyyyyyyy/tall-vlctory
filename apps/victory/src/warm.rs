@@ -159,7 +159,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             Err(_) => "the file metadata could not be read",
         };
         eprintln!(
-            "No recorded pipelines: {} ({}). Pipeline recording is opt-in; run the title once with VICTORY_PIPELINE_BOOK=1, then prepare again.",
+            "No recorded pipelines: {} ({}). Pipeline recording is on by default; run the title normally to record pipelines, then prepare again. Set VICTORY_PIPELINE_BOOK=0 only to disable recording.",
             pipeline_file.display(),
             detail
         );
