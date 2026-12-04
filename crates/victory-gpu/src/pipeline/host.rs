@@ -747,6 +747,36 @@ fn can_build_hwrt_variant(has_hwrt: bool, blocked: bool) -> bool {
     has_hwrt && !blocked
 }
 
+/// One shared root signature cannot bind two different descriptors to the
+/// same shader register across stages.
+fn root_rtases_compatible<'a>(
+    bindings: impl IntoIterator<Item = &'a victory_shader::emit::RootRtAs>,
+) -> bool {
+    let mut offsets = std::collections::HashMap::new();
+    for binding in bindings {
+        if offsets
+            .insert(binding.slot, binding.table_offset_dwords)
+            .is_some_and(|previous| previous != binding.table_offset_dwords)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn hwrt_root_bindings_compatible(stages: &[(Arc<Shader>, Stage)]) -> bool {
+    let mut bindings = Vec::new();
+    for (shader, _) in stages {
+        let Some(translated) = shader.translated() else {
+            continue;
+        };
+        if let Some(hwrt) = &translated.variants.hwrt {
+            bindings.extend(hwrt.root_rtases.iter());
+        }
+    }
+    root_rtases_compatible(bindings)
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     #[cfg(feature = "diagnostics")]
@@ -893,7 +923,11 @@ impl HostPipeline {
                     .translated()
                     .is_some_and(|translated| translated.hwrt_blocked)
             });
-            let hwrt = if can_build_hwrt_variant(has_hwrt, blocked_hwrt) {
+            let incompatible_rtases = !hwrt_root_bindings_compatible(&stages);
+            if incompatible_rtases {
+                tracing::debug!("native RayQuery variants use conflicting offsets for one root parameter; retaining SWRT");
+            }
+            let hwrt = if can_build_hwrt_variant(has_hwrt, blocked_hwrt || incompatible_rtases) {
                 match build_variant_pipeline(
                     &host.device,
                     &stages,
@@ -1838,6 +1872,17 @@ mod tests {
 
     /// The native variant owns a separately built root signature, PSO and
     /// stage binding map; SWRT-only shaders leave the optional variant absent.
+    #[test]
+    fn hwrt_root_bindings_reject_conflicting_offsets_for_the_same_slot() {
+        use victory_shader::emit::RootRtAs;
+        let a = RootRtAs { slot: 2, table_offset_dwords: 4 };
+        let same = RootRtAs { slot: 2, table_offset_dwords: 4 };
+        let conflict = RootRtAs { slot: 2, table_offset_dwords: 8 };
+        let other_slot = RootRtAs { slot: 3, table_offset_dwords: 8 };
+        assert!(root_rtases_compatible([&a, &same, &other_slot]));
+        assert!(!root_rtases_compatible([&a, &conflict]));
+    }
+
     #[test]
     fn host_pipeline_builds_independent_swrt_and_hwrt_variants() {
         let Some(host) = host() else {
