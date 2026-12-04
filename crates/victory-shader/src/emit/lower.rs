@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::UserData;
+use super::{RootRtAs, UserData};
 use super::wave;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
@@ -57,7 +57,7 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     /// Root RaytracingAccelerationStructure SRVs (`t#`) emitted by native traversal lowering.
-    pub root_rtases: Vec<u8>,
+    pub root_rtases: Vec<RootRtAs>,
     pub root_uavs: Vec<u8>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
@@ -3073,7 +3073,10 @@ impl<'a> Lower<'a> {
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
-        let root_rtases = self.s.root_rtases.iter().map(|r| r.0).collect();
+        let root_rtases = self.s.root_rtases.iter().map(|r| RootRtAs {
+            slot: r.0,
+            table_offset_dwords: self.ray_query.map_or(0, |region| region.root_param.table_offset_dwords),
+        }).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
