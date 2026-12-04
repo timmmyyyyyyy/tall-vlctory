@@ -383,7 +383,6 @@ mod tests {
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.
     #[test]
-    #[ignore]
     fn small_buffers_cost() {
         let Some(host) = super::host() else {
             return;
